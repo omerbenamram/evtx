@@ -11,11 +11,16 @@ binaries attached to a GitHub release.
 
 1. Pick the version. While on 0.x, a breaking change or a new feature bumps the minor version
    and fixes alone bump the patch version. `cargo semver-checks check-release` flags API breaks.
-2. Open a `chore(release): X.Y.Z` PR that bumps `version` in `Cargo.toml`, refreshes
-   `Cargo.lock`, and renames `## [Unreleased]` in `CHANGELOG.md` to `## [X.Y.Z - YYYY-MM-DD]`.
-   That section becomes the GitHub release's notes, followed by GitHub's list of merged PRs,
-   and CI fails the PR without it.
-   If `utf16-simd` changed since its last release, bump its version too.
+2. Open a `chore(release): X.Y.Z` PR that bumps `version` in `Cargo.toml`, refreshes every
+   tracked lockfile (`cargo update -w` beside each file that `git ls-files '*Cargo.lock'`
+   lists), and adds a `## [X.Y.Z - YYYY-MM-DD]` heading under `## [Unreleased]` in
+   `CHANGELOG.md`, so that `## [Unreleased]` stays, empty, for the next pull request.
+   The new section becomes the GitHub release's notes, followed by GitHub's list of merged PRs,
+   and CI fails the PR without it. Give it one subsection of each kind.
+   If `utf16-simd` changed since its last release, bump its version too, in
+   `utf16-simd/Cargo.toml` and in the `utf16-simd` requirement of `Cargo.toml`. Nothing fails
+   when the requirement is left behind, and the published `evtx` could then build on the old
+   `utf16-simd`.
    Run `cargo publish --dry-run` before you open it; CI runs the tests.
 3. Merge it.
 

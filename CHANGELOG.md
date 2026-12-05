@@ -6,15 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
 ## [0.16.0 - 2026-12-05]
 
 evtx 0.16.0 carves EVTX chunks out of raw data (`evtx_dump --carve`), adds the event message
 text that Event Viewer shows (`--messages`), and drops `winstructs` and `chrono`. It fixes many
 ways a damaged or crafted log could lose records, render the wrong data or give output that
-isn't well-formed. Read Breaking changes before upgrading: `evtx::Guid` replaces
-`winstructs::guid::Guid`, error enums gain and lose variants, `BinXmlValue`'s `Display` no
-longer escapes its text for JSON, and `evtx_dump` exits with status 3 when part of a log
-couldn't be read. It ships with `utf16-simd` 0.2.1.
+isn't well-formed. Read Breaking changes before upgrading. It ships with `utf16-simd` 0.2.1.
 
 ### Breaking changes
 
