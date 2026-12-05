@@ -58,6 +58,28 @@ jobs:
         # crates.io yet.
         run: cargo package --config "patch.crates-io.utf16-simd.path=\"$PWD/utf16-simd\""
 
+  # The release builds evtx_dump for Linux and macOS with build_pgo.sh. This job runs it with
+  # the runners and toolchain of release.yml's build-release job: keep the two in step. The
+  # Intel macOS build runs only in the release.
+  release-build:
+    name: Check the release build script
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-15]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.92.0
+          components: llvm-tools
+      # No cache: the release builds from nothing too.
+      - name: Build evtx_dump as the release does
+        run: ./build_pgo.sh
+
   fuzz:
     name: Check fuzz targets
     runs-on: ubuntu-latest

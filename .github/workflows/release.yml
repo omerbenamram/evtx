@@ -72,6 +72,8 @@ jobs:
       RELEASE_VERSION: ${{ needs.create-release.outputs.version }}
 
     strategy:
+      # One failed build doesn't cancel the others, so a failed release shows every platform.
+      fail-fast: false
       matrix:
         build:
           [
@@ -131,6 +133,8 @@ jobs:
           version: 0.11.0
           use-cache: false
 
+      # The `release-build` job of test.yml runs build_pgo.sh on every pull request with this
+      # toolchain. Keep the two in step.
       - name: Build PGO Binary (Linux)
         if: matrix.build == 'linux'
         shell: bash

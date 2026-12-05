@@ -8,6 +8,20 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.16.1 - 2026-12-05]
+
+0.16.0's release build failed, so 0.16.0 never reached crates.io: this is the first
+published release of its changes. Read [0.16.0's
+notes](https://github.com/omerbenamram/evtx/releases/tag/v0.16.0) before upgrading: their
+Breaking changes section says what to change.
+
+### Fixed
+
+- The release build of `evtx_dump` for Linux and macOS works again. `build_pgo.sh` profiles
+  `evtx_dump` on the sample logs. Since 0.16.0 `evtx_dump` exits with status 3 for a damaged
+  log, and the script stopped at the first one. The script now accepts status 3, and CI runs
+  it on Linux and macOS for every pull request.
+
 ## [0.16.0 - 2026-12-05]
 
 evtx 0.16.0 carves EVTX chunks out of raw data (`evtx_dump --carve`), adds the event message

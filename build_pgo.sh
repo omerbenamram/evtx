@@ -25,6 +25,12 @@ fi
 
 echo "Using target: $TARGET"
 
+# llvm-profdata must match rustc's LLVM, so the one of rustup's llvm-tools component comes first.
+LLVM_TOOLS="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/host: //p')/bin"
+if [ -x "$LLVM_TOOLS/llvm-profdata" ]; then
+    PATH="$LLVM_TOOLS:$PATH"
+fi
+
 echo "Using llvm-profdata version: $(llvm-profdata --version)"
 echo "Using llvm-profdata at: $(which llvm-profdata)"
 
@@ -32,12 +38,24 @@ echo "Building binary for instrumented run"
 RUSTFLAGS="-Cprofile-generate=/tmp/pgo-data" \
     cargo build --release --bin evtx_dump --target $TARGET --features wevt_templates
 
+# Some samples are damaged on purpose. evtx_dump writes what it can read of such a log and
+# exits with status 3, which is a good profiling run. Any other failure stops the build.
+profile_run() {
+    local status=0 errors
+    errors=$(./target/$TARGET/release/evtx_dump "$@" 2>&1 1>/dev/null) || status=$?
+    if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
+        echo "$errors" >&2
+        echo "Error: evtx_dump $* exited with status $status" >&2
+        exit "$status"
+    fi
+}
+
 echo "Running instrumented binary"
 find samples -name "*.evtx" -print0 | while IFS= read -r -d '' i; do
     echo "Processing $i"
-    ./target/$TARGET/release/evtx_dump -t 1 -o json "$i" 1>/dev/null 2>&1
-    ./target/$TARGET/release/evtx_dump -t 1 -o xml "$i" 1>/dev/null 2>&1
-    ./target/$TARGET/release/evtx_dump -t 8 -o json "$i" 1>/dev/null 2>&1
+    profile_run -t 1 -o json "$i"
+    profile_run -t 1 -o xml "$i"
+    profile_run -t 8 -o json "$i"
 done
 
 echo "Merging profile data"

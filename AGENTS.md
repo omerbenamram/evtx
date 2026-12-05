@@ -84,6 +84,7 @@ Use plain words and full sentences: short ones, one idea each, in the active voi
 - When you change Rust code, tests, samples or dependencies: `cargo test`. Run one test with `cargo test <name>`, and add `RUST_LOG=debug` for logs.
 - When you change `utf16-simd/`: `cargo test --manifest-path utf16-simd/Cargo.toml --all-features`
 - When you change dependencies or `src/bin/`: `cargo build --bin evtx_dump --features fast-alloc`. The release builds `evtx_dump` with a different allocator on each platform. The Windows link once failed only there, and only CI can show that.
+- When you change `build_pgo.sh`, the samples, or the exit status of `evtx_dump`: `rustup component add llvm-tools`, then `./build_pgo.sh`. The release builds the Linux and macOS binaries with this script.
 - When you change `include` in `Cargo.toml`, or make the build read a file outside `src/`: `cargo package --allow-dirty --config "patch.crates-io.utf16-simd.path=\"$PWD/utf16-simd\""`. Only the paths in `include` go to crates.io, and this builds the crate from them alone.
 - When you change `CHANGELOG.md` or `version` in `Cargo.toml`: `scripts/release-notes.sh <version in Cargo.toml>`. CI fails a pull request when the current version has no notes in `CHANGELOG.md`.
 - When you change the parser: `python3 fuzz/seed_corpus.py`, then `cargo +nightly fuzz run <target> -- -runs=0` for each target that `cargo fuzz list` prints. In a cloud session, add `--target x86_64-unknown-linux-gnu`, because the `cargo-fuzz` installed there defaults to musl.
@@ -94,7 +95,7 @@ Use plain words and full sentences: short ones, one idea each, in the active voi
 
 CI does not run clippy here.
 
-Other commands: `cargo bench` runs the benchmarks, and `./build_pgo.sh` makes a profile-guided build (Linux only). The default features are `multithreading` and `evtx_dump`; `fast-alloc` is opt-in.
+Other commands: `cargo bench` runs the benchmarks. The default features are `multithreading` and `evtx_dump`; `fast-alloc` is opt-in.
 
 ### Code rules
 
