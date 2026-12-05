@@ -64,10 +64,6 @@ In Python: `PyEvtxParser("security-sample.evtx", mta="LocaleMetaData/security-sa
 
 ## From the machine's own DLLs: `--messages`
 
-<Callout title="Not in a release yet" type="warn">
-`--messages` is in `master` and ships with evtx 0.16, in `evtx_dump` and the Rust crate. It is not in the Python package yet. Until then, [build from the repository](/docs/install#features-that-are-not-in-a-release-yet).
-</Callout>
-
 ```bash
 evtx_dump -o jsonl --messages /mnt/image/Windows/System32 Security.evtx \
   | jq -r 'select(.Event.System.EventID == 4732) | .Event.RenderingInfo.Message' | head -n 14
@@ -108,4 +104,15 @@ let catalog = Arc::new(MessageCatalog::from_directory("/mnt/image/Windows/System
 let settings = ParserSettings::new().messages(Some(catalog));
 ```
 
-The full example is on the [Rust page](/docs/rust/evtx#message-text).
+In Python:
+
+```python
+catalog = MessageCatalog.from_directory("/mnt/image/Windows/System32")
+parser = PyEvtxParser("Security.evtx", messages=catalog)
+```
+
+<Callout title="Not in a release yet" type="warn">
+`messages=` and `MessageCatalog` are in the repository and ship with the next release of the Python `evtx` package.
+</Callout>
+
+The full examples are on the [Rust page](/docs/rust/evtx#message-text) and the [Python page](/docs/python/evtx).

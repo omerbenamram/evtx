@@ -87,6 +87,68 @@ for record in PyEvtxParser("RCM.evtx", recover_records=True, skip_errors=True).r
 recovered 350163 2018-08-02T02:37:44.4341228Z UTC
 ```
 
+**Logs in a disk image or a memory dump** (see [No log file](/docs/guides/deleted-events#no-log-file---carve))
+
+<Callout title="Not in a release yet" type="warn">
+`carve` is in the repository and ships with the next release of the `evtx` package.
+</Callout>
+
+```python
+import json
+from collections import Counter
+from evtx import PyEvtxParser
+
+parser = PyEvtxParser("disk.raw", carve=True)
+print(len(parser.carved_chunk_offsets), "chunks, the first at", parser.carved_chunk_offsets[0])
+channels = Counter(json.loads(r["data"])["Event"]["System"]["Channel"] for r in parser.records_json())
+print(channels)
+```
+
+```text
+41 chunks, the first at 4096
+Counter({'Security': 2261, 'System': 1881})
+```
+
+`carve=True` reads any file from start to end and parses every chunk it finds as one log, as `evtx_dump --carve` does. `disk.raw` is the test image of that guide.
+
+Things to know:
+
+- Creating the parser is the slow part, because it reads the whole file.
+- `carved_chunk_offsets` says where in the file each chunk was found, for your notes. `chunks()` gives the same offset on each chunk header.
+- A file with no chunks gives no records and no error, and `carved_chunk_offsets` is then empty.
+- A part of the file that can't be read, such as a bad sector, is passed over. `carved_unreadable_bytes` says how much. When it is not 0, the file was not searched in full.
+- `parser.header` is not from the file. It describes the log made of the carved chunks.
+- Don't combine `carve` or `recover_records` with `mta`: such a record can get another event's text.
+
+**The message text of each event** (see [Event messages](/docs/guides/event-messages#from-the-machines-own-dlls---messages))
+
+<Callout title="Not in a release yet" type="warn">
+`messages` and `MessageCatalog` are in the repository and ship with the next release of the `evtx` package.
+</Callout>
+
+```python
+import json
+from evtx import MessageCatalog, PyEvtxParser
+
+catalog = MessageCatalog.from_directory("/mnt/image/Windows/System32")
+for record in PyEvtxParser("Security.evtx", messages=catalog).records_json():
+    event = json.loads(record["data"])["Event"]
+    if event["System"]["EventID"] == 4732:
+        print(event["RenderingInfo"]["Message"].splitlines()[0])
+        break
+```
+
+```text
+A member was added to a security-enabled local group.
+```
+
+This is `evtx_dump --messages`, and the guide says which DLLs to give it and what it costs. In Python:
+
+- Build the catalog once and give it to every parser.
+- `MessageCatalog.from_directory(path, locale="de-DE")` reads another language.
+- `add_path()` adds a second folder or a single DLL to a catalog.
+- `messages=` also takes the folder's path itself. The folder is then read for each parser, in `en-US` only, and a folder with no providers in it gives a `UserWarning`.
+
 **XML, as Event Viewer shows it**
 
 ```python
@@ -116,6 +178,8 @@ All are keyword arguments of `PyEvtxParser`.
 | `recover_records` | `False` | you want the old records left in cleared chunks and chunk slack |
 | `number_of_threads` | one per core | you parse many files at once: give each parser `1` or a few |
 | `mta` | `None` | the log was exported with display information. See [Event messages](/docs/guides/event-messages). |
+| `messages` | `None` | you have the DLLs of the machine that wrote the log, and want each event's message text. A `MessageCatalog`, or a folder. |
+| `carve` | `False` | the input is not a log but raw data that may hold logs: a disk image, a memory dump, a log without its header |
 | `ansi_codec` | `windows-1252` | the log is from a system with another code page, such as `windows-1251` or `gbk` |
 | `indent` | `True` | you want XML on one line. JSON is always compact. |
 | `validate_checksums` | `False` | you want to skip chunks whose CRC32 doesn't match. This drops records from dirty logs. |
@@ -129,4 +193,4 @@ All are keyword arguments of `PyEvtxParser`.
 
 Parsing runs with the GIL released, on `number_of_threads` threads. To parse several logs at once, give each thread its own `PyEvtxParser`. Free-threaded Python 3.14 is supported.
 
-If you use `multiprocessing` with the fork start method, create parsers in the child processes, not before the fork. Version 0.15.0 hangs in a forked child once the parent has made a parser. That is fixed in the repository and ships with the next release.
+If you use `multiprocessing` with the fork start method, create parsers in the child processes, not before the fork. Version 0.15.0 hangs in a forked child once the parent has made a parser; 0.16.0 does not. An iterator that was started before the fork raises one `RuntimeError` in the child, for the chunks that were being parsed at the fork, and then goes on with the rest of the log.
