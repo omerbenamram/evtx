@@ -25,6 +25,12 @@ fi
 
 echo "Using target: $TARGET"
 
+# llvm-profdata must match rustc's LLVM, so the one of rustup's llvm-tools component comes first.
+LLVM_TOOLS="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/host: //p')/bin"
+if [ -x "$LLVM_TOOLS/llvm-profdata" ]; then
+    PATH="$LLVM_TOOLS:$PATH"
+fi
+
 echo "Using llvm-profdata version: $(llvm-profdata --version)"
 echo "Using llvm-profdata at: $(which llvm-profdata)"
 
