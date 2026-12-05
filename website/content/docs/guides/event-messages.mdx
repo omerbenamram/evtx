@@ -111,8 +111,4 @@ catalog = MessageCatalog.from_directory("/mnt/image/Windows/System32")
 parser = PyEvtxParser("Security.evtx", messages=catalog)
 ```
 
-<Callout title="Not in a release yet" type="warn">
-`messages=` and `MessageCatalog` are in the repository and ship with the next release of the Python `evtx` package.
-</Callout>
-
 The full examples are on the [Rust page](/docs/rust/evtx#message-text) and the [Python page](/docs/python/evtx).

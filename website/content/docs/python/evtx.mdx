@@ -89,10 +89,6 @@ recovered 350163 2018-08-02T02:37:44.4341228Z UTC
 
 **Logs in a disk image or a memory dump** (see [No log file](/docs/guides/deleted-events#no-log-file---carve))
 
-<Callout title="Not in a release yet" type="warn">
-`carve` is in the repository and ships with the next release of the `evtx` package.
-</Callout>
-
 ```python
 import json
 from collections import Counter
@@ -121,10 +117,6 @@ Things to know:
 - Don't combine `carve` or `recover_records` with `mta`: such a record can get another event's text.
 
 **The message text of each event** (see [Event messages](/docs/guides/event-messages#from-the-machines-own-dlls---messages))
-
-<Callout title="Not in a release yet" type="warn">
-`messages` and `MessageCatalog` are in the repository and ship with the next release of the `evtx` package.
-</Callout>
 
 ```python
 import json
