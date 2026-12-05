@@ -6,22 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.16.0 - 2026-12-05]
 
-### Added
-
-- `evtx_dump --carve` parses the EVTX chunks found anywhere in raw data (a disk image,
-  unallocated space, a memory dump, or a log whose file header is gone), skipping exact copies
-  of a chunk. With `-v` it lists where each one was found, and `--recover-records` also carves
-  their slack. In the library, `evtx::carve::CarvedEvtx` scans a `Read + Seek` source and reads
-  as a virtual EVTX file that `EvtxParser::from_read_seek` takes. A chunk counts when its header
-  fields are in range and its header CRC32 matches or a record starts right after it. Carving an
-  image built from every sample log, with noise between them and half of their file headers
-  dropped, gives the same set of records as parsing each log. Where the source can't be read
-  (a bad sector), the scan gives up that 4 KiB page and goes on: `evtx_dump` says how many
-  bytes it skipped, and `CarvedEvtx::unreadable_bytes()` gives the count. A chunk with such a
-  hole ends at it. A source of which nothing can be read (a directory, a device that is
-  gone) is an error, and so is one where `evtx_dump --carve` finds no chunks.
+evtx 0.16.0 carves EVTX chunks out of raw data (`evtx_dump --carve`), adds the event message
+text that Event Viewer shows (`--messages`), and drops `winstructs` and `chrono`. It fixes many
+ways a damaged or crafted log could lose records, render the wrong data or give output that
+isn't well-formed. Read Breaking changes before upgrading: `evtx::Guid` replaces
+`winstructs::guid::Guid`, error enums have new variants, and `evtx_dump` exits with status 3
+when part of a log couldn't be read. It ships with `utf16-simd` 0.2.1.
 
 ### Breaking changes
 
@@ -54,6 +46,19 @@ and this project adheres to
   is still a failure that stops the run, and 2 arguments that are refused.
 
 ### Added
+
+- `evtx_dump --carve` parses the EVTX chunks found anywhere in raw data (a disk image,
+  unallocated space, a memory dump, or a log whose file header is gone), skipping exact copies
+  of a chunk. With `-v` it lists where each one was found, and `--recover-records` also carves
+  their slack. In the library, `evtx::carve::CarvedEvtx` scans a `Read + Seek` source and reads
+  as a virtual EVTX file that `EvtxParser::from_read_seek` takes. A chunk counts when its header
+  fields are in range and its header CRC32 matches or a record starts right after it. Carving an
+  image built from every sample log, with noise between them and half of their file headers
+  dropped, gives the same set of records as parsing each log. Where the source can't be read
+  (a bad sector), the scan gives up that 4 KiB page and goes on: `evtx_dump` says how many
+  bytes it skipped, and `CarvedEvtx::unreadable_bytes()` gives the count. A chunk with such a
+  hole ends at it. A source of which nothing can be read (a directory, a device that is
+  gone) is an error, and so is one where `evtx_dump --carve` finds no chunks.
 
 - Event messages from provider binaries, as Event Viewer shows them, in the
   new `wevt_templates::messages` module. `MessageCatalog` reads the
