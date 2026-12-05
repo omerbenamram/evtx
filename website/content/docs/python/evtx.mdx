@@ -99,17 +99,24 @@ from collections import Counter
 from evtx import PyEvtxParser
 
 parser = PyEvtxParser("disk.raw", carve=True)
-print(len(parser.carved_chunk_offsets), "chunks, first at", parser.carved_chunk_offsets[0])
+print(len(parser.carved_chunk_offsets), "chunks at", parser.carved_chunk_offsets[:3], "...")
+print(parser.carved_unreadable_bytes, "bytes could not be read")
 channels = Counter(json.loads(r["data"])["Event"]["System"]["Channel"] for r in parser.records_json())
 print(channels)
 ```
 
 ```text
-41 chunks, first at 9096
+41 chunks at (4096, 69632, 135168) ...
+0 bytes could not be read
 Counter({'Security': 2261, 'System': 1881})
 ```
 
-`carve=True` reads any file from start to end and parses every chunk it finds as one log, as `evtx_dump --carve` does. `disk.raw` is the test image of that guide. `carved_chunk_offsets` says where in the file each chunk was found, for your notes, and `chunks()` gives the same offset on each chunk header. Creating the parser is the slow part, because it reads the whole file. A file with no chunks gives no records and no error. `parser.header` is not from the file: it describes the log made of the carved chunks.
+`carve=True` reads any file from start to end and parses every chunk it finds as one log, as `evtx_dump --carve` does. `disk.raw` is the test image of that guide. `carved_chunk_offsets` says where in the file each chunk was found, for your notes, and `chunks()` gives the same offset on each chunk header. Creating the parser is the slow part, because it reads the whole file. A file with no chunks gives no records and no error, and `carved_chunk_offsets` is then empty. `parser.header` is not from the file: it describes the log made of the carved chunks.
+
+Things to know:
+
+- A part of the file that can't be read, such as a bad sector, is passed over. `carved_unreadable_bytes` says how much. When it is not 0, the file was not searched in full.
+- Don't combine `carve` with `mta`: a carved record can get another event's text.
 
 **The message text of each event** (see [Event messages](/docs/guides/event-messages))
 
@@ -135,7 +142,7 @@ MessageCatalog(provider_count=9)
 A member was added to a security-enabled local group.
 ```
 
-The catalog reads the provider DLLs of the machine that wrote the log, as `evtx_dump --messages` does. The output above comes from the five binaries in the repository's `samples/dlls`, in place of a whole `System32`. Build the catalog once and give it to every parser: reading the DLLs is the slow part. `MessageCatalog.from_directory(path, locale="de-DE")` reads another language, and `add_path()` adds a second folder or a single DLL. `messages=` also takes the folder's path itself, which is then read for each parser.
+The catalog reads the provider DLLs of the machine that wrote the log, as `evtx_dump --messages` does. The output above comes from the five binaries in the repository's `samples/dlls`, in place of a whole `System32`. Build the catalog once and give it to every parser: reading the DLLs is the slow part. `MessageCatalog.from_directory(path, locale="de-DE")` reads another language, and `add_path()` adds a second folder or a single DLL. `messages=` also takes the folder's path itself. The folder is then read for each parser, in `en-US` only, and a folder with no providers in it gives a `UserWarning`. Parsing with messages takes three to five times as long as without; the guide has the numbers.
 
 **XML, as Event Viewer shows it**
 
@@ -181,4 +188,4 @@ All are keyword arguments of `PyEvtxParser`.
 
 Parsing runs with the GIL released, on `number_of_threads` threads. To parse several logs at once, give each thread its own `PyEvtxParser`. Free-threaded Python 3.14 is supported.
 
-If you use `multiprocessing` with the fork start method, create parsers in the child processes, not before the fork. Version 0.15.0 hangs in a forked child once the parent has made a parser. Version 0.16.0 fixes that: a forked child can make and use its own parsers. An iterator that was started before the fork raises `RuntimeError` in the child for the chunks it had not returned yet.
+If you use `multiprocessing` with the fork start method, create parsers in the child processes, not before the fork. Version 0.15.0 hangs in a forked child once the parent has made a parser. Version 0.16.0 fixes that: a forked child can make and use its own parsers. An iterator that was started before the fork raises one `RuntimeError` in the child, for the chunks that were being parsed at the fork, and then goes on with the rest of the log.

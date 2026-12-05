@@ -90,10 +90,6 @@ Failed to read the record at offset 0x8088 of chunk 1 (file offset 0x19088)
 
 ## Carve chunks from raw data
 
-<Callout title="Not in a release yet" type="warn">
-`evtx::carve` is in `master` and ships with evtx 0.16.
-</Callout>
-
 ```rust
 use evtx::EvtxParser;
 use evtx::carve::CarvedEvtx;
@@ -118,10 +114,6 @@ found 41 chunks
 `CarvedEvtx` scans a disk image, unallocated space or a memory dump for event log chunks, drops exact copies, and reads as a virtual `.evtx` that the parser takes like any other. See [Deleted and damaged logs](/docs/guides/deleted-events) for what it finds and what it can't.
 
 ## Message text
-
-<Callout title="Not in a release yet" type="warn">
-`ParserSettings::messages` is in `master` and ships with evtx 0.16.
-</Callout>
 
 ```rust
 use evtx::wevt_templates::messages::MessageCatalog;
