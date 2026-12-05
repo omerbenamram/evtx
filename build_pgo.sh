@@ -35,10 +35,11 @@ RUSTFLAGS="-Cprofile-generate=/tmp/pgo-data" \
 # Some samples are damaged on purpose. evtx_dump writes what it can read of such a log and
 # exits with status 3, which is a good profiling run. Any other failure stops the build.
 profile_run() {
-    local status=0
-    ./target/$TARGET/release/evtx_dump "$@" 1>/dev/null 2>&1 || status=$?
+    local status=0 errors
+    errors=$(./target/$TARGET/release/evtx_dump "$@" 2>&1 1>/dev/null) || status=$?
     if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
-        echo "Error: evtx_dump $* exited with status $status"
+        echo "$errors" >&2
+        echo "Error: evtx_dump $* exited with status $status" >&2
         exit "$status"
     fi
 }

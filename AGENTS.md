@@ -95,7 +95,7 @@ Use plain words and full sentences: short ones, one idea each, in the active voi
 
 CI does not run clippy here.
 
-Other commands: `cargo bench` runs the benchmarks, and `./build_pgo.sh` makes a profile-guided build (Linux only). The default features are `multithreading` and `evtx_dump`; `fast-alloc` is opt-in.
+Other commands: `cargo bench` runs the benchmarks, and `./build_pgo.sh` makes a profile-guided build (Linux and macOS). The default features are `multithreading` and `evtx_dump`; `fast-alloc` is opt-in.
 
 ### Code rules
 

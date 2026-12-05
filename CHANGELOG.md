@@ -20,7 +20,7 @@ Breaking changes section says what to change.
 - The release build of `evtx_dump` for Linux and macOS works again. `build_pgo.sh` runs
   `evtx_dump` over the sample logs to profile it, and stopped at the first damaged one, for
   which `evtx_dump` exits with status 3 since 0.16.0. It now takes status 3 as a run that
-  worked, and CI runs the script on every pull request.
+  worked, and CI runs the script on Linux and macOS for every pull request.
 
 ## [0.16.0 - 2026-12-05]
 
