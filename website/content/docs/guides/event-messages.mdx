@@ -104,7 +104,7 @@ let catalog = Arc::new(MessageCatalog::from_directory("/mnt/image/Windows/System
 let settings = ParserSettings::new().messages(Some(catalog));
 ```
 
-In Python:
+In Python, which needs version 0.17 or later of the `evtx` package:
 
 ```python
 catalog = MessageCatalog.from_directory("/mnt/image/Windows/System32")

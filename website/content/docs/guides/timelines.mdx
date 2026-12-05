@@ -27,11 +27,11 @@ mactime -b mft.body -d -y 2019-01-30T21:22:00..2019-01-30T21:26:00 | grep 'Docum
 
 `-o bodyfile` writes what The Sleuth Kit's `fls -m` writes: a line for each name and each data stream with the `$STANDARD_INFORMATION` times, and a line ending in `($FILE_NAME)` with the `$FILE_NAME` times. `mactime` rounds to seconds, and its four letters are modified, accessed, changed (the MFT record) and born.
 
-In Python, `PyMftParser("$MFT").entries_bodyfile()` yields the same lines.
+In Python, `PyMftParser("$MFT").entries_bodyfile()` yields the same lines. It needs version 0.11 or later of the `mft` package.
 
 ## Several sources, sorted
 
-Write each source as rows of `time, source, what, path`, then sort them all together:
+Write each source as rows of `time, source, what, path`, then sort them all together. The `$J` rows need mft 0.11 or later.
 
 ```bash
 mft_dump -o jsonl '$MFT' | jq -r 'select(.full_path) | . as $e

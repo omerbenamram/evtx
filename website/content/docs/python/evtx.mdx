@@ -87,7 +87,7 @@ for record in PyEvtxParser("RCM.evtx", recover_records=True, skip_errors=True).r
 recovered 350163 2018-08-02T02:37:44.4341228Z UTC
 ```
 
-**Logs in a disk image or a memory dump** (see [No log file](/docs/guides/deleted-events#no-log-file---carve))
+**Logs in a disk image or a memory dump** (needs version 0.17 or later; see [No log file](/docs/guides/deleted-events#no-log-file---carve))
 
 ```python
 import json
@@ -116,7 +116,7 @@ Things to know:
 - `parser.header` is not from the file. It describes the log made of the carved chunks.
 - Don't combine `carve` or `recover_records` with `mta`: such a record can get another event's text.
 
-**The message text of each event** (see [Event messages](/docs/guides/event-messages#from-the-machines-own-dlls---messages))
+**The message text of each event** (needs version 0.17 or later; see [Event messages](/docs/guides/event-messages#from-the-machines-own-dlls---messages))
 
 ```python
 import json
