@@ -32,12 +32,23 @@ echo "Building binary for instrumented run"
 RUSTFLAGS="-Cprofile-generate=/tmp/pgo-data" \
     cargo build --release --bin evtx_dump --target $TARGET --features wevt_templates
 
+# Some samples are damaged on purpose. evtx_dump writes what it can read of such a log and
+# exits with status 3, which is a good profiling run. Any other failure stops the build.
+profile_run() {
+    local status=0
+    ./target/$TARGET/release/evtx_dump "$@" 1>/dev/null 2>&1 || status=$?
+    if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
+        echo "Error: evtx_dump $* exited with status $status"
+        exit "$status"
+    fi
+}
+
 echo "Running instrumented binary"
 find samples -name "*.evtx" -print0 | while IFS= read -r -d '' i; do
     echo "Processing $i"
-    ./target/$TARGET/release/evtx_dump -t 1 -o json "$i" 1>/dev/null 2>&1
-    ./target/$TARGET/release/evtx_dump -t 1 -o xml "$i" 1>/dev/null 2>&1
-    ./target/$TARGET/release/evtx_dump -t 8 -o json "$i" 1>/dev/null 2>&1
+    profile_run -t 1 -o json "$i"
+    profile_run -t 1 -o xml "$i"
+    profile_run -t 8 -o json "$i"
 done
 
 echo "Merging profile data"

@@ -72,6 +72,8 @@ jobs:
       RELEASE_VERSION: ${{ needs.create-release.outputs.version }}
 
     strategy:
+      # One failed build doesn't cancel the others, so a failed release shows every platform.
+      fail-fast: false
       matrix:
         build:
           [

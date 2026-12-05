@@ -58,6 +58,26 @@ jobs:
         # crates.io yet.
         run: cargo package --config "patch.crates-io.utf16-simd.path=\"$PWD/utf16-simd\""
 
+  # The release builds evtx_dump for Linux and macOS with build_pgo.sh, which nothing else
+  # ran: 0.16.0's release failed in it, after the tag was pushed.
+  release-build:
+    name: Check the release build script
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+      # The toolchain and the llvm-profdata of release.yml.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.92.0
+          components: llvm-tools
+      - uses: Swatinem/rust-cache@v2
+      - name: Build evtx_dump as the release does
+        run: |
+          export PATH="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin:$PATH"
+          ./build_pgo.sh
+
   fuzz:
     name: Check fuzz targets
     runs-on: ubuntu-latest
