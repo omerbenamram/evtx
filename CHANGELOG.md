@@ -12,8 +12,9 @@ evtx 0.16.0 carves EVTX chunks out of raw data (`evtx_dump --carve`), adds the e
 text that Event Viewer shows (`--messages`), and drops `winstructs` and `chrono`. It fixes many
 ways a damaged or crafted log could lose records, render the wrong data or give output that
 isn't well-formed. Read Breaking changes before upgrading: `evtx::Guid` replaces
-`winstructs::guid::Guid`, error enums have new variants, and `evtx_dump` exits with status 3
-when part of a log couldn't be read. It ships with `utf16-simd` 0.2.1.
+`winstructs::guid::Guid`, error enums gain and lose variants, `BinXmlValue`'s `Display` no
+longer escapes its text for JSON, and `evtx_dump` exits with status 3 when part of a log
+couldn't be read. It ships with `utf16-simd` 0.2.1.
 
 ### Breaking changes
 
