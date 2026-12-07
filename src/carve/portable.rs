@@ -8,13 +8,19 @@
 //! own, as Windows writes a chunk: each template defined in the first record that uses it, each
 //! name in the first place that uses it.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 
 use bumpalo::Bump;
 
 use crate::binxml::ir::MAX_BINXML_NESTING;
-use crate::binxml::name::is_xml_name;
-use crate::binxml::value_variant::BinXmlValue;
+use crate::binxml::name::{is_xml_name, name_hash};
+use crate::binxml::tokens::read_template_header;
+use crate::binxml::tokens::token::*;
+use crate::binxml::value_variant::value_ty::{
+    BIN_XML, HEX_INT32, HEX_INT64, SIZE_T, STR_ARRAY, UTF16_STRING,
+};
+use crate::binxml::value_variant::{BinXmlValue, BinXmlValueType};
 use crate::checksum_ieee;
 use crate::evtx_chunk::EVTX_CHUNK_HEADER_SIZE;
 use crate::evtx_parser::EVTX_CHUNK_SIZE;
@@ -98,9 +104,6 @@ impl Template {
     /// takes the pointer-sized `HexInt32` or `HexInt64` values that Windows writes for it: the
     /// sample logs hold 26,316 such values, and no other pair of types that differ.
     pub(super) fn fits(&self, value_types: &[u8]) -> bool {
-        const SIZE_T: u8 = 0x10;
-        const HEX_INT32: u8 = 0x14;
-        const HEX_INT64: u8 = 0x15;
         let takes = |wanted: u8, found: u8| {
             let array = wanted & 0x80;
             found == wanted
@@ -184,15 +187,18 @@ impl<'a> Reader<'a> {
     fn u32(&mut self) -> Result<u32, Fail> {
         Ok(u32::from_le_bytes(bytes::le(self.take(4)?)))
     }
-}
 
-/// The hash a name's entry stores: Windows' (and WEVT templates') 65599 string hash, cut to
-/// 16 bits.
-pub(super) fn name_hash(name: &[u16]) -> u16 {
-    let hash = name.iter().fold(0u32, |hash, &unit| {
-        hash.wrapping_mul(65599).wrapping_add(u32::from(unit))
-    });
-    hash as u16
+    /// Reads a template definition's header (link, GUID and size) and steps over its body.
+    /// Gives its GUID and where its body is.
+    fn template_definition(&mut self) -> Result<([u8; 16], std::ops::Range<usize>), Fail> {
+        let mut cursor = crate::utils::ByteCursor::with_pos(&self.bytes[..self.end], self.pos)
+            .map_err(|_| "template definition out of bounds")?;
+        let header = read_template_header(&mut cursor).map_err(|_| "BinXML ends early")?;
+        self.pos = cursor.pos();
+        let start = self.pos;
+        self.take(header.data_size as usize)?;
+        Ok((header.guid, start..self.pos))
+    }
 }
 
 /// The name in the string table entry at `at` (its link, hash, count, characters and NUL),
@@ -220,7 +226,7 @@ fn finish_name(reader: &mut Reader<'_>, hash: u16) -> Result<(Name, usize), Fail
     if reader.u16()? != 0 {
         return Err("name without its NUL");
     }
-    if name_hash(&units) != hash {
+    if name_hash(units.iter().copied()) != hash {
         return Err("name hash mismatch");
     }
     let valid = String::from_utf16(&units).is_ok_and(|name| is_xml_name(&name));
@@ -291,87 +297,91 @@ pub(super) fn read_stream(
     while reader.pos < end {
         let token_at = reader.pos;
         let token = reader.u8()?;
-        let tok = match token {
-            0x00 => {
-                toks.push(Tok::Raw(vec![0]));
-                break;
-            }
-            0x01 | 0x41 => {
-                let dependency = if definition {
-                    Some(bytes::le(reader.take(2)?))
-                } else {
-                    None
-                };
-                let _data_size = reader.u32()?;
-                let name = read_name(space, &mut reader)?;
-                if token == 0x41 {
-                    let _attribute_list_size = reader.u32()?;
+        // The tokens that may carry `MORE` (the element start does as
+        // `OPEN_START_ELEMENT_WITH_ATTRIBUTES`) are matched without it.
+        let more = token & MORE != 0;
+        let tok =
+            match token & !MORE {
+                EOF if !more => {
+                    toks.push(Tok::Raw(vec![EOF]));
+                    break;
                 }
-                Tok::Open {
-                    token,
-                    dependency,
-                    name,
+                OPEN_START_ELEMENT => {
+                    let dependency = if definition {
+                        Some(bytes::le(reader.take(2)?))
+                    } else {
+                        None
+                    };
+                    let _data_size = reader.u32()?;
+                    let name = read_name(space, &mut reader)?;
+                    if token == OPEN_START_ELEMENT_WITH_ATTRIBUTES {
+                        let _attribute_list_size = reader.u32()?;
+                    }
+                    Tok::Open {
+                        token,
+                        dependency,
+                        name,
+                    }
                 }
-            }
-            0x02 => Tok::CloseStart,
-            0x03 => Tok::CloseEmpty,
-            0x04 => Tok::CloseElement,
-            0x05 | 0x45 => {
-                let value_type = reader.u8()?;
-                // A BinXML value in a value token would need its own reading; Windows writes
-                // none.
-                if value_type == 0x21 || value_type & 0x80 != 0 && value_type != 0x81 {
-                    return Err("unsupported value token");
+                CLOSE_START_ELEMENT if !more => Tok::CloseStart,
+                CLOSE_EMPTY_ELEMENT if !more => Tok::CloseEmpty,
+                CLOSE_ELEMENT if !more => Tok::CloseElement,
+                VALUE => {
+                    let value_type = reader.u8()?;
+                    // A BinXML value in a value token would need its own reading; Windows writes
+                    // none.
+                    if value_type == BIN_XML || value_type & 0x80 != 0 && value_type != STR_ARRAY {
+                        return Err("unsupported value token");
+                    }
+                    let mut cursor =
+                        crate::utils::ByteCursor::with_pos(&bytes[..end], token_at + 1)
+                            .map_err(|_| "value out of bounds")?;
+                    BinXmlValue::from_binxml_cursor_in(
+                        &mut cursor,
+                        None,
+                        encoding_rs::WINDOWS_1252,
+                        &bump,
+                    )
+                    .map_err(|_| "unreadable value")?;
+                    reader.pos = cursor.pos();
+                    Tok::Raw(bytes[token_at..reader.pos].to_vec())
                 }
-                let mut cursor = crate::utils::ByteCursor::with_pos(&bytes[..end], token_at + 1)
-                    .map_err(|_| "value out of bounds")?;
-                BinXmlValue::from_binxml_cursor_in(
-                    &mut cursor,
-                    None,
-                    encoding_rs::WINDOWS_1252,
-                    &bump,
-                )
-                .map_err(|_| "unreadable value")?;
-                reader.pos = cursor.pos();
-                Tok::Raw(bytes[token_at..reader.pos].to_vec())
-            }
-            0x06 | 0x46 | 0x09 | 0x49 | 0x0a => Tok::Named {
-                token,
-                name: read_name(space, &mut reader)?,
-            },
-            0x0b | 0x07 | 0x47 => {
-                let count = reader.u16()?;
-                reader.take(usize::from(count) * 2)?;
-                Tok::Raw(bytes[token_at..reader.pos].to_vec())
-            }
-            0x08 | 0x48 => {
-                reader.take(2)?;
-                Tok::Raw(bytes[token_at..reader.pos].to_vec())
-            }
-            0x0d | 0x0e => {
-                let index = reader.u16()?;
-                let value_type = reader.u8()?;
-                if crate::binxml::value_variant::BinXmlValueType::from_u8(value_type).is_none() {
-                    return Err("unknown substitution type");
+                ATTRIBUTE | ENTITY_REF | PI_TARGET if !more || token & !MORE != PI_TARGET => {
+                    Tok::Named {
+                        token,
+                        name: read_name(space, &mut reader)?,
+                    }
                 }
-                Tok::Substitution {
-                    token,
-                    index,
-                    value_type,
+                // Tokens without names, written as they are.
+                CDATA | CHAR_REF | PI_DATA | FRAGMENT_HEADER
+                    if !more || matches!(token & !MORE, CDATA | CHAR_REF) =>
+                {
+                    let len = match token & !MORE {
+                        FRAGMENT_HEADER => 3,
+                        CHAR_REF => 2,
+                        // A count of UTF-16 code units, then the text.
+                        _ => usize::from(reader.u16()?) * 2,
+                    };
+                    reader.take(len)?;
+                    Tok::Raw(bytes[token_at..reader.pos].to_vec())
                 }
-            }
-            0x0f => {
-                reader.take(3)?;
-                Tok::Raw(bytes[token_at..reader.pos].to_vec())
-            }
-            0x0c if !definition => Tok::Instance(Box::new(read_instance(
-                space,
-                &mut reader,
-                templates,
-                depth,
-            )?)),
-            _ => return Err("unknown token"),
-        };
+                NORMAL_SUBSTITUTION | OPTIONAL_SUBSTITUTION if !more => {
+                    let index = reader.u16()?;
+                    let value_type = reader.u8()?;
+                    if BinXmlValueType::from_u8(value_type).is_none() {
+                        return Err("unknown substitution type");
+                    }
+                    Tok::Substitution {
+                        token,
+                        index,
+                        value_type,
+                    }
+                }
+                TEMPLATE_INSTANCE if !more && !definition => Tok::Instance(Box::new(
+                    read_instance(space, &mut reader, templates, depth)?,
+                )),
+                _ => return Err("unknown token"),
+            };
         toks.push(tok);
     }
     Ok(toks)
@@ -384,8 +394,8 @@ pub(super) struct InstanceLayout {
     pub(super) def_offset: u32,
     /// Where the definition offset field ends.
     pub(super) at: usize,
-    /// The instance's own definition: where its header starts, its GUID and its body.
-    pub(super) inline: Option<(usize, [u8; 16], std::ops::Range<usize>)>,
+    /// The instance's own definition, which starts at `at`: its GUID and its body.
+    pub(super) inline: Option<([u8; 16], std::ops::Range<usize>)>,
     /// Each value's descriptor: size, type and last byte.
     pub(super) descriptors: Vec<(u16, u8, u8)>,
     /// Where the values start.
@@ -412,12 +422,7 @@ pub(super) fn instance_layout(
     let at = reader.pos;
     let mut inline = None;
     if has_inline_definition(space, at, template_id, def_offset) {
-        let _next = reader.u32()?;
-        let guid: [u8; 16] = bytes::le(reader.take(16)?);
-        let size = reader.u32()? as usize;
-        let body_start = reader.pos;
-        reader.take(size)?;
-        inline = Some((at, guid, body_start..reader.pos));
+        inline = Some(reader.template_definition()?);
     }
     let count = reader.u32()? as usize;
     if count.saturating_mul(4) > end.saturating_sub(reader.pos) {
@@ -460,10 +465,7 @@ fn read_instance(
         space,
         template_id: layout.template_id,
         def_offset: layout.def_offset,
-        inline: layout
-            .inline
-            .as_ref()
-            .map(|(_, guid, body)| (*guid, body.clone())),
+        inline: layout.inline.clone(),
         value_types: &value_types,
     });
     let mut values = Vec::with_capacity(layout.descriptors.len());
@@ -471,7 +473,7 @@ fn read_instance(
     for &(size, value_type, padding) in &layout.descriptors {
         let range = at..at + usize::from(size);
         at = range.end;
-        let data = if value_type == 0x21 && size > 0 {
+        let data = if value_type == BIN_XML && size > 0 {
             // A BinXML value whose names can't be read is kept as its bytes: the parser then
             // reads it as it would have, and fails on that value alone.
             match read_stream(space, range.start, range.end, false, templates, depth + 1) {
@@ -509,12 +511,8 @@ pub(super) fn read_chunk_template(chunk: &[u8], def_offset: u32) -> Result<Templ
         pos: at,
         end: chunk.len(),
     };
-    let _next = reader.u32()?;
-    let guid = bytes::le(reader.take(16)?);
-    let size = reader.u32()? as usize;
-    let start = reader.pos;
-    reader.take(size)?;
-    let body = read_definition_body(Space::Chunk(chunk), start, start + size)?;
+    let (guid, body) = reader.template_definition()?;
+    let body = read_definition_body(Space::Chunk(chunk), body.start, body.end)?;
     Ok(Template { guid, body })
 }
 
@@ -538,7 +536,7 @@ pub(super) fn read_definition_body(
 }
 
 /// The name of a value type, for the template made up for a record whose template is lost.
-pub(super) fn value_type_name(value_type: u8) -> String {
+fn value_type_name(value_type: u8) -> String {
     let base = match value_type & 0x7f {
         0x00 => "Null",
         0x01 => "UnicodeString",
@@ -575,11 +573,11 @@ pub(super) fn value_type_name(value_type: u8) -> String {
 }
 
 /// The element and attribute names of the made-up template.
-pub(super) const MADE_UP_ROOT: &str = "Event";
-pub(super) const MADE_UP_ELEMENT: &str = "UnknownTemplate";
-pub(super) const MADE_UP_ID_ATTRIBUTE: &str = "TemplateId";
-pub(super) const MADE_UP_TYPE_ATTRIBUTE: &str = "Type";
-pub(super) const MADE_UP_VALUE_PREFIX: &str = "Value";
+const MADE_UP_ROOT: &str = "Event";
+const MADE_UP_ELEMENT: &str = "UnknownTemplate";
+const MADE_UP_ID_ATTRIBUTE: &str = "TemplateId";
+const MADE_UP_TYPE_ATTRIBUTE: &str = "Type";
+const MADE_UP_VALUE_PREFIX: &str = "Value";
 
 /// A template for a record whose template is found nowhere, so that its values still come
 /// out: `<Event><UnknownTemplate TemplateId="0x…"><Value0 Type="UInt16">…</Value0>…`, one
@@ -591,25 +589,29 @@ pub(super) fn made_up_template(template_id: u32, value_types: &[u8]) -> Template
     }
     fn text(value: &str) -> Tok {
         let units: Vec<u16> = value.encode_utf16().collect();
-        let mut raw = vec![0x05, 0x01];
+        let mut raw = vec![VALUE, UTF16_STRING];
         raw.extend_from_slice(&(units.len() as u16).to_le_bytes());
         raw.extend(units.iter().flat_map(|unit| unit.to_le_bytes()));
         Tok::Raw(raw)
     }
     fn open(name_text: &str, attributes: bool) -> Tok {
         Tok::Open {
-            token: if attributes { 0x41 } else { 0x01 },
+            token: if attributes {
+                OPEN_START_ELEMENT_WITH_ATTRIBUTES
+            } else {
+                OPEN_START_ELEMENT
+            },
             dependency: Some([0xff, 0xff]),
             name: name(name_text),
         }
     }
     let mut body = vec![
-        Tok::Raw(vec![0x0f, 0x01, 0x01, 0x00]),
+        Tok::Raw(vec![FRAGMENT_HEADER, 0x01, 0x01, 0x00]),
         open(MADE_UP_ROOT, false),
         Tok::CloseStart,
         open(MADE_UP_ELEMENT, true),
         Tok::Named {
-            token: 0x06,
+            token: ATTRIBUTE,
             name: name(MADE_UP_ID_ATTRIBUTE),
         },
         text(&format!("{template_id:#010x}")),
@@ -619,20 +621,20 @@ pub(super) fn made_up_template(template_id: u32, value_types: &[u8]) -> Template
         body.extend([
             open(&format!("{MADE_UP_VALUE_PREFIX}{index}"), true),
             Tok::Named {
-                token: 0x06,
+                token: ATTRIBUTE,
                 name: name(MADE_UP_TYPE_ATTRIBUTE),
             },
             text(&value_type_name(value_type)),
             Tok::CloseStart,
             Tok::Substitution {
-                token: 0x0d,
+                token: NORMAL_SUBSTITUTION,
                 index: index as u16,
                 value_type,
             },
             Tok::CloseElement,
         ]);
     }
-    body.extend([Tok::CloseElement, Tok::CloseElement, Tok::Raw(vec![0x00])]);
+    body.extend([Tok::CloseElement, Tok::CloseElement, Tok::Raw(vec![EOF])]);
     let mut guid = [0u8; 16];
     guid[..4].copy_from_slice(&template_id.to_le_bytes());
     Template { guid, body }
@@ -653,7 +655,6 @@ pub(super) struct ChunkWriter {
     /// Where the last record starts.
     last_record: usize,
     records: u64,
-    ids: std::collections::HashSet<u64>,
     /// The names written, and where.
     names: HashMap<Name, u32>,
     /// The first name entry of each of the string table's 64 buckets.
@@ -676,7 +677,6 @@ impl ChunkWriter {
             pos: EVTX_CHUNK_HEADER_SIZE,
             last_record: EVTX_CHUNK_HEADER_SIZE,
             records: 0,
-            ids: Default::default(),
             names: HashMap::new(),
             buckets: [0; 64],
             templates: HashMap::new(),
@@ -687,12 +687,12 @@ impl ChunkWriter {
         self.records == 0
     }
 
-    /// Writes `record`, if it fits. A record whose ID is in the chunk already doesn't: the
-    /// parser stops at the first record that has the chunk's last ID.
-    pub(super) fn add(&mut self, record: &RecordToWrite<'_>, templates: &[Template]) -> bool {
-        if self.ids.contains(&record.event_record_id) {
-            return false;
-        }
+    /// Writes `record`, if it fits.
+    pub(super) fn add<T: Borrow<Template>>(
+        &mut self,
+        record: &RecordToWrite<'_>,
+        templates: &[T],
+    ) -> bool {
         let start = self.pos;
         let mut out = Out {
             data: &mut self.data,
@@ -711,34 +711,30 @@ impl ChunkWriter {
         }
         for (name, offset) in added.names {
             // Link the entry into its bucket of the string table.
-            let bucket = usize::from(name_hash(&name)) % 64;
+            let bucket = usize::from(name_hash(name.iter().copied())) % 64;
             let entry = offset as usize;
             self.data[entry..entry + 4].copy_from_slice(&self.buckets[bucket].to_le_bytes());
             self.buckets[bucket] = offset;
             self.names.insert(name, offset);
         }
         self.templates.extend(added.templates);
-        self.ids.insert(record.event_record_id);
         self.last_record = start;
         self.pos = end;
         self.records += 1;
         true
     }
 
-    /// The chunk, with a header for the records written. Its header names an ID range that
-    /// is reversed (first above last), with a last ID that none of its records has, so that
-    /// the parser neither starts a log at it nor stops before its free space.
+    /// The chunk, with a header for the records written. Its header names a reversed ID range
+    /// (first 1, last 0), which says nothing about its records' IDs
+    /// (`EvtxChunkHeader::record_id_range`): so the parser neither starts a log at it nor stops
+    /// at a record before its free space.
     pub(super) fn finish(mut self) -> Vec<u8> {
-        let mut last_id = u64::MAX - 1;
-        while self.ids.contains(&last_id) {
-            last_id -= 1;
-        }
         let data = &mut self.data;
         data[..8].copy_from_slice(b"ElfChnk\0");
         data[8..16].copy_from_slice(&1u64.to_le_bytes());
         data[16..24].copy_from_slice(&self.records.to_le_bytes());
-        data[24..32].copy_from_slice(&(last_id + 1).to_le_bytes());
-        data[32..40].copy_from_slice(&last_id.to_le_bytes());
+        data[24..32].copy_from_slice(&1u64.to_le_bytes());
+        data[32..40].copy_from_slice(&0u64.to_le_bytes());
         data[40..44].copy_from_slice(&128u32.to_le_bytes());
         data[44..48].copy_from_slice(&(self.last_record as u32).to_le_bytes());
         data[48..52].copy_from_slice(&(self.pos as u32).to_le_bytes());
@@ -780,7 +776,11 @@ impl Out<'_> {
         self.data[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
 
-    fn record(&mut self, record: &RecordToWrite<'_>, templates: &[Template]) -> Result<(), Full> {
+    fn record<T: Borrow<Template>>(
+        &mut self,
+        record: &RecordToWrite<'_>,
+        templates: &[T],
+    ) -> Result<(), Full> {
         let start = self.pos;
         self.put(EVTX_RECORD_MAGIC)?;
         self.put(&[0; 4])?;
@@ -805,7 +805,7 @@ impl Out<'_> {
         let offset = (self.pos + 4) as u32;
         self.put(&offset.to_le_bytes())?;
         self.put(&[0; 4])?;
-        self.put(&name_hash(name).to_le_bytes())?;
+        self.put(&name_hash(name.iter().copied()).to_le_bytes())?;
         self.put(&(name.len() as u16).to_le_bytes())?;
         for unit in name.iter() {
             self.put(&unit.to_le_bytes())?;
@@ -816,7 +816,7 @@ impl Out<'_> {
     }
 
     /// Writes tokens, with the sizes of their elements and attribute lists.
-    fn stream(&mut self, toks: &[Tok], templates: &[Template]) -> Result<(), Full> {
+    fn stream<T: Borrow<Template>>(&mut self, toks: &[Tok], templates: &[T]) -> Result<(), Full> {
         // Where each open element's data size field is, and its attribute list size field.
         let mut open: Vec<(usize, Option<usize>)> = Vec::new();
         for tok in toks {
@@ -834,7 +834,7 @@ impl Out<'_> {
                     let size_at = self.pos;
                     self.put(&[0; 4])?;
                     self.name(name)?;
-                    let attributes_at = if *token & 0x40 != 0 {
+                    let attributes_at = if *token & MORE != 0 {
                         let at = self.pos;
                         self.put(&[0; 4])?;
                         Some(at)
@@ -845,15 +845,15 @@ impl Out<'_> {
                 }
                 Tok::CloseStart => {
                     self.end_attributes(&mut open);
-                    self.put(&[0x02])?;
+                    self.put(&[CLOSE_START_ELEMENT])?;
                 }
                 Tok::CloseEmpty => {
                     self.end_attributes(&mut open);
-                    self.put(&[0x03])?;
+                    self.put(&[CLOSE_EMPTY_ELEMENT])?;
                     self.end_element(&mut open);
                 }
                 Tok::CloseElement => {
-                    self.put(&[0x04])?;
+                    self.put(&[CLOSE_ELEMENT])?;
                     self.end_element(&mut open);
                 }
                 Tok::Named { token, name } => {
@@ -893,15 +893,17 @@ impl Out<'_> {
         }
     }
 
-    fn instance(&mut self, instance: &Instance, templates: &[Template]) -> Result<(), Full> {
-        self.put(&[0x0c, instance.unknown])?;
+    fn instance<T: Borrow<Template>>(
+        &mut self,
+        instance: &Instance,
+        templates: &[T],
+    ) -> Result<(), Full> {
+        self.put(&[TEMPLATE_INSTANCE, instance.unknown])?;
         self.put(&instance.template_id.to_le_bytes())?;
         let known = self.templates.get(&instance.template).copied().or_else(|| {
             let added = self.added.templates.iter();
-            added
-                .clone()
-                .find(|(index, _)| *index == instance.template)
-                .map(|(_, offset)| *offset)
+            let added = added.clone().find(|(index, _)| *index == instance.template);
+            added.map(|(_, offset)| *offset)
         });
         match known {
             Some(offset) => self.put(&offset.to_le_bytes())?,
@@ -909,7 +911,7 @@ impl Out<'_> {
                 // The definition follows the instance, as in the first record that uses it.
                 let offset = (self.pos + 4) as u32;
                 self.put(&offset.to_le_bytes())?;
-                let template = &templates[instance.template];
+                let template = templates[instance.template].borrow();
                 self.put(&[0; 4])?;
                 self.put(&template.guid)?;
                 let size_at = self.pos;
@@ -996,7 +998,7 @@ mod tests {
                 templates: &templates,
                 added: Added::default(),
             };
-            assert!(out.stream(&template.body, &[]).is_ok());
+            assert!(out.stream::<Template>(&template.body, &[]).is_ok());
             let (end, added) = (out.pos, out.added);
             let written = &data[start..end];
             if written.len() == original.len() {

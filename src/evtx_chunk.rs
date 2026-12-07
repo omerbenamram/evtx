@@ -213,6 +213,7 @@ impl<'chunk> EvtxChunk<'chunk> {
             chunk: self,
             walk: Some(EVTX_CHUNK_HEADER_SIZE as u64),
             carve: 0..0,
+            stop_id: self.header.record_id_range().map(|ids| *ids.end()),
         }
     }
 
@@ -330,6 +331,9 @@ pub(crate) struct IterRawRecords<'a> {
     walk: Option<u64>,
     /// The span left to carve for stale records before walking on (`recover_records`).
     carve: std::ops::Range<u64>,
+    /// The ID of the chunk's last record, after which the walk ends: the header's last ID,
+    /// unless its range says nothing ([`EvtxChunkHeader::record_id_range`]).
+    stop_id: Option<u64>,
 }
 
 impl<'a> Iterator for IterRawRecords<'a> {
@@ -356,7 +360,7 @@ impl<'a> Iterator for IterRawRecords<'a> {
             }
             match self.record_at(offset, false) {
                 Ok((raw, end)) => {
-                    if raw.event_record_id == self.chunk.header.last_event_record_id {
+                    if self.stop_id == Some(raw.event_record_id) {
                         self.skip_to(end, None);
                     } else {
                         self.walk = Some(end);
@@ -430,16 +434,11 @@ impl<'a> IterRawRecords<'a> {
     /// and trailing size copy check out, whose record starts by the chunk's last record and
     /// ends in the live area, and whose ID is in the chunk header's range. A chunk caught
     /// while it was being reused (a volume shadow copy's, say) also holds records of the
-    /// log's other pass over it, whose IDs are outside that range. A range that is reversed
-    /// says nothing about the IDs, and any ID goes: the chunks that carving writes for lone
-    /// records have one (see `crate::carve`).
+    /// log's other pass over it, whose IDs are outside that range. When the range says
+    /// nothing ([`EvtxChunkHeader::record_id_range`]), any ID goes.
     fn find_live_record(&self, mut from: u64) -> Option<u64> {
         let header = &self.chunk.header;
-        let ids = if header.first_event_record_id > header.last_event_record_id {
-            0..=u64::MAX
-        } else {
-            header.first_event_record_id..=header.last_event_record_id
-        };
+        let ids = header.record_id_range().unwrap_or(0..=u64::MAX);
         let live_end = self.live_end();
         // Search up to the magic of a record at the last record's offset.
         let search_end = live_end.min(u64::from(header.last_event_record_data_offset) + 4);
@@ -538,6 +537,21 @@ impl<'a> IterRawRecords<'a> {
 }
 
 impl EvtxChunkHeader {
+    /// The record IDs that the header says the chunk holds, first to last. `None` when the
+    /// range is reversed (its first ID is after its last), which says nothing about the IDs:
+    /// the chunks that carving writes for lone records have such a range, so that the parser
+    /// never starts a log at them and takes any ID in them (see `crate::carve`).
+    pub(crate) fn record_id_range(&self) -> Option<std::ops::RangeInclusive<u64>> {
+        (self.first_event_record_id <= self.last_event_record_id)
+            .then_some(self.first_event_record_id..=self.last_event_record_id)
+    }
+
+    /// The offsets of the first template definition of each of the template table's 32
+    /// buckets: 0 for an empty bucket.
+    pub(crate) fn template_offsets(&self) -> &[u32; 32] {
+        &self.template_offsets
+    }
+
     pub fn from_bytes(data: &[u8]) -> DeserializationResult<EvtxChunkHeader> {
         // We only parse the fixed header prefix; the rest of the chunk may be shorter in some
         // corrupted cases, but the header itself must be present.

@@ -5,15 +5,16 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use super::portable::{
     ChunkWriter, Fail, RecordToWrite, Request, Space, Template, Templates, Tok, instance_layout,
     made_up_template, read_chunk_template, read_definition_body, read_stream,
 };
 use crate::Guid;
-use crate::binxml::tokens::single_instance_offset;
+use crate::binxml::tokens::{ends_stream, single_instance_offset, token};
 use crate::evtx_chunk::{EVTX_CHUNK_HEADER_SIZE, EvtxChunkHeader};
 use crate::evtx_parser::EVTX_CHUNK_SIZE;
 use crate::evtx_record::{EVTX_RECORD_HEADER_SIZE, EVTX_RECORD_MAGIC, Timestamp};
@@ -125,6 +126,40 @@ pub struct LoneRecord {
     pub nested_templates: Vec<TemplateOrigin>,
 }
 
+impl LoneRecord {
+    /// Whether the virtual file holds it, so that the parser gives it: `false` for a record
+    /// that does not fit in a chunk with its templates (see [`chunk`](Self::chunk)).
+    pub fn is_rendered(&self) -> bool {
+        self.chunk.is_some()
+    }
+
+    /// Whether the template of its template instance, or of one in its values, was found
+    /// nowhere and made up ([`TemplateOrigin::MadeUp`]): its values come out without their
+    /// names.
+    pub fn has_made_up_template(&self) -> bool {
+        std::iter::once(&self.template)
+            .chain(&self.nested_templates)
+            .any(|origin| *origin == TemplateOrigin::MadeUp)
+    }
+}
+
+/// The fields of a record's header after its magic.
+#[derive(Debug, Clone, Copy)]
+struct RecordHeader {
+    size: u32,
+    event_record_id: u64,
+    filetime: u64,
+}
+
+/// The header of the record at `at` of `bytes`, if `bytes` hold it.
+fn record_header(bytes: &[u8], at: usize) -> Option<RecordHeader> {
+    Some(RecordHeader {
+        size: bytes::read_u32_le(bytes, at + 4)?,
+        event_record_id: bytes::read_u64_le(bytes, at + 8)?,
+        filetime: bytes::read_u64_le(bytes, at + 16)?,
+    })
+}
+
 /// The size of the record at the start of `bytes` (its magic), if it looks like a lone record:
 /// its size is one a chunk can hold, the source holds it and its copy of its size, its
 /// timestamp is from 1990 to 2100, and its BinXML is one template instance whose values end
@@ -133,27 +168,95 @@ pub(super) fn lone_record_len(bytes: &[u8]) -> Option<usize> {
     if !bytes.starts_with(EVTX_RECORD_MAGIC) {
         return None;
     }
-    let size = bytes::read_u32_le(bytes, 4)? as usize;
+    let header = record_header(bytes, 0)?;
+    let size = header.size as usize;
     if !(EVTX_RECORD_HEADER_SIZE + 4 + 5..=MAX_RECORD_SIZE).contains(&size) {
         return None;
     }
     if bytes::read_u32_le(bytes, size - 4)? as usize != size {
         return None;
     }
-    if !FILETIMES.contains(&bytes::read_u64_le(bytes, 16)?) {
+    if !FILETIMES.contains(&header.filetime) {
         return None;
     }
     let body = &bytes[EVTX_RECORD_HEADER_SIZE..size - 4];
     let at = single_instance_offset(body)?;
     let layout = instance_layout(Space::Loose(body), at, body.len()).ok()?;
-    matches!(&body[layout.end..], [] | [0, ..]).then_some(size)
+    ends_stream(body, layout.end)?.then_some(size)
+}
+
+/// A lone record found in the source: where, what its header says, and what tells it from
+/// other records. Its bytes are read again when they are needed, so that they are not held.
+#[derive(Debug)]
+pub(super) struct FoundRecord {
+    offset: u64,
+    header: RecordHeader,
+    key: RecordKey,
+    /// The template definitions it holds, in its values too, that can be in a chunk.
+    definitions: Vec<LoneDefinition>,
+}
+
+/// A template definition that a lone record holds: where its chunk started (`base`), its offset
+/// there, and its GUID.
+#[derive(Debug, Clone, Copy)]
+struct LoneDefinition {
+    base: u64,
+    def_offset: u32,
+    guid: [u8; 16],
+}
+
+impl FoundRecord {
+    /// The lone record at `offset`, whose bytes are `bytes`.
+    fn new(offset: u64, bytes: &[u8]) -> Option<Self> {
+        Some(FoundRecord {
+            offset,
+            header: record_header(bytes, 0)?,
+            key: RecordKey::of(bytes),
+            definitions: lone_definitions(offset, bytes),
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.key.len
+    }
+}
+
+/// The template definitions that the lone record at `offset`, whose bytes are `bytes`, holds,
+/// in its values too.
+fn lone_definitions(offset: u64, bytes: &[u8]) -> Vec<LoneDefinition> {
+    let mut found = Vec::new();
+    let mut at = EVTX_RECORD_HEADER_SIZE;
+    while let Some(hit) = memchr::memchr(token::TEMPLATE_INSTANCE, &bytes[at..]) {
+        let token = at + hit;
+        at = token + 1;
+        // Token, unknown byte, template ID, definition offset; then the definition: next
+        // offset, GUID.
+        let (Some(id), Some(def_offset), Some(guid)) = (
+            bytes::read_u32_le(bytes, token + 2),
+            bytes::read_u32_le(bytes, token + 6),
+            bytes::read_array::<16>(bytes, token + 14),
+        ) else {
+            continue;
+        };
+        if template_id(&guid) != id {
+            continue;
+        }
+        let position = offset + token as u64 + 10;
+        if let Some(base) = lost_chunk_base(position, def_offset) {
+            found.push(LoneDefinition {
+                base,
+                def_offset,
+                guid,
+            });
+        }
+    }
+    found
 }
 
 /// Looks for lone records while the source is scanned for chunks.
 #[derive(Default)]
 struct LoneScan {
-    /// Where each lone record found starts.
-    found: Vec<u64>,
+    found: Vec<FoundRecord>,
     /// The bytes of the source that carved chunks, copies included, hold: each chunk from its
     /// start to its end, merged where they overlap, in order.
     covered: Vec<Range<u64>>,
@@ -170,107 +273,98 @@ impl LoneScan {
         }
     }
 
-    /// The bytes of a chunk that `offset` is in, if it is in one.
-    fn chunk_holding(&self, offset: u64) -> Option<&Range<u64>> {
-        let after = self.covered.partition_point(|range| range.end <= offset);
-        self.covered
-            .get(after)
-            .filter(|range| range.start <= offset)
-    }
-
     /// Where in `block`, the bytes of the source at `start`, to look for lone records: from
     /// where the last block's search ended, up to where each record found has 64 KiB after it
-    /// in the block, or to its end (`at_end`).
-    fn range(&self, start: u64, len: usize, at_end: bool) -> Range<u64> {
+    /// in the block, or to its end (`at_end`); without the bytes that chunks hold.
+    fn gaps(&self, start: u64, len: usize, at_end: bool) -> Vec<Range<u64>> {
         let end = if at_end {
             start + len as u64
         } else {
             start + len.saturating_sub(EVTX_CHUNK_SIZE - 1) as u64
         };
-        self.from.max(start).min(end)..end
+        let mut at = self.from.max(start).min(end);
+        let mut gaps = Vec::new();
+        let first = self.covered.partition_point(|chunk| chunk.end <= at);
+        for chunk in &self.covered[first..] {
+            if chunk.start >= end {
+                break;
+            }
+            if chunk.start > at {
+                gaps.push(at..chunk.start);
+            }
+            at = at.max(chunk.end);
+        }
+        if at < end {
+            gaps.push(at..end);
+        }
+        gaps
     }
 
     /// Takes the lone records among the record magics `hits` of `block` (the bytes of the
-    /// source at `start`), which are in `range`. The chunks that start there must have been
-    /// seen.
-    fn take(&mut self, block: &[u8], start: u64, range: Range<u64>, hits: &[u64]) {
-        let mut at = range.start;
+    /// source at `start`), which are in `gaps` and searched up to `until`.
+    fn take(&mut self, block: &[u8], start: u64, until: u64, hits: &[u64]) {
+        let mut at = self.from;
         for &offset in hits {
             if offset < at {
                 continue;
             }
-            // Records inside a chunk are its own, the stale ones in its slack too.
-            if let Some(chunk) = self.chunk_holding(offset) {
-                at = chunk.end;
-                continue;
-            }
-            if let Some(len) = lone_record_len(&block[(offset - start) as usize..]) {
-                self.found.push(offset);
+            let bytes = &block[(offset - start) as usize..];
+            if let Some(len) = lone_record_len(bytes)
+                && let Some(found) = FoundRecord::new(offset, &bytes[..len])
+            {
+                self.found.push(found);
                 at = offset + len as u64;
             }
         }
-        self.from = self.from.max(at).max(range.end);
+        self.from = at.max(until);
     }
 }
 
-/// A block of the source to search for record magics.
-struct Job {
-    block: Vec<u8>,
+/// Where the record magics in `gaps` of `block` (the bytes of the source at `start`) are, in
+/// order.
+fn find_magic(block: &[u8], start: u64, gaps: &[Range<u64>]) -> Vec<u64> {
+    let mut hits = Vec::new();
+    for gap in gaps {
+        let from = (gap.start - start) as usize;
+        // A magic that starts in the gap may end after it.
+        let until = ((gap.end - start) as usize + EVTX_RECORD_MAGIC.len() - 1).min(block.len());
+        hits.extend(
+            memchr::memmem::find_iter(&block[from..until], EVTX_RECORD_MAGIC)
+                .map(|hit| gap.start + hit as u64)
+                .filter(|&offset| offset < gap.end),
+        );
+    }
+    hits
+}
+
+/// A block of the source being searched for record magics on a thread of its own.
+struct Job<'scope> {
+    block: Arc<Vec<u8>>,
     /// Where in the source it starts.
     start: u64,
-    /// How much of it to search.
-    len: usize,
-    range: Range<u64>,
+    gaps: Vec<Range<u64>>,
+    thread: std::thread::ScopedJoinHandle<'scope, Vec<u64>>,
 }
 
 /// Searches each block of the source for lone records once the scan for chunks is done with it.
 ///
-/// That search costs about as much as the search for chunks. With threads, it runs on a thread
-/// of its own while the next block is read, which is most of what the scan costs, and so costs
-/// little more time: the block it searches is handed over, and the scan goes on in another.
-pub(super) struct LoneSearch {
+/// That search costs about as much as the search for chunks. With threads, each block is
+/// searched on a thread of its own while the next block is read, which is most of what the scan
+/// costs, and so costs little more time.
+pub(super) struct LoneSearch<'scope, 'env> {
     scan: LoneScan,
-    /// The thread: where blocks go, and where they come back with the magics found in them.
-    #[allow(clippy::type_complexity)]
-    worker: Option<(
-        std::sync::mpsc::SyncSender<Job>,
-        std::sync::mpsc::Receiver<(Job, Option<Vec<u64>>)>,
-    )>,
-    /// Whether the thread has a block.
-    pending: bool,
+    scope: Option<&'scope std::thread::Scope<'scope, 'env>>,
+    /// The block being searched on a thread.
+    job: Option<Job<'scope>>,
 }
 
-impl LoneSearch {
-    /// A search on the calling thread.
-    pub(super) fn here() -> Self {
+impl<'scope, 'env> LoneSearch<'scope, 'env> {
+    /// A search on threads of `scope`, or on the calling thread without one.
+    pub(super) fn new(scope: Option<&'scope std::thread::Scope<'scope, 'env>>) -> Self {
         LoneSearch {
             scan: LoneScan::default(),
-            worker: None,
-            pending: false,
-        }
-    }
-
-    /// A search on a thread of `scope`.
-    pub(super) fn on_thread<'scope>(scope: &'scope std::thread::Scope<'scope, '_>) -> Self {
-        let (jobs, inbox) = std::sync::mpsc::sync_channel::<Job>(1);
-        let (outbox, done) = std::sync::mpsc::sync_channel(1);
-        scope.spawn(move || {
-            while let Ok(job) = inbox.recv() {
-                // A panic gives the block back unsearched, rather than taking it with the
-                // thread.
-                let hits = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    find_magic(&job.block[..job.len], job.start, job.range.clone())
-                }))
-                .ok();
-                if outbox.send((job, hits)).is_err() {
-                    break;
-                }
-            }
-        });
-        LoneSearch {
-            scan: LoneScan::default(),
-            worker: Some((jobs, done)),
-            pending: false,
+            scope,
+            job: None,
         }
     }
 
@@ -284,119 +378,72 @@ impl LoneSearch {
     /// Takes the block that the scan for chunks is done with: its first `len` bytes are the
     /// source at `start`, and its first `block_len` bytes are what was read. Gives the buffer
     /// to read the next block into, with the last `carried` bytes of this one at its start.
+    /// The chunks that start in the block must have been seen.
     pub(super) fn hand_off(
         &mut self,
-        mut block: Vec<u8>,
+        block: Vec<u8>,
         start: u64,
         len: usize,
         at_end: bool,
         block_len: usize,
         carried: usize,
     ) -> Vec<u8> {
-        let Some((jobs, _)) = &self.worker else {
-            let range = self.scan.range(start, len, at_end);
-            let hits = find_magic(&block[..len], start, range.clone());
-            self.scan.take(&block[..len], start, range, &hits);
+        let gaps = self.scan.gaps(start, len, at_end);
+        let Some(scope) = self.scope else {
+            let hits = find_magic(&block[..len], start, &gaps);
+            self.take(&block, start, &gaps, &hits);
+            let mut block = block;
             block.copy_within(block_len - carried..block_len, 0);
             return block;
         };
-        let jobs = jobs.clone();
         let mut next = self.wait().unwrap_or_else(|| vec![0; block.len()]);
         next[..carried].copy_from_slice(&block[block_len - carried..block_len]);
-        let range = self.scan.range(start, len, at_end);
-        let job = Job {
+        let block = Arc::new(block);
+        let thread = {
+            let (block, gaps) = (Arc::clone(&block), gaps.clone());
+            scope.spawn(move || find_magic(&block[..len], start, &gaps))
+        };
+        self.job = Some(Job {
             block,
             start,
-            len,
-            range,
-        };
-        match jobs.send(job) {
-            Ok(()) => self.pending = true,
-            // The thread is gone: the block is searched here.
-            Err(std::sync::mpsc::SendError(job)) => {
-                log::warn!("carving: the search for lone records goes on without its thread");
-                self.worker = None;
-                self.search_here(&job);
-            }
-        }
+            gaps,
+            thread,
+        });
         next
     }
 
-    /// Searches `job` on this thread.
-    fn search_here(&mut self, job: &Job) {
-        let hits = find_magic(&job.block[..job.len], job.start, job.range.clone());
-        self.scan
-            .take(&job.block[..job.len], job.start, job.range.clone(), &hits);
-    }
-
-    /// Takes the lone records of the block the thread has, if it has one, and gives its
-    /// buffer back.
+    /// Takes the lone records of the block being searched on a thread, if there is one, and
+    /// gives its buffer back.
     fn wait(&mut self) -> Option<Vec<u8>> {
-        if !std::mem::take(&mut self.pending) {
-            return None;
-        }
-        let Ok((job, hits)) = self.worker.as_ref()?.1.recv() else {
-            // The thread doesn't end while it has a block (a panic in the search is caught),
-            // so this does not happen. Should it, the block is gone with it.
-            log::warn!("carving: the search for lone records lost its thread and a block");
-            self.worker = None;
-            return None;
-        };
-        match hits {
-            Some(hits) => {
-                self.scan
-                    .take(&job.block[..job.len], job.start, job.range, &hits);
-            }
-            None => {
-                log::warn!(
-                    "carving: the search for lone records failed on its thread at offset {}, \
-                     and is done here",
-                    job.start
-                );
-                self.search_here(&job);
-            }
-        }
-        Some(job.block)
+        let job = self.job.take()?;
+        let hits = job.thread.join().unwrap_or_else(|_| {
+            log::warn!(
+                "carving: the search for lone records failed on its thread at offset {}, and \
+                 is done here",
+                job.start
+            );
+            find_magic(&job.block, job.start, &job.gaps)
+        });
+        self.take(&job.block, job.start, &job.gaps, &hits);
+        // The thread is done with it.
+        Arc::try_unwrap(job.block).ok()
     }
 
-    /// Where each lone record found starts, once the last block is searched.
-    pub(super) fn finish(mut self) -> Vec<u64> {
+    fn take(&mut self, block: &[u8], start: u64, gaps: &[Range<u64>], hits: &[u64]) {
+        let until = gaps.last().map_or(self.scan.from, |gap| gap.end);
+        self.scan.take(block, start, until, hits);
+    }
+
+    /// The lone records found, once the last block is searched.
+    pub(super) fn finish(mut self) -> Vec<FoundRecord> {
         self.wait();
         self.scan.found
     }
 }
 
-/// Where the record magics in `range` of `block` (the bytes of the source at `start`) are,
-/// in order.
-fn find_magic(block: &[u8], start: u64, range: Range<u64>) -> Vec<u64> {
-    let from = (range.start - start) as usize;
-    let until = ((range.end - start) as usize + EVTX_RECORD_MAGIC.len() - 1).min(block.len());
-    memchr::memmem::find_iter(&block[from..until], EVTX_RECORD_MAGIC)
-        .map(|hit| range.start + hit as u64)
-        .filter(|&offset| offset < range.end)
-        .collect()
-}
-
-/// What lone records add to the virtual file: their chunks, and where each record came from.
-#[derive(Default)]
-pub(super) struct LoneChunks {
-    pub(super) chunks: Vec<Vec<u8>>,
-    pub(super) records: Vec<LoneRecord>,
-}
-
-/// A lone record found in the source. Its bytes are read again when it is written, so that
-/// they are not all held at once.
-struct Lone {
-    offset: u64,
-    size: u32,
-    event_record_id: u64,
-    filetime: u64,
-    key: RecordKey,
-}
-
 /// Tells a record's bytes from another's without keeping them: their length, CRC32 and
 /// SipHash. Two different records with the same key would need both hashes to collide at once.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct RecordKey {
     len: usize,
     crc: u32,
@@ -426,8 +473,12 @@ enum Candidate {
     Lost { base: u64, def_offset: u32 },
     /// In the WEVT cache, under this key.
     #[cfg_attr(not(feature = "wevt_templates"), allow(dead_code))]
-    Wevt(String),
+    Wevt { key: String, guid: Guid },
 }
+
+/// How many templates with one GUID are kept to try: the first that can be read is the one
+/// used.
+const CANDIDATES_KEPT: usize = 4;
 
 /// The templates with one GUID that may be used, and the first of them that could be read,
 /// once that is known.
@@ -441,25 +492,31 @@ fn template_id(guid: &[u8; 16]) -> u32 {
     u32::from_le_bytes([guid[0], guid[1], guid[2], guid[3]])
 }
 
-/// Options for finding lone records' templates.
+/// A carved chunk, as finding lone records' templates needs it.
+#[derive(Debug)]
+pub(super) struct CarvedChunk {
+    /// Where in the source it starts.
+    pub(super) offset: u64,
+    /// Where the bytes read for it end.
+    pub(super) end: u64,
+    /// The record IDs its header names.
+    pub(super) ids: Option<RangeInclusive<u64>>,
+    /// The offset and GUID of each template definition of its template table.
+    pub(super) templates: Vec<(u32, [u8; 16])>,
+}
+
+/// Where to find lone records' templates.
 pub(super) struct Sources<'o> {
-    /// Each carved chunk, in the order of their starts: where it starts, and where the bytes
-    /// read for it end.
-    pub(super) carved: &'o [(u64, u64)],
+    /// Each carved chunk, in the order of their starts.
+    pub(super) carved: &'o [CarvedChunk],
     #[cfg(feature = "wevt_templates")]
     pub(super) wevt_cache: Option<&'o crate::wevt_templates::WevtCache>,
 }
 
 /// Reads the bytes of the source from `offset` up to `end` into a 64 KiB buffer, zeros after.
 fn read_window<R: Read + Seek>(source: &mut R, offset: u64, end: u64) -> Vec<u8> {
-    read_bytes(source, offset, EVTX_CHUNK_SIZE, end)
-}
-
-/// Reads `len` bytes of the source at `offset`, zeros from `end` on, and where the source
-/// can't be read.
-fn read_bytes<R: Read + Seek>(source: &mut R, offset: u64, len: usize, end: u64) -> Vec<u8> {
-    let mut window = vec![0u8; len];
-    let len = end.saturating_sub(offset).min(len as u64) as usize;
+    let mut window = vec![0u8; EVTX_CHUNK_SIZE];
+    let len = end.saturating_sub(offset).min(EVTX_CHUNK_SIZE as u64) as usize;
     if len > 0 {
         // What can't be read stays zeros.
         let _ = super::read_or_zero(source, offset, &mut window[..len]);
@@ -467,32 +524,151 @@ fn read_bytes<R: Read + Seek>(source: &mut R, offset: u64, len: usize, end: u64)
     window
 }
 
-/// The bytes of the lone record at `offset`, if they can be read and still hold up.
-fn read_lone<R: Read + Seek>(source: &mut R, source_len: u64, offset: u64) -> Option<Vec<u8>> {
-    let mut head = [0u8; 8];
-    source.seek(SeekFrom::Start(offset)).ok()?;
-    source.read_exact(&mut head).ok()?;
-    let size = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
-    if size > MAX_RECORD_SIZE || offset.saturating_add(size as u64) > source_len {
-        return None;
-    }
-    let mut bytes = vec![0u8; size.max(head.len())];
-    source.seek(SeekFrom::Start(offset)).ok()?;
-    source.read_exact(&mut bytes).ok()?;
-    // The scan read it as it reads now, unless the source changed.
-    (lone_record_len(&bytes) == Some(size)).then_some(bytes)
+/// The 64 KiB of the source where the lost chunk that started at `base` was.
+fn read_lost_chunk<R: Read + Seek>(source: &mut R, source_len: u64, base: u64) -> Vec<u8> {
+    let end = base.saturating_add(EVTX_CHUNK_SIZE as u64).min(source_len);
+    read_window(source, base, end)
 }
 
-/// Reads the lone records found at `offsets`, finds their templates, and writes them into
-/// chunks. `first_chunk` is the number in the virtual file of the first of those chunks.
+/// The bytes of the lone record `record`, if they can be read and are still what was found.
+fn read_lone<R: Read + Seek>(source: &mut R, record: &FoundRecord) -> Option<Vec<u8>> {
+    let mut bytes = vec![0u8; record.len()];
+    source.seek(SeekFrom::Start(record.offset)).ok()?;
+    source.read_exact(&mut bytes).ok()?;
+    (RecordKey::of(&bytes) == record.key).then_some(bytes)
+}
+
+/// The BinXML body of a record whose bytes are `bytes`.
+fn record_body(bytes: &[u8]) -> &[u8] {
+    &bytes[EVTX_RECORD_HEADER_SIZE..bytes.len() - 4]
+}
+
+/// Reads a lone record's BinXML: in its chunk, the 64 KiB at `base` of the source, when
+/// `chunk` is given; on its own otherwise. Its templates are what `templates` finds.
+fn read_lone_stream(
+    record: &FoundRecord,
+    body: &[u8],
+    chunk: Option<(u64, &[u8])>,
+    templates: &mut dyn Templates,
+) -> Result<Vec<Tok>, Fail> {
+    let mut tokens = match chunk {
+        Some((base, chunk)) => {
+            // Offsets in it say where things are.
+            let from = (record.offset + EVTX_RECORD_HEADER_SIZE as u64 - base) as usize;
+            let space = Space::Chunk(chunk);
+            read_stream(space, from, from + body.len(), false, templates, 0)?
+        }
+        None => read_stream(Space::Loose(body), 0, body.len(), false, templates, 0)?,
+    };
+    // A record ends at the end of its stream, which some records leave out.
+    if !matches!(tokens.last(), Some(Tok::Raw(raw)) if raw == &[token::EOF]) {
+        tokens.push(Tok::Raw(vec![token::EOF]));
+    }
+    Ok(tokens)
+}
+
+/// What lone records add to the virtual file: their chunks, and where each record came from.
+///
+/// A chunk is written when it is read, from the records' bytes in the source and what was
+/// found of their templates: only that is held, not the chunks.
+#[derive(Debug, Default)]
+pub(super) struct LoneChunks {
+    pub(super) records: Vec<LoneRecord>,
+    /// The records of each chunk, in order.
+    chunks: Vec<Vec<Planned>>,
+    /// The templates that the records use.
+    templates: Vec<Template>,
+}
+
+/// A lone record as its chunk is written: where it is, and the templates found for it.
+#[derive(Debug)]
+struct Planned {
+    record: FoundRecord,
+    /// Where its lost chunk started, when it was read there.
+    base: Option<u64>,
+    /// The template of each of its template instances, in order.
+    templates: Box<[usize]>,
+}
+
+/// Gives the templates that were found for a record before, in order.
+struct Replay<'p> {
+    templates: &'p [usize],
+    next: usize,
+}
+
+impl Templates for Replay<'_> {
+    fn find(&mut self, _: &Request<'_>) -> usize {
+        // More instances than before only if the bytes changed, which the key rules out: the
+        // count is checked after.
+        let index = self.templates.get(self.next).copied().unwrap_or(usize::MAX);
+        self.next += 1;
+        index
+    }
+}
+
+impl LoneChunks {
+    /// How many chunks the lone records take.
+    pub(super) fn len(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// Writes chunk `index` from the records in `source`. A record that can no longer be read
+    /// as it was found is left out (and logged): the chunk is well-formed either way.
+    pub(super) fn write_chunk<R: Read + Seek>(
+        &self,
+        source: &mut R,
+        source_len: u64,
+        index: usize,
+    ) -> Vec<u8> {
+        let mut writer = ChunkWriter::new();
+        let mut window: Option<(u64, Vec<u8>)> = None;
+        for planned in &self.chunks[index] {
+            let record = &planned.record;
+            let tokens = read_lone(source, record).and_then(|bytes| {
+                let chunk = planned.base.map(|base| {
+                    if window.as_ref().is_none_or(|(at, _)| *at != base) {
+                        window = Some((base, read_lost_chunk(source, source_len, base)));
+                    }
+                    (base, &window.as_ref().expect("just read").1[..])
+                });
+                let mut replay = Replay {
+                    templates: &planned.templates,
+                    next: 0,
+                };
+                let tokens = read_lone_stream(record, record_body(&bytes), chunk, &mut replay);
+                tokens
+                    .ok()
+                    .filter(|_| replay.next == planned.templates.len())
+            });
+            let added = tokens.is_some_and(|body| {
+                let header = &record.header;
+                let to_write = RecordToWrite {
+                    event_record_id: header.event_record_id,
+                    filetime: header.filetime,
+                    body: &body,
+                };
+                writer.add(&to_write, &self.templates)
+            });
+            if !added {
+                log::warn!(
+                    "carving: the lone record at offset {} changed in the source, and is left out",
+                    record.offset
+                );
+            }
+        }
+        writer.finish()
+    }
+}
+
+/// Finds the templates of the lone records `found` and lays them out in chunks. Their chunks
+/// come after the carved chunks in the virtual file.
 pub(super) fn build<R: Read + Seek>(
     source: &mut R,
     source_len: u64,
-    offsets: &[u64],
+    found: Vec<FoundRecord>,
     sources: &Sources<'_>,
-    first_chunk: u64,
 ) -> LoneChunks {
-    if offsets.is_empty() {
+    if found.is_empty() {
         return LoneChunks::default();
     }
     let mut resolver = Resolver {
@@ -506,82 +682,102 @@ pub(super) fn build<R: Read + Seek>(
         by_id: HashMap::new(),
         windows: Vec::new(),
         lone_definitions: HashMap::new(),
+        lost_templates: HashMap::new(),
         #[cfg(feature = "wevt_templates")]
         wevt_cache: sources.wevt_cache,
         origins: Vec::new(),
+        found: Vec::new(),
         base: None,
     };
-    let records = resolver.read_records(offsets);
+    let records = resolver.index_lone_records(found);
     let records = resolver.index_carved_chunks(records);
     #[cfg(feature = "wevt_templates")]
     resolver.index_wevt_cache();
 
+    let first_chunk = sources.carved.len() as u64;
     let mut out = LoneChunks::default();
     let mut writer = ChunkWriter::new();
-    for record in &records {
-        let Some(bytes) = read_lone(resolver.source, source_len, record.offset)
-            .filter(|bytes| RecordKey::of(bytes) == record.key)
-        else {
-            log::warn!(
-                "carving: the lone record at offset {} could not be read again",
-                record.offset
-            );
+    let mut planned = Vec::new();
+    for record in records {
+        let offset = record.offset;
+        let Some(bytes) = read_lone(resolver.source, &record) else {
+            log::warn!("carving: the lone record at offset {offset} could not be read again");
             continue;
         };
-        let Some((body, mut origins)) = resolver.read_record(record, &bytes) else {
-            log::warn!(
-                "carving: the lone record at offset {} could not be read",
-                record.offset
-            );
+        let Some(read) = resolver.read_record(&record, &bytes) else {
+            log::warn!("carving: the lone record at offset {offset} could not be read");
             continue;
         };
         drop(bytes);
+        let header = record.header;
         let to_write = RecordToWrite {
-            event_record_id: record.event_record_id,
-            filetime: record.filetime,
-            body: &body,
+            event_record_id: header.event_record_id,
+            filetime: header.filetime,
+            body: &read.tokens,
         };
+        // Only to see where it fits: the chunk is written again when it is read.
         let mut added = writer.add(&to_write, &resolver.templates);
         if !added && !writer.is_empty() {
-            out.chunks
-                .push(std::mem::replace(&mut writer, ChunkWriter::new()).finish());
+            writer = ChunkWriter::new();
+            out.chunks.push(std::mem::take(&mut planned));
             added = writer.add(&to_write, &resolver.templates);
         }
         let chunk = added.then(|| first_chunk + out.chunks.len() as u64);
         if !added {
             log::warn!(
-                "carving: the lone record at offset {} does not fit in a chunk with its template",
-                record.offset
+                "carving: the lone record at offset {offset} does not fit in a chunk with its \
+                 template"
             );
         }
-        let template = if origins.is_empty() {
-            TemplateOrigin::MadeUp
-        } else {
-            origins.remove(0)
-        };
+        let mut origins = read.origins.into_iter();
         out.records.push(LoneRecord {
-            offset: record.offset,
-            size: record.size,
-            event_record_id: record.event_record_id,
-            timestamp: filetime_to_timestamp(record.filetime).unwrap_or_default(),
+            offset,
+            size: header.size,
+            event_record_id: header.event_record_id,
+            timestamp: filetime_to_timestamp(header.filetime).unwrap_or_default(),
             chunk,
-            template,
-            nested_templates: origins,
+            template: origins.next().unwrap_or(TemplateOrigin::MadeUp),
+            nested_templates: origins.collect(),
         });
+        if added {
+            planned.push(Planned {
+                record,
+                base: read.base,
+                templates: read.templates.into(),
+            });
+        }
     }
-    if !writer.is_empty() {
-        out.chunks.push(writer.finish());
+    if !planned.is_empty() {
+        out.chunks.push(planned);
     }
+    // Only the templates are kept: the index of them goes with the resolver.
+    let templates = std::mem::take(&mut resolver.templates);
+    drop(resolver);
+    out.templates = templates
+        .into_iter()
+        .map(|template| Rc::try_unwrap(template).unwrap_or_else(|rc| (*rc).clone()))
+        .collect();
     out
+}
+
+/// A lone record's BinXML with its templates found.
+struct ReadRecord {
+    tokens: Vec<Tok>,
+    /// Where each template was found, in order.
+    origins: Vec<TemplateOrigin>,
+    /// Each template, in order.
+    templates: Vec<usize>,
+    /// Where its lost chunk started, when it was read there.
+    base: Option<u64>,
 }
 
 struct Resolver<'s, R> {
     source: &'s mut R,
     source_len: u64,
     /// The templates found, which instances name by index.
-    templates: Vec<Template>,
-    known: HashMap<Template, usize>,
-    carved: &'s [(u64, u64)],
+    templates: Vec<Rc<Template>>,
+    known: HashMap<Rc<Template>, usize>,
+    carved: &'s [CarvedChunk],
     /// The templates that may be used, one group for each GUID.
     groups: Vec<Group>,
     by_guid: HashMap<[u8; 16], usize>,
@@ -592,10 +788,15 @@ struct Resolver<'s, R> {
     /// Where the lost chunks started that lone records define templates in, by the template
     /// ID and definition offset, in order.
     lone_definitions: HashMap<(u32, u32), Vec<u64>>,
+    /// The templates read in lost chunks, by where the chunk started and the definition
+    /// offset, or `None` when the definition there could not be read.
+    lost_templates: HashMap<(u64, u32), Option<usize>>,
     #[cfg(feature = "wevt_templates")]
     wevt_cache: Option<&'s crate::wevt_templates::WevtCache>,
     /// Where the templates of the record being read came from, in order.
     origins: Vec<TemplateOrigin>,
+    /// The templates of the record being read, in order.
+    found: Vec<usize>,
     /// Where the lost chunk of the record being read started, when that is known.
     base: Option<u64>,
 }
@@ -628,34 +829,36 @@ impl<R: Read + Seek> Resolver<'_, R> {
         if let Some(&index) = self.known.get(&template) {
             return index;
         }
-        self.templates.push(template.clone());
+        let template = Rc::new(template);
+        self.templates.push(Rc::clone(&template));
         self.known.insert(template, self.templates.len() - 1);
         self.templates.len() - 1
     }
 
-    /// Reads the lone records at `offsets`, without exact copies, and lists the template
-    /// definitions they hold.
-    fn read_records(&mut self, offsets: &[u64]) -> Vec<Lone> {
+    /// Leaves out the exact copies among `records`, and lists the template definitions that
+    /// the others hold.
+    fn index_lone_records(&mut self, mut records: Vec<FoundRecord>) -> Vec<FoundRecord> {
         let mut seen = HashSet::new();
-        let mut records = Vec::new();
-        for &offset in offsets {
-            let Some(bytes) = read_lone(self.source, self.source_len, offset) else {
-                log::warn!("carving: the lone record at offset {offset} could not be read");
-                continue;
-            };
-            let key = RecordKey::of(&bytes);
-            if !seen.insert(key) {
-                log::debug!("carving: the lone record at offset {offset} is a copy");
-                continue;
+        records.retain(|record| {
+            let new = seen.insert(record.key);
+            if !new {
+                log::debug!(
+                    "carving: the lone record at offset {} is a copy",
+                    record.offset
+                );
             }
-            self.index_lone_definitions(offset, &bytes);
-            records.push(Lone {
-                offset,
-                size: bytes.len() as u32,
-                event_record_id: bytes::read_u64_le(&bytes, 8).unwrap_or_default(),
-                filetime: bytes::read_u64_le(&bytes, 16).unwrap_or_default(),
-                key,
-            });
+            new
+        });
+        for record in &records {
+            for definition in &record.definitions {
+                let id = template_id(&definition.guid);
+                let (base, def_offset) = (definition.base, definition.def_offset);
+                self.lone_definitions
+                    .entry((id, def_offset))
+                    .or_default()
+                    .push(base);
+                self.add_candidate(definition.guid, Candidate::Lost { base, def_offset });
+            }
         }
         for bases in self.lone_definitions.values_mut() {
             bases.sort_unstable();
@@ -666,106 +869,73 @@ impl<R: Read + Seek> Resolver<'_, R> {
 
     /// Lists the templates of each carved chunk, and leaves out the lone records that are a
     /// record of one of them.
-    fn index_carved_chunks(&mut self, mut records: Vec<Lone>) -> Vec<Lone> {
+    fn index_carved_chunks(&mut self, mut records: Vec<FoundRecord>) -> Vec<FoundRecord> {
         let mut by_key: HashMap<(u64, u64), Vec<usize>> = HashMap::new();
         for (i, record) in records.iter().enumerate() {
+            let header = &record.header;
             by_key
-                .entry((record.event_record_id, record.filetime))
+                .entry((header.event_record_id, header.filetime))
                 .or_default()
                 .push(i);
         }
         let mut ids: Vec<u64> = records
             .iter()
-            .map(|record| record.event_record_id)
+            .map(|record| record.header.event_record_id)
             .collect();
         ids.sort_unstable();
-        let mut copies: HashSet<usize> = HashSet::new();
-        for (chunk, &(offset, end)) in self.carved.iter().enumerate() {
-            // Its header and template definition headers are all that is read of it, unless
-            // the range of record IDs it names holds the ID of a lone record.
-            let header = read_bytes(self.source, offset, EVTX_CHUNK_HEADER_SIZE, end);
-            let Ok(parsed) = EvtxChunkHeader::from_bytes(&header) else {
+        let mut copies = HashSet::new();
+        for (index, chunk) in self.carved.iter().enumerate() {
+            for &(def_offset, guid) in &chunk.templates {
+                let candidate = Candidate::Carved {
+                    chunk: index,
+                    def_offset,
+                };
+                self.add_candidate(guid, candidate);
+            }
+            // Its records are read only if the range of record IDs it names holds the ID of a
+            // lone record.
+            let Some(range) = &chunk.ids else {
                 continue;
             };
-            for (def_offset, guid) in template_table(&header, |at| {
-                read_bytes(self.source, offset + u64::from(at), 20, end)
-            }) {
-                self.add_candidate(guid, Candidate::Carved { chunk, def_offset });
-            }
-            let first = ids.partition_point(|&id| id < parsed.first_event_record_id);
-            if ids
-                .get(first)
-                .is_none_or(|&id| id > parsed.last_event_record_id)
-            {
+            let first = ids.partition_point(|id| id < range.start());
+            if ids.get(first).is_none_or(|id| id > range.end()) {
                 continue;
             }
-            let data = read_window(self.source, offset, end);
+            let data = read_window(self.source, chunk.offset, chunk.end);
             // The chunk's records, live and stale.
             let mut at = EVTX_CHUNK_HEADER_SIZE;
             while let Some(hit) = memchr::memmem::find(&data[at..], EVTX_RECORD_MAGIC) {
                 let start = at + hit;
                 at = start + 1;
-                let (Some(size), Some(id), Some(filetime)) = (
-                    bytes::read_u32_le(&data, start + 4),
-                    bytes::read_u64_le(&data, start + 8),
-                    bytes::read_u64_le(&data, start + 16),
-                ) else {
+                let Some(header) = record_header(&data, start) else {
                     continue;
                 };
-                let Some(same) = by_key.get(&(id, filetime)) else {
+                let Some(same) = by_key.get(&(header.event_record_id, header.filetime)) else {
                     continue;
                 };
-                let Some(record) = data.get(start..start.saturating_add(size as usize)) else {
+                let end = start.saturating_add(header.size as usize);
+                let Some(record) = data.get(start..end) else {
                     continue;
                 };
                 let key = RecordKey::of(record);
-                copies.extend(same.iter().copied().filter(|&i| records[i].key == key));
+                copies.extend(
+                    same.iter()
+                        .filter(|&&i| records[i].key == key)
+                        .map(|&i| records[i].offset),
+                );
             }
         }
-        let mut i = 0;
         records.retain(|record| {
-            let keep = !copies.contains(&i);
-            if !keep {
+            let copy = copies.contains(&record.offset);
+            if copy {
                 log::debug!(
                     "carving: the lone record at offset {} is a record of a carved chunk",
                     record.offset
                 );
             }
-            i += 1;
-            keep
+            !copy
         });
         records
-    }
-
-    /// Lists the template definitions that the lone record at `offset` holds, in its values
-    /// too.
-    fn index_lone_definitions(&mut self, offset: u64, bytes: &[u8]) {
-        let mut at = EVTX_RECORD_HEADER_SIZE;
-        while let Some(hit) = memchr::memchr(0x0c, &bytes[at..]) {
-            let token = at + hit;
-            at = token + 1;
-            // Token, unknown byte, template ID, definition offset; then the definition: next
-            // offset, GUID.
-            let (Some(id), Some(def_offset), Some(guid)) = (
-                bytes::read_u32_le(bytes, token + 2),
-                bytes::read_u32_le(bytes, token + 6),
-                bytes::read_array::<16>(bytes, token + 14),
-            ) else {
-                continue;
-            };
-            if template_id(&guid) != id {
-                continue;
-            }
-            let position = offset + token as u64 + 10;
-            let Some(base) = lost_chunk_base(position, def_offset) else {
-                continue;
-            };
-            self.lone_definitions
-                .entry((id, def_offset))
-                .or_default()
-                .push(base);
-            self.add_candidate(guid, Candidate::Lost { base, def_offset });
-        }
     }
 
     #[cfg(feature = "wevt_templates")]
@@ -779,9 +949,8 @@ impl<R: Read + Seek> Resolver<'_, R> {
             .collect();
         guids.sort_unstable_by_key(|&(_, guid)| guid);
         for (key, guid) in guids {
-            let guid = guid.to_bytes();
-            let candidate = Candidate::Wevt(key.to_string());
-            self.add_candidate(guid, candidate);
+            let key = key.to_string();
+            self.add_candidate(guid.to_bytes(), Candidate::Wevt { key, guid });
         }
     }
 
@@ -798,7 +967,10 @@ impl<R: Read + Seek> Resolver<'_, R> {
                 .push(group);
             group
         });
-        self.groups[group].candidates.push(candidate);
+        let candidates = &mut self.groups[group].candidates;
+        if candidates.len() < CANDIDATES_KEPT {
+            candidates.push(candidate);
+        }
     }
 
     /// The template of `group`: the first of its candidates that can be read.
@@ -819,15 +991,15 @@ impl<R: Read + Seek> Resolver<'_, R> {
     fn load(&mut self, candidate: &Candidate) -> Option<usize> {
         let template = match *candidate {
             Candidate::Carved { chunk, def_offset } => {
-                let (offset, end) = self.carved[chunk];
-                let data = self.window(offset, end);
+                let chunk = &self.carved[chunk];
+                let data = self.window(chunk.offset, chunk.end);
                 read_chunk_template(&data, def_offset)
             }
             Candidate::Lost { base, def_offset } => {
                 let data = self.lost_chunk(base);
                 read_chunk_template(&data, def_offset)
             }
-            Candidate::Wevt(ref key) => self.wevt_template(key),
+            Candidate::Wevt { ref key, guid } => self.wevt_template(key, guid),
         };
         match template {
             Ok(template) => Some(self.add_template(template)),
@@ -839,16 +1011,18 @@ impl<R: Read + Seek> Resolver<'_, R> {
     }
 
     #[cfg(feature = "wevt_templates")]
-    fn wevt_template(&mut self, key: &str) -> Result<Template, Fail> {
+    fn wevt_template(&mut self, key: &str, guid: Guid) -> Result<Template, Fail> {
         let cache = self.wevt_cache.ok_or("no WEVT cache")?;
         let fragment = cache.binxml_fragment(key).ok_or("not in the WEVT cache")?;
-        let guid = Guid::parse(key).ok_or("not a GUID")?.to_bytes();
         let body = read_definition_body(Space::Wevt(fragment), 0, fragment.len())?;
-        Ok(Template { guid, body })
+        Ok(Template {
+            guid: guid.to_bytes(),
+            body,
+        })
     }
 
     #[cfg(not(feature = "wevt_templates"))]
-    fn wevt_template(&mut self, _key: &str) -> Result<Template, Fail> {
+    fn wevt_template(&mut self, _key: &str, _guid: Guid) -> Result<Template, Fail> {
         Err("no WEVT cache")
     }
 
@@ -856,58 +1030,46 @@ impl<R: Read + Seek> Resolver<'_, R> {
     fn origin(&self, candidate: &Candidate) -> TemplateOrigin {
         match *candidate {
             Candidate::Carved { chunk, .. } => TemplateOrigin::CarvedChunk {
-                chunk_offset: self.carved[chunk].0,
+                chunk_offset: self.carved[chunk].offset,
             },
             Candidate::Lost { base, def_offset } => TemplateOrigin::LoneRecord {
                 definition_offset: base + u64::from(def_offset),
             },
-            Candidate::Wevt(ref key) => TemplateOrigin::WevtCache {
-                guid: Guid::parse(key).unwrap_or_else(|| Guid::from_bytes([0; 16])),
-            },
+            Candidate::Wevt { guid, .. } => TemplateOrigin::WevtCache { guid },
         }
     }
 
-    /// The BinXML of a lone record, whose bytes are `bytes`, with its templates found, and
-    /// where they came from.
-    fn read_record(
-        &mut self,
-        record: &Lone,
-        bytes: &[u8],
-    ) -> Option<(Vec<Tok>, Vec<TemplateOrigin>)> {
-        let body = &bytes[EVTX_RECORD_HEADER_SIZE..bytes.len() - 4];
-        let start = record.offset + EVTX_RECORD_HEADER_SIZE as u64;
-        let base = self.record_base(record, body);
+    /// The BinXML of a lone record, whose bytes are `bytes`, with its templates found.
+    fn read_record(&mut self, record: &FoundRecord, bytes: &[u8]) -> Option<ReadRecord> {
+        let body = record_body(bytes);
         let mut tokens = None;
+        let base = self.record_base(record, body);
         if let Some(base) = base {
-            // Read in its chunk, where offsets say where things are.
             let chunk = self.lost_chunk(base);
-            let from = (start - base) as usize;
-            self.origins.clear();
-            self.base = Some(base);
-            tokens = read_stream(
-                Space::Chunk(&chunk),
-                from,
-                from + body.len(),
-                false,
-                self,
-                0,
-            )
-            .inspect_err(|err| log::debug!("carving: lone record in its chunk: {err}"))
-            .ok();
+            self.start_record(Some(base));
+            tokens = read_lone_stream(record, body, Some((base, &chunk)), self)
+                .inspect_err(|err| log::debug!("carving: lone record in its chunk: {err}"))
+                .ok();
         }
         if tokens.is_none() {
-            self.origins.clear();
-            self.base = None;
-            tokens = read_stream(Space::Loose(body), 0, body.len(), false, self, 0)
+            self.start_record(None);
+            tokens = read_lone_stream(record, body, None, self)
                 .inspect_err(|err| log::debug!("carving: lone record: {err}"))
                 .ok();
         }
-        let mut tokens = tokens?;
-        // A record ends at the end of its stream, which some records leave out.
-        if !matches!(tokens.last(), Some(Tok::Raw(raw)) if raw == &[0]) {
-            tokens.push(Tok::Raw(vec![0]));
-        }
-        Some((tokens, std::mem::take(&mut self.origins)))
+        Some(ReadRecord {
+            tokens: tokens?,
+            origins: std::mem::take(&mut self.origins),
+            templates: std::mem::take(&mut self.found),
+            base: self.base,
+        })
+    }
+
+    /// Starts reading a record, in its lost chunk that started at `base` if given.
+    fn start_record(&mut self, base: Option<u64>) {
+        self.origins.clear();
+        self.found.clear();
+        self.base = base;
     }
 
     /// Where the lost chunk of `record` started: as its own template definition says; or the
@@ -915,10 +1077,10 @@ impl<R: Read + Seek> Resolver<'_, R> {
     /// read cut the chunk short); or as the definition of another lone record says, one whose
     /// chunk this record lies in and that defines the template this record uses where this
     /// record says it is.
-    fn record_base(&self, record: &Lone, body: &[u8]) -> Option<u64> {
+    fn record_base(&self, record: &FoundRecord, body: &[u8]) -> Option<u64> {
         let at = single_instance_offset(body)?;
         let layout = instance_layout(Space::Loose(body), at, body.len()).ok()?;
-        let end = record.offset + u64::from(record.size);
+        let end = record.offset + record.len() as u64;
         let fits = |base: u64| {
             record.offset >= base + EVTX_CHUNK_HEADER_SIZE as u64
                 && end <= base + EVTX_CHUNK_SIZE as u64
@@ -929,11 +1091,11 @@ impl<R: Read + Seek> Resolver<'_, R> {
         }
         let after = self
             .carved
-            .partition_point(|&(start, _)| start <= record.offset);
-        if let Some(&(start, _)) = after.checked_sub(1).map(|i| &self.carved[i])
-            && fits(start)
+            .partition_point(|chunk| chunk.offset <= record.offset);
+        if let Some(chunk) = after.checked_sub(1).map(|i| &self.carved[i])
+            && fits(chunk.offset)
         {
-            return Some(start);
+            return Some(chunk.offset);
         }
         // The last chunk that starts before the definition, which is before the record.
         let bases = self
@@ -947,14 +1109,27 @@ impl<R: Read + Seek> Resolver<'_, R> {
         fits(*base).then_some(*base)
     }
 
+    /// The template defined at `def_offset` of the lost chunk `chunk`, which started at
+    /// `base`, read once for all the records that use it.
+    fn lost_chunk_template(&mut self, chunk: &[u8], base: u64, def_offset: u32) -> Option<usize> {
+        if let Some(&known) = self.lost_templates.get(&(base, def_offset)) {
+            return known;
+        }
+        let index = read_chunk_template(chunk, def_offset)
+            .inspect_err(|err| log::debug!("carving: a template in a lost chunk: {err}"))
+            .ok()
+            .map(|template| self.add_template(template));
+        self.lost_templates.insert((base, def_offset), index);
+        index
+    }
+
     /// The template for `request`, and where it came from.
     fn find_template(&mut self, request: &Request<'_>) -> (usize, TemplateOrigin) {
         let id = request.template_id;
-        let starts_with_id = |guid: &[u8; 16]| guid[..4] == id.to_le_bytes();
         let mut guid = None;
         // The instance's own definition.
         if let Some((own_guid, ref body)) = request.inline
-            && starts_with_id(&own_guid)
+            && template_id(&own_guid) == id
         {
             guid = Some(own_guid);
             match read_definition_body(request.space, body.start, body.end) {
@@ -973,25 +1148,22 @@ impl<R: Read + Seek> Resolver<'_, R> {
             && let Space::Chunk(chunk) = request.space
             && let Some(base) = self.base
             && let Some(found) = bytes::read_array::<16>(chunk, request.def_offset as usize + 4)
-            && starts_with_id(&found)
+            && template_id(&found) == id
         {
             guid = Some(found);
-            match read_chunk_template(chunk, request.def_offset) {
-                Ok(template) => {
-                    let index = self.add_template(template);
-                    // The chunk can be a carved one, cut short before this record.
-                    if self
-                        .carved
-                        .binary_search_by_key(&base, |&(start, _)| start)
-                        .is_ok()
-                    {
-                        let chunk_offset = base;
-                        return (index, TemplateOrigin::CarvedChunk { chunk_offset });
-                    }
+            if let Some(index) = self.lost_chunk_template(chunk, base, request.def_offset) {
+                // The chunk can be a carved one, cut short before this record.
+                let carved = self
+                    .carved
+                    .binary_search_by_key(&base, |chunk| chunk.offset)
+                    .is_ok();
+                let origin = if carved {
+                    TemplateOrigin::CarvedChunk { chunk_offset: base }
+                } else {
                     let definition_offset = base + u64::from(request.def_offset);
-                    return (index, TemplateOrigin::LostChunk { definition_offset });
-                }
-                Err(err) => log::debug!("carving: a template in a lost chunk: {err}"),
+                    TemplateOrigin::LostChunk { definition_offset }
+                };
+                return (index, origin);
             }
         }
         // The same GUID, or else the same ID, with substitutions that take the values.
@@ -1018,6 +1190,7 @@ impl<R: Read + Seek> Templates for Resolver<'_, R> {
     fn find(&mut self, request: &Request<'_>) -> usize {
         let (index, origin) = self.find_template(request);
         self.origins.push(origin);
+        self.found.push(index);
         index
     }
 }
@@ -1032,21 +1205,21 @@ fn lost_chunk_base(position: u64, def_offset: u32) -> Option<u64> {
         .flatten()
 }
 
-/// The offsets and GUIDs of the template definitions in the template table of the chunk with
-/// this `header`, whose bytes at an offset `read` gives.
-fn template_table(header: &[u8], mut read: impl FnMut(u32) -> Vec<u8>) -> Vec<(u32, [u8; 16])> {
+/// The offsets and GUIDs of the template definitions in the template table of `chunk`, whose
+/// header is `header`. Bytes past the chunk's end read as zeros.
+pub(super) fn template_table(chunk: &[u8], header: &EvtxChunkHeader) -> Vec<(u32, [u8; 16])> {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
-    for bucket in 0..32 {
-        let mut offset = bytes::read_u32_le(header, 384 + bucket * 4).unwrap_or(0);
+    for &first in header.template_offsets() {
+        let mut offset = first;
         while offset as usize >= EVTX_CHUNK_HEADER_SIZE
             && (offset as usize) + 24 <= EVTX_CHUNK_SIZE
             && seen.insert(offset)
         {
             // Its link to the next definition, and its GUID.
-            let definition = read(offset);
-            found.push((offset, bytes::le(&definition[4..20])));
-            offset = bytes::read_u32_le(&definition, 0).unwrap_or(0);
+            let at = offset as usize;
+            found.push((offset, bytes::read_array(chunk, at + 4).unwrap_or([0; 16])));
+            offset = bytes::read_u32_le(chunk, at).unwrap_or(0);
         }
     }
     found

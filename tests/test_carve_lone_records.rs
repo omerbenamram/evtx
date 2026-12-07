@@ -765,3 +765,91 @@ fn memchr_all(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
         .map(|(at, _)| at)
         .collect()
 }
+
+#[test]
+fn the_chunks_of_lone_records_read_the_same_each_time() {
+    use std::io::{Read, Seek, SeekFrom};
+    let (_, image, _) = damaged_security_log();
+    let mut carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let lone_chunks: BTreeSet<u64> = carved
+        .lone_records()
+        .iter()
+        .filter_map(|record| record.chunk)
+        .collect();
+    assert!(lone_chunks.len() > 1, "{lone_chunks:?}");
+    let mut first = Vec::new();
+    carved.read_to_end(&mut first).unwrap();
+    // Read again, the chunks in another order, so that each is written again.
+    let mut second = vec![0u8; first.len()];
+    for &chunk in lone_chunks.iter().rev() {
+        let at = EVTX_FILE_HEADER_SIZE + chunk as usize * EVTX_CHUNK_SIZE;
+        carved.seek(SeekFrom::Start(at as u64)).unwrap();
+        carved
+            .read_exact(&mut second[at..at + EVTX_CHUNK_SIZE])
+            .unwrap();
+    }
+    carved.seek(SeekFrom::Start(0)).unwrap();
+    let first_lone =
+        EVTX_FILE_HEADER_SIZE + *lone_chunks.first().unwrap() as usize * EVTX_CHUNK_SIZE;
+    carved.read_exact(&mut second[..first_lone]).unwrap();
+    assert!(first == second);
+}
+
+/// A source whose bytes the test can change after carving.
+struct Shared {
+    data: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+    pos: u64,
+}
+
+impl std::io::Read for Shared {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let data = self.data.borrow();
+        let at = (self.pos as usize).min(data.len());
+        let n = buf.len().min(data.len() - at);
+        buf[..n].copy_from_slice(&data[at..at + n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for Shared {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        let len = self.data.borrow().len() as i64;
+        self.pos = match pos {
+            std::io::SeekFrom::Start(at) => at as i64,
+            std::io::SeekFrom::End(delta) => len + delta,
+            std::io::SeekFrom::Current(delta) => self.pos as i64 + delta,
+        } as u64;
+        Ok(self.pos)
+    }
+}
+
+#[test]
+fn a_lone_record_that_changes_after_carving_is_left_out() {
+    let mut image = noise(1000, 51);
+    let mut ends = Vec::new();
+    for id in 1..=10u64 {
+        image.extend(crafted_record(
+            id,
+            &crafted_instance(0x1234, 600, &[], &[(0x0a, id.to_le_bytes().to_vec())]),
+        ));
+        ends.push(image.len());
+        image.extend(noise(50, id));
+    }
+    let data = std::rc::Rc::new(std::cell::RefCell::new(image));
+    let source = Shared {
+        data: data.clone(),
+        pos: 0,
+    };
+    let carved = CarvedEvtx::new(source).unwrap();
+    assert_eq!(carved.lone_records().len(), 10);
+    // Record 4's value changes in the source before its chunk is read: its last byte is before
+    // the end of the stream and the copy of the record's size.
+    data.borrow_mut()[ends[3] - 4 - 1 - 1] ^= 0xff;
+    let mut parser = EvtxParser::from_read_seek(carved).unwrap();
+    let ids: Vec<u64> = parser
+        .records()
+        .map(|record| record.unwrap().event_record_id)
+        .collect();
+    assert_eq!(ids, [1, 2, 3, 5, 6, 7, 8, 9, 10]);
+}

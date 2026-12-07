@@ -24,9 +24,9 @@ and this project adheres to
   carved chunk, in every output format. When the oldest carved chunk (the one with the lowest
   record ID, where the parser starts) is not the first one found, the records of the carved
   chunks before it come out after the lone records. Records of a carved chunk past a byte of
-  it that can't be read are found the same way, and use that chunk's templates. The chunks of
-  these records are held in memory, about as much as the records and their templates take up;
-  the records are not held while they are found.
+  it that can't be read are found the same way, and use that chunk's templates. Neither the
+  records nor their chunks are held in memory: a chunk is written from the source when the
+  parser reads it. What is held is a few hundred bytes for each record, and its templates.
 - `CarveOptions` and `CarvedEvtx::with_options` choose whether to look for these records
   (`lone_records`, on by default) and give a WEVT cache to find their templates in
   (`wevt_cache`, with the `wevt_templates` feature). `CarvedEvtx::lone_records()` lists them,

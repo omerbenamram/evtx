@@ -5,7 +5,7 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 use dialoguer::Confirm;
 use indoc::indoc;
 
-use evtx::carve::{CarveOptions, CarvedEvtx, TemplateOrigin};
+use evtx::carve::{CarveOptions, CarvedEvtx};
 use evtx::err::EvtxError;
 use evtx::{AnsiCodec, EvtxParser, ParserSettings, RenderedChunk, RenderedChunkItem};
 use log::Level;
@@ -235,17 +235,12 @@ impl EvtxDump {
                 self.input.display()
             );
             let lone = carved.lone_records();
-            // A record that doesn't fit in a chunk with its templates is not rendered.
-            let left_out = lone.iter().filter(|record| record.chunk.is_none()).count();
-            let rendered = lone.len() - left_out;
+            let rendered = lone.iter().filter(|record| record.is_rendered()).count();
+            let left_out = lone.len() - rendered;
             if rendered > 0 {
                 let made_up = lone
                     .iter()
-                    .filter(|record| {
-                        record.chunk.is_some()
-                            && (record.template == TemplateOrigin::MadeUp
-                                || record.nested_templates.contains(&TemplateOrigin::MadeUp))
-                    })
+                    .filter(|record| record.is_rendered() && record.has_made_up_template())
                     .count();
                 eprintln!(
                     "Found {rendered} records outside the carved chunks{}",

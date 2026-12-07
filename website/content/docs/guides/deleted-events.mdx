@@ -123,7 +123,7 @@ Things to know:
 - `-v` prints a line for each of these records with its offset and where its template came from: `lone record 92: offset 1118720 (0x111200), chunk 77, template defined in the record; nested template defined in the record`.
 - They come out after the records of the last carved chunk. When the chunk with the lowest record ID, where the output starts, is not the first one found, the chunks before it come out after these records.
 - A chunk with a bad sector in it is carved up to it, and its records after it are found as these records are, with the chunk's templates.
-- They are held in memory until the output is written: about as much as their size.
+- They are read from the input again when their output is written, and are not held in memory.
 - A record that is also inside a carved chunk, or that is found twice, comes out once. One exception: with `--recover-records`, a copy of an old record in a carved chunk's slack, whose ID is outside the range that chunk's header names, can come out twice.
 - A record that the overwrite cut in two is lost. So is a template whose names were in the overwritten part, unless another chunk or `--wevt-cache` has it.
 - `--carve --recover-records` still decides on the old records in the slack of a carved chunk. Records outside every chunk are always looked for; the Rust API can turn that off with `CarveOptions::lone_records(false)`.
