@@ -151,6 +151,15 @@ impl<'a> Space<'a> {
 pub(super) trait Templates {
     /// The index of the template for the instance that `request` describes.
     fn find(&mut self, request: &Request<'_>) -> usize;
+
+    /// How many templates were found so far, for [`rewind`](Self::rewind).
+    fn mark(&self) -> usize {
+        0
+    }
+
+    /// Forgets the templates found since `mark`: the instances they were for are not read
+    /// after all (a BinXML value that could not be read is kept as its bytes).
+    fn rewind(&mut self, _mark: usize) {}
 }
 
 /// What is known of the template of one template instance.
@@ -476,10 +485,12 @@ fn read_instance(
         let data = if value_type == BIN_XML && size > 0 {
             // A BinXML value whose names can't be read is kept as its bytes: the parser then
             // reads it as it would have, and fails on that value alone.
+            let mark = templates.mark();
             match read_stream(space, range.start, range.end, false, templates, depth + 1) {
                 Ok(toks) => ValueData::BinXml(toks),
                 Err(err) => {
                     log::debug!("carving: a BinXML value kept as it is: {err}");
+                    templates.rewind(mark);
                     ValueData::Bytes(bytes[range].to_vec())
                 }
             }
@@ -670,6 +681,15 @@ struct Added {
     templates: Vec<(usize, u32)>,
 }
 
+/// Where a record was written in its chunk, and what later records may use of it: its size,
+/// and the names and template definitions it holds, with their offsets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Footprint {
+    size: u32,
+    names: Box<[(Name, u32)]>,
+    templates: Box<[(usize, u32)]>,
+}
+
 impl ChunkWriter {
     pub(super) fn new() -> Self {
         ChunkWriter {
@@ -687,12 +707,33 @@ impl ChunkWriter {
         self.records == 0
     }
 
-    /// Writes `record`, if it fits.
+    /// Writes `record`, if it fits, and says where it went.
     pub(super) fn add<T: Borrow<Template>>(
         &mut self,
         record: &RecordToWrite<'_>,
         templates: &[T],
+    ) -> Option<Footprint> {
+        self.add_where(record, templates, |_| true)
+    }
+
+    /// Writes `record` if it fits as `footprint` says, as it did when the chunk was planned.
+    pub(super) fn add_as<T: Borrow<Template>>(
+        &mut self,
+        record: &RecordToWrite<'_>,
+        templates: &[T],
+        footprint: &Footprint,
     ) -> bool {
+        self.add_where(record, templates, |written| written == footprint)
+            .is_some()
+    }
+
+    /// Writes `record` if it fits and `keep` takes where it went.
+    fn add_where<T: Borrow<Template>>(
+        &mut self,
+        record: &RecordToWrite<'_>,
+        templates: &[T],
+        keep: impl FnOnce(&Footprint) -> bool,
+    ) -> Option<Footprint> {
         let start = self.pos;
         let mut out = Out {
             data: &mut self.data,
@@ -704,12 +745,71 @@ impl ChunkWriter {
         let written = out.record(record, templates);
         let added = out.added;
         let end = out.pos;
-        if written.is_err() {
+        let footprint = written.ok().map(|()| Footprint {
+            size: (end - start) as u32,
+            names: added.names.into(),
+            templates: added.templates.into(),
+        });
+        let Some(footprint) = footprint.filter(|footprint| keep(footprint)) else {
             // What it wrote is past the free space: the parser doesn't read it.
             self.data[start..].fill(0);
-            return false;
+            return None;
+        };
+        self.keep(start, &footprint);
+        Some(footprint)
+    }
+
+    /// Writes a stand-in for a record that was planned with `footprint` and can't be written
+    /// now: its bytes are zeros, so that it is no record, but for the names and template
+    /// definitions that later records use, which are where they were planned.
+    pub(super) fn stand_in<T: Borrow<Template>>(&mut self, footprint: &Footprint, templates: &[T]) {
+        let start = self.pos;
+        let end = start + footprint.size as usize;
+        self.data[start..end].fill(0);
+        for (name, offset) in &footprint.names {
+            // Its entry, as `Out::name` writes it: link, hash, count, characters, NUL.
+            let mut out = self.out_at(*offset as usize + 4, &[]);
+            let written = out
+                .put(&name_hash(name.iter().copied()).to_le_bytes())
+                .and_then(|()| out.put(&(name.len() as u16).to_le_bytes()))
+                .and_then(|()| {
+                    name.iter()
+                        .try_for_each(|unit| out.put(&unit.to_le_bytes()))
+                });
+            debug_assert!(written.is_ok(), "a name planned in the chunk");
         }
-        for (name, offset) in added.names {
+        for &(index, offset) in &footprint.templates {
+            // The names that the record wrote before the definition are its references'.
+            let before: Vec<(Name, u32)> = footprint
+                .names
+                .iter()
+                .filter(|(_, at)| *at < offset)
+                .cloned()
+                .collect();
+            let mut out = self.out_at(offset as usize, &before);
+            let written = out.definition(templates[index].borrow(), templates);
+            debug_assert!(written.is_ok(), "a definition planned in the chunk");
+        }
+        self.keep(start, footprint);
+    }
+
+    /// A record being written at `pos`, after `names` of its own.
+    fn out_at(&mut self, pos: usize, names: &[(Name, u32)]) -> Out<'_> {
+        Out {
+            data: &mut self.data,
+            pos,
+            names: &self.names,
+            templates: &self.templates,
+            added: Added {
+                names: names.to_vec(),
+                templates: Vec::new(),
+            },
+        }
+    }
+
+    /// Takes the record written at `start` as `footprint` says.
+    fn keep(&mut self, start: usize, footprint: &Footprint) {
+        for (name, offset) in footprint.names.iter().cloned() {
             // Link the entry into its bucket of the string table.
             let bucket = usize::from(name_hash(name.iter().copied())) % 64;
             let entry = offset as usize;
@@ -717,11 +817,10 @@ impl ChunkWriter {
             self.buckets[bucket] = offset;
             self.names.insert(name, offset);
         }
-        self.templates.extend(added.templates);
+        self.templates.extend(footprint.templates.iter().copied());
         self.last_record = start;
-        self.pos = end;
+        self.pos = start + footprint.size as usize;
         self.records += 1;
-        true
     }
 
     /// The chunk, with a header for the records written. Its header names a reversed ID range
@@ -893,6 +992,22 @@ impl Out<'_> {
         }
     }
 
+    /// Writes the definition of `template`: next offset, GUID, size, body.
+    fn definition<T: Borrow<Template>>(
+        &mut self,
+        template: &Template,
+        templates: &[T],
+    ) -> Result<(), Full> {
+        self.put(&[0; 4])?;
+        self.put(&template.guid)?;
+        let size_at = self.pos;
+        self.put(&[0; 4])?;
+        self.stream(&template.body, templates)?;
+        let size = (self.pos - size_at - 4) as u32;
+        self.patch_u32(size_at, size);
+        Ok(())
+    }
+
     fn instance<T: Borrow<Template>>(
         &mut self,
         instance: &Instance,
@@ -911,14 +1026,7 @@ impl Out<'_> {
                 // The definition follows the instance, as in the first record that uses it.
                 let offset = (self.pos + 4) as u32;
                 self.put(&offset.to_le_bytes())?;
-                let template = templates[instance.template].borrow();
-                self.put(&[0; 4])?;
-                self.put(&template.guid)?;
-                let size_at = self.pos;
-                self.put(&[0; 4])?;
-                self.stream(&template.body, templates)?;
-                let size = (self.pos - size_at - 4) as u32;
-                self.patch_u32(size_at, size);
+                self.definition(templates[instance.template].borrow(), templates)?;
                 self.added.templates.push((instance.template, offset));
             }
         }

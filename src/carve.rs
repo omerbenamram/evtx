@@ -19,8 +19,11 @@
 //! matches, its timestamp is from 1990 to 2100, and its BinXML is a template instance whose
 //! values end where it does). Records in a carved chunk's slack are not lone records: they are
 //! the chunk's, for `ParserSettings::recover_records`. The records of a carved chunk past a
-//! byte of it that can't be read are lone records: the virtual file reads zeros there. Exact
-//! copies are dropped, and so is a record that a carved chunk holds as it is.
+//! byte of it that can't be read, up to its free space, are lone records: the virtual file
+//! reads zeros there. Its slack past such a byte is not recovered: the virtual file has zeros
+//! for it, and its stale records are not lone records. A record with a byte in it that can't be
+//! read is no lone record either. Exact copies are dropped, and so is a record that a carved
+//! chunk holds as it is.
 //!
 //! A record's names and template are in its chunk, so each lone record's template is looked
 //! for, from the most to the least certain source:
@@ -55,10 +58,15 @@
 //!
 //! The lone records and their chunks are not held in memory. Of each record, [`CarvedEvtx`]
 //! keeps where it is, a hash of its bytes and the templates found for it (with its
-//! [`LoneRecord`], a few hundred bytes), and it keeps each template found once. It writes a
-//! chunk of lone records from the source when the parser reads it, and keeps the last one
-//! written. A record whose bytes in the source are
-//! no longer the ones found (the source changed) is left out of its chunk, and logged.
+//! [`LoneRecord`], a few hundred bytes), and it keeps each template found once, and the
+//! 512-byte header of each chunk. It writes a chunk of lone records from the source when the
+//! parser reads it, and keeps the last one written; a read of a chunk's header alone is
+//! answered from the header kept. A record that can't be read from the source again, or
+//! whose bytes there are no longer the ones found (the source changed), is left out of its
+//! chunk and logged, and [`CarvedEvtx::lone_records_left_out`] counts it. The chunk keeps the
+//! layout and header it was planned with: the record's bytes are zeros, so that the parser
+//! reports it as a record it can't read, but for the names and template definitions that the
+//! records after it use. Its events CRC32 then no longer checks out.
 //!
 //! [`EvtxParser`]: crate::EvtxParser
 //!
@@ -277,6 +285,32 @@ impl<R: Read + Seek> CarvedEvtx<R> {
         &self.lone.records
     }
 
+    /// How many lone records were found but are not in the virtual file, besides those too
+    /// large for a chunk ([`LoneRecord::is_rendered`]): they could not be read again from the
+    /// source, their bytes changed there since the scan, or their BinXML could not be read.
+    ///
+    /// A lone chunk is written from the source when it is read, and a record left out then is
+    /// counted then. So this is exact once all of the virtual file has been read, as it has
+    /// once a parser has given all of its records. Before that, it counts those left out so
+    /// far. A record left out when its chunk is written is still in
+    /// [`lone_records`](Self::lone_records), with its chunk.
+    ///
+    /// ```no_run
+    /// use evtx::EvtxParser;
+    /// use evtx::carve::CarvedEvtx;
+    /// use std::fs::File;
+    ///
+    /// let mut carved = CarvedEvtx::new(File::open("unallocated.bin")?)?;
+    /// let mut parser = EvtxParser::from_read_seek(&mut carved)?;
+    /// let records = parser.records().count();
+    /// drop(parser);
+    /// let left_out = carved.lone_records_left_out();
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn lone_records_left_out(&self) -> u64 {
+        self.lone.left_out()
+    }
+
     /// How many bytes of the source the scan did not search, because they could not be read.
     /// Zero for a source that reads without errors. That is each 4 KiB page with a byte that
     /// can't be read, and up to as much again after a run of them. After 1 GiB in a row with
@@ -315,8 +349,17 @@ impl<R: Read + Seek> Read for CarvedEvtx<R> {
             let within = (position - header_size) % chunk_size;
             let n = buf.len().min((chunk_size - within) as usize);
             if let Some(lone) = index.checked_sub(self.offsets.len()) {
+                let written = self.lone_chunk.as_ref().is_some_and(|(at, _)| *at == lone);
+                // Its header is known without writing it: the parser reads each chunk's
+                // header before it reads the chunks.
+                if !written && within as usize + n <= EVTX_CHUNK_HEADER_SIZE {
+                    let header = self.lone.header(lone);
+                    buf[..n].copy_from_slice(&header[within as usize..within as usize + n]);
+                    self.position += n as u64;
+                    return Ok(n);
+                }
                 // Written when it is read, and kept until another one is.
-                if self.lone_chunk.as_ref().is_none_or(|(at, _)| *at != lone) {
+                if !written {
                     let chunk = self
                         .lone
                         .write_chunk(&mut self.source, self.source_len, lone);
@@ -451,6 +494,9 @@ fn find_chunks<R: Read + Seek>(
         let bytes = unread.map_or(0, |Unreadable { holes, error }| {
             let bytes: u64 = holes.iter().map(|hole| hole.end - hole.start).sum();
             log::warn!("carving: skipping {bytes} bytes after offset {read_to}: {error}");
+            if let Some(lone) = lone.as_deref_mut() {
+                lone.holes_at(&holes);
+            }
             found.holes.extend(holes);
             first_error.get_or_insert(error);
             bytes
@@ -506,11 +552,19 @@ fn find_chunks<R: Read + Seek>(
             // read as a record's values.
             let after = found.holes.partition_point(|hole| hole.end <= offset);
             let hole = found.holes.get(after).map_or(u64::MAX, |hole| hole.start);
-            let limit = hole.min(offset + available as u64);
-            // Past that, the virtual file reads zeros for it: a record whose bytes are there is
-            // a lone record.
+            let end = offset + available as u64;
+            let limit = hole.min(end);
+            // Past that, the virtual file reads zeros for it: a record whose bytes are there, up
+            // to the chunk's free space, is a lone record. Its slack is not searched, as that of
+            // a chunk without a hole is not: the records there were deleted.
             if let Some(lone) = lone.as_deref_mut() {
-                lone.chunk_at(offset..limit);
+                let live_end = (offset + u64::from(header.free_space_offset)).min(end);
+                if hole < live_end {
+                    lone.chunk_at(offset..hole);
+                    lone.chunk_at(live_end..end);
+                } else {
+                    lone.chunk_at(offset..end);
+                }
             }
             // A chunk without CRC32s (`NO_CRC32`) can't show that its records are intact.
             let records = &chunk[EVTX_CHUNK_HEADER_SIZE..header.free_space_offset as usize];

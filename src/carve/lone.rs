@@ -10,8 +10,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::portable::{
-    ChunkWriter, Fail, RecordToWrite, Request, Space, Template, Templates, Tok, instance_layout,
-    made_up_template, read_chunk_template, read_definition_body, read_stream,
+    ChunkWriter, Fail, Footprint, RecordToWrite, Request, Space, Template, Templates, Tok,
+    instance_layout, made_up_template, read_chunk_template, read_definition_body, read_stream,
 };
 use crate::Guid;
 use crate::binxml::tokens::{ends_stream, single_instance_offset, token};
@@ -128,7 +128,9 @@ pub struct LoneRecord {
 
 impl LoneRecord {
     /// Whether the virtual file holds it, so that the parser gives it: `false` for a record
-    /// that does not fit in a chunk with its templates (see [`chunk`](Self::chunk)).
+    /// that does not fit in a chunk with its templates (see [`chunk`](Self::chunk)). A record
+    /// that is left out when its chunk is written, because the source changed or can no longer
+    /// be read, is counted by `CarvedEvtx::lone_records_left_out` instead.
     pub fn is_rendered(&self) -> bool {
         self.chunk.is_some()
     }
@@ -260,6 +262,8 @@ struct LoneScan {
     /// The bytes of the source that carved chunks, copies included, hold: each chunk from its
     /// start to its end, merged where they overlap, in order.
     covered: Vec<Range<u64>>,
+    /// The bytes of the source that could not be read, in order.
+    holes: Vec<Range<u64>>,
     /// Where the search goes on.
     from: u64,
 }
@@ -267,10 +271,30 @@ struct LoneScan {
 impl LoneScan {
     /// A chunk holds the bytes of `range`.
     fn chunk_at(&mut self, range: Range<u64>) {
-        match self.covered.last_mut() {
-            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
-            _ => self.covered.push(range),
+        if range.is_empty() {
+            return;
         }
+        // Most ranges come after the last one, but a chunk with a hole gives two.
+        let first = self
+            .covered
+            .partition_point(|chunk| chunk.end < range.start);
+        let mut merged = range;
+        let mut last = first;
+        while let Some(chunk) = self.covered.get(last)
+            && chunk.start <= merged.end
+        {
+            merged = merged.start.min(chunk.start)..merged.end.max(chunk.end);
+            last += 1;
+        }
+        self.covered.splice(first..last, [merged]);
+    }
+
+    /// Whether a byte of `range` could not be read.
+    fn in_hole(&self, range: Range<u64>) -> bool {
+        let after = self.holes.partition_point(|hole| hole.end <= range.start);
+        self.holes
+            .get(after)
+            .is_some_and(|hole| hole.start < range.end)
     }
 
     /// Where in `block`, the bytes of the source at `start`, to look for lone records: from
@@ -309,7 +333,9 @@ impl LoneScan {
                 continue;
             }
             let bytes = &block[(offset - start) as usize..];
+            // A record with a hole in it reads as zeros there, and can't be read again.
             if let Some(len) = lone_record_len(bytes)
+                && !self.in_hole(offset..offset + len as u64)
                 && let Some(found) = FoundRecord::new(offset, &bytes[..len])
             {
                 self.found.push(found);
@@ -342,6 +368,9 @@ struct Job<'scope> {
     block: Arc<Vec<u8>>,
     /// Where in the source it starts.
     start: u64,
+    /// How much of it is searched, and how much of it was read.
+    len: usize,
+    block_len: usize,
     gaps: Vec<Range<u64>>,
     thread: std::thread::ScopedJoinHandle<'scope, Vec<u64>>,
 }
@@ -375,6 +404,11 @@ impl<'scope, 'env> LoneSearch<'scope, 'env> {
         self.scan.chunk_at(range);
     }
 
+    /// The bytes of the source in `holes` could not be read. They must come in order.
+    pub(super) fn holes_at(&mut self, holes: &[Range<u64>]) {
+        self.scan.holes.extend_from_slice(holes);
+    }
+
     /// Takes the block that the scan for chunks is done with: its first `len` bytes are the
     /// source at `start`, and its first `block_len` bytes are what was read. Gives the buffer
     /// to read the next block into, with the last `carried` bytes of this one at its start.
@@ -391,7 +425,7 @@ impl<'scope, 'env> LoneSearch<'scope, 'env> {
         let gaps = self.scan.gaps(start, len, at_end);
         let Some(scope) = self.scope else {
             let hits = find_magic(&block[..len], start, &gaps);
-            self.take(&block, start, &gaps, &hits);
+            self.take(&block[..block_len], start, &gaps, &hits);
             let mut block = block;
             block.copy_within(block_len - carried..block_len, 0);
             return block;
@@ -406,6 +440,8 @@ impl<'scope, 'env> LoneSearch<'scope, 'env> {
         self.job = Some(Job {
             block,
             start,
+            len,
+            block_len,
             gaps,
             thread,
         });
@@ -422,9 +458,10 @@ impl<'scope, 'env> LoneSearch<'scope, 'env> {
                  is done here",
                 job.start
             );
-            find_magic(&job.block, job.start, &job.gaps)
+            find_magic(&job.block[..job.len], job.start, &job.gaps)
         });
-        self.take(&job.block, job.start, &job.gaps, &hits);
+        // Past what was read, the buffer holds a block before it.
+        self.take(&job.block[..job.block_len], job.start, &job.gaps, &hits);
         // The thread is done with it.
         Arc::try_unwrap(job.block).ok()
     }
@@ -530,12 +567,47 @@ fn read_lost_chunk<R: Read + Seek>(source: &mut R, source_len: u64, base: u64) -
     read_window(source, base, end)
 }
 
+/// Why a lone record is left out of its chunk.
+#[derive(Debug)]
+enum LeftOut {
+    /// It can't be read from the source again.
+    Unreadable(std::io::Error),
+    /// Its bytes, or the bytes it was read with, changed in the source since the scan.
+    Changed,
+    /// Its BinXML can't be read.
+    Unparsable,
+}
+
+impl LeftOut {
+    fn warn(&self, offset: u64) {
+        match self {
+            LeftOut::Unreadable(err) => log::warn!(
+                "carving: the lone record at offset {offset} could not be read again ({err}), \
+                 and is left out"
+            ),
+            LeftOut::Changed => log::warn!(
+                "carving: the lone record at offset {offset} changed in the source since it was \
+                 found, and is left out"
+            ),
+            LeftOut::Unparsable => log::warn!(
+                "carving: the BinXML of the lone record at offset {offset} could not be read, \
+                 and it is left out"
+            ),
+        }
+    }
+}
+
 /// The bytes of the lone record `record`, if they can be read and are still what was found.
-fn read_lone<R: Read + Seek>(source: &mut R, record: &FoundRecord) -> Option<Vec<u8>> {
+fn read_lone<R: Read + Seek>(source: &mut R, record: &FoundRecord) -> Result<Vec<u8>, LeftOut> {
     let mut bytes = vec![0u8; record.len()];
-    source.seek(SeekFrom::Start(record.offset)).ok()?;
-    source.read_exact(&mut bytes).ok()?;
-    (RecordKey::of(&bytes) == record.key).then_some(bytes)
+    source
+        .seek(SeekFrom::Start(record.offset))
+        .and_then(|_| source.read_exact(&mut bytes))
+        .map_err(LeftOut::Unreadable)?;
+    if RecordKey::of(&bytes) != record.key {
+        return Err(LeftOut::Changed);
+    }
+    Ok(bytes)
 }
 
 /// The BinXML body of a record whose bytes are `bytes`.
@@ -570,14 +642,21 @@ fn read_lone_stream(
 /// What lone records add to the virtual file: their chunks, and where each record came from.
 ///
 /// A chunk is written when it is read, from the records' bytes in the source and what was
-/// found of their templates: only that is held, not the chunks.
+/// found of their templates: only that is held, not the chunks. Each chunk's header is kept
+/// from when the chunk was planned, so that it can be read without writing the chunk.
 #[derive(Debug, Default)]
 pub(super) struct LoneChunks {
     pub(super) records: Vec<LoneRecord>,
     /// The records of each chunk, in order.
     chunks: Vec<Vec<Planned>>,
+    /// The header of each chunk.
+    headers: Vec<Box<[u8]>>,
     /// The templates that the records use.
     templates: Vec<Template>,
+    /// How many records were found but left out when the chunks were planned.
+    left_out_planning: u64,
+    /// Where the records start that were left out of a chunk when it was written.
+    left_out_writing: HashSet<u64>,
 }
 
 /// A lone record as its chunk is written: where it is, and the templates found for it.
@@ -588,6 +667,8 @@ struct Planned {
     base: Option<u64>,
     /// The template of each of its template instances, in order.
     templates: Box<[usize]>,
+    /// Where it goes in its chunk.
+    footprint: Footprint,
 }
 
 /// Gives the templates that were found for a record before, in order.
@@ -604,6 +685,14 @@ impl Templates for Replay<'_> {
         self.next += 1;
         index
     }
+
+    fn mark(&self) -> usize {
+        self.next
+    }
+
+    fn rewind(&mut self, mark: usize) {
+        self.next = mark;
+    }
 }
 
 impl LoneChunks {
@@ -612,19 +701,34 @@ impl LoneChunks {
         self.chunks.len()
     }
 
+    /// The header of chunk `index`, which is what [`write_chunk`](Self::write_chunk) writes.
+    pub(super) fn header(&self, index: usize) -> &[u8] {
+        &self.headers[index]
+    }
+
+    /// How many lone records were found but are left out of the chunks: when they were
+    /// planned, and when the chunks written so far were written.
+    pub(super) fn left_out(&self) -> u64 {
+        self.left_out_planning + self.left_out_writing.len() as u64
+    }
+
     /// Writes chunk `index` from the records in `source`. A record that can no longer be read
-    /// as it was found is left out (and logged): the chunk is well-formed either way.
+    /// as it was found is left out (and logged): its bytes in the chunk are zeros, but for the
+    /// names and template definitions that the records after it use. So the chunk is laid out
+    /// as it was planned, and its header is the one planned.
     pub(super) fn write_chunk<R: Read + Seek>(
-        &self,
+        &mut self,
         source: &mut R,
         source_len: u64,
         index: usize,
     ) -> Vec<u8> {
         let mut writer = ChunkWriter::new();
         let mut window: Option<(u64, Vec<u8>)> = None;
+        let mut left_out = Vec::new();
         for planned in &self.chunks[index] {
+            let templates = &self.templates;
             let record = &planned.record;
-            let tokens = read_lone(source, record).and_then(|bytes| {
+            let written = read_lone(source, record).and_then(|bytes| {
                 let chunk = planned.base.map(|base| {
                     if window.as_ref().is_none_or(|(at, _)| *at != base) {
                         window = Some((base, read_lost_chunk(source, source_len, base)));
@@ -635,28 +739,35 @@ impl LoneChunks {
                     templates: &planned.templates,
                     next: 0,
                 };
-                let tokens = read_lone_stream(record, record_body(&bytes), chunk, &mut replay);
-                tokens
-                    .ok()
-                    .filter(|_| replay.next == planned.templates.len())
-            });
-            let added = tokens.is_some_and(|body| {
+                let tokens = read_lone_stream(record, record_body(&bytes), chunk, &mut replay)
+                    .map_err(|_| LeftOut::Changed)?;
+                if replay.next != planned.templates.len() {
+                    return Err(LeftOut::Changed);
+                }
                 let header = &record.header;
                 let to_write = RecordToWrite {
                     event_record_id: header.event_record_id,
                     filetime: header.filetime,
-                    body: &body,
+                    body: &tokens,
                 };
-                writer.add(&to_write, &self.templates)
+                // Its names, from its lost chunk, can have changed too.
+                writer
+                    .add_as(&to_write, templates, &planned.footprint)
+                    .then_some(())
+                    .ok_or(LeftOut::Changed)
             });
-            if !added {
-                log::warn!(
-                    "carving: the lone record at offset {} changed in the source, and is left out",
-                    record.offset
-                );
+            if let Err(cause) = written {
+                cause.warn(record.offset);
+                writer.stand_in(&planned.footprint, templates);
+                left_out.push(record.offset);
             }
         }
-        writer.finish()
+        self.left_out_writing.extend(left_out);
+        let mut chunk = writer.finish();
+        // The same but for the events CRC32, when a record was left out: so the chunk no
+        // longer checks out, as it no longer holds what it did.
+        chunk[..EVTX_CHUNK_HEADER_SIZE].copy_from_slice(&self.headers[index]);
+        chunk
     }
 }
 
@@ -698,17 +809,27 @@ pub(super) fn build<R: Read + Seek>(
     let mut out = LoneChunks::default();
     let mut writer = ChunkWriter::new();
     let mut planned = Vec::new();
+    // The chunk planned so far is done: its header is kept.
+    let end_chunk = |out: &mut LoneChunks, writer: ChunkWriter, planned: Vec<Planned>| {
+        let chunk = writer.finish();
+        out.headers.push(chunk[..EVTX_CHUNK_HEADER_SIZE].into());
+        out.chunks.push(planned);
+    };
     for record in records {
         let offset = record.offset;
-        let Some(bytes) = read_lone(resolver.source, &record) else {
-            log::warn!("carving: the lone record at offset {offset} could not be read again");
-            continue;
+        let read = read_lone(resolver.source, &record).and_then(|bytes| {
+            resolver
+                .read_record(&record, &bytes)
+                .ok_or(LeftOut::Unparsable)
+        });
+        let read = match read {
+            Ok(read) => read,
+            Err(left_out) => {
+                left_out.warn(offset);
+                out.left_out_planning += 1;
+                continue;
+            }
         };
-        let Some(read) = resolver.read_record(&record, &bytes) else {
-            log::warn!("carving: the lone record at offset {offset} could not be read");
-            continue;
-        };
-        drop(bytes);
         let header = record.header;
         let to_write = RecordToWrite {
             event_record_id: header.event_record_id,
@@ -716,14 +837,16 @@ pub(super) fn build<R: Read + Seek>(
             body: &read.tokens,
         };
         // Only to see where it fits: the chunk is written again when it is read.
-        let mut added = writer.add(&to_write, &resolver.templates);
-        if !added && !writer.is_empty() {
-            writer = ChunkWriter::new();
-            out.chunks.push(std::mem::take(&mut planned));
-            added = writer.add(&to_write, &resolver.templates);
+        let mut footprint = writer.add(&to_write, &resolver.templates);
+        if footprint.is_none() && !writer.is_empty() {
+            let full = std::mem::replace(&mut writer, ChunkWriter::new());
+            end_chunk(&mut out, full, std::mem::take(&mut planned));
+            footprint = writer.add(&to_write, &resolver.templates);
         }
-        let chunk = added.then(|| first_chunk + out.chunks.len() as u64);
-        if !added {
+        let chunk = footprint
+            .is_some()
+            .then(|| first_chunk + out.chunks.len() as u64);
+        if footprint.is_none() {
             log::warn!(
                 "carving: the lone record at offset {offset} does not fit in a chunk with its \
                  template"
@@ -739,16 +862,17 @@ pub(super) fn build<R: Read + Seek>(
             template: origins.next().unwrap_or(TemplateOrigin::MadeUp),
             nested_templates: origins.collect(),
         });
-        if added {
+        if let Some(footprint) = footprint {
             planned.push(Planned {
                 record,
                 base: read.base,
                 templates: read.templates.into(),
+                footprint,
             });
         }
     }
     if !planned.is_empty() {
-        out.chunks.push(planned);
+        end_chunk(&mut out, writer, planned);
     }
     // Only the templates are kept: the index of them goes with the resolver.
     let templates = std::mem::take(&mut resolver.templates);
@@ -1193,6 +1317,15 @@ impl<R: Read + Seek> Templates for Resolver<'_, R> {
         self.found.push(index);
         index
     }
+
+    fn mark(&self) -> usize {
+        self.found.len()
+    }
+
+    fn rewind(&mut self, mark: usize) {
+        self.origins.truncate(mark);
+        self.found.truncate(mark);
+    }
 }
 
 /// Where a chunk started whose template definition at `def_offset` is at `position` of the
@@ -1266,6 +1399,49 @@ mod tests {
                 at += size;
             }
         });
+    }
+
+    /// A lone record: one template instance, one value.
+    fn crafted_lone_record() -> Vec<u8> {
+        let mut body = vec![0x0f, 0x01, 0x01, 0x00, token::TEMPLATE_INSTANCE, 0x01];
+        body.extend_from_slice(&0x1234u32.to_le_bytes());
+        body.extend_from_slice(&600u32.to_le_bytes());
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(&[4, 0, 0x08, 0]);
+        body.extend_from_slice(&7u32.to_le_bytes());
+        body.push(token::EOF);
+        let size = (EVTX_RECORD_HEADER_SIZE + body.len() + 4) as u32;
+        let mut record = EVTX_RECORD_MAGIC.to_vec();
+        record.extend_from_slice(&size.to_le_bytes());
+        record.extend_from_slice(&1u64.to_le_bytes());
+        record.extend_from_slice(&FILETIMES.start.to_le_bytes());
+        record.extend(body);
+        record.extend_from_slice(&size.to_le_bytes());
+        assert_eq!(lone_record_len(&record), Some(record.len()));
+        record
+    }
+
+    #[test]
+    fn the_last_block_is_searched_only_as_far_as_it_was_read() {
+        let record = crafted_lone_record();
+        // The last block of the source is 1000 bytes. The buffer it was read into holds the
+        // rest of a record that starts in it, from the block before.
+        let block_len = 1000;
+        let at = block_len - record.len() / 2;
+        let mut block = vec![0u8; 4096];
+        block[at..at + record.len()].copy_from_slice(&record);
+        let search = |mut lone: LoneSearch<'_, '_>| {
+            lone.hand_off(block.clone(), 0, block_len, true, block_len, 0);
+            lone.finish().len()
+        };
+        assert_eq!(search(LoneSearch::new(None)), 0);
+        std::thread::scope(|threads| assert_eq!(search(LoneSearch::new(Some(threads))), 0));
+        // Read whole, it is found.
+        let found = |mut lone: LoneSearch<'_, '_>| {
+            lone.hand_off(block.clone(), 0, 4096, true, 4096, 0);
+            lone.finish().len()
+        };
+        assert_eq!(found(LoneSearch::new(None)), 1);
     }
 
     #[test]

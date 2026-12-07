@@ -227,7 +227,7 @@ impl EvtxDump {
         let input = self.open_input()?;
         if self.carve {
             let options = CarveOptions::new().wevt_cache(self.wevt_cache.clone());
-            let carved = CarvedEvtx::with_options(input, options)
+            let mut carved = CarvedEvtx::with_options(input, options)
                 .with_context(|| format!("Failed to carve chunks from {}", self.input.display()))?;
             eprintln!(
                 "Carved {} chunks from {}",
@@ -295,13 +295,24 @@ impl EvtxDump {
                     record.template
                 );
             }
-            let parser = EvtxParser::from_read_seek(carved).with_context(|| {
+            let parser = EvtxParser::from_read_seek(&mut carved).with_context(|| {
                 format!(
                     "Failed to read the chunks carved from {}",
                     self.input.display()
                 )
             })?;
-            return self.dump(parser);
+            self.dump(parser)?;
+            // Known once their chunks have been read.
+            let left_out = carved.lone_records_left_out();
+            if left_out > 0 {
+                eprintln!(
+                    "Left out {left_out} records outside the carved chunks: they could not be \
+                     read again from {} (see the warnings above)",
+                    self.input.display()
+                );
+                self.missing.records += left_out;
+            }
+            return self.finish();
         }
         let parser = if Self::is_stdin_input(&self.input) {
             EvtxParser::from_read_seek(input).context("Failed to parse EVTX data from stdin")
@@ -309,7 +320,16 @@ impl EvtxDump {
             EvtxParser::from_read_seek(input)
                 .with_context(|| format!("Failed to open evtx file at: {}", self.input.display()))
         }?;
-        self.dump(parser)
+        self.dump(parser)?;
+        self.finish()
+    }
+
+    /// Fails when something is missing from the output: a script must be able to tell.
+    fn finish(&self) -> Result<()> {
+        if self.missing != Incomplete::default() {
+            return Err(self.missing.into());
+        }
+        Ok(())
     }
 
     /// Create the `-f` output file. This comes after the input, the template cache and the
@@ -356,10 +376,6 @@ impl EvtxDump {
 
         // Dropping the buffer flushes it too, but ignores a failed write.
         self.output.flush()?;
-        // The output is whole but for these: a script must be able to tell.
-        if self.missing != Incomplete::default() {
-            return Err(self.missing.into());
-        }
         Ok(())
     }
 
