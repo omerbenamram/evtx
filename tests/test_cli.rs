@@ -302,6 +302,39 @@ fn it_carves_chunks_from_raw_data() {
     assert_eq!(carved.stdout, intact.stdout);
 }
 
+#[test]
+fn it_carves_records_whose_chunk_header_is_gone() {
+    let evtx = std::fs::read(regular_sample()).unwrap();
+    // The log's chunk 3, whose header sector is overwritten, in noise.
+    let chunk = &evtx[4096 + 3 * 65536..4096 + 4 * 65536];
+    let mut image: Vec<u8> = (0..50_001u32).map(|i| (i * 13 + 5) as u8).collect();
+    image.extend_from_slice(&[0x5A; 512]);
+    image.extend_from_slice(&chunk[512..]);
+    let d = tempdir().unwrap();
+    let path = d.path().join("image.bin");
+    std::fs::write(&path, &image).unwrap();
+
+    let carved = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+        .args(["--carve", "-v", "-o", "jsonl"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&carved.stderr);
+    assert!(carved.status.success(), "{stderr}");
+    assert!(stderr.contains("Carved 0 chunks from "), "{stderr}");
+    assert!(
+        stderr.contains("Found 89 records outside the carved chunks\n"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "lone record 261: offset 50513 (0xc551), chunk 0, template defined in the record"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(String::from_utf8_lossy(&carved.stdout).lines().count(), 89);
+}
+
 /// The JSON lines that `evtx_dump <args>` prints.
 fn json_lines(args: &[&str]) -> Vec<serde_json::Value> {
     let output = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
@@ -386,7 +419,10 @@ fn carving_fails_when_there_is_nothing_to_carve() {
     // read: this used to never end. Elsewhere it fails in its own way.
     for (input, message) in [
         (d.as_ref(), ""),
-        (no_chunks.as_path(), "No EVTX chunks were found in"),
+        (
+            no_chunks.as_path(),
+            "No EVTX chunks or records were found in",
+        ),
     ] {
         let assert = assert_cmd::Command::new(assert_cmd::cargo_bin!("evtx_dump"))
             .arg("--carve")

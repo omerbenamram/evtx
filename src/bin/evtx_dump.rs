@@ -5,7 +5,7 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 use dialoguer::Confirm;
 use indoc::indoc;
 
-use evtx::carve::CarvedEvtx;
+use evtx::carve::{CarveOptions, CarvedEvtx, TemplateOrigin};
 use evtx::err::EvtxError;
 use evtx::{AnsiCodec, EvtxParser, ParserSettings, RenderedChunk, RenderedChunkItem};
 use log::Level;
@@ -66,6 +66,8 @@ struct EvtxDump {
     missing: Incomplete,
     /// Whether the input is raw data to carve chunks from, rather than an EVTX file.
     carve: bool,
+    /// The `--wevt-cache`, which carving also finds lone records' templates in.
+    wevt_cache: Option<std::sync::Arc<evtx::wevt_templates::WevtCache>>,
 }
 
 impl EvtxDump {
@@ -196,7 +198,7 @@ impl EvtxDump {
             .indent(!no_indent)
             .ansi_codec(ansi_codec)
             .recover_records(recover_records)
-            .wevt_cache(wevt_cache)
+            .wevt_cache(wevt_cache.clone())
             .mta(mta)
             .messages(messages);
 
@@ -212,6 +214,7 @@ impl EvtxDump {
             ranges: event_ranges,
             missing: Incomplete::default(),
             carve,
+            wevt_cache,
         })
     }
 
@@ -223,13 +226,35 @@ impl EvtxDump {
 
         let input = self.open_input()?;
         if self.carve {
-            let carved = CarvedEvtx::new(input)
+            let options = CarveOptions::new().wevt_cache(self.wevt_cache.clone());
+            let carved = CarvedEvtx::with_options(input, options)
                 .with_context(|| format!("Failed to carve chunks from {}", self.input.display()))?;
             eprintln!(
                 "Carved {} chunks from {}",
                 carved.chunk_offsets().len(),
                 self.input.display()
             );
+            let lone = carved.lone_records();
+            if !lone.is_empty() {
+                let made_up = lone
+                    .iter()
+                    .filter(|record| {
+                        record.template == TemplateOrigin::MadeUp
+                            || record.nested_templates.contains(&TemplateOrigin::MadeUp)
+                    })
+                    .count();
+                eprintln!(
+                    "Found {} records outside the carved chunks{}",
+                    lone.len(),
+                    match made_up {
+                        0 => String::new(),
+                        n => format!(
+                            "; {n} of them have a template that was not found, and come out \
+                             with their values without names"
+                        ),
+                    }
+                );
+            }
             self.missing.unread_bytes = carved.unreadable_bytes();
             if carved.unreadable_bytes() > 0 {
                 eprintln!(
@@ -239,11 +264,31 @@ impl EvtxDump {
                 );
             }
             // Not an empty log: nothing here to dump, which a script should hear about.
-            if carved.chunk_offsets().is_empty() {
-                bail!("No EVTX chunks were found in {}", self.input.display());
+            if carved.chunk_offsets().is_empty() && lone.is_empty() {
+                bail!(
+                    "No EVTX chunks or records were found in {}",
+                    self.input.display()
+                );
             }
             for (number, offset) in carved.chunk_offsets().iter().enumerate() {
                 log::info!("chunk {number}: offset {offset} ({offset:#x})");
+            }
+            for record in lone {
+                let offset = record.offset;
+                let chunk = match record.chunk {
+                    Some(chunk) => format!("chunk {chunk}"),
+                    None => "left out: too large with its template".to_string(),
+                };
+                let nested = record
+                    .nested_templates
+                    .iter()
+                    .map(|origin| format!("; nested template {origin}"))
+                    .collect::<String>();
+                log::info!(
+                    "lone record {}: offset {offset} ({offset:#x}), {chunk}, template {}{nested}",
+                    record.event_record_id,
+                    record.template
+                );
             }
             let parser = EvtxParser::from_read_seek(carved).with_context(|| {
                 format!(
@@ -684,7 +729,13 @@ fn run_cli() -> Result<()> {
                 .action(ArgAction::SetTrue)
                 .help(indoc!("Treats INPUT as raw data (a disk image, unallocated space, a memory dump, a damaged log) and
                 parses the EVTX chunks found anywhere in it, skipping exact copies. Prints how many it found;
-                with -v, where each one is. Combine with --recover-records to also carve their slack.")),
+                with -v, where each one is. Combine with --recover-records to also carve their slack.
+                It also finds records outside every chunk (their chunk header is gone) and finds their
+                templates: in the record itself, in the rest of its lost chunk, in the carved chunks and
+                other such records (by template GUID, or by template ID and value types), or in the
+                --wevt-cache. A record whose template is found nowhere comes out with its values under
+                <UnknownTemplate>, one <ValueN Type=\"...\"> element each. With -v, it lists each such
+                record and where its template came from.")),
         )
         .arg(
             Arg::new("no-indent")

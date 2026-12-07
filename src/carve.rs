@@ -10,8 +10,45 @@
 //! So everything the parser does works on carved chunks too, including recovering stale records
 //! from their slack (`ParserSettings::recover_records`).
 //!
-//! Records that are not inside a chunk (the chunk header was overwritten) can't be carved this
-//! way: their templates and names are kept in the chunk.
+//! # Lone records
+//!
+//! A record whose chunk header is gone (overwritten, or in a cluster that is lost while the
+//! rest of the chunk lies elsewhere) is not inside any carved chunk. [`CarvedEvtx`] finds such
+//! records too, unless [`CarveOptions::lone_records`] says not to: each record magic outside
+//! the carved chunks whose record holds up (its size fits a chunk and its copy of its size
+//! matches, its timestamp is from 1990 to 2100, and its BinXML is a template instance whose
+//! values end where it does). Records in a carved chunk's slack are not lone records: they are
+//! the chunk's, for `ParserSettings::recover_records`. Exact copies are dropped, and so is a
+//! record that a carved chunk holds as it is.
+//!
+//! A record's names and template are in its chunk, so each lone record's template is looked
+//! for, from the most to the least certain source:
+//!
+//! 1. its own definition: the first record that uses a template in a chunk defines it right
+//!    after its template instance. Its GUID must start with the template ID that the instance
+//!    names, and the names it refers to elsewhere in the chunk are read where the chunk was
+//!    (the definition's place in the source says where the chunk started), each one only when
+//!    its stored hash is that of its name;
+//! 2. the definition that its chunk held where the instance says, when another lone record
+//!    with that definition shows where the chunk started and this record lies in it;
+//! 3. a template with the same GUID (when 1 or 2 gave it), or else the same template ID (the
+//!    first 4 bytes of the GUID), whose substitutions take values of the record's types: from
+//!    a carved chunk, from another lone record, or from the WEVT cache
+//!    ([`CarveOptions::wevt_cache`]), in that order. A template GUID comes from the provider's
+//!    manifest, so other logs and other chunks of the same log hold the same templates;
+//! 4. if none of these has it, a template made up from the record's values, which names
+//!    nothing that was lost (see [`TemplateOrigin::MadeUp`]). The record still comes out, with
+//!    its record ID, timestamp and values.
+//!
+//! Template instances in the record's BinXML values (the `EventData` or `UserData` of many
+//! events) are looked for the same way. [`CarvedEvtx::lone_records`] says where each lone
+//! record is and where each of its templates came from.
+//!
+//! The lone records are written into chunks of their own, with their templates and names,
+//! which the virtual file holds after the carved chunks. The header of such a chunk names an ID
+//! range that the parser never starts a log at, so the records of the carved chunks come out in
+//! the order they did before, with the lone records after the last carved chunk. Their output
+//! is that of any record: all output formats and settings work on them.
 //!
 //! [`EvtxParser`]: crate::EvtxParser
 //!
@@ -25,6 +62,12 @@
 //! let carved = CarvedEvtx::new(File::open("unallocated.bin")?)?;
 //! for (number, offset) in carved.chunk_offsets().iter().enumerate() {
 //!     eprintln!("chunk {number} was carved at offset {offset}");
+//! }
+//! for record in carved.lone_records() {
+//!     eprintln!(
+//!         "record {} was found alone at offset {}: template {}",
+//!         record.event_record_id, record.offset, record.template
+//!     );
 //! }
 //! let mut parser = EvtxParser::from_read_seek(carved)?;
 //! for record in parser.records_json() {
@@ -42,6 +85,12 @@ use crate::evtx_chunk::{EVTX_CHUNK_HEADER_SIZE, EvtxChunkHeader, chunk_header_cr
 use crate::evtx_parser::{EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE};
 use crate::evtx_record::{EVTX_RECORD_HEADER_SIZE, EVTX_RECORD_MAGIC};
 use crate::utils::bytes;
+
+mod lone;
+mod portable;
+
+use lone::LoneSearch;
+pub use lone::{LoneRecord, TemplateOrigin};
 
 const CHUNK_MAGIC: &[u8; 8] = b"ElfChnk\0";
 /// How much of the source is searched at once.
@@ -69,9 +118,67 @@ pub struct CarvedEvtx<R> {
     offsets: Vec<u64>,
     /// Where in the source the bytes read for each chunk end.
     ends: Vec<u64>,
+    /// The chunks written for the lone records, after the carved ones.
+    lone_chunks: Vec<Vec<u8>>,
+    lone_records: Vec<LoneRecord>,
     header: Vec<u8>,
     position: u64,
     unreadable: u64,
+}
+
+/// What [`CarvedEvtx::with_options`] carves, and with what.
+///
+/// # Example
+///
+/// ```no_run
+/// use evtx::carve::{CarveOptions, CarvedEvtx};
+/// use std::fs::File;
+///
+/// // Chunks only, as evtx 0.16 carved.
+/// let options = CarveOptions::new().lone_records(false);
+/// let carved = CarvedEvtx::with_options(File::open("unallocated.bin")?, options)?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone)]
+pub struct CarveOptions {
+    lone_records: bool,
+    #[cfg(feature = "wevt_templates")]
+    wevt_cache: Option<std::sync::Arc<crate::wevt_templates::WevtCache>>,
+}
+
+impl Default for CarveOptions {
+    fn default() -> Self {
+        CarveOptions {
+            lone_records: true,
+            #[cfg(feature = "wevt_templates")]
+            wevt_cache: None,
+        }
+    }
+}
+
+impl CarveOptions {
+    /// The defaults: chunks and lone records, without a WEVT cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether to look for lone records (see the [module docs](self)). On by default.
+    pub fn lone_records(mut self, lone_records: bool) -> Self {
+        self.lone_records = lone_records;
+        self
+    }
+
+    /// A WEVT cache to find the templates of lone records in, after the source (see the
+    /// [module docs](self)). This is for lone records only: for the records of carved chunks,
+    /// give the cache to the parser (`ParserSettings::wevt_cache`).
+    #[cfg(feature = "wevt_templates")]
+    pub fn wevt_cache(
+        mut self,
+        cache: Option<std::sync::Arc<crate::wevt_templates::WevtCache>>,
+    ) -> Self {
+        self.wevt_cache = cache;
+        self
+    }
 }
 
 impl<R: Read + Seek> CarvedEvtx<R> {
@@ -80,19 +187,66 @@ impl<R: Read + Seek> CarvedEvtx<R> {
     /// Fails when nothing of the source can be read: it is not a file, or it is gone. A read
     /// error that leaves some of it readable is not an error, see
     /// [`unreadable_bytes`](Self::unreadable_bytes).
-    pub fn new(mut source: R) -> io::Result<Self> {
+    pub fn new(source: R) -> io::Result<Self> {
+        Self::with_options(source, CarveOptions::default())
+    }
+
+    /// Scans all of `source` for chunks, and for lone records unless `options` says not to.
+    /// Fails as [`new`](Self::new) does.
+    pub fn with_options(mut source: R, options: CarveOptions) -> io::Result<Self> {
         let source_len = source.seek(SeekFrom::End(0))?;
-        let found = find_chunks(&mut source, source_len)?;
-        let header = file_header(found.offsets.len(), found.next_record_id);
+        let scan =
+            |source: &mut R, lone: Option<&mut LoneSearch>| find_chunks(source, source_len, lone);
+        let (found, offsets) = if !options.lone_records {
+            (scan(&mut source, None)?, Vec::new())
+        } else if cfg!(feature = "multithreading") {
+            std::thread::scope(|threads| {
+                let mut lone = LoneSearch::on_thread(threads);
+                let found = scan(&mut source, Some(&mut lone))?;
+                io::Result::Ok((found, lone.finish()))
+            })?
+        } else {
+            let mut lone = LoneSearch::here();
+            let found = scan(&mut source, Some(&mut lone))?;
+            (found, lone.finish())
+        };
+        let carved: Vec<(u64, u64)> = found
+            .offsets
+            .iter()
+            .copied()
+            .zip(found.ends.iter().copied())
+            .collect();
+        let sources = lone::Sources {
+            carved: &carved,
+            #[cfg(feature = "wevt_templates")]
+            wevt_cache: options.wevt_cache.as_deref(),
+        };
+        let first_chunk = found.offsets.len() as u64;
+        let lone = lone::build(&mut source, source_len, &offsets, &sources, first_chunk);
+        let next_record_id = lone
+            .records
+            .iter()
+            .map(|record| record.event_record_id.saturating_add(1))
+            .fold(found.next_record_id, u64::max);
+        let header = file_header(found.offsets.len() + lone.chunks.len(), next_record_id);
         let unreadable = found.unreadable();
         Ok(CarvedEvtx {
             source,
             offsets: found.offsets,
             ends: found.ends,
+            lone_chunks: lone.chunks,
+            lone_records: lone.records,
             header,
             position: 0,
             unreadable,
         })
+    }
+
+    /// The records found outside every carved chunk, in the order found, and where each one's
+    /// template came from (see the [module docs](self)). The virtual file holds them in chunks
+    /// of their own, after the carved ones: chunk `chunk_offsets().len()` and on.
+    pub fn lone_records(&self) -> &[LoneRecord] {
+        &self.lone_records
     }
 
     /// How many bytes of the source the scan did not search, because they could not be read.
@@ -111,7 +265,8 @@ impl<R: Read + Seek> CarvedEvtx<R> {
 
     /// The size of the virtual file.
     fn len(&self) -> u64 {
-        EVTX_FILE_HEADER_SIZE as u64 + self.offsets.len() as u64 * EVTX_CHUNK_SIZE as u64
+        let chunks = self.offsets.len() + self.lone_chunks.len();
+        EVTX_FILE_HEADER_SIZE as u64 + chunks as u64 * EVTX_CHUNK_SIZE as u64
     }
 }
 
@@ -131,6 +286,14 @@ impl<R: Read + Seek> Read for CarvedEvtx<R> {
             let index = ((position - header_size) / chunk_size) as usize;
             let within = (position - header_size) % chunk_size;
             let n = buf.len().min((chunk_size - within) as usize);
+            if let Some(chunk) = index
+                .checked_sub(self.offsets.len())
+                .and_then(|lone| self.lone_chunks.get(lone))
+            {
+                buf[..n].copy_from_slice(&chunk[within as usize..within as usize + n]);
+                self.position += n as u64;
+                return Ok(n);
+            }
             let at = self.offsets[index] + within;
             // The part of the chunk that the source has, then zeros.
             let available = self.ends[index].saturating_sub(at).min(n as u64) as usize;
@@ -194,7 +357,11 @@ impl Found {
 }
 
 /// The chunks in `source`.
-fn find_chunks<R: Read + Seek>(source: &mut R, source_len: u64) -> io::Result<Found> {
+fn find_chunks<R: Read + Seek>(
+    source: &mut R,
+    source_len: u64,
+    mut lone: Option<&mut LoneSearch>,
+) -> io::Result<Found> {
     let finder = memchr::memmem::Finder::new(CHUNK_MAGIC);
     let mut found = Found {
         offsets: Vec::new(),
@@ -286,6 +453,9 @@ fn find_chunks<R: Read + Seek>(source: &mut R, source_len: u64) -> io::Result<Fo
             let Some(header) = looks_like_a_chunk(&chunk) else {
                 continue;
             };
+            if let Some(lone) = lone.as_deref_mut() {
+                lone.chunk_at(offset);
+            }
             chunk[head..available].copy_from_slice(&held[head..available]);
             chunk[available..].fill(0);
             // It ends at the first of its bytes that could not be read: the zeros there would
@@ -306,8 +476,16 @@ fn find_chunks<R: Read + Seek>(source: &mut R, source_len: u64) -> io::Result<Fo
             std::mem::swap(&mut chunk, &mut last_chunk);
             last = Some((offset, header, limit));
         }
+        let searched_len = searched.len();
         carried = overlap.min(block_len);
-        block.copy_within(block_len - carried..block_len, 0);
+        match lone.as_deref_mut() {
+            // Searched for lone records, now that the chunks that start in it are known.
+            Some(lone) => {
+                let done = std::mem::take(&mut block);
+                block = lone.hand_off(done, block_start, searched_len, at_end, block_len, carried);
+            }
+            None => block.copy_within(block_len - carried..block_len, 0),
+        }
     }
     if let Some((last_offset, last_header, last_limit)) = last {
         found.add(last_offset, &last_header, &mut last_chunk, last_limit);

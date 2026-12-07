@@ -113,6 +113,10 @@ found 41 chunks
 
 `CarvedEvtx` scans a disk image, unallocated space or a memory dump for event log chunks, drops exact copies, and reads as a virtual `.evtx` that the parser takes like any other. See [Deleted and damaged logs](/docs/guides/deleted-events) for what it finds and what it can't.
 
+<Callout title="Not in a release yet" type="warn">
+In the next release, `CarvedEvtx` also parses records outside every chunk it carved, and `carved.lone_records()` says where each one was and where its template came from. `CarvedEvtx::with_options(source, CarveOptions::new().lone_records(false))` carves chunks only.
+</Callout>
+
 ## Message text
 
 ```rust

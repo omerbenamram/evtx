@@ -8,6 +8,39 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- `evtx_dump --carve` and `CarvedEvtx` now also find records outside every carved chunk, such
+  as the records of a chunk whose header was overwritten. Before, they were skipped. Each one
+  is checked (its size and the copy of it at its end, a time between 1990 and 2100, and a body
+  that parses as one template instance), and an exact copy of a record found already, inside a
+  carved chunk or not, is dropped. Its template is taken from the record itself, from
+  elsewhere in its lost chunk (read from the image, with each name checked against its hash),
+  from a carved chunk or another such record, or from `--wevt-cache`, in that order. A record
+  whose template is found nowhere still comes out, with its ID and time, under a made-up
+  template: `<Event><UnknownTemplate TemplateId="0x…"><Value0 Type="…">…</Value0>…`, one
+  element for each value, with the value's type. The records are written into new chunks that
+  the virtual file holds after the carved ones, so they come out after the records of the
+  carved chunks, in every output format.
+- `CarveOptions` and `CarvedEvtx::with_options` choose whether to look for these records
+  (`lone_records`, on by default) and give a WEVT cache to find their templates in
+  (`wevt_cache`, with the `wevt_templates` feature). `CarvedEvtx::lone_records()` lists them,
+  as `LoneRecord`s: offset, size, record ID, time, the chunk of the virtual file it is in, and
+  where its template and nested templates came from (`TemplateOrigin`).
+- `evtx_dump --carve` prints `Found N records outside the carved chunks` on standard error
+  when it finds any, and how many of them have a template that was not found. With `-v` it
+  prints one line for each, with its offset and the origin of its templates.
+  `--wevt-cache` is used to find their templates too.
+
+### Changed
+
+- `evtx_dump --carve` fails only when it finds no chunks and no records. Its message is now
+  `No EVTX chunks or records were found in …`.
+- The virtual file of `CarvedEvtx` has the chunks that hold these records after the
+  carved chunks, and its `len()` and the chunk count in its file header count them. Such a
+  chunk's header names an ID range whose first ID is above its last, so that the parser never
+  starts the log at it.
+
 ## [0.16.1 - 2026-12-05]
 
 0.16.0's release build failed, so 0.16.0 never reached crates.io: this is the first
