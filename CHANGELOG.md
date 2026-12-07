@@ -19,14 +19,17 @@ and this project adheres to
   `CarvedEvtx::chunks()` lists each carved chunk: where it was found and, for a compressed one,
   how many compressed bytes it took and the cluster size (`CarvedEvtx::compressed_chunk(n)`
   gives the same for chunk `n`). A chunk whose file is fragmented where the chunk is keeps its
-  records up to the fragment's end. A chunk whose records end in its first 4 KiB keeps only
-  those 4 KiB, and its cluster size is `None`: they decode the same with any cluster size. When
-  the bytes before a raw chunk look like the start of compressed data, the chunk whose CRC32
-  matches is kept, then the one with more whole records, then the chunk as it is. What chunks decode to is
-  limited to 64 MiB plus 32 bytes for each byte of the source, so that a crafted source can't
-  make a carve take more than linear time; a volume of compressed logs uses about 2 bytes for
-  each of its own. `scripts/make_ntfs_compressed_fixture.sh` builds the test data on an NTFS
-  volume made with `mkntfs` and `ntfs-3g`.
+  records up to the fragment's end. A chunk whose records end in the first compression unit of
+  more than one cluster size keeps only what those decode the same (its first 4, 12 or 28 KiB),
+  and its cluster size is `None`: nothing shows which is right. When the bytes before a raw
+  chunk look like the start of compressed data, the chunk whose CRC32 matches is kept, then the
+  one with more whole records (a record is whole only with a time stamp that reads, among other
+  checks), then the chunk as it is if it has records that hold up past its first 4 KiB, and else
+  the decoded one. What chunks decode to is limited to 64 MiB plus 32 bytes for each byte of the
+  source, so that a crafted source can't make a carve take more than linear time; a volume of
+  compressed logs uses about 2 bytes for each of its own.
+  `scripts/make_ntfs_compressed_fixture.sh` builds the test data on an NTFS volume made with
+  `mkntfs` and `ntfs-3g`.
 
 ### Changed
 

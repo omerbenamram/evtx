@@ -250,7 +250,8 @@ impl EvtxDump {
                          {} bytes of LZNT1 data, {}",
                         compressed.compressed_len,
                         compressed.cluster_size.map_or_else(
-                            || "its first 4 KiB only (cluster size unknown)".to_string(),
+                            || "cluster size unknown, only what decodes the same with each"
+                                .to_string(),
                             |size| format!("{size}-byte clusters")
                         )
                     ),

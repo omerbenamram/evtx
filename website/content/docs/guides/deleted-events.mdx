@@ -104,7 +104,7 @@ jq -r '.Event.System.Channel' carved.jsonl | sort | uniq -c
 - NTFS stores a growing file in pieces. A chunk that is cut by the end of a piece keeps its records up to there: the rest is in another piece, which carving can't find. On a 256 MB test volume with 512-byte clusters, holding six copies of all the sample logs, 72 of the 168 logs were in pieces, and 1,663 of 100,025 distinct records were lost this way. With 4 KiB clusters, 14 logs were in pieces and 5 records were lost.
 - Such a chunk, and a damaged one, fails its CRC32, and its records are then checked one by one: each must be whole and have a record ID in the chunk's range. On the same test volume, 29 records passed that check with some values from another copy of the same log stored after the piece. Records of a chunk whose CRC32 matches are the log's.
 - Of the slack after a chunk's records, only the part in the same 16-cluster compression unit comes back, so `--recover-records` finds fewer old records in a compressed log than in the same log uncompressed. When the same chunk is also on the disk uncompressed, the uncompressed copy is kept.
-- A chunk whose records all end in its first 4 KiB keeps only those 4 KiB: they decode the same with any cluster size, so nothing shows which is right for the rest. `-v` then says `its first 4 KiB only (cluster size unknown)`.
+- A chunk whose records all end in the first compression unit of more than one cluster size keeps only what those cluster sizes decode the same, since nothing shows which is right for the rest: its first 4 KiB when its records end there, and its first 12 or 28 KiB when they end within those. `-v` then says `cluster size unknown, only what decodes the same with each`.
 
 ## What is wrong with this log: `info`
 

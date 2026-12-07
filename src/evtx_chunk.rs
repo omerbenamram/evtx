@@ -583,8 +583,6 @@ impl EvtxChunkHeader {
     }
 }
 
-/// The CRC32 of a chunk's header, the one its `header_chunk_checksum` holds: bytes 0..120 and
-/// 128..512 of the chunk.
 /// Whether the CRC32 of a chunk's records, from the end of its header to its free space, is
 /// the one its header gives. `chunk` can be cut short: then it does not match.
 pub(crate) fn events_crc_matches(chunk: &[u8], header: &EvtxChunkHeader) -> bool {
@@ -593,6 +591,8 @@ pub(crate) fn events_crc_matches(chunk: &[u8], header: &EvtxChunkHeader) -> bool
         .is_some_and(|records| checksum_ieee(records) == header.events_checksum)
 }
 
+/// The CRC32 of a chunk's header, the one its `header_chunk_checksum` holds: bytes 0..120 and
+/// 128..512 of the chunk.
 pub(crate) fn chunk_header_crc(chunk: &[u8]) -> u32 {
     let mut hasher = crc32fast::Hasher::new();
     hasher.update(&chunk[..120]);

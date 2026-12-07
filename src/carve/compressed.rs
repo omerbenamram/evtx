@@ -70,8 +70,9 @@ const fn max_input_len() -> usize {
 /// How a chunk found in NTFS-compressed data decodes from the source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Layout {
-    /// How its compression units follow each other. `None` when only the chunk's first
-    /// sub-block is decoded, which decodes the same with any clusters.
+    /// How its compression units follow each other. `None` when only sub-blocks of the chunk's
+    /// first compression unit are decoded, as many as every cluster size that could be right
+    /// has there: they decode the same with any of them.
     pub(super) units: Option<Units>,
     /// How many bytes of the chunk are decoded.
     pub(super) decoded_len: usize,
@@ -136,8 +137,11 @@ impl Layout {
     }
 }
 
-/// How far before a chunk magic the LZNT1 sub-block that holds it starts, if the (up to 3)
-/// bytes `before` it are the start of one. Only these magics are decoded: the test costs
+/// How many bytes before a chunk magic [`sub_block_before`] looks at, at most.
+pub(super) const BEFORE_MAGIC: usize = 3;
+
+/// How far before a chunk magic the LZNT1 sub-block that holds it starts, if the (up to
+/// [`BEFORE_MAGIC`]) bytes `before` it are the start of one. Only these magics are decoded: the test costs
 /// nothing next to the search.
 pub(super) fn sub_block_before(before: &[u8]) -> Option<usize> {
     match before {
@@ -180,6 +184,10 @@ pub(super) struct DecodedChunk {
     pub(super) layout: Layout,
     /// Whether its events CRC32 matches.
     pub(super) crc32_matches: bool,
+    /// How many bytes of the source its compression units take, as far as the decode that
+    /// verified its records shows: when the cluster size is not known, more than `layout`
+    /// decodes. A magic in them is the chunk's own data.
+    pub(super) data_len: usize,
 }
 
 /// A way that a chunk's compression units can follow each other, and how well the chunk holds
@@ -190,6 +198,8 @@ struct Candidate {
     /// Where the last whole record ends, or the records when the events CRC32 matches.
     verified_to: usize,
     units: Units,
+    /// How many bytes of the source the units took.
+    input_len: usize,
 }
 
 /// Decodes the chunk whose first sub-block starts at `input[0]`, at `start` in the source,
@@ -205,9 +215,10 @@ struct Candidate {
 /// The rest is zeros: decoded with the wrong clusters, or from where a fragmented file goes on
 /// elsewhere, it would be another chunk's data, or another file's.
 ///
-/// Records that end within the first sub-block decode the same with any clusters, so they do
-/// not tell which are right: then only the first sub-block is kept, and the cluster size is
-/// not known.
+/// Records that end within the first compression unit of more than one cluster size decode the
+/// same with each of them, so they do not tell which is right: then only what all of them
+/// decode is kept, and the cluster size is not known. So it is when no way could be tried, for
+/// want of `budget`, or none shows records past the first sub-block: then only that is kept.
 pub(super) fn decode_chunk(
     input: &[u8],
     start: u64,
@@ -263,12 +274,12 @@ pub(super) fn decode_chunk(
                     score,
                     verified_to,
                     units,
+                    input_len: decoded.input_len,
                 };
                 if best.is_none_or(|best| candidate.score > best.score) {
                     best = Some(candidate);
                 }
                 if candidate.score == Score::Crc32 {
-                    *preferred = Some(clusters);
                     break 'candidates;
                 }
                 // The other way decodes the same.
@@ -278,21 +289,36 @@ pub(super) fn decode_chunk(
             }
         }
     }
-    // Records past the first sub-block show which clusters are right.
+    // Records past the first compression unit show which clusters are right. Records within
+    // it decode the same with every cluster size whose first unit holds them: a larger unit
+    // ends at the smaller one's end marker, with zeros after it. Then only what all of them
+    // decode is kept.
     let layout = match best {
-        Some(best) if best.verified_to > SUB_BLOCK_SIZE => {
+        Some(best) if best.verified_to > first_unit_len(best.units.clusters.size) => {
             log::debug!(
                 "carving: chunk in NTFS-compressed data at offset {start}: {:?}, records \
                  verified to {} of {records_end}",
                 best.units,
                 best.verified_to
             );
+            if best.score == Score::Crc32 {
+                *preferred = Some(best.units.clusters);
+            }
             Layout::new(
                 Some(best.units),
                 unit_end(best.units.clusters, best.verified_to),
             )
         }
-        _ => Layout::new(None, SUB_BLOCK_SIZE),
+        best => {
+            let verified_to = best.map_or(0, |best| best.verified_to);
+            let shortest = lznt1::CLUSTER_SIZES
+                .iter()
+                .map(|&size| first_unit_len(size))
+                .filter(|&len| len >= verified_to)
+                .min()
+                .unwrap_or(SUB_BLOCK_SIZE);
+            Layout::new(None, shortest)
+        }
     };
     let (layout, len) = match last {
         Some((last, len))
@@ -324,6 +350,7 @@ pub(super) fn decode_chunk(
         held,
         layout,
         crc32_matches,
+        data_len: best.map_or(0, |best| best.input_len).max(layout.input_len),
     })
 }
 
@@ -340,6 +367,11 @@ fn before_cut_record(chunk: &[u8], from: usize) -> usize {
                 .is_none_or(|size| at.saturating_add(size as usize) > chunk.len())
         })
         .unwrap_or(chunk.len())
+}
+
+/// How much of a chunk the compression unit that it starts in holds, with clusters of `size`.
+fn first_unit_len(size: u32) -> usize {
+    size as usize * lznt1::CLUSTERS_PER_UNIT - CHUNK_IN_UNIT
 }
 
 /// Where the compression unit that holds the chunk's byte before `offset` ends in the chunk.
@@ -457,11 +489,23 @@ mod tests {
             for (n, &offset) in carved.chunk_offsets().iter().enumerate() {
                 let compressed = carved.compressed_chunk(n).unwrap();
                 assert_eq!(compressed.offset, offset);
-                assert_eq!(compressed.cluster_size, Some(cluster_size));
+                // The records of the second chunk end 25080 bytes into it, in the first
+                // compression unit with 2 and 4 KiB clusters: they do not tell those apart.
+                let records_end = EvtxChunkHeader::from_bytes(log_chunk(n))
+                    .unwrap()
+                    .free_space_offset as usize;
+                let known = records_end > first_unit_len(cluster_size);
+                assert_eq!(
+                    compressed.cluster_size,
+                    known.then_some(cluster_size),
+                    "{cluster_size} {n}"
+                );
                 let super::super::Source::Lznt1(layout) = carved.chunks[n].source else {
                     panic!("chunk {n} is not compressed");
                 };
-                assert_eq!(layout.units.unwrap().clusters.phase, phase);
+                if let Some(units) = layout.units {
+                    assert_eq!(units.clusters.phase, phase);
+                }
                 // Compressed, it is much smaller than 64 KiB.
                 assert!(compressed.compressed_len < 24 * 1024, "{compressed:?}");
                 assert!(image[offset as usize + 3..].starts_with(CHUNK_MAGIC));
@@ -550,6 +594,25 @@ mod tests {
             }
         }
         assert!(decoded > 50, "{decoded}");
+    }
+
+    #[test]
+    fn a_compressed_chunk_at_the_start_of_the_bytes_carried_to_the_next_block_is_carved() {
+        // The bytes searched again with the next block start `MAX_INPUT_LEN - 1` before the
+        // end of a block. A magic there is looked at with the next block, which must still
+        // hold the start of its sub-block, before it.
+        let (image, _, _) = COMPRESSED[3];
+        let magic = 364 + 3;
+        let carried = super::super::SCAN_BLOCK_SIZE - (MAX_INPUT_LEN - 1);
+        for d in -1..=4isize {
+            let pad = (carried as isize + d) as usize - magic;
+            let mut source = vec![0u8; pad];
+            source.extend_from_slice(image);
+            source.resize(source.len() + (1 << 20), 0);
+            let carved = carve(source);
+            assert_eq!(carved.chunk_offsets().len(), 2, "{d}");
+            assert_eq!(carved.chunk_offsets()[0], (pad + 364) as u64, "{d}");
+        }
     }
 
     #[test]
@@ -906,6 +969,29 @@ mod tests {
     }
 
     #[test]
+    fn a_compressed_chunk_whose_first_sub_block_is_stored_is_not_read_as_it_is() {
+        // The chunk's first sub-block is stored as it is, and the rest of its data is damaged:
+        // its whole records end within its first 4 KiB, both as it is and decoded. The bytes
+        // after that sub-block are LZNT1 data, not the chunk's records or slack.
+        let chunk = log_chunk(1);
+        let mut image = encode_sub_block(&LOG[..SUB_BLOCK_SIZE]);
+        let start = image.len();
+        image.extend_from_slice(&lznt1::STORED_HEADER.to_le_bytes());
+        image.extend_from_slice(&chunk[..SUB_BLOCK_SIZE]);
+        image.extend_from_slice(&noise(2 * EVTX_CHUNK_SIZE));
+        let mut carved = carve(image);
+        assert_eq!(carved.chunk_offsets(), [start as u64]);
+        assert!(carved.compressed_chunk(0).is_some());
+        let mut read = vec![0u8; EVTX_CHUNK_SIZE];
+        carved
+            .seek(SeekFrom::Start(EVTX_FILE_HEADER_SIZE as u64))
+            .unwrap();
+        carved.read_exact(&mut read).unwrap();
+        assert!(read[SUB_BLOCK_SIZE..].iter().all(|&b| b == 0));
+        assert_eq!(read[..512], chunk[..512]);
+    }
+
+    #[test]
     fn magics_after_sub_block_headers_cost_no_more_reads() {
         // Every magic in it has a compressed sub-block's header before it, and none is a chunk.
         let pattern = [&[0x10, 0xB0, 0x00][..], CHUNK_MAGIC].concat();
@@ -931,12 +1017,13 @@ mod tests {
         assert!(!carved.chunk_offsets().is_empty());
 
         // Each decode of the chunk's compression units takes from the budget, and none is
-        // tried without it: then only the first sub-block is kept.
+        // tried without it: then only the first sub-block is kept. With it, the copies of the
+        // sub-block after the first hold whole records.
         let mut chunk = vec![0u8; EVTX_CHUNK_SIZE];
         let mut budget = 3 * EVTX_CHUNK_SIZE as u64;
         let decoded = decode_chunk(&source, 0, &mut None, &mut budget, &mut chunk).unwrap();
         assert!(budget < EVTX_CHUNK_SIZE as u64, "{budget}");
-        assert!(decoded.layout.units.is_some());
+        assert!(decoded.layout.decoded_len > SUB_BLOCK_SIZE);
         let mut budget = 0;
         let decoded = decode_chunk(&source, 0, &mut None, &mut budget, &mut chunk).unwrap();
         assert_eq!(decoded.layout.units, None);
@@ -963,6 +1050,47 @@ mod tests {
             .unwrap();
         carved.read_exact(&mut chunk).unwrap();
         assert!(chunk[SUB_BLOCK_SIZE..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn records_within_the_first_unit_of_two_cluster_sizes_do_not_tell_the_cluster_size() {
+        // The records of the log's second chunk end 25080 bytes into it: in the first
+        // compression unit with 2 and 4 KiB clusters (28 and 60 KiB of the chunk), which
+        // decode them the same, and past it with 1 KiB clusters (12 KiB).
+        let chunk = log_chunk(1);
+        let records_end = EvtxChunkHeader::from_bytes(chunk)
+            .unwrap()
+            .free_space_offset as usize;
+        assert_eq!(records_end, 25080);
+        for (cluster, expected) in [(1024, Some(1024)), (2048, None), (4096, None)] {
+            let volume = Volume {
+                cluster,
+                raw_units: vec![],
+                marker_on_boundary: true,
+            };
+            let image = ntfs_compress(&log_file(&LOG[..EVTX_FILE_HEADER_SIZE], &[chunk]), &volume);
+            let mut carved = carve(image);
+            assert_eq!(carved.chunk_offsets().len(), 1, "{cluster}");
+            let compressed = carved.compressed_chunk(0).unwrap();
+            assert_eq!(compressed.cluster_size, expected, "{cluster}");
+            let mut read = vec![0u8; EVTX_CHUNK_SIZE];
+            carved
+                .seek(SeekFrom::Start(EVTX_FILE_HEADER_SIZE as u64))
+                .unwrap();
+            carved.read_exact(&mut read).unwrap();
+            assert_eq!(read[..records_end], chunk[..records_end], "{cluster}");
+            // Of an unknown cluster size, what every size that fits agrees on: the first
+            // unit with 2 KiB clusters.
+            if expected.is_none() {
+                assert!(read[28 * 1024..].iter().all(|&b| b == 0), "{cluster}");
+            }
+            carved.seek(SeekFrom::Start(0)).unwrap();
+            assert_eq!(
+                records(EvtxParser::from_read_seek(carved).unwrap()),
+                log_chunk_records(1),
+                "{cluster}"
+            );
+        }
     }
 
     #[test]

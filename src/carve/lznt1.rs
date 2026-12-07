@@ -480,9 +480,11 @@ fn decode_unit(
             Err(error) => {
                 *looked = looked_at(input, at, error);
                 // A sub-block that goes on past the 15 clusters that a compressed unit takes at
-                // most, and not past the input, shows that the unit is not compressed.
+                // most, and not past the input, shows that the unit is not compressed. So does a
+                // header there that is not one: only the input itself can end in a header.
                 let input_ends = error == Error::Truncated
-                    && sub_block_len(&input[at..]).is_none_or(|n| at + n > input.len());
+                    && (at + 2 > input.len()
+                        || sub_block_len(&input[at..]).is_some_and(|n| at + n > input.len()));
                 return Err(UnitError {
                     decoded: len,
                     taken: at,
@@ -659,5 +661,39 @@ mod tests {
         assert_eq!(clusters.next_boundary(1537), 1536 + 4096);
         assert_eq!(clusters.next_boundary(0), 1536);
         assert_eq!(Clusters::all().count(), 15);
+    }
+
+    #[test]
+    fn a_unit_whose_sub_blocks_fill_15_clusters_and_go_on_is_not_where_the_input_ends() {
+        // 4 KiB clusters: 15 sub-blocks take exactly the 15 clusters that a compressed unit
+        // takes at most, and do not fill the unit. What follows is not a sub-block, and the
+        // input goes on: the unit is stored as it is, the input does not end there.
+        let clusters = Clusters {
+            size: 4096,
+            phase: 0,
+        };
+        let mut input = Vec::new();
+        for _ in 0..14 {
+            input.extend_from_slice(&STORED_HEADER.to_le_bytes());
+            input.extend((0..SUB_BLOCK_SIZE).map(|i| (i * 7) as u8));
+        }
+        let mut payload = Vec::new();
+        while payload.len() + 9 <= 4066 {
+            payload.push(0);
+            payload.extend_from_slice(b"literals");
+        }
+        payload.push(0);
+        payload.resize(4066, b'x');
+        input.extend_from_slice(&compressed(&payload));
+        assert_eq!(input.len(), 15 * 4096);
+        input.extend_from_slice(&[0xFF; 8192]);
+
+        let mut out = vec![0u8; 16 * SUB_BLOCK_SIZE];
+        let (mut work, mut looked) = (0, 0);
+        let unit = decode_unit(&input, clusters, &mut out, &mut work, &mut looked);
+        let Err(UnitError { input_ends, .. }) = unit else {
+            panic!("the unit decoded");
+        };
+        assert!(!input_ends);
     }
 }

@@ -39,11 +39,15 @@
 //! a cluster boundary is followed by two zeros there when ntfs-3g wrote it, and maybe not when
 //! Windows did: when such zeros are met, both readings are tried.
 //!
-//! - A chunk whose records end in its first 4 KiB, which decode the same with any cluster size,
-//!   keeps only those 4 KiB, and its cluster size is not known.
+//! - A chunk whose records end in the first compression unit of more than one cluster size,
+//!   which decode them the same (in its first 4 KiB with any), keeps only what they all decode,
+//!   and its cluster size is not known (see [`CompressedChunk::cluster_size`]).
 //! - The bytes before a raw chunk can look like the start of a sub-block by chance. Of the chunk
 //!   decoded and the chunk as it is, the one whose events CRC32 matches is kept, then the one
-//!   with more bytes of whole records, then the raw one.
+//!   with more bytes of whole records (a record is whole with its magic, its size at both ends,
+//!   a time stamp that reads and an ID in the chunk's range). When neither is ahead, the raw
+//!   one is kept if it has records that hold up past its first 4 KiB, and else the decoded one:
+//!   those 4 KiB are a sub-block stored as it is, and LZNT1 data follows them.
 //! - Once a chunk's events CRC32 matches, the chunk magics in the data it was decoded from are
 //!   not looked at: they are its data.
 //! - A crafted source could have a chunk header that holds up every few hundred bytes, each
@@ -85,6 +89,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -202,8 +207,18 @@ pub struct CompressedChunk {
     /// `offset`.
     pub compressed_len: u64,
     /// The cluster size of the volume that it was on, in bytes: 512, 1024, 2048 or 4096. `None`
-    /// when the chunk's records end within its first 4 KiB, which decode the same with any
-    /// cluster size: then only those 4 KiB are read, and the rest of the chunk is zeros.
+    /// when the chunk does not show it:
+    ///
+    /// - Its records end within the first compression unit of more than one cluster size,
+    ///   which decode them the same: within its first 4 KiB with any of them, and within its
+    ///   first 12 KiB with 1, 2 and 4 KiB clusters, or 28 KiB with 2 and 4 KiB clusters. Then
+    ///   only what all of them decode is read: the first 4, 12 or 28 KiB.
+    /// - None of its records past its first 4 KiB holds up with any cluster size: the chunk is
+    ///   damaged there. Then only its first 4 KiB are read.
+    /// - The source had used up the decoding that it is allowed (see [the module](crate::carve))
+    ///   before any cluster size was tried. Then only its first 4 KiB are read.
+    ///
+    /// The rest of the chunk is zeros.
     pub cluster_size: Option<u32>,
 }
 
@@ -438,18 +453,41 @@ enum Kind {
     /// In the source as it is, up to `limit` at the latest: it also ends where the next chunk
     /// found starts.
     Raw { limit: u64 },
-    /// Decoded, of which `held` bytes are kept.
-    Lznt1 { held: usize, layout: Layout },
+    /// Decoded, of which `held` bytes are kept, from `data_len` bytes of the source (see
+    /// [`compressed::DecodedChunk::data_len`]).
+    Lznt1 {
+        held: usize,
+        layout: Layout,
+        data_len: usize,
+    },
 }
 
 impl Reading {
-    /// How well the reading, whose bytes are `chunk`, holds up as a chunk.
-    fn score(&self, chunk: &[u8]) -> compressed::Score {
+    /// The part of `chunk`, the reading's bytes, that it keeps.
+    fn held<'a>(&self, chunk: &'a [u8]) -> &'a [u8] {
         let held = match self.kind {
             Kind::Raw { limit } => (limit - self.offset) as usize,
             Kind::Lznt1 { held, .. } => held,
         };
-        compressed::Score::of(&chunk[..held.min(chunk.len())], &self.header)
+        &chunk[..held.min(chunk.len())]
+    }
+
+    /// How well the reading, whose bytes are `chunk`, holds up as a chunk.
+    fn score(&self, chunk: &[u8]) -> compressed::Score {
+        compressed::Score::of(self.held(chunk), &self.header)
+    }
+
+    /// Where the records that hold up end in `chunk`, the reading's bytes: all of them when
+    /// the events CRC32 matches, else the last whole one.
+    fn verified_to(&self, chunk: &[u8]) -> usize {
+        let chunk = self.held(chunk);
+        if events_crc_matches(chunk, &self.header) {
+            self.header.free_space_offset as usize
+        } else {
+            compressed::whole_records(chunk, &self.header)
+                .last()
+                .map_or(0, |record| record.end)
+        }
     }
 }
 
@@ -465,11 +503,14 @@ fn find_chunks<R: Read + Seek>(source: &mut R, source_len: u64) -> io::Result<Fo
     };
     // Each block is searched with the end of the one before it in front: a chunk that starts
     // there is looked at once the block that holds the rest of it has been read, with the most
-    // that decoding a chunk in NTFS-compressed data looks at.
+    // that decoding a chunk in NTFS-compressed data looks at. The bytes before it that can
+    // start its sub-block come too, but are not searched again.
     let lookahead = EVTX_CHUNK_SIZE.max(compressed::MAX_INPUT_LEN);
     let overlap = lookahead - 1;
-    let mut block = vec![0u8; overlap + SCAN_BLOCK_SIZE];
+    let mut block = vec![0u8; compressed::BEFORE_MAGIC + overlap + SCAN_BLOCK_SIZE];
     let mut carried = 0usize;
+    // How many of the carried bytes are only there to be looked at before a magic.
+    let mut context = 0usize;
     // The candidate looked at as it is, the candidate decoded from NTFS-compressed data, and
     // the last chunk found as it is, which is added once it is known where it ends: the next
     // chunk found can start inside it.
@@ -531,7 +572,10 @@ fn find_chunks<R: Read + Seek>(source: &mut R, source_len: u64) -> io::Result<Fo
             _ => &block[..carried + len.min(lookahead)],
         };
 
-        for at in finder.find_iter(searched) {
+        for at in finder
+            .find_iter(&searched[context..])
+            .map(|at| context + at)
+        {
             let offset = block_start + at as u64;
             // A chunk's records could hold the magic as data. Only intact records are skipped:
             // a chunk cut short can be followed by another chunk at any offset.
@@ -569,35 +613,42 @@ fn find_chunks<R: Read + Seek>(source: &mut R, source_len: u64) -> io::Result<Fo
                 }
             });
             // The chunk decoded, if the magic starts an LZNT1 sub-block.
-            let lznt1 = compressed::sub_block_before(&searched[at.saturating_sub(3)..at]).and_then(
-                |back| {
-                    let start = offset - back as u64;
-                    let input = &searched[at - back..];
-                    let len = input.len().min(compressed::MAX_INPUT_LEN);
-                    let len = len.min(hole.saturating_sub(start) as usize);
-                    let chunk = compressed::decode_chunk(
-                        &input[..len],
-                        start,
-                        &mut clusters,
-                        &mut budget,
-                        &mut decoded,
-                    )?;
-                    Some(Reading {
-                        offset: start,
-                        header: chunk.header,
-                        crc32_matches: chunk.crc32_matches,
-                        kind: Kind::Lznt1 {
-                            held: chunk.held,
-                            layout: chunk.layout,
-                        },
-                    })
-                },
-            );
+            let before = &searched[at.saturating_sub(compressed::BEFORE_MAGIC)..at];
+            let lznt1 = compressed::sub_block_before(before).and_then(|back| {
+                let start = offset - back as u64;
+                let input = &searched[at - back..];
+                let len = input.len().min(compressed::MAX_INPUT_LEN);
+                let len = len.min(hole.saturating_sub(start) as usize);
+                let chunk = compressed::decode_chunk(
+                    &input[..len],
+                    start,
+                    &mut clusters,
+                    &mut budget,
+                    &mut decoded,
+                )?;
+                Some(Reading {
+                    offset: start,
+                    header: chunk.header,
+                    crc32_matches: chunk.crc32_matches,
+                    kind: Kind::Lznt1 {
+                        held: chunk.held,
+                        layout: chunk.layout,
+                        data_len: chunk.data_len,
+                    },
+                })
+            });
             // The bytes before a raw chunk's magic can look like the start of a sub-block: the
-            // reading that holds up better wins, and the raw one when neither does.
+            // reading that holds up better wins. When they hold up as well, the first 4 KiB are
+            // the same both ways, a sub-block stored as it is: the raw reading wins only when
+            // it shows records past them, else what follows them is LZNT1 data.
             let reading = match (raw, lznt1) {
-                (Some(raw), Some(lznt1)) if lznt1.score(&decoded) <= raw.score(&chunk) => raw,
-                (_, Some(lznt1)) => lznt1,
+                (Some(raw), Some(lznt1)) => match lznt1.score(&decoded).cmp(&raw.score(&chunk)) {
+                    Ordering::Greater => lznt1,
+                    Ordering::Less => raw,
+                    Ordering::Equal if raw.verified_to(&chunk) > SUB_BLOCK_SIZE => raw,
+                    Ordering::Equal => lznt1,
+                },
+                (None, Some(lznt1)) => lznt1,
                 (Some(raw), None) => raw,
                 (None, None) => continue,
             };
@@ -610,7 +661,7 @@ fn find_chunks<R: Read + Seek>(source: &mut R, source_len: u64) -> io::Result<Fo
                 records_end = match reading.kind {
                     Kind::Raw { .. } => offset + u64::from(reading.header.free_space_offset),
                     // The magics in the data that it was decoded from are its own data.
-                    Kind::Lznt1 { layout, .. } => reading.offset + layout.input_len as u64,
+                    Kind::Lznt1 { data_len, .. } => reading.offset + data_len as u64,
                 };
             }
             match reading.kind {
@@ -618,12 +669,14 @@ fn find_chunks<R: Read + Seek>(source: &mut R, source_len: u64) -> io::Result<Fo
                     std::mem::swap(&mut chunk, &mut last_chunk);
                     last = Some(reading);
                 }
-                Kind::Lznt1 { held, layout } => {
+                Kind::Lznt1 { held, layout, .. } => {
                     found.add(&reading, &mut decoded, held, Source::Lznt1(layout));
                 }
             }
         }
-        carried = overlap.min(block_len);
+        let searched_again = overlap.min(block_len);
+        context = compressed::BEFORE_MAGIC.min(block_len - searched_again);
+        carried = context + searched_again;
         block.copy_within(block_len - carried..block_len, 0);
     }
     if let Some(last) = last {
