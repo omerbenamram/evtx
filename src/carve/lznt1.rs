@@ -385,7 +385,7 @@ mod tests {
             decode(&compressed(&[1, 0, 0])),
             Err(Error::BadBackReference)
         );
-        let far: u16 = (4 << 12) | 0;
+        let far: u16 = 4 << 12;
         let mut payload = vec![0b10, b'a'];
         payload.extend_from_slice(&far.to_le_bytes());
         assert_eq!(decode(&compressed(&payload)), Err(Error::BadBackReference));
