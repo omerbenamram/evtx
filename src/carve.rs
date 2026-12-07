@@ -99,6 +99,25 @@ use crate::utils::bytes;
 mod lone;
 mod portable;
 
+/// Calls `f` with each chunk of each sample log that starts with the chunk magic.
+#[cfg(test)]
+fn sample_chunks(mut f: impl FnMut(&[u8])) {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/samples");
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|ext| ext != "evtx") {
+            continue;
+        }
+        let log = std::fs::read(&path).unwrap();
+        let chunks = log.get(EVTX_FILE_HEADER_SIZE..).unwrap_or_default();
+        for chunk in chunks.chunks_exact(EVTX_CHUNK_SIZE) {
+            if chunk.starts_with(b"ElfChnk\0") {
+                f(chunk);
+            }
+        }
+    }
+}
+
 use lone::LoneSearch;
 pub use lone::{LoneRecord, TemplateOrigin};
 

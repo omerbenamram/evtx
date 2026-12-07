@@ -945,35 +945,22 @@ impl Out<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::evtx_parser::EVTX_FILE_HEADER_SIZE;
 
     /// The template definitions of the sample logs' chunks: chunk and offset.
     fn sample_templates(mut f: impl FnMut(&[u8], u32)) {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/samples");
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().is_none_or(|ext| ext != "evtx") {
-                continue;
-            }
-            let log = std::fs::read(&path).unwrap();
-            let chunks = log.get(EVTX_FILE_HEADER_SIZE..).unwrap_or_default();
-            for chunk in chunks.chunks_exact(EVTX_CHUNK_SIZE) {
-                if !chunk.starts_with(b"ElfChnk\0") {
-                    continue;
-                }
-                let mut seen = std::collections::HashSet::new();
-                for bucket in 0..32 {
-                    let mut offset = bytes::read_u32_le(chunk, 384 + bucket * 4).unwrap();
-                    while offset as usize >= EVTX_CHUNK_HEADER_SIZE
-                        && offset as usize + 24 <= chunk.len()
-                        && seen.insert(offset)
-                    {
-                        f(chunk, offset);
-                        offset = bytes::read_u32_le(chunk, offset as usize).unwrap();
-                    }
+        super::super::sample_chunks(|chunk| {
+            let mut seen = std::collections::HashSet::new();
+            for bucket in 0..32 {
+                let mut offset = bytes::read_u32_le(chunk, 384 + bucket * 4).unwrap();
+                while offset as usize >= EVTX_CHUNK_HEADER_SIZE
+                    && offset as usize + 24 <= chunk.len()
+                    && seen.insert(offset)
+                {
+                    f(chunk, offset);
+                    offset = bytes::read_u32_le(chunk, offset as usize).unwrap();
                 }
             }
-        }
+        });
     }
 
     #[test]

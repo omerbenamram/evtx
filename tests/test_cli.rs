@@ -339,20 +339,12 @@ fn it_carves_records_whose_chunk_header_is_gone() {
 fn a_lone_record_too_large_to_write_is_counted_as_missing() {
     // A record outside any chunk whose template is lost, with so many values that its made-up
     // template doesn't fit in a chunk with it.
-    let mut body = vec![0x0f, 0x01, 0x01, 0x00, 0x0c, 0x01];
-    body.extend_from_slice(&0x66u32.to_le_bytes());
-    body.extend_from_slice(&600u32.to_le_bytes());
-    body.extend_from_slice(&12_000u32.to_le_bytes());
-    body.extend(std::iter::repeat_n([0u8, 0, 0, 0], 12_000).flatten());
-    body.push(0x00);
-    let size = (24 + body.len() + 4) as u32;
+    let values: Vec<(u8, Vec<u8>)> = (0..12_000).map(|_| (0x00, Vec::new())).collect();
     let mut image: Vec<u8> = (0..1000u32).map(|i| (i * 7 + 3) as u8).collect();
-    image.extend_from_slice(b"\x2a\x2a\0\0");
-    image.extend_from_slice(&size.to_le_bytes());
-    image.extend_from_slice(&8u64.to_le_bytes());
-    image.extend_from_slice(&132_223_104_000_000_000u64.to_le_bytes());
-    image.extend(body);
-    image.extend_from_slice(&size.to_le_bytes());
+    image.extend(crafted_record(
+        8,
+        &crafted_instance(0x66, 600, &[], &values),
+    ));
     image.extend((0..1000u32).map(|i| (i * 11 + 1) as u8));
     let d = tempdir().unwrap();
     let path = d.path().join("image.bin");

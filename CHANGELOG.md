@@ -32,6 +32,8 @@ and this project adheres to
   (`wevt_cache`, with the `wevt_templates` feature). `CarvedEvtx::lone_records()` lists them,
   as `LoneRecord`s: offset, size, record ID, time, the chunk of the virtual file it is in, and
   where its template and nested templates came from (`TemplateOrigin`).
+  `LoneRecord::is_rendered` says whether the virtual file holds it, and
+  `LoneRecord::has_made_up_template` whether any of its templates was made up.
 - `evtx_dump --carve` prints `Found N records outside the carved chunks` on standard error
   when it writes any, and how many of them have a template that was not found. With `-v` it
   prints one line for each, with its offset and the origin of its templates.

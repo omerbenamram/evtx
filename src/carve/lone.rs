@@ -1228,57 +1228,44 @@ pub(super) fn template_table(chunk: &[u8], header: &EvtxChunkHeader) -> Vec<(u32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::evtx_parser::EVTX_FILE_HEADER_SIZE;
 
     /// Each template instance at the top of a record of the sample logs, with its chunk.
     fn sample_instances(mut f: impl FnMut(&[u8], &super::super::portable::InstanceLayout)) {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/samples");
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().is_none_or(|ext| ext != "evtx") {
-                continue;
-            }
-            let log = std::fs::read(&path).unwrap();
-            for chunk in log
-                .get(EVTX_FILE_HEADER_SIZE..)
-                .unwrap_or_default()
-                .chunks_exact(EVTX_CHUNK_SIZE)
+        super::super::sample_chunks(|chunk| {
+            let Ok(header) = EvtxChunkHeader::from_bytes(chunk) else {
+                return;
+            };
+            let mut at = EVTX_CHUNK_HEADER_SIZE;
+            while at + 24 < (header.free_space_offset as usize).min(chunk.len())
+                && chunk[at..].starts_with(EVTX_RECORD_MAGIC)
             {
-                let Ok(header) = EvtxChunkHeader::from_bytes(chunk) else {
-                    continue;
-                };
-                let mut at = EVTX_CHUNK_HEADER_SIZE;
-                while at + 24 < (header.free_space_offset as usize).min(chunk.len())
-                    && chunk[at..].starts_with(EVTX_RECORD_MAGIC)
-                {
-                    let size = bytes::read_u32_le(chunk, at + 4).unwrap() as usize;
-                    if size < 28 || at + size > chunk.len() {
-                        break;
-                    }
-                    let body = at + EVTX_RECORD_HEADER_SIZE..at + size - 4;
-                    let mut streams = vec![body];
-                    while let Some(stream) = streams.pop() {
-                        let Some(o) = single_instance_offset(&chunk[stream.clone()]) else {
-                            continue;
-                        };
-                        let Ok(layout) =
-                            instance_layout(Space::Chunk(chunk), stream.start + o, stream.end)
-                        else {
-                            continue;
-                        };
-                        let mut value = layout.values_at;
-                        for &(size, value_type, _) in &layout.descriptors {
-                            if value_type == 0x21 {
-                                streams.push(value..value + usize::from(size));
-                            }
-                            value += usize::from(size);
-                        }
-                        f(chunk, &layout);
-                    }
-                    at += size;
+                let size = bytes::read_u32_le(chunk, at + 4).unwrap() as usize;
+                if size < 28 || at + size > chunk.len() {
+                    break;
                 }
+                let body = at + EVTX_RECORD_HEADER_SIZE..at + size - 4;
+                let mut streams = vec![body];
+                while let Some(stream) = streams.pop() {
+                    let Some(o) = single_instance_offset(&chunk[stream.clone()]) else {
+                        continue;
+                    };
+                    let Ok(layout) =
+                        instance_layout(Space::Chunk(chunk), stream.start + o, stream.end)
+                    else {
+                        continue;
+                    };
+                    let mut value = layout.values_at;
+                    for &(size, value_type, _) in &layout.descriptors {
+                        if value_type == 0x21 {
+                            streams.push(value..value + usize::from(size));
+                        }
+                        value += usize::from(size);
+                    }
+                    f(chunk, &layout);
+                }
+                at += size;
             }
-        }
+        });
     }
 
     #[test]

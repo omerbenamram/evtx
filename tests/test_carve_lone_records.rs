@@ -4,12 +4,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 
 use evtx::carve::{CarveOptions, CarvedEvtx, TemplateOrigin};
-use evtx::{EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE, EvtxParser, ParserSettings};
+use evtx::{EvtxParser, ParserSettings};
+
+mod fixtures;
+use fixtures::{
+    BadSectors, EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE, EVTX_RECORD_MAGIC, crafted_definition,
+    crafted_instance, crafted_record, samples_dir,
+};
 
 const CLUSTER: usize = 4096;
 
 fn sample(name: &str) -> Vec<u8> {
-    std::fs::read(format!("{}/samples/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    std::fs::read(samples_dir().join(name)).unwrap()
 }
 
 /// Bytes that are not EVTX: a simple generator, so that the images are the same each run.
@@ -65,7 +71,7 @@ fn records_of_chunk(log: &[u8], chunk: usize) -> Vec<(usize, usize, u64)> {
     let free = u32::from_le_bytes(data[48..52].try_into().unwrap()) as usize;
     let mut at = 512;
     let mut out = Vec::new();
-    while at < free && data[at..].starts_with(b"\x2a\x2a\0\0") {
+    while at < free && data[at..].starts_with(EVTX_RECORD_MAGIC) {
         let size = u32::from_le_bytes(data[at + 4..at + 8].try_into().unwrap()) as usize;
         let id = u64::from_le_bytes(data[at + 8..at + 16].try_into().unwrap());
         out.push((at, at + size, id));
@@ -309,57 +315,6 @@ fn a_wevt_cache_gives_lost_templates() {
         assert_eq!(binxml, expected);
     }
     assert!(from_cache > 50, "{from_cache}");
-}
-
-/// A FILETIME in 2020.
-const FILETIME: u64 = 132_223_104_000_000_000;
-
-/// A record with `body` as its BinXML.
-fn crafted_record(id: u64, body: &[u8]) -> Vec<u8> {
-    let size = (24 + body.len() + 4) as u32;
-    let mut record = b"\x2a\x2a\0\0".to_vec();
-    record.extend_from_slice(&size.to_le_bytes());
-    record.extend_from_slice(&id.to_le_bytes());
-    record.extend_from_slice(&FILETIME.to_le_bytes());
-    record.extend_from_slice(body);
-    record.extend_from_slice(&size.to_le_bytes());
-    record
-}
-
-/// A template instance stream: fragment header, instance of template `template_id` whose
-/// definition is at `def_offset`, `definition` (the bytes after the offset field, before the
-/// value count), then the values with their types.
-fn crafted_instance(
-    template_id: u32,
-    def_offset: u32,
-    definition: &[u8],
-    values: &[(u8, Vec<u8>)],
-) -> Vec<u8> {
-    let mut body = vec![0x0f, 0x01, 0x01, 0x00, 0x0c, 0x01];
-    body.extend_from_slice(&template_id.to_le_bytes());
-    body.extend_from_slice(&def_offset.to_le_bytes());
-    body.extend_from_slice(definition);
-    body.extend_from_slice(&(values.len() as u32).to_le_bytes());
-    for (value_type, value) in values {
-        body.extend_from_slice(&(value.len() as u16).to_le_bytes());
-        body.extend_from_slice(&[*value_type, 0]);
-    }
-    for (_, value) in values {
-        body.extend_from_slice(value);
-    }
-    body.push(0x00);
-    body
-}
-
-/// A template definition header with `guid`'s first 4 bytes `template_id`, claiming
-/// `data_size` bytes, followed by `data`.
-fn crafted_definition(template_id: u32, data_size: u32, data: &[u8]) -> Vec<u8> {
-    let mut definition = 0u32.to_le_bytes().to_vec();
-    definition.extend_from_slice(&template_id.to_le_bytes());
-    definition.extend_from_slice(&[0x11; 12]);
-    definition.extend_from_slice(&data_size.to_le_bytes());
-    definition.extend_from_slice(data);
-    definition
 }
 
 fn carve_crafted(records: &[Vec<u8>]) -> (Vec<evtx::carve::LoneRecord>, Vec<String>) {
@@ -610,29 +565,6 @@ fn many_lone_definitions_and_guids_of_one_template_id_carve_in_linear_time() {
     assert!(elapsed < std::time::Duration::from_secs(20), "{elapsed:?}");
 }
 
-/// A source whose bytes in `bad` can't be read, like a disk with bad sectors.
-struct BadSectors {
-    inner: Cursor<Vec<u8>>,
-    bad: std::ops::Range<u64>,
-}
-
-impl std::io::Read for BadSectors {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let start = self.inner.position();
-        let end = start + buf.len() as u64;
-        if start < self.bad.end && self.bad.start < end {
-            return Err(std::io::Error::other("bad sector"));
-        }
-        self.inner.read(buf)
-    }
-}
-
-impl std::io::Seek for BadSectors {
-    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-        self.inner.seek(pos)
-    }
-}
-
 #[test]
 fn a_bad_sector_after_a_lone_record_does_not_lose_it() {
     let mut image = noise(5000, 31);
@@ -740,7 +672,9 @@ fn a_bad_record_in_a_lone_records_chunk_costs_only_itself() {
     carved.read_to_end(&mut file).unwrap();
     // The magic of the chunk's third record.
     let chunk = &mut file[EVTX_FILE_HEADER_SIZE..][..EVTX_CHUNK_SIZE];
-    let third = memchr_all(chunk, b"\x2a\x2a\0\0")[2];
+    let third = memchr::memmem::find_iter(chunk, EVTX_RECORD_MAGIC)
+        .nth(2)
+        .unwrap();
     chunk[third] = 0x2b;
     let mut parser = EvtxParser::from_buffer(file).unwrap();
     let mut ids = Vec::new();
@@ -754,16 +688,6 @@ fn a_bad_record_in_a_lone_records_chunk_costs_only_itself() {
     assert_eq!(errors, 1);
     let expected: Vec<u64> = (1..=30).filter(|&id| id != 3).collect();
     assert_eq!(ids, expected);
-}
-
-/// Where `needle` is in `haystack`.
-fn memchr_all(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
-    haystack
-        .windows(needle.len())
-        .enumerate()
-        .filter(|(_, window)| *window == needle)
-        .map(|(at, _)| at)
-        .collect()
 }
 
 #[test]
