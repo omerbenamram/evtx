@@ -18,8 +18,24 @@ and this project adheres to
   as fast as before. `evtx_dump --carve -v` says which chunks were compressed, and
   `CarvedEvtx::compressed_chunk(n)` gives where chunk `n` was found, how many compressed bytes
   it took and the cluster size. A chunk whose file is fragmented where the chunk is keeps its
-  records up to the fragment's end. `scripts/make_ntfs_compressed_fixture.sh` builds the test
-  data on an NTFS volume made with `mkntfs` and `ntfs-3g`.
+  records up to the fragment's end. A chunk whose records end in its first 4 KiB keeps only
+  those 4 KiB, and its cluster size is `None`: they decode the same with any cluster size. When
+  the bytes before a raw chunk look like the start of compressed data, the chunk whose CRC32
+  matches is kept, then the one with more whole records, then the chunk as it is. What chunks decode to is
+  limited to 64 MiB plus 32 bytes for each byte of the source, so that a crafted source can't
+  make a carve take more than linear time; a volume of compressed logs uses about 2 bytes for
+  each of its own. `scripts/make_ntfs_compressed_fixture.sh` builds the test data on an NTFS
+  volume made with `mkntfs` and `ntfs-3g`.
+
+### Changed
+
+- `evtx_dump --carve` (and `CarvedEvtx`) takes two chunks to be copies when their header and
+  records, up to the free space offset, are the same, whatever is in their slack after that.
+  It took them to be copies only when all 64 KiB were the same. Of two copies, the one of which
+  the source holds more is now kept, at the place of the first one found: a copy cut short in
+  its slack, by the end of the source or by the next chunk, gives way to a whole one. A copy cut
+  short in its records is still a chunk of its own. So a chunk that is in the source twice with
+  different slack is now carved once, with the slack of the copy found first.
 
 ## [0.16.1 - 2026-12-05]
 

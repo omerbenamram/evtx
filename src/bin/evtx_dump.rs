@@ -246,9 +246,12 @@ impl EvtxDump {
                 match carved.compressed_chunk(number) {
                     Some(compressed) => log::info!(
                         "chunk {number}: offset {offset} ({offset:#x}), NTFS-compressed: \
-                         {} bytes of LZNT1 data, {}-byte clusters",
+                         {} bytes of LZNT1 data, {}",
                         compressed.compressed_len,
-                        compressed.cluster_size
+                        compressed.cluster_size.map_or_else(
+                            || "its first 4 KiB only (cluster size unknown)".to_string(),
+                            |size| format!("{size}-byte clusters")
+                        )
                     ),
                     None => log::info!("chunk {number}: offset {offset} ({offset:#x})"),
                 }
@@ -691,7 +694,7 @@ fn run_cli() -> Result<()> {
                 .long("carve")
                 .action(ArgAction::SetTrue)
                 .help(indoc!("Treats INPUT as raw data (a disk image, unallocated space, a memory dump, a damaged log) and
-                parses the EVTX chunks found anywhere in it, skipping exact copies. Also finds the chunks of logs
+                parses the EVTX chunks found anywhere in it, skipping copies of a chunk already found. Also finds the chunks of logs
                 that NTFS compressed (LZNT1), with any cluster size. Prints how many it found; with -v, where
                 each one is, and which were compressed. Combine with --recover-records to also carve their slack.")),
         )
