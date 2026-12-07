@@ -13,6 +13,33 @@
 //! Records that are not inside a chunk (the chunk header was overwritten) can't be carved this
 //! way: their templates and names are kept in the chunk.
 //!
+//! # Logs that NTFS compressed
+//!
+//! Windows often keeps `winevt\Logs` compressed. A compressed log is on disk as LZNT1 data, not
+//! as chunks, but the 8 bytes of each chunk's magic are still there as they are, at the start of
+//! an LZNT1 sub-block. When the 2 or 3 bytes before a magic are the start of a sub-block, the
+//! chunk is decoded from there, and is then carved like any other: it is deduplicated with the
+//! rest, cut short where the source ends, and parsed, with its slack. Each such chunk is decoded
+//! once when it is found and again when the parser reads it, so memory does not grow with the
+//! number of chunks. [`CarvedEvtx::compressed_chunk`] says which chunks were decoded, from where.
+//!
+//! NTFS compresses a file in units of 16 clusters, so a chunk is in 2 to 9 of them, depending on
+//! the cluster size (512 bytes to 4 KiB). The units are taken to follow each other on disk, each
+//! from the first cluster after the data of the one before, as NTFS writes a file that is not
+//! fragmented. Each cluster size, with each place the clusters can start at in the source (at a
+//! 512-byte sector), is tried until the chunk's events CRC32 matches. What is not handled:
+//!
+//! - A chunk whose file is fragmented where the chunk is: its units do not follow each other.
+//!   It keeps its records up to the fragment's end.
+//! - A chunk whose events CRC32 does not match with any cluster size (it is damaged, or was
+//!   being written) keeps the part up to the last of its records that is whole (its magic, its
+//!   size at both ends, an ID in the chunk's range), without its slack.
+//! - A log whose 4 KiB file header is not where an EVTX file has it, so that its chunks do not
+//!   start 4 KiB into a compression unit.
+//! - A chunk whose first 4 KiB were stored as they are, because they did not compress, and its
+//!   unit with them: then there is no LZNT1 data before the magic, and the chunk is carved as a
+//!   raw chunk, whose bytes after its first unit are not its own.
+//!
 //! [`EvtxParser`]: crate::EvtxParser
 //!
 //! # Example
@@ -37,11 +64,16 @@ use std::collections::HashSet;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 
+use self::compressed::Layout;
+use self::lznt1::Clusters;
 use crate::checksum_ieee;
 use crate::evtx_chunk::{EVTX_CHUNK_HEADER_SIZE, EvtxChunkHeader, chunk_header_crc};
 use crate::evtx_parser::{EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE};
 use crate::evtx_record::{EVTX_RECORD_HEADER_SIZE, EVTX_RECORD_MAGIC};
 use crate::utils::bytes;
+
+mod compressed;
+mod lznt1;
 
 const CHUNK_MAGIC: &[u8; 8] = b"ElfChnk\0";
 /// How much of the source is searched at once.
@@ -63,15 +95,42 @@ const GIVE_UP_AFTER: u64 = 1 << 30;
 /// Where the source can't be read (a bad sector), the scan goes on past it, and
 /// [`unreadable_bytes`](Self::unreadable_bytes) says how much was given up. A chunk with such
 /// a hole in it ends there, like one that the source holds only part of.
+///
+/// A chunk of a log that NTFS compressed is decoded from the source each time the parser
+/// reads it (see the [module docs](self#logs-that-ntfs-compressed)), and the last one decoded
+/// is kept.
 #[derive(Debug)]
 pub struct CarvedEvtx<R> {
     source: R,
     offsets: Vec<u64>,
     /// Where in the source the bytes read for each chunk end.
     ends: Vec<u64>,
+    /// For each chunk found in NTFS-compressed data, how to decode it, and how much of what it
+    /// decodes to to read.
+    compressed: Vec<Option<(Layout, usize)>>,
+    /// The last compressed chunk decoded, by number: the parser reads a chunk in parts.
+    decoded: Option<(usize, Vec<u8>)>,
     header: Vec<u8>,
     position: u64,
     unreadable: u64,
+}
+
+/// Where a chunk that [`CarvedEvtx`] found in NTFS-compressed data is, and how it was stored.
+///
+/// NTFS stores a compressed file in compression units of 16 clusters, each as LZNT1 data or,
+/// when it does not compress, as it is. A carved chunk decodes from compression units that
+/// follow each other on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CompressedChunk {
+    /// Where its LZNT1 data starts in the source: at the sub-block that holds the start of the
+    /// chunk. This is also its entry in [`CarvedEvtx::chunk_offsets`].
+    pub offset: u64,
+    /// How many bytes of the source the part of the chunk that was decoded takes, from
+    /// `offset`.
+    pub compressed_len: u64,
+    /// The cluster size of the volume that it was on, in bytes: 512, 1024, 2048 or 4096.
+    pub cluster_size: u32,
 }
 
 impl<R: Read + Seek> CarvedEvtx<R> {
@@ -89,6 +148,8 @@ impl<R: Read + Seek> CarvedEvtx<R> {
             source,
             offsets: found.offsets,
             ends: found.ends,
+            compressed: found.compressed,
+            decoded: None,
             header,
             position: 0,
             unreadable,
@@ -107,6 +168,55 @@ impl<R: Read + Seek> CarvedEvtx<R> {
     /// the virtual file are about the chunk at `chunk_offsets()[n]`.
     pub fn chunk_offsets(&self) -> &[u64] {
         &self.offsets
+    }
+
+    /// Whether chunk `n` of the virtual file was decoded from NTFS-compressed data, and if so
+    /// from where. `None` for a chunk that is in the source as it is, and for a number past the
+    /// last chunk.
+    ///
+    /// ```no_run
+    /// use evtx::carve::CarvedEvtx;
+    /// use std::fs::File;
+    ///
+    /// let carved = CarvedEvtx::new(File::open("disk.img")?)?;
+    /// for (number, offset) in carved.chunk_offsets().iter().enumerate() {
+    ///     match carved.compressed_chunk(number) {
+    ///         Some(compressed) => eprintln!(
+    ///             "chunk {number}: {} compressed bytes at {offset}, {}-byte clusters",
+    ///             compressed.compressed_len, compressed.cluster_size
+    ///         ),
+    ///         None => eprintln!("chunk {number}: at {offset}"),
+    ///     }
+    /// }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn compressed_chunk(&self, n: usize) -> Option<CompressedChunk> {
+        let (layout, _) = self.compressed.get(n)?.as_ref()?;
+        Some(CompressedChunk {
+            offset: self.offsets[n],
+            compressed_len: layout.input_len as u64,
+            cluster_size: layout.clusters.size,
+        })
+    }
+
+    /// Chunk `index`, decoded from NTFS-compressed data with `layout`, of which `len` bytes are
+    /// read.
+    fn decoded_chunk(&mut self, index: usize, layout: Layout, len: usize) -> io::Result<&[u8]> {
+        if self.decoded.as_ref().is_none_or(|(at, _)| *at != index) {
+            let start = self.offsets[index];
+            let mut input = vec![0u8; layout.input_len];
+            self.source.seek(SeekFrom::Start(start))?;
+            self.source.read_exact(&mut input)?;
+            let mut chunk = self
+                .decoded
+                .take()
+                .map_or_else(Vec::new, |(_, chunk)| chunk);
+            chunk.resize(EVTX_CHUNK_SIZE, 0);
+            layout.decode(&input, start, &mut chunk);
+            chunk[len..].fill(0);
+            self.decoded = Some((index, chunk));
+        }
+        Ok(self.decoded.as_ref().map_or(&[], |(_, chunk)| chunk))
     }
 
     /// The size of the virtual file.
@@ -131,6 +241,12 @@ impl<R: Read + Seek> Read for CarvedEvtx<R> {
             let index = ((position - header_size) / chunk_size) as usize;
             let within = (position - header_size) % chunk_size;
             let n = buf.len().min((chunk_size - within) as usize);
+            if let Some((layout, len)) = self.compressed[index] {
+                let chunk = self.decoded_chunk(index, layout, len)?;
+                buf[..n].copy_from_slice(&chunk[within as usize..within as usize + n]);
+                self.position += n as u64;
+                return Ok(n);
+            }
             let at = self.offsets[index] + within;
             // The part of the chunk that the source has, then zeros.
             let available = self.ends[index].saturating_sub(at).min(n as u64) as usize;
@@ -164,6 +280,8 @@ struct Found {
     offsets: Vec<u64>,
     /// Where in the source the bytes read for each chunk end.
     ends: Vec<u64>,
+    /// How each chunk found in NTFS-compressed data decodes, and how much of it to read.
+    compressed: Vec<Option<(Layout, usize)>>,
     /// The record ID after the highest one they hold.
     next_record_id: u64,
     seen: HashSet<(u32, [u8; 32])>,
@@ -180,12 +298,27 @@ impl Found {
     /// Adds the chunk at `offset`, whose first 64 KiB of the source are in `chunk`, of which only
     /// the bytes up to `end` are its own, unless it is a copy of one added already.
     fn add(&mut self, offset: u64, header: &EvtxChunkHeader, chunk: &mut [u8], end: u64) {
-        let len = whole_records_len(chunk, header, (end - offset) as usize);
+        self.add_held(offset, header, chunk, (end - offset) as usize, None);
+    }
+
+    /// Adds the chunk at `offset`, of which `chunk` holds `held` bytes, unless it is a copy of
+    /// one added already. `compressed` says how it was decoded, if it was.
+    fn add_held(
+        &mut self,
+        offset: u64,
+        header: &EvtxChunkHeader,
+        chunk: &mut [u8],
+        held: usize,
+        compressed: Option<Layout>,
+    ) {
+        let len = whole_records_len(chunk, header, held);
         chunk[len..].fill(0);
-        // The same chunk in a copy of the log (a volume shadow copy, a backup) adds nothing.
+        // The same chunk in a copy of the log (a volume shadow copy, a backup) adds nothing,
+        // whether it was compressed or not.
         if self.seen.insert(chunk_identity(chunk)) {
             self.offsets.push(offset);
             self.ends.push(offset + len as u64);
+            self.compressed.push(compressed.map(|layout| (layout, len)));
             self.next_record_id = self
                 .next_record_id
                 .max(header.last_event_record_id.saturating_add(1));
@@ -199,6 +332,7 @@ fn find_chunks<R: Read + Seek>(source: &mut R, source_len: u64) -> io::Result<Fo
     let mut found = Found {
         offsets: Vec::new(),
         ends: Vec::new(),
+        compressed: Vec::new(),
         next_record_id: 1,
         seen: HashSet::new(),
         holes: Vec::new(),
@@ -212,6 +346,11 @@ fn find_chunks<R: Read + Seek>(source: &mut R, source_len: u64) -> io::Result<Fo
     // it ends: the next chunk found can start inside it.
     let mut chunk = vec![0u8; EVTX_CHUNK_SIZE];
     let mut last_chunk = vec![0u8; EVTX_CHUNK_SIZE];
+    // A chunk decoded from NTFS-compressed data, the source bytes it is decoded from, and the
+    // clusters with which the last one decoded.
+    let mut decoded = vec![0u8; EVTX_CHUNK_SIZE];
+    let mut input = vec![0u8; compressed::MAX_INPUT_LEN];
+    let mut clusters: Option<Clusters> = None;
     // With it, where it ends at the latest: after 64 KiB, or at the first byte of it that
     // can't be read.
     let mut last: Option<(u64, EvtxChunkHeader, u64)> = None;
@@ -278,6 +417,25 @@ fn find_chunks<R: Read + Seek>(source: &mut R, source_len: u64) -> io::Result<Fo
             if held.len() < EVTX_CHUNK_SIZE && !at_end {
                 break;
             }
+            // A chunk of a log that NTFS compressed, if the magic starts an LZNT1 sub-block.
+            if let Some(start) = sub_block_start(source, searched, at, offset) {
+                let len = (source_len - start).min(compressed::MAX_INPUT_LEN as u64) as usize;
+                // It ends where the source can't be read.
+                let len = match read_or_zero(source, start, &mut input[..len]) {
+                    Some(Unreadable { holes, .. }) => (holes[0].start - start) as usize,
+                    None => len,
+                };
+                if let Some((header, held, layout)) =
+                    compressed::decode_chunk(&input[..len], start, &mut clusters, &mut decoded)
+                {
+                    if let Some((last_offset, last_header, last_limit)) = last.take() {
+                        let end = start.min(last_limit);
+                        found.add(last_offset, &last_header, &mut last_chunk, end);
+                    }
+                    found.add_held(start, &header, &mut decoded, held, Some(layout));
+                    continue;
+                }
+            }
             let available = held.len().min(EVTX_CHUNK_SIZE);
             // Look at the header first: most candidates are the magic by chance.
             let head = available.min(head_size);
@@ -316,6 +474,32 @@ fn find_chunks<R: Read + Seek>(source: &mut R, source_len: u64) -> io::Result<Fo
         Some(error) if found.unreadable() == source_len => Err(error),
         _ => Ok(found),
     }
+}
+
+/// Where the LZNT1 sub-block that starts with the chunk magic at `at` in `searched`, at `offset`
+/// in the source, starts, if the bytes before the magic are the start of one.
+fn sub_block_start<R: Read + Seek>(
+    source: &mut R,
+    searched: &[u8],
+    at: usize,
+    offset: u64,
+) -> Option<u64> {
+    let mut before = [0u8; 3];
+    let known = if at >= before.len() {
+        before.copy_from_slice(&searched[at - 3..at]);
+        3
+    } else {
+        // At the start of the block that was carried over from the block before: those bytes
+        // went with it.
+        let known = offset.min(3) as usize;
+        let read_from = offset - known as u64;
+        if read_or_zero(source, read_from, &mut before[..known]).is_some() {
+            return None;
+        }
+        known
+    };
+    let back = compressed::sub_block_before(&before[..known])?;
+    Some(offset - back as u64)
 }
 
 /// What a read had to give up.

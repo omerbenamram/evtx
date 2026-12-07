@@ -8,6 +8,19 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- `evtx_dump --carve` (and `evtx::carve::CarvedEvtx`) also finds the chunks of logs that NTFS
+  compressed, as Windows often keeps `winevt\Logs`. Such a log is on disk as LZNT1 data, in
+  which a raw scan finds no chunks. Each chunk is decoded with the cluster size of its volume
+  (512 bytes to 4 KiB, found by trying each until the chunk's CRC32 matches), and is then
+  carved, deduplicated and parsed like any other, with `--recover-records` too. Raw carving is
+  as fast as before. `evtx_dump --carve -v` says which chunks were compressed, and
+  `CarvedEvtx::compressed_chunk(n)` gives where chunk `n` was found, how many compressed bytes
+  it took and the cluster size. A chunk whose file is fragmented where the chunk is keeps its
+  records up to the fragment's end. `scripts/make_ntfs_compressed_fixture.sh` builds the test
+  data on an NTFS volume made with `mkntfs` and `ntfs-3g`.
+
 ## [0.16.1 - 2026-12-05]
 
 0.16.0's release build failed, so 0.16.0 never reached crates.io: this is the first

@@ -243,7 +243,15 @@ impl EvtxDump {
                 bail!("No EVTX chunks were found in {}", self.input.display());
             }
             for (number, offset) in carved.chunk_offsets().iter().enumerate() {
-                log::info!("chunk {number}: offset {offset} ({offset:#x})");
+                match carved.compressed_chunk(number) {
+                    Some(compressed) => log::info!(
+                        "chunk {number}: offset {offset} ({offset:#x}), NTFS-compressed: \
+                         {} bytes of LZNT1 data, {}-byte clusters",
+                        compressed.compressed_len,
+                        compressed.cluster_size
+                    ),
+                    None => log::info!("chunk {number}: offset {offset} ({offset:#x})"),
+                }
             }
             let parser = EvtxParser::from_read_seek(carved).with_context(|| {
                 format!(
@@ -683,8 +691,9 @@ fn run_cli() -> Result<()> {
                 .long("carve")
                 .action(ArgAction::SetTrue)
                 .help(indoc!("Treats INPUT as raw data (a disk image, unallocated space, a memory dump, a damaged log) and
-                parses the EVTX chunks found anywhere in it, skipping exact copies. Prints how many it found;
-                with -v, where each one is. Combine with --recover-records to also carve their slack.")),
+                parses the EVTX chunks found anywhere in it, skipping exact copies. Also finds the chunks of logs
+                that NTFS compressed (LZNT1), with any cluster size. Prints how many it found; with -v, where
+                each one is, and which were compressed. Combine with --recover-records to also carve their slack.")),
         )
         .arg(
             Arg::new("no-indent")

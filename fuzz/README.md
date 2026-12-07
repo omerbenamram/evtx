@@ -10,6 +10,7 @@ input:
 | `wevt_template` | A `WEVT_TEMPLATE` resource (a CRIM manifest), as `--wevt-cache` loads it, with each template in it rendered. |
 | `wevt_pe` | A PE file (a provider DLL), as `evtx_dump extract-wevt-templates` reads it: its resource directory, walked for `WEVT_TEMPLATE` resources, each then loaded into a cache. |
 | `mta` | A LocaleMetaData (`.MTA`) file. |
+| `carve` | Raw data, read with `CarvedEvtx`: the chunks found in it, as they are or decoded from NTFS compression (LZNT1), and each record as JSON. |
 
 They need a nightly toolchain and cargo-fuzz (`cargo install cargo-fuzz`). Seed the corpora from
 `samples/` (the `wevt_pe` and `WEVT_TEMPLATE` seeds come from the DLLs in `samples/dlls`, which git-lfs keeps),
