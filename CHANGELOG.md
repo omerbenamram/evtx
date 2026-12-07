@@ -16,8 +16,9 @@ and this project adheres to
   (512 bytes to 4 KiB, found by trying each until the chunk's CRC32 matches), and is then
   carved, deduplicated and parsed like any other, with `--recover-records` too. Raw carving is
   as fast as before. `evtx_dump --carve -v` says which chunks were compressed, and
-  `CarvedEvtx::compressed_chunk(n)` gives where chunk `n` was found, how many compressed bytes
-  it took and the cluster size. A chunk whose file is fragmented where the chunk is keeps its
+  `CarvedEvtx::chunks()` lists each carved chunk: where it was found and, for a compressed one,
+  how many compressed bytes it took and the cluster size (`CarvedEvtx::compressed_chunk(n)`
+  gives the same for chunk `n`). A chunk whose file is fragmented where the chunk is keeps its
   records up to the fragment's end. A chunk whose records end in its first 4 KiB keeps only
   those 4 KiB, and its cluster size is `None`: they decode the same with any cluster size. When
   the bytes before a raw chunk look like the start of compressed data, the chunk whose CRC32
