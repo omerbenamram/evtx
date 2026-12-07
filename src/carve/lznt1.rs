@@ -18,6 +18,8 @@
 //!
 //! This follows the decoder of ntfs-3g (`ntfs_decompress`): a compressed sub-block that decodes
 //! to less than 4 KiB is filled with zeros to 4 KiB, and one stored as it is must hold 4 KiB.
+//! Unlike it, a sub-block whose tokens are damaged keeps what it decoded to before the damage,
+//! and the sub-blocks after it are still decoded: each header says where the next one starts.
 
 /// How much a sub-block decodes to.
 pub(crate) const SUB_BLOCK_SIZE: usize = 4096;
@@ -201,9 +203,11 @@ pub(crate) struct Decoded {
 /// of 4 KiB.
 ///
 /// It takes the compression units of the file to follow each other on disk, each from the
-/// first cluster after the one before it, as NTFS writes a file that is not fragmented. A unit
-/// after the first that does not decode as LZNT1 is taken to be stored as it is. The first one
-/// must decode.
+/// first cluster after the data of the one before it (and after the header of zero that ends
+/// it, which ntfs-3g writes in a cluster of its own when the data fills the last one), as NTFS
+/// writes a file that is not fragmented. A unit after the first whose sub-block headers do not
+/// hold up, or that takes more than 15 clusters, is taken to be stored as it is. Decoding
+/// stops where the first unit's headers do not hold up.
 ///
 /// Each unit takes at most 15 sub-blocks or 16 clusters of input, so the work is bounded by the
 /// size of `out`.
