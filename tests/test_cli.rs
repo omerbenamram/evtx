@@ -302,6 +302,70 @@ fn it_carves_chunks_from_raw_data() {
     assert_eq!(carved.stdout, intact.stdout);
 }
 
+#[test]
+fn it_carves_records_whose_chunk_header_is_gone() {
+    let evtx = std::fs::read(regular_sample()).unwrap();
+    // The log's chunk 3, whose header sector is overwritten, in noise.
+    let chunk = &evtx[4096 + 3 * 65536..4096 + 4 * 65536];
+    let mut image: Vec<u8> = (0..50_001u32).map(|i| (i * 13 + 5) as u8).collect();
+    image.extend_from_slice(&[0x5A; 512]);
+    image.extend_from_slice(&chunk[512..]);
+    let d = tempdir().unwrap();
+    let path = d.path().join("image.bin");
+    std::fs::write(&path, &image).unwrap();
+
+    let carved = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+        .args(["--carve", "-v", "-o", "jsonl"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&carved.stderr);
+    assert!(carved.status.success(), "{stderr}");
+    assert!(stderr.contains("Carved 0 chunks from "), "{stderr}");
+    assert!(
+        stderr.contains("Found 89 records outside the carved chunks\n"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "lone record 261: offset 50513 (0xc551), chunk 0, template defined in the record"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(String::from_utf8_lossy(&carved.stdout).lines().count(), 89);
+}
+
+#[test]
+fn a_lone_record_too_large_to_write_is_counted_as_missing() {
+    // A record outside any chunk whose template is lost, with so many values that its made-up
+    // template doesn't fit in a chunk with it.
+    let values: Vec<(u8, Vec<u8>)> = (0..12_000).map(|_| (0x00, Vec::new())).collect();
+    let mut image: Vec<u8> = (0..1000u32).map(|i| (i * 7 + 3) as u8).collect();
+    image.extend(crafted_record(
+        8,
+        &crafted_instance(0x66, 600, &[], &values),
+    ));
+    image.extend((0..1000u32).map(|i| (i * 11 + 1) as u8));
+    let d = tempdir().unwrap();
+    let path = d.path().join("image.bin");
+    std::fs::write(&path, &image).unwrap();
+
+    let carved = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+        .args(["--carve", "-o", "jsonl"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&carved.stderr);
+    assert_eq!(carved.status.code(), Some(3), "{stderr}");
+    assert!(!stderr.contains("Found "), "{stderr}");
+    assert!(
+        stderr.contains("Left out 1 records outside the carved chunks"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("could not read 1 record(s)"), "{stderr}");
+    assert!(carved.stdout.is_empty());
+}
+
 /// The JSON lines that `evtx_dump <args>` prints.
 fn json_lines(args: &[&str]) -> Vec<serde_json::Value> {
     let output = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
@@ -386,7 +450,10 @@ fn carving_fails_when_there_is_nothing_to_carve() {
     // read: this used to never end. Elsewhere it fails in its own way.
     for (input, message) in [
         (d.as_ref(), ""),
-        (no_chunks.as_path(), "No EVTX chunks were found in"),
+        (
+            no_chunks.as_path(),
+            "No EVTX chunks or records were found in",
+        ),
     ] {
         let assert = assert_cmd::Command::new(assert_cmd::cargo_bin!("evtx_dump"))
             .arg("--carve")

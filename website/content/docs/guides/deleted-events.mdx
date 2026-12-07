@@ -67,8 +67,66 @@ Things to know:
 - Give it the biggest thing you have: a raw image, the output of `blkls`, a `pagefile.sys`, a memory dump. An E01 has to be mounted or converted to raw first.
 - The records of all logs come out in one stream, in the order the chunks were found. Split them by `Event.System.Channel`.
 - `-v` prints the offset of each chunk on standard error, for your notes: `21:19:10 [INFO] chunk 0: offset 4096 (0x1000)`.
-- A record whose chunk header was overwritten can't be carved, because the header is how a chunk is found and the chunk is what makes a record readable.
-- It fails with exit status 1 when it finds no chunks at all.
+- It fails with exit status 1 when it finds no chunks and no records at all.
+
+### Records without their chunk
+
+<Callout title="Not in a release yet" type="warn">
+Carving records outside every chunk ships with the next release of `evtx`. Before it, `--carve` skipped them.
+</Callout>
+
+Often only part of a chunk survives: the cluster that held its header was reused, and the records after it were not. `--carve` also looks for records outside every chunk it carved, and parses them too. `damaged.raw` here is a second test image: the same two sample logs in random data, with the first 512 bytes of one Security chunk and the first 4 KiB of one Application chunk overwritten.
+
+```bash
+evtx_dump --carve -o jsonl damaged.raw > carved.jsonl
+```
+
+```text
+Carved 77 chunks from damaged.raw
+Found 176 records outside the carved chunks; 24 of them have a template that was not found, and come out with their values without names
+```
+
+A record is only its values. Their names and the shape of the event are in a template, which Windows writes once in each chunk, in the first record that uses it. `--carve` looks for a record's template in this order:
+
+1. In the record itself, when the record is the first in its chunk to use it.
+2. Elsewhere in the lost chunk: a record that defines a template also gives away where its chunk started, so the templates and names that other records refer to are read from the image, each checked against its hash.
+3. In a carved chunk or in another record outside the chunks, with the same template.
+4. In the cache of `--wevt-cache`, built from the provider binaries of the machine (see [Event messages](/docs/guides/event-messages)).
+
+The Security chunk lost only its header, so all of its records come back with their names. The Application chunk lost the first records' bytes with the header, and most of its templates with them. Three of its records are gone, and 20 come out with a template that was made up from the types of their values:
+
+```bash
+jq -r 'if .Event.UnknownTemplate then "UnknownTemplate" else .Event.System.Channel end' carved.jsonl | sort | uniq -c
+```
+
+```text
+   6396 Application
+   2261 Security
+     20 UnknownTemplate
+```
+
+```bash
+jq -c 'select(.Event.UnknownTemplate) | .Event.UnknownTemplate
+  | [."#attributes".TemplateId, .Value6."#text", .Value10."#text", .Value14."#text"]' carved.jsonl | head -n 3
+```
+
+```json
+["0x11e62ab1","2010-11-10T17:18:53.5781250Z",288,"Microsoft-Windows-User Profiles Service"]
+["0xbb90ee2c","2010-11-10T17:18:57.0000000Z",289,null]
+["0xa71a9f1d","2010-11-10T17:18:58.0000000Z",290,null]
+```
+
+Each value of such a record is an element `Value0`, `Value1` and so on, with its type, in the order of the record. The record's ID and time are right, but which value means what is a guess that you make: in these, which have the values of the System element first, `Value6` is the time and `Value10` the record ID.
+
+Things to know:
+
+- `-v` prints a line for each of these records with its offset and where its template came from: `lone record 92: offset 1118720 (0x111200), chunk 77, template defined in the record; nested template defined in the record`.
+- They come out after the records of the last carved chunk. When the chunk with the lowest record ID, where the output starts, is not the first one found, the chunks before it come out after these records.
+- A chunk with a bad sector in it is carved up to it, and its records after it, up to its free space, are found as these records are, with the chunk's templates. Its slack after the bad sector is not searched, and a record with a bad sector in it is not taken.
+- They are read from the input again when their output is written, and are not held in memory. A record that can't be read again then, or that changed, is left out with an error, and `evtx_dump` exits with status 3.
+- A record that is also inside a carved chunk, or that is found twice, comes out once. One exception: with `--recover-records`, a copy of an old record in a carved chunk's slack, whose ID is outside the range that chunk's header names, can come out twice.
+- A record that the overwrite cut in two is lost. So is a template whose names were in the overwritten part, unless another chunk or `--wevt-cache` has it.
+- `--carve --recover-records` still decides on the old records in the slack of a carved chunk. Records outside every chunk are always looked for; the Rust API can turn that off with `CarveOptions::lone_records(false)`.
 
 In Python it is `PyEvtxParser("disk.raw", carve=True)`, and `parser.carved_chunk_offsets` holds the offset of each chunk. It needs version 0.17 or later of the `evtx` package. See [evtx in Python](/docs/python/evtx).
 

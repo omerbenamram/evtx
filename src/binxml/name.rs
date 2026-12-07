@@ -8,7 +8,14 @@ use std::fmt::Formatter;
 
 use std::fmt;
 
-const WEVT_INLINE_NAME_HASH_MULTIPLIER: u32 = 65599;
+/// The hash that a name's entry stores, in a chunk's string table and in a WEVT template:
+/// Windows' 65599 string hash of its UTF-16 code units, cut to 16 bits.
+pub(crate) fn name_hash(units: impl IntoIterator<Item = u16>) -> u16 {
+    let hash = units.into_iter().fold(0u32, |hash, unit| {
+        hash.wrapping_mul(65599).wrapping_add(u32::from(unit))
+    });
+    hash as u16
+}
 
 /// Size of the `next_string` (u32) + `hash` (u16) link before a string-table name.
 pub(crate) const NAME_LINK_SIZE: u32 = 6;
@@ -105,13 +112,16 @@ fn read_wevt_inline_name(cursor: &mut ByteCursor<'_>) -> Result<ChunkOffset> {
     let stored_hash = cursor.u16_named("wevt_inline_name_hash")?;
     let char_count = cursor.u16_named("wevt_inline_name_character_count")?;
 
-    let mut hash: u32 = 0;
+    let units_at = cursor.pos();
     for _ in 0..char_count {
-        let code_unit = cursor.u16_named("wevt_inline_name_code_unit")?;
-        hash = hash
-            .wrapping_mul(WEVT_INLINE_NAME_HASH_MULTIPLIER)
-            .wrapping_add(u32::from(code_unit));
+        cursor.u16_named("wevt_inline_name_code_unit")?;
     }
+    let units = &cursor.buf()[units_at..cursor.pos()];
+    let expected_hash = name_hash(
+        units
+            .chunks_exact(2)
+            .map(|unit| u16::from_le_bytes([unit[0], unit[1]])),
+    );
 
     let nul = cursor.u16_named("wevt_inline_name_nul")?;
     if nul != 0 {
@@ -121,7 +131,6 @@ fn read_wevt_inline_name(cursor: &mut ByteCursor<'_>) -> Result<ChunkOffset> {
         });
     }
 
-    let expected_hash = (hash & 0xffff) as u16;
     if stored_hash != expected_hash {
         return Err(DeserializationError::WevtInlineNameHashMismatch {
             expected: expected_hash,

@@ -48,6 +48,17 @@ impl Guid {
         )
     }
 
+    /// Its 16 on-disk bytes.
+    #[cfg_attr(not(feature = "wevt_templates"), allow(dead_code))]
+    pub(crate) fn to_bytes(self) -> [u8; 16] {
+        let mut bytes = [0u8; 16];
+        bytes[..4].copy_from_slice(&self.data1.to_le_bytes());
+        bytes[4..6].copy_from_slice(&self.data2.to_le_bytes());
+        bytes[6..8].copy_from_slice(&self.data3.to_le_bytes());
+        bytes[8..].copy_from_slice(&self.data4);
+        bytes
+    }
+
     /// Reads a GUID from the first 16 bytes of `buffer`.
     pub fn from_buffer(buffer: &[u8]) -> io::Result<Guid> {
         let bytes = buffer

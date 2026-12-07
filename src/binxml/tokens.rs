@@ -206,8 +206,24 @@ pub(crate) mod token {
     pub(crate) const EOF: u8 = 0x00;
     pub(crate) const OPEN_START_ELEMENT: u8 = 0x01;
     pub(crate) const OPEN_START_ELEMENT_WITH_ATTRIBUTES: u8 = 0x41;
+    pub(crate) const CLOSE_START_ELEMENT: u8 = 0x02;
+    pub(crate) const CLOSE_EMPTY_ELEMENT: u8 = 0x03;
+    pub(crate) const CLOSE_ELEMENT: u8 = 0x04;
+    pub(crate) const VALUE: u8 = 0x05;
+    pub(crate) const ATTRIBUTE: u8 = 0x06;
+    pub(crate) const CDATA: u8 = 0x07;
+    pub(crate) const CHAR_REF: u8 = 0x08;
+    pub(crate) const ENTITY_REF: u8 = 0x09;
+    pub(crate) const PI_TARGET: u8 = 0x0a;
+    pub(crate) const PI_DATA: u8 = 0x0b;
     pub(crate) const TEMPLATE_INSTANCE: u8 = 0x0c;
+    pub(crate) const NORMAL_SUBSTITUTION: u8 = 0x0d;
+    pub(crate) const OPTIONAL_SUBSTITUTION: u8 = 0x0e;
     pub(crate) const FRAGMENT_HEADER: u8 = 0x0f;
+    /// The flag that the value, attribute, CDATA, character and entity reference tokens (and
+    /// the element start, as [`OPEN_START_ELEMENT_WITH_ATTRIBUTES`]) carry when more of the
+    /// same follows.
+    pub(crate) const MORE: u8 = 0x40;
 }
 
 /// Offset of the `TemplateInstance` token's body when `bytes` is a (possibly

@@ -560,3 +560,79 @@ pub fn mta_naming_level(provider: &str, level: &str) -> Vec<u8> {
     }
     file
 }
+
+// Lone records: records outside every chunk, for carving.
+
+/// A FILETIME in 2020.
+pub const FILETIME: u64 = 132_223_104_000_000_000;
+
+/// A record with `body` as its BinXML.
+pub fn crafted_record(id: u64, body: &[u8]) -> Vec<u8> {
+    let size = (24 + body.len() + 4) as u32;
+    let mut record = EVTX_RECORD_MAGIC.to_vec();
+    record.extend_from_slice(&size.to_le_bytes());
+    record.extend_from_slice(&id.to_le_bytes());
+    record.extend_from_slice(&FILETIME.to_le_bytes());
+    record.extend_from_slice(body);
+    record.extend_from_slice(&size.to_le_bytes());
+    record
+}
+
+/// A template instance stream: fragment header, instance of template `template_id` whose
+/// definition is at `def_offset`, `definition` (the bytes after the offset field, before the
+/// value count), then the values with their types.
+pub fn crafted_instance(
+    template_id: u32,
+    def_offset: u32,
+    definition: &[u8],
+    values: &[(u8, Vec<u8>)],
+) -> Vec<u8> {
+    let mut body = vec![0x0f, 0x01, 0x01, 0x00, 0x0c, 0x01];
+    body.extend_from_slice(&template_id.to_le_bytes());
+    body.extend_from_slice(&def_offset.to_le_bytes());
+    body.extend_from_slice(definition);
+    body.extend_from_slice(&(values.len() as u32).to_le_bytes());
+    for (value_type, value) in values {
+        body.extend_from_slice(&(value.len() as u16).to_le_bytes());
+        body.extend_from_slice(&[*value_type, 0]);
+    }
+    for (_, value) in values {
+        body.extend_from_slice(value);
+    }
+    body.push(0x00);
+    body
+}
+
+/// A template definition header with `guid`'s first 4 bytes `template_id`, claiming
+/// `data_size` bytes, followed by `data`.
+pub fn crafted_definition(template_id: u32, data_size: u32, data: &[u8]) -> Vec<u8> {
+    let mut definition = 0u32.to_le_bytes().to_vec();
+    definition.extend_from_slice(&template_id.to_le_bytes());
+    definition.extend_from_slice(&[0x11; 12]);
+    definition.extend_from_slice(&data_size.to_le_bytes());
+    definition.extend_from_slice(data);
+    definition
+}
+
+/// A source whose bytes in `bad` can't be read, like a disk with bad sectors.
+pub struct BadSectors {
+    pub inner: std::io::Cursor<Vec<u8>>,
+    pub bad: std::ops::Range<u64>,
+}
+
+impl std::io::Read for BadSectors {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let start = self.inner.position();
+        let end = start + buf.len() as u64;
+        if start < self.bad.end && self.bad.start < end {
+            return Err(std::io::Error::other("bad sector"));
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl std::io::Seek for BadSectors {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
