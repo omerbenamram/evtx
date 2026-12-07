@@ -518,3 +518,250 @@ fn a_headless_copy_of_a_carved_chunk_adds_nothing() {
     assert!(lone.is_empty(), "{lone:?}");
     assert_eq!(carved, intact(&log));
 }
+
+/// A template definition with GUID `guid` whose body is `<Data>%1</Data>`, for an instance
+/// whose `def_offset` puts it there in its chunk: its name follows its reference, as the first
+/// use of a name in a chunk does.
+fn crafted_data_definition(guid: [u8; 16], def_offset: u32) -> Vec<u8> {
+    let name: Vec<u16> = "Data".encode_utf16().collect();
+    let hash = name.iter().fold(0u32, |hash, &unit| {
+        hash.wrapping_mul(65599).wrapping_add(u32::from(unit))
+    }) as u16;
+    // Next, GUID and data size: 24 bytes; the element token, dependency and size: 7 more.
+    let name_offset = def_offset + 24 + 7 + 4;
+    let mut element = name_offset.to_le_bytes().to_vec();
+    element.extend_from_slice(&0u32.to_le_bytes());
+    element.extend_from_slice(&hash.to_le_bytes());
+    element.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    element.extend(name.iter().flat_map(|unit| unit.to_le_bytes()));
+    element.extend_from_slice(&[0, 0]);
+    // Close the start tag, the substitution of value 0 as a string, end the element.
+    element.extend_from_slice(&[0x02, 0x0d, 0x00, 0x00, 0x01, 0x04]);
+    let mut data = vec![0x01, 0xff, 0xff];
+    data.extend_from_slice(&(element.len() as u32).to_le_bytes());
+    data.extend(element);
+    data.push(0x00);
+    let mut definition = 0u32.to_le_bytes().to_vec();
+    definition.extend_from_slice(&guid);
+    definition.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    definition.extend(data);
+    definition
+}
+
+#[test]
+fn many_lone_definitions_and_guids_of_one_template_id_carve_in_linear_time() {
+    // Pairs of records: one defines its template, a GUID of its own that starts with the same
+    // template ID as all the others, and the next uses it. Each pair is in a lost chunk of its
+    // own, which the definition says where it starts.
+    const PAIRS: u64 = 40_000;
+    const DEF_OFFSET: u32 = 600;
+    let string =
+        |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+    let mut image = noise(2000, 21);
+    for pair in 0..PAIRS {
+        let mut guid = [0x22; 16];
+        guid[..4].copy_from_slice(&0x99u32.to_le_bytes());
+        guid[4..12].copy_from_slice(&pair.to_le_bytes());
+        let value = string(&format!("defined {pair}"));
+        let definer = crafted_record(
+            2 * pair + 1,
+            &crafted_instance(
+                0x99,
+                DEF_OFFSET,
+                &crafted_data_definition(guid, DEF_OFFSET),
+                &[(0x01, value)],
+            ),
+        );
+        let value = string(&format!("used {pair}"));
+        let user = crafted_record(
+            2 * pair + 2,
+            &crafted_instance(0x99, DEF_OFFSET, &[], &[(0x01, value)]),
+        );
+        // The definition starts 24 + 6 + 4 + 4 bytes into the definer.
+        assert!(image.len() + 38 >= DEF_OFFSET as usize);
+        image.extend(definer);
+        image.extend(user);
+    }
+    let started = std::time::Instant::now();
+    let carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let lone = carved.lone_records().to_vec();
+    let elapsed = started.elapsed();
+    assert_eq!(lone.len() as u64, 2 * PAIRS);
+    for pair in lone.chunks(2) {
+        assert_eq!(pair[0].template, TemplateOrigin::Inline, "{pair:?}");
+        assert!(
+            matches!(pair[1].template, TemplateOrigin::LostChunk { .. }),
+            "{pair:?}"
+        );
+    }
+    let records = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
+    assert_eq!(records.len() as u64, 2 * PAIRS);
+    assert!(
+        records[&2].contains("\"Data\":\"used 0\""),
+        "{}",
+        records[&2]
+    );
+    assert!(
+        records[&(2 * PAIRS)].contains(&format!("\"Data\":\"used {}\"", PAIRS - 1)),
+        "{}",
+        records[&(2 * PAIRS)]
+    );
+    eprintln!("carved in {elapsed:?}");
+    assert!(elapsed < std::time::Duration::from_secs(20), "{elapsed:?}");
+}
+
+/// A source whose bytes in `bad` can't be read, like a disk with bad sectors.
+struct BadSectors {
+    inner: Cursor<Vec<u8>>,
+    bad: std::ops::Range<u64>,
+}
+
+impl std::io::Read for BadSectors {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let start = self.inner.position();
+        let end = start + buf.len() as u64;
+        if start < self.bad.end && self.bad.start < end {
+            return Err(std::io::Error::other("bad sector"));
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl std::io::Seek for BadSectors {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+#[test]
+fn a_bad_sector_after_a_lone_record_does_not_lose_it() {
+    let mut image = noise(5000, 31);
+    let record = crafted_record(
+        42,
+        &crafted_instance(0x1234, 600, &[], &[(0x08, vec![7, 0, 0, 0])]),
+    );
+    let after = image.len() + record.len();
+    image.extend(record);
+    image.extend(noise(20_000, 32));
+    // A bad page 8 KiB after the record: not in it, but within 64 KiB of it.
+    let bad_page = ((after as u64 + 8192) / 4096) * 4096;
+    let source = BadSectors {
+        inner: Cursor::new(image),
+        bad: bad_page..bad_page + 512,
+    };
+    let carved = CarvedEvtx::new(source).unwrap();
+    assert_eq!(carved.unreadable_bytes(), 4096);
+    let ids: Vec<u64> = carved
+        .lone_records()
+        .iter()
+        .map(|record| record.event_record_id)
+        .collect();
+    assert_eq!(ids, [42]);
+}
+
+#[test]
+fn records_past_a_bad_sector_in_a_carved_chunk_are_lone_records() {
+    let log = sample("security.evtx");
+    let mut image = noise(4096, 33);
+    let start = image.len();
+    image.extend_from_slice(&log[EVTX_FILE_HEADER_SIZE..]);
+    // A bad page in the middle of chunk 2: the chunk is carved up to it, and the records after
+    // it are read on their own, with the chunk's templates.
+    let chunk = 2;
+    let bad = (start + chunk * EVTX_CHUNK_SIZE + 8 * CLUSTER) as u64;
+    let lost: BTreeSet<u64> = records_of_chunk(&log, chunk)
+        .into_iter()
+        .filter(|&(from, to, _)| from < 9 * CLUSTER && to > 8 * CLUSTER)
+        .map(|(_, _, id)| id)
+        .collect();
+    let after: BTreeSet<u64> = records_of_chunk(&log, chunk)
+        .into_iter()
+        .filter(|&(from, _, _)| from >= 9 * CLUSTER)
+        .map(|(_, _, id)| id)
+        .collect();
+    assert!(!lost.is_empty() && after.len() > 20, "{lost:?} {after:?}");
+    let source = BadSectors {
+        inner: Cursor::new(image),
+        bad: bad..bad + 512,
+    };
+    let carved = CarvedEvtx::new(source).unwrap();
+    let lone: BTreeSet<u64> = carved
+        .lone_records()
+        .iter()
+        .map(|record| record.event_record_id)
+        .collect();
+    assert_eq!(lone, after);
+    let chunk_offset = (start + chunk * EVTX_CHUNK_SIZE) as u64;
+    for record in carved.lone_records() {
+        let origins = std::iter::once(&record.template).chain(&record.nested_templates);
+        for origin in origins {
+            assert!(
+                [
+                    TemplateOrigin::Inline,
+                    TemplateOrigin::CarvedChunk { chunk_offset }
+                ]
+                .contains(origin),
+                "{record:?}"
+            );
+        }
+    }
+    assert!(
+        carved
+            .lone_records()
+            .iter()
+            .any(|record| record.template == TemplateOrigin::CarvedChunk { chunk_offset })
+    );
+    let carved = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
+    let mut expected = intact(&log);
+    expected.retain(|id, _| !lost.contains(id));
+    assert_eq!(carved, expected);
+}
+
+#[test]
+fn a_bad_record_in_a_lone_records_chunk_costs_only_itself() {
+    use std::io::Read;
+    let mut image = noise(1000, 41);
+    for id in 1..=30u64 {
+        image.extend(crafted_record(
+            id,
+            &crafted_instance(0x1234, 600, &[], &[(0x0a, id.to_le_bytes().to_vec())]),
+        ));
+        image.extend(noise(50, id));
+    }
+    let mut carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    assert_eq!(carved.lone_records().len(), 30);
+    assert!(
+        carved
+            .lone_records()
+            .iter()
+            .all(|record| record.chunk == Some(0))
+    );
+    let mut file = Vec::new();
+    carved.read_to_end(&mut file).unwrap();
+    // The magic of the chunk's third record.
+    let chunk = &mut file[EVTX_FILE_HEADER_SIZE..][..EVTX_CHUNK_SIZE];
+    let third = memchr_all(chunk, b"\x2a\x2a\0\0")[2];
+    chunk[third] = 0x2b;
+    let mut parser = EvtxParser::from_buffer(file).unwrap();
+    let mut ids = Vec::new();
+    let mut errors = 0;
+    for record in parser.records() {
+        match record {
+            Ok(record) => ids.push(record.event_record_id),
+            Err(_) => errors += 1,
+        }
+    }
+    assert_eq!(errors, 1);
+    let expected: Vec<u64> = (1..=30).filter(|&id| id != 3).collect();
+    assert_eq!(ids, expected);
+}
+
+/// Where `needle` is in `haystack`.
+fn memchr_all(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
+    haystack
+        .windows(needle.len())
+        .enumerate()
+        .filter(|(_, window)| *window == needle)
+        .map(|(at, _)| at)
+        .collect()
+}

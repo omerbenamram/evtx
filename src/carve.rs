@@ -18,8 +18,9 @@
 //! the carved chunks whose record holds up (its size fits a chunk and its copy of its size
 //! matches, its timestamp is from 1990 to 2100, and its BinXML is a template instance whose
 //! values end where it does). Records in a carved chunk's slack are not lone records: they are
-//! the chunk's, for `ParserSettings::recover_records`. Exact copies are dropped, and so is a
-//! record that a carved chunk holds as it is.
+//! the chunk's, for `ParserSettings::recover_records`. The records of a carved chunk past a
+//! byte of it that can't be read are lone records: the virtual file reads zeros there. Exact
+//! copies are dropped, and so is a record that a carved chunk holds as it is.
 //!
 //! A record's names and template are in its chunk, so each lone record's template is looked
 //! for, from the most to the least certain source:
@@ -46,9 +47,16 @@
 //!
 //! The lone records are written into chunks of their own, with their templates and names,
 //! which the virtual file holds after the carved chunks. The header of such a chunk names an ID
-//! range that the parser never starts a log at, so the records of the carved chunks come out in
-//! the order they did before, with the lone records after the last carved chunk. Their output
-//! is that of any record: all output formats and settings work on them.
+//! range that the parser never starts a log at. The parser reads from the oldest carved chunk
+//! to the end of the virtual file, then from its start: so the lone records come out after the
+//! records of the last carved chunk, and before those of the carved chunks that precede the
+//! oldest one, if any (the source holds a log that wrapped around, or several logs). Their
+//! output is that of any record: all output formats and settings work on them.
+//!
+//! The chunks of lone records are held in memory, from the scan until the [`CarvedEvtx`] is
+//! dropped: about as much memory as the lone records and their templates take up, 64 KiB for
+//! each chunk. The records themselves are not held while they are found: only where each one
+//! is, and a hash of it to drop copies.
 //!
 //! [`EvtxParser`]: crate::EvtxParser
 //!
@@ -244,7 +252,8 @@ impl<R: Read + Seek> CarvedEvtx<R> {
 
     /// The records found outside every carved chunk, in the order found, and where each one's
     /// template came from (see the [module docs](self)). The virtual file holds them in chunks
-    /// of their own, after the carved ones: chunk `chunk_offsets().len()` and on.
+    /// of their own, after the carved ones: chunk `chunk_offsets().len()` and on. Those chunks
+    /// are held in memory (see the [module docs](self#lone-records)).
     pub fn lone_records(&self) -> &[LoneRecord] {
         &self.lone_records
     }
@@ -453,9 +462,6 @@ fn find_chunks<R: Read + Seek>(
             let Some(header) = looks_like_a_chunk(&chunk) else {
                 continue;
             };
-            if let Some(lone) = lone.as_deref_mut() {
-                lone.chunk_at(offset);
-            }
             chunk[head..available].copy_from_slice(&held[head..available]);
             chunk[available..].fill(0);
             // It ends at the first of its bytes that could not be read: the zeros there would
@@ -463,6 +469,11 @@ fn find_chunks<R: Read + Seek>(
             let after = found.holes.partition_point(|hole| hole.end <= offset);
             let hole = found.holes.get(after).map_or(u64::MAX, |hole| hole.start);
             let limit = hole.min(offset + available as u64);
+            // Past that, the virtual file reads zeros for it: a record whose bytes are there is
+            // a lone record.
+            if let Some(lone) = lone.as_deref_mut() {
+                lone.chunk_at(offset..limit);
+            }
             // A chunk without CRC32s (`NO_CRC32`) can't show that its records are intact.
             let records = &chunk[EVTX_CHUNK_HEADER_SIZE..header.free_space_offset as usize];
             if checksum_ieee(records) == header.events_checksum {
@@ -722,17 +733,27 @@ mod tests {
             let mut image = vec![0u8; chunks_at];
             image.extend_from_slice(chunks);
             let bad = chunks_at as u64 + 8192;
-            let source = BadSectors {
-                inner: Cursor::new(image),
+            let source = || BadSectors {
+                inner: Cursor::new(image.clone()),
                 bad: bad..bad + 8,
             };
-            let carved = CarvedEvtx::new(source).unwrap();
+            let chunks_only = CarveOptions::new().lone_records(false);
+            let carved = CarvedEvtx::with_options(source(), chunks_only).unwrap();
             assert_eq!(carved.chunk_offsets().len(), 26);
             assert_eq!(carved.unreadable_bytes(), 4096);
             let mut parser = EvtxParser::from_read_seek(carved).unwrap();
             let ids = record_ids(&mut parser);
             assert_eq!(ids.len(), 9 + (2261 - 91));
             assert!(ids.range(..92).eq(&(1..=9).collect::<BTreeSet<u64>>()));
+
+            // The records whose bytes are all past the bad page are found on their own.
+            let carved = CarvedEvtx::new(source()).unwrap();
+            let lone = carved.lone_records().len();
+            assert!(lone > 50, "{lone}");
+            let mut parser = EvtxParser::from_read_seek(carved).unwrap();
+            let all = record_ids(&mut parser);
+            assert!(all.is_superset(&ids));
+            assert_eq!(all.len(), ids.len() + lone);
         }
     }
 

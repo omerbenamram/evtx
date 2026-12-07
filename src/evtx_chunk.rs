@@ -430,10 +430,16 @@ impl<'a> IterRawRecords<'a> {
     /// and trailing size copy check out, whose record starts by the chunk's last record and
     /// ends in the live area, and whose ID is in the chunk header's range. A chunk caught
     /// while it was being reused (a volume shadow copy's, say) also holds records of the
-    /// log's other pass over it, whose IDs are outside that range.
+    /// log's other pass over it, whose IDs are outside that range. A range that is reversed
+    /// says nothing about the IDs, and any ID goes: the chunks that carving writes for lone
+    /// records have one (see `crate::carve`).
     fn find_live_record(&self, mut from: u64) -> Option<u64> {
         let header = &self.chunk.header;
-        let ids = header.first_event_record_id..=header.last_event_record_id;
+        let ids = if header.first_event_record_id > header.last_event_record_id {
+            0..=u64::MAX
+        } else {
+            header.first_event_record_id..=header.last_event_record_id
+        };
         let live_end = self.live_end();
         // Search up to the magic of a record at the last record's offset.
         let search_end = live_end.min(u64::from(header.last_event_record_data_offset) + 4);

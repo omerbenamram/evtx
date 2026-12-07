@@ -235,17 +235,20 @@ impl EvtxDump {
                 self.input.display()
             );
             let lone = carved.lone_records();
-            if !lone.is_empty() {
+            // A record that doesn't fit in a chunk with its templates is not rendered.
+            let left_out = lone.iter().filter(|record| record.chunk.is_none()).count();
+            let rendered = lone.len() - left_out;
+            if rendered > 0 {
                 let made_up = lone
                     .iter()
                     .filter(|record| {
-                        record.template == TemplateOrigin::MadeUp
-                            || record.nested_templates.contains(&TemplateOrigin::MadeUp)
+                        record.chunk.is_some()
+                            && (record.template == TemplateOrigin::MadeUp
+                                || record.nested_templates.contains(&TemplateOrigin::MadeUp))
                     })
                     .count();
                 eprintln!(
-                    "Found {} records outside the carved chunks{}",
-                    lone.len(),
+                    "Found {rendered} records outside the carved chunks{}",
                     match made_up {
                         0 => String::new(),
                         n => format!(
@@ -254,6 +257,13 @@ impl EvtxDump {
                         ),
                     }
                 );
+            }
+            if left_out > 0 {
+                eprintln!(
+                    "Left out {left_out} records outside the carved chunks: they are too large \
+                     to write with their templates (see -v for where they are)"
+                );
+                self.missing.records += left_out as u64;
             }
             self.missing.unread_bytes = carved.unreadable_bytes();
             if carved.unreadable_bytes() > 0 {

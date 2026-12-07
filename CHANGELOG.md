@@ -20,22 +20,32 @@ and this project adheres to
   whose template is found nowhere still comes out, with its ID and time, under a made-up
   template: `<Event><UnknownTemplate TemplateId="0x…"><Value0 Type="…">…</Value0>…`, one
   element for each value, with the value's type. The records are written into new chunks that
-  the virtual file holds after the carved ones, so they come out after the records of the
-  carved chunks, in every output format.
+  the virtual file holds after the carved ones, so they come out after the records of the last
+  carved chunk, in every output format. When the oldest carved chunk (the one with the lowest
+  record ID, where the parser starts) is not the first one found, the records of the carved
+  chunks before it come out after the lone records. Records of a carved chunk past a byte of
+  it that can't be read are found the same way, and use that chunk's templates. The chunks of
+  these records are held in memory, about as much as the records and their templates take up;
+  the records are not held while they are found.
 - `CarveOptions` and `CarvedEvtx::with_options` choose whether to look for these records
   (`lone_records`, on by default) and give a WEVT cache to find their templates in
   (`wevt_cache`, with the `wevt_templates` feature). `CarvedEvtx::lone_records()` lists them,
   as `LoneRecord`s: offset, size, record ID, time, the chunk of the virtual file it is in, and
   where its template and nested templates came from (`TemplateOrigin`).
 - `evtx_dump --carve` prints `Found N records outside the carved chunks` on standard error
-  when it finds any, and how many of them have a template that was not found. With `-v` it
+  when it writes any, and how many of them have a template that was not found. With `-v` it
   prints one line for each, with its offset and the origin of its templates.
   `--wevt-cache` is used to find their templates too.
 
 ### Changed
 
 - `evtx_dump --carve` fails only when it finds no chunks and no records. Its message is now
-  `No EVTX chunks or records were found in …`.
+  `No EVTX chunks or records were found in …`. A record outside the carved chunks that is too
+  large to write with its templates is left out, said so on standard error, and counted as a
+  record that could not be read: the exit status is 3.
+- After a record of a chunk that can't be read, the parser looks for the next record by its
+  ID in the range the chunk header names. When that range is reversed (its first ID is after
+  its last), it now takes any ID, where before it found no more records in the chunk.
 - The virtual file of `CarvedEvtx` has the chunks that hold these records after the
   carved chunks, and its `len()` and the chunk count in its file header count them. Such a
   chunk's header names an ID range whose first ID is above its last, so that the parser never
