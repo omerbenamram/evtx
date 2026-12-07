@@ -23,10 +23,14 @@
 
 /// How much a sub-block decodes to.
 pub(crate) const SUB_BLOCK_SIZE: usize = 4096;
+/// How many bytes a sub-block takes at most, with its header.
+pub(crate) const MAX_SUB_BLOCK_LEN: usize = 2 + SUB_BLOCK_SIZE;
 /// How many clusters a compression unit has.
 pub(crate) const CLUSTERS_PER_UNIT: usize = 16;
 /// The header of a sub-block stored as it is: 4096 bytes, not compressed.
 pub(crate) const STORED_HEADER: u16 = 0x3FFF;
+/// The cluster sizes that NTFS compression allows, the most common first.
+pub(crate) const CLUSTER_SIZES: [u32; 4] = [4096, 2048, 1024, 512];
 
 /// Why a sub-block could not be decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,37 +53,43 @@ pub(crate) fn parse_header(header: u16) -> Option<(bool, usize)> {
     (header & 0x7000 == 0x3000).then_some((header & 0x8000 != 0, usize::from(header & 0x0FFF) + 1))
 }
 
+/// How many bytes the sub-block at the start of `input` takes, with its header, if its header
+/// is one.
+pub(crate) fn sub_block_len(input: &[u8]) -> Option<usize> {
+    let header = u16::from_le_bytes([*input.first()?, *input.get(1)?]);
+    parse_header(header).map(|(_, len)| 2 + len)
+}
+
+/// The header of a compressed sub-block whose tokens take `len` bytes.
+#[cfg(test)]
+pub(crate) fn compressed_header(len: usize) -> [u8; 2] {
+    (0xB000 | (len as u16 - 1)).to_le_bytes()
+}
+
 /// Decodes the sub-block at the start of `input` into `out`, filling it to 4 KiB with zeros.
-/// Gives how many bytes of `input` it takes, with its header, and what was wrong with its
-/// tokens, if anything: then `out` holds what they decoded to before that. Its header says
-/// where the next sub-block starts, so a damaged sub-block does not hide the ones after it.
+/// Gives how many bytes of `input` it takes, with its header. A sub-block whose tokens are
+/// damaged decodes to what they decoded to before the damage, then zeros: its header says
+/// where the next sub-block starts, so it does not hide the ones after it.
 ///
 /// The work is bounded by the sub-block's length, at most 4098 bytes, and its output, 4 KiB.
 pub(crate) fn decode_sub_block(
     input: &[u8],
     out: &mut [u8; SUB_BLOCK_SIZE],
-) -> Result<(usize, Option<Error>), Error> {
-    decode_sub_block_to(input, out, SUB_BLOCK_SIZE)
+) -> Result<usize, Error> {
+    decode_sub_block_start(input, out, SUB_BLOCK_SIZE)
 }
 
 /// Decodes the first `len` bytes of the sub-block at the start of `input` into `out`, as
 /// [`decode_sub_block`] does, and a few more: the tokens are decoded up to the first that ends
-/// past `len`. The bytes of `out` past that are not written, except that it is filled to
-/// `len` with zeros. This tells whether a sub-block starts with a chunk header for the cost of
-/// the header: the bytes before a chunk magic can be a sub-block's header by chance.
+/// past `len`. The bytes of `out` past that are not written, except that it is filled to `len`
+/// with zeros. This tells whether a sub-block starts with a chunk header for the cost of the
+/// header: the bytes before a chunk magic can be a sub-block's header by chance.
 pub(crate) fn decode_sub_block_start(
     input: &[u8],
     out: &mut [u8; SUB_BLOCK_SIZE],
     len: usize,
-) -> Result<(usize, Option<Error>), Error> {
-    decode_sub_block_to(input, out, len.min(SUB_BLOCK_SIZE))
-}
-
-fn decode_sub_block_to(
-    input: &[u8],
-    out: &mut [u8; SUB_BLOCK_SIZE],
-    limit: usize,
-) -> Result<(usize, Option<Error>), Error> {
+) -> Result<usize, Error> {
+    let limit = len.min(SUB_BLOCK_SIZE);
     let header = match input {
         [low, high, ..] => u16::from_le_bytes([*low, *high]),
         _ => return Err(Error::Truncated),
@@ -87,30 +97,20 @@ fn decode_sub_block_to(
     if header == 0 {
         return Err(Error::End);
     }
-    let (compressed, len) = parse_header(header).ok_or(Error::BadHeader)?;
-    let payload = input.get(2..2 + len).ok_or(Error::Truncated)?;
+    let (compressed, payload_len) = parse_header(header).ok_or(Error::BadHeader)?;
+    let payload = input.get(2..2 + payload_len).ok_or(Error::Truncated)?;
     if !compressed {
-        if len != SUB_BLOCK_SIZE {
+        if payload_len != SUB_BLOCK_SIZE {
             return Err(Error::BadHeader);
         }
         out[..limit].copy_from_slice(&payload[..limit]);
-        return Ok((2 + len, None));
+        return Ok(2 + payload_len);
     }
-    let (decoded, damage) = match decode_compressed(payload, out, limit) {
-        Ok(decoded) => (decoded, None),
-        Err((damage, decoded)) => (decoded, Some(damage)),
-    };
+    let decoded = decode_compressed(payload, out, limit).unwrap_or_else(|(_, decoded)| decoded);
     if decoded < limit {
         out[decoded..limit].fill(0);
     }
-    Ok((2 + len, damage))
-}
-
-/// How many bytes the sub-block at the start of `input` takes, with its header, if its header
-/// is one.
-fn sub_block_len(input: &[u8]) -> Option<usize> {
-    let header = u16::from_le_bytes([*input.first()?, *input.get(1)?]);
-    parse_header(header).map(|(_, len)| 2 + len)
+    Ok(2 + payload_len)
 }
 
 /// Decodes the tokens of a compressed sub-block into `out`, up to the first that ends past
@@ -198,7 +198,7 @@ impl Clusters {
     /// The cluster sizes that NTFS compression allows, the most common first, each with each
     /// start at a 512-byte sector: 15 in all.
     pub(crate) fn all() -> impl Iterator<Item = Clusters> {
-        [4096u32, 2048, 1024, 512].into_iter().flat_map(|size| {
+        CLUSTER_SIZES.into_iter().flat_map(|size| {
             (0..size)
                 .step_by(512)
                 .map(move |phase| Clusters { size, phase })
@@ -222,111 +222,217 @@ impl Clusters {
     }
 }
 
+/// How the compression units of a file follow each other on disk, each from the first cluster
+/// after the data of the one before it and the header of zero that ends it. When a unit's data
+/// fills its last cluster, ntfs-3g writes that header in a cluster of its own, and Windows may
+/// write none: `marker_on_boundary` says whether two zeros on the cluster boundary after such a
+/// unit are taken for its end marker or for the start of the next unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Units {
+    pub(crate) clusters: Clusters,
+    pub(crate) marker_on_boundary: bool,
+}
+
 /// What [`decode_units`] decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Decoded {
     /// How much of `out` it filled.
     pub(crate) len: usize,
-    /// How many bytes of the input that took.
+    /// How many bytes of the input the units decoded take.
     pub(crate) input_len: usize,
+    /// How many bytes of the input decoding looked at: `input[..read_len]` decodes the same.
+    pub(crate) read_len: usize,
     /// Whether a compression unit's data ended on a cluster boundary with two zeros there:
     /// they can be its end marker, in a cluster of its own, or the start of the next unit,
     /// stored as it is. `marker_on_boundary` said which they were taken to be.
     pub(crate) ambiguous: bool,
+    /// How many bytes it decoded or copied: the work it did.
+    pub(crate) work: usize,
+}
+
+/// The sub-blocks of the first compression unit that [`decode_units`] decodes, which are the
+/// same whatever the clusters: the clusters only say how many of them the unit has. Kept between
+/// decodes of one input into one `out`, each is decoded once, unless a decode with fewer of them
+/// wrote over it in `out`.
+#[derive(Debug, Default)]
+pub(crate) struct Prefix {
+    /// Where each sub-block decoded so far ends in the input.
+    ends: Vec<usize>,
+    /// Why there is no sub-block after them, if that is known, and how much of the input that
+    /// took to tell.
+    stop: Option<(Error, usize)>,
+    /// How many of them `out` holds, as they decode.
+    in_out: usize,
+}
+
+impl Prefix {
+    /// Decodes the first `count` sub-blocks into `out`, those that it does not hold yet. Gives
+    /// how many there are: fewer when [`Prefix::stop`] says why.
+    fn fill(&mut self, input: &[u8], count: usize, out: &mut [u8], work: &mut usize) -> usize {
+        let mut n = self.in_out.min(count);
+        while n < count {
+            if n == self.ends.len() && self.stop.is_some() {
+                break;
+            }
+            let at = n.checked_sub(1).map_or(0, |last| self.ends[last]);
+            match decode_sub_block_into(&input[at..], &mut out[n * SUB_BLOCK_SIZE..]) {
+                Ok(taken) => {
+                    *work += SUB_BLOCK_SIZE;
+                    if n == self.ends.len() {
+                        self.ends.push(at + taken);
+                    }
+                    n += 1;
+                }
+                Err(error) => {
+                    self.stop = Some((error, looked_at(input, at, error)));
+                    break;
+                }
+            }
+        }
+        self.in_out = n;
+        n
+    }
+}
+
+/// Decodes the sub-block at the start of `input` into `out`: straight into it when it has room
+/// for 4 KiB, else its first bytes. Gives how many bytes of `input` it takes.
+fn decode_sub_block_into(input: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+    if let Some(out) = out.first_chunk_mut::<SUB_BLOCK_SIZE>() {
+        return decode_sub_block(input, out);
+    }
+    let mut sub_block = [0u8; SUB_BLOCK_SIZE];
+    let taken = decode_sub_block(input, &mut sub_block)?;
+    out.copy_from_slice(&sub_block[..out.len()]);
+    Ok(taken)
+}
+
+/// How far into `input` the decode of the sub-block at `at` that failed with `error` looked.
+fn looked_at(input: &[u8], at: usize, error: Error) -> usize {
+    let len = match error {
+        Error::Truncated => sub_block_len(&input[at..]).unwrap_or(2),
+        _ => 2,
+    };
+    (at + len).min(input.len())
 }
 
 /// Decodes the data of a file that NTFS compressed, from the start of the sub-block at
 /// `input[0]` (at offset `start` in the source), into `out`, until `out` is full or the input
 /// ends. That sub-block is the one at `out_in_unit` bytes into its compression unit, a multiple
-/// of 4 KiB.
-///
-/// It takes the compression units of the file to follow each other on disk, each from the
-/// first cluster after the data of the one before it and the header of zero that ends it, as
-/// NTFS writes a file that is not fragmented. When a unit's data fills its last cluster,
-/// ntfs-3g writes that header in a cluster of its own, and Windows may write none:
-/// `marker_on_boundary` says whether two zeros on the cluster boundary after such a unit are
-/// taken for its end marker or for the start of the next unit.
+/// of 4 KiB. The units are taken to follow each other as `units` says, as NTFS writes a file
+/// that is not fragmented.
 ///
 /// A unit after the first whose sub-block headers do not hold up, or that takes more than 15
 /// clusters, is taken to be stored as it is. Decoding stops where the input ends, and where the
 /// first unit's headers do not hold up: what decoded before that is kept.
+///
+/// `prefix` keeps the sub-blocks of the first unit between decodes of `input` into `out` with
+/// other `units`: give each new input or `out` a new one.
 ///
 /// Each unit takes at most 15 sub-blocks or 16 clusters of input, so the work is bounded by the
 /// size of `out`.
 pub(crate) fn decode_units(
     input: &[u8],
     start: u64,
-    clusters: Clusters,
-    marker_on_boundary: bool,
+    units: Units,
     out_in_unit: usize,
+    prefix: &mut Prefix,
     out: &mut [u8],
 ) -> Decoded {
+    let Units {
+        clusters,
+        marker_on_boundary,
+    } = units;
     let unit_size = clusters.unit_size();
-    let mut sub_block = [0u8; SUB_BLOCK_SIZE];
-    let mut at = 0usize;
-    let mut len = 0usize;
-    let mut first = true;
-    let mut ambiguous = false;
-    let mut in_unit = out_in_unit;
-    while len < out.len() && at < input.len() {
-        let unit_start = at;
-        // How much of `out` this unit fills.
-        let wanted = (unit_size - in_unit).min(out.len() - len);
-        let compressed = decode_unit(
-            &input[at..],
-            wanted,
-            first,
-            clusters,
-            &mut sub_block,
-            &mut out[len..len + wanted],
-        );
-        match compressed {
-            Ok(taken) => {
-                at += taken;
-                len += wanted;
-                if len < out.len() && input.get(at..at + 2) == Some(&[0, 0]) {
-                    let offset = start + at as u64;
-                    let on_boundary = clusters.next_boundary(offset) == offset;
-                    ambiguous |= on_boundary;
-                    if !on_boundary || marker_on_boundary {
-                        at += 2;
-                    }
+    let mut decoded = Decoded {
+        len: 0,
+        input_len: 0,
+        read_len: 0,
+        ambiguous: false,
+        work: 0,
+    };
+    // The first unit: it started before the input, so it takes as much of it as it needs.
+    let wanted = (unit_size - out_in_unit).min(out.len());
+    let count = wanted.div_ceil(SUB_BLOCK_SIZE);
+    let n = prefix.fill(input, count, &mut out[..wanted], &mut decoded.work);
+    let mut at = n.checked_sub(1).map_or(0, |last| prefix.ends[last]);
+    decoded.read_len = at;
+    if n < count {
+        let (error, looked) = prefix.stop.unwrap_or((Error::Truncated, input.len()));
+        decoded.read_len = looked;
+        if error != Error::End {
+            decoded.len = (n * SUB_BLOCK_SIZE).min(wanted);
+            decoded.input_len = at;
+            return decoded;
+        }
+        // The rest of the unit is zeros.
+        out[n * SUB_BLOCK_SIZE..wanted].fill(0);
+    }
+    decoded.len = wanted;
+    // Whether the unit before was compressed: then it can have an end marker.
+    let mut compressed = true;
+    while decoded.len < out.len() {
+        if compressed {
+            let marker = input.get(at..at + 2);
+            decoded.read_len = decoded.read_len.max((at + 2).min(input.len()));
+            if marker == Some(&[0, 0]) {
+                let offset = start + at as u64;
+                let on_boundary = clusters.next_boundary(offset) == offset;
+                decoded.ambiguous |= on_boundary;
+                if !on_boundary || marker_on_boundary {
+                    at += 2;
                 }
             }
-            // The input ends in the unit, or the first unit's headers do not hold up.
+        }
+        at = (clusters.next_boundary(start + at as u64) - start) as usize;
+        if at >= input.len() {
+            break;
+        }
+        let unit_start = at;
+        let wanted = unit_size.min(out.len() - decoded.len);
+        let unit_out = &mut out[decoded.len..decoded.len + wanted];
+        let mut looked = 0;
+        let unit = decode_unit(
+            &input[at..],
+            clusters,
+            unit_out,
+            &mut decoded.work,
+            &mut looked,
+        );
+        decoded.read_len = decoded.read_len.max(unit_start + looked);
+        match unit {
+            Ok(taken) => {
+                at += taken;
+                decoded.len += wanted;
+                compressed = true;
+            }
+            // The input ends in the unit.
             Err(UnitError {
-                decoded,
+                decoded: len,
                 taken,
-                input_ends,
-            }) if first || input_ends => {
-                len += decoded;
+                input_ends: true,
+            }) => {
+                decoded.len += len;
                 at += taken;
                 break;
             }
             // Stored as it is: 16 clusters.
             Err(_) => {
                 let held = (input.len() - unit_start).min(wanted);
-                out[len..len + held].copy_from_slice(&input[unit_start..unit_start + held]);
-                len += held;
-                if held < wanted || len == out.len() {
+                unit_out[..held].copy_from_slice(&input[unit_start..unit_start + held]);
+                decoded.work += held;
+                decoded.len += held;
+                decoded.read_len = decoded.read_len.max(unit_start + held);
+                if held < wanted || decoded.len == out.len() {
                     at = unit_start + held;
                     break;
                 }
                 at = unit_start + unit_size;
+                compressed = false;
             }
         }
-        first = false;
-        in_unit = 0;
-        if len < out.len() {
-            let next = clusters.next_boundary(start + at as u64);
-            at = (next - start) as usize;
-        }
     }
-    Decoded {
-        len,
-        input_len: at.min(input.len()),
-        ambiguous,
-    }
+    decoded.input_len = at.min(input.len());
+    decoded
 }
 
 /// Why [`decode_unit`] stopped.
@@ -339,41 +445,40 @@ struct UnitError {
     input_ends: bool,
 }
 
-/// Decodes the sub-blocks of one compression unit, from the start of `input`, into `out`,
-/// which is the part of the unit wanted. Gives how many bytes of `input` they take.
+/// Decodes the sub-blocks of a compression unit after the first, from the start of `input`,
+/// into `out`, which is the part of the unit wanted. Gives how many bytes of `input` they take,
+/// and sets `looked` to how many it looked at.
 fn decode_unit(
     input: &[u8],
-    wanted: usize,
-    first: bool,
     clusters: Clusters,
-    sub_block: &mut [u8; SUB_BLOCK_SIZE],
     out: &mut [u8],
+    work: &mut usize,
+    looked: &mut usize,
 ) -> Result<usize, UnitError> {
-    // A compressed unit saves at least a cluster. The first unit started before the input.
-    let limit = if first {
-        input.len()
-    } else {
-        input
-            .len()
-            .min(clusters.unit_size() - clusters.size as usize)
-    };
+    // A compressed unit saves at least a cluster.
+    let limit = input
+        .len()
+        .min(clusters.unit_size() - clusters.size as usize);
     let mut at = 0usize;
     let mut len = 0usize;
-    while len < wanted {
-        match decode_sub_block(&input[at..limit], sub_block) {
+    while len < out.len() {
+        match decode_sub_block_into(&input[at..limit], &mut out[len..]) {
             // A damaged sub-block keeps what it decoded to.
-            Ok((taken, _)) => {
-                let n = SUB_BLOCK_SIZE.min(wanted - len);
-                out[len..len + n].copy_from_slice(&sub_block[..n]);
+            Ok(taken) => {
+                let n = SUB_BLOCK_SIZE.min(out.len() - len);
+                *work += n;
                 at += taken;
                 len += n;
+                *looked = at;
             }
             // The rest of the unit is zeros.
-            Err(Error::End) if len > 0 || first => {
+            Err(Error::End) if len > 0 => {
+                *looked = at + 2;
                 out[len..].fill(0);
                 return Ok(at);
             }
             Err(error) => {
+                *looked = looked_at(input, at, error);
                 // A sub-block that goes on past the 15 clusters that a compressed unit takes at
                 // most, and not past the input, shows that the unit is not compressed.
                 let input_ends = error == Error::Truncated
@@ -393,20 +498,29 @@ fn decode_unit(
 mod tests {
     use super::*;
 
+    /// The sub-block at the start of `input`, decoded, or what is wrong with it or with its
+    /// tokens.
     fn decode(input: &[u8]) -> Result<(usize, Vec<u8>), Error> {
         let mut out = [0xAAu8; SUB_BLOCK_SIZE];
-        match decode_sub_block(input, &mut out)? {
-            (taken, None) => Ok((taken, out.to_vec())),
-            (_, Some(damage)) => Err(damage),
+        let taken = decode_sub_block(input, &mut out)?;
+        if let Some((true, len)) = parse_header(u16::from_le_bytes([input[0], input[1]])) {
+            decode_compressed(&input[2..2 + len], &mut [0; SUB_BLOCK_SIZE], SUB_BLOCK_SIZE)
+                .map_err(|(damage, _)| damage)?;
         }
+        Ok((taken, out.to_vec()))
     }
 
     /// A compressed sub-block with `payload` after its header.
     fn compressed(payload: &[u8]) -> Vec<u8> {
-        let header = 0xB000 | (payload.len() as u16 - 1);
-        let mut block = header.to_le_bytes().to_vec();
-        block.extend_from_slice(payload);
-        block
+        [&compressed_header(payload.len())[..], payload].concat()
+    }
+
+    fn decode_units_once(input: &[u8], clusters: Clusters, out: &mut [u8]) -> Decoded {
+        let units = Units {
+            clusters,
+            marker_on_boundary: true,
+        };
+        decode_units(input, 0, units, 0, &mut Prefix::default(), out)
     }
 
     #[test]
@@ -492,8 +606,8 @@ mod tests {
         let mut input = compressed(&[0b100, b'a', b'b', 0xFF, 0xFF]);
         input.extend_from_slice(&compressed(&[0, b'c', b'd']));
         let mut out = [0xAAu8; SUB_BLOCK_SIZE];
-        let (taken, damage) = decode_sub_block(&input, &mut out).unwrap();
-        assert_eq!((taken, damage), (7, Some(Error::BadBackReference)));
+        assert_eq!(decode_sub_block(&input, &mut out), Ok(7));
+        assert_eq!(decode(&input), Err(Error::BadBackReference));
         assert_eq!(&out[..3], b"ab\0");
         assert!(out[2..].iter().all(|&b| b == 0));
 
@@ -502,7 +616,7 @@ mod tests {
             phase: 0,
         };
         let mut unit = vec![0u8; 2 * SUB_BLOCK_SIZE];
-        let decoded = decode_units(&input, 0, clusters, true, 0, &mut unit);
+        let decoded = decode_units_once(&input, clusters, &mut unit);
         assert_eq!(decoded.len, 2 * SUB_BLOCK_SIZE);
         assert_eq!(&unit[..2], b"ab");
         assert_eq!(&unit[SUB_BLOCK_SIZE..SUB_BLOCK_SIZE + 3], b"cd\0");
@@ -526,7 +640,7 @@ mod tests {
         input.extend_from_slice(&run_of(b'c'));
         input.extend_from_slice(&compressed(&[0; 100])[..10]);
         let mut out = vec![0x55u8; 4 * SUB_BLOCK_SIZE];
-        let decoded = decode_units(&input, 0, clusters, true, 0, &mut out);
+        let decoded = decode_units_once(&input, clusters, &mut out);
         assert_eq!(decoded.len, 3 * SUB_BLOCK_SIZE);
         assert!(
             out[2 * SUB_BLOCK_SIZE..3 * SUB_BLOCK_SIZE]

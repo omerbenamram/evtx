@@ -3,7 +3,7 @@ use crate::err::{
 };
 
 use crate::evtx_record::{
-    EVTX_RECORD_HEADER_SIZE, EVTX_RECORD_MAGIC, EvtxRecord, EvtxRecordHeader,
+    EVTX_RECORD_HEADER_SIZE, EVTX_RECORD_MAGIC, EvtxRecord, EvtxRecordHeader, whole_record_end,
 };
 use crate::utils::bytes;
 
@@ -100,10 +100,7 @@ impl EvtxChunkData {
 
     pub fn validate_data_checksum(&self) -> bool {
         self.header.flags.contains(ChunkFlags::NO_CRC32)
-            || self
-                .data
-                .get(EVTX_CHUNK_HEADER_SIZE..self.header.free_space_offset as usize)
-                .is_some_and(|data| self.header.events_checksum == checksum_ieee(data))
+            || events_crc_matches(&self.data, &self.header)
     }
 
     pub fn validate_header_checksum(&self) -> bool {
@@ -438,10 +435,7 @@ impl<'a> IterRawRecords<'a> {
         // Search up to the magic of a record at the last record's offset.
         let search_end = live_end.min(u64::from(header.last_event_record_data_offset) + 4);
         while let Some(pos) = self.find_magic(from, search_end) {
-            if let Ok((raw, end)) = self.record_at(pos, true)
-                && end <= live_end
-                && ids.contains(&raw.event_record_id)
-            {
+            if whole_record_end(self.chunk.data, pos as usize, live_end as usize, &ids).is_some() {
                 return Some(pos);
             }
             from = pos + 1;
@@ -591,6 +585,14 @@ impl EvtxChunkHeader {
 
 /// The CRC32 of a chunk's header, the one its `header_chunk_checksum` holds: bytes 0..120 and
 /// 128..512 of the chunk.
+/// Whether the CRC32 of a chunk's records, from the end of its header to its free space, is
+/// the one its header gives. `chunk` can be cut short: then it does not match.
+pub(crate) fn events_crc_matches(chunk: &[u8], header: &EvtxChunkHeader) -> bool {
+    chunk
+        .get(EVTX_CHUNK_HEADER_SIZE..header.free_space_offset as usize)
+        .is_some_and(|records| checksum_ieee(records) == header.events_checksum)
+}
+
 pub(crate) fn chunk_header_crc(chunk: &[u8]) -> u32 {
     let mut hasher = crc32fast::Hasher::new();
     hasher.update(&chunk[..120]);

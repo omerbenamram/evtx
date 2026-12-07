@@ -242,8 +242,9 @@ impl EvtxDump {
             if carved.chunk_offsets().is_empty() {
                 bail!("No EVTX chunks were found in {}", self.input.display());
             }
-            for (number, offset) in carved.chunk_offsets().iter().enumerate() {
-                match carved.compressed_chunk(number) {
+            for (number, chunk) in carved.chunks().enumerate() {
+                let offset = chunk.offset;
+                match chunk.compressed {
                     Some(compressed) => log::info!(
                         "chunk {number}: offset {offset} ({offset:#x}), NTFS-compressed: \
                          {} bytes of LZNT1 data, {}",

@@ -11,6 +11,7 @@ use crate::guid::Guid;
 use crate::utils::bytes;
 use crate::utils::windows::filetime_to_timestamp;
 use std::borrow::Cow;
+use std::ops::RangeInclusive;
 
 pub use jiff::Timestamp;
 #[allow(unused)]
@@ -61,6 +62,27 @@ impl SerializedEvtxRecord<Vec<u8>> {
             recovered: self.recovered,
         })
     }
+}
+
+/// Where the record at `at` in a chunk's `data` ends, if it is whole: its header parses (its
+/// magic, a timestamp in range), its size holds the header and the copy of the size, it ends by
+/// `live_end` with that copy, and its ID is in `ids`, the chunk header's range. This is what
+/// the parser takes for a live record when it looks for one past damage, and what carving
+/// takes for a record that decoded right.
+pub(crate) fn whole_record_end(
+    data: &[u8],
+    at: usize,
+    live_end: usize,
+    ids: &RangeInclusive<u64>,
+) -> Option<usize> {
+    let header = EvtxRecordHeader::from_bytes_at(data, at).ok()?;
+    let size = header.data_size as usize;
+    let end = at.checked_add(size)?;
+    (size >= EVTX_RECORD_HEADER_SIZE + 4
+        && end <= live_end.min(data.len())
+        && bytes::read_u32_le(data, end - 4) == Some(header.data_size)
+        && ids.contains(&header.event_record_id))
+    .then_some(end)
 }
 
 impl EvtxRecordHeader {
