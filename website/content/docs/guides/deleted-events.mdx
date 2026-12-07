@@ -72,6 +72,39 @@ Things to know:
 
 In Python it is `PyEvtxParser("disk.raw", carve=True)`, and `parser.carved_chunk_offsets` holds the offset of each chunk. It needs version 0.17 or later of the `evtx` package. See [evtx in Python](/docs/python/evtx).
 
+### Logs that NTFS compressed
+
+<Callout title="Not in a release yet" type="warn">
+Carving compressed logs is merged but not released: it ships with the next release of `evtx`.
+</Callout>
+
+Windows often keeps `winevt\Logs` compressed. On disk such a log is NTFS compression (LZNT1), not chunks, and `--carve` decodes it where it finds it. Nothing changes in the command:
+
+```bash
+evtx_dump --carve -o jsonl ntfs.raw > carved.jsonl
+```
+
+```text
+Carved 41 chunks from ntfs.raw
+```
+
+`ntfs.raw` here is a 16 MB NTFS volume with 4 KiB clusters, made with `mkntfs` and `ntfs-3g`, whose `Windows\System32\winevt\Logs` folder is compressed and holds the same two sample logs. They take 872 KiB of the volume, compressed from 3.3 MB, and all 4,142 records come back. Before this, `--carve` found no chunks in it.
+
+```bash
+jq -r '.Event.System.Channel' carved.jsonl | sort | uniq -c
+```
+
+```text
+   2261 Security
+   1881 System
+```
+
+- `-v` says which chunks were compressed, and how: `chunk 0: offset 2527599 (0x26916f), NTFS-compressed: 25163 bytes of LZNT1 data, 4096-byte clusters`. The offset is where the chunk's compressed data starts.
+- Any cluster size that NTFS compresses with works: 512 bytes to 4 KiB. A chunk is checked with its CRC32, so a decoded chunk is the log's chunk.
+- NTFS stores a growing file in pieces. A chunk that is cut by the end of a piece keeps its records up to there: the rest is in another piece, which carving can't find. On a 256 MB test volume with 512-byte clusters, holding six copies of all the sample logs, 72 of the 168 logs were in pieces, and 1,663 of 100,025 distinct records were lost this way. With 4 KiB clusters, 14 logs were in pieces and 4 records were lost.
+- Such a chunk, and a damaged one, fails its CRC32, and its records are then checked one by one: each must be whole and have a record ID in the chunk's range. On the same test volume, 29 records passed that check with some values from another copy of the same log stored after the piece. Records of a chunk whose CRC32 matches are the log's.
+- Of the slack after a chunk's records, only the part in the same 16-cluster compression unit comes back, so `--recover-records` finds fewer old records in a compressed log than in the same log uncompressed.
+
 ## What is wrong with this log: `info`
 
 ```bash
