@@ -64,7 +64,7 @@ evtx_dump info -i Security.evtx                # the file and chunk headers, wit
 
 Clearing a log resets its chunks but leaves the old records in them. `--recover-records` reads those too, and the records left in the slack after a chunk's last record, and marks each one with `"recovered": true`.
 
-`--carve` is for when there is no usable log file. It takes any file (a disk image, unallocated space, a memory dump, a log whose file header is gone), parses every EVTX chunk it finds, and skips exact copies of a chunk:
+`--carve` is for when there is no usable log file. It takes any file (a disk image, unallocated space, a memory dump, a log whose file header is gone), parses every EVTX chunk it finds, and skips copies of a chunk it already has:
 
 - `evtx_dump --carve -o jsonl unallocated.bin`
 - `evtx_dump --carve --recover-records -v -o jsonl disk.raw` also reads the slack of each chunk, and lists where each chunk was found.

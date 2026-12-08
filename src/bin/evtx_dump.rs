@@ -275,8 +275,21 @@ impl EvtxDump {
                     self.input.display()
                 );
             }
-            for (number, offset) in carved.chunk_offsets().iter().enumerate() {
-                log::info!("chunk {number}: offset {offset} ({offset:#x})");
+            for (number, chunk) in carved.chunks().enumerate() {
+                let offset = chunk.offset;
+                match chunk.compressed {
+                    Some(compressed) => log::info!(
+                        "chunk {number}: offset {offset} ({offset:#x}), NTFS-compressed: \
+                         {} bytes of LZNT1 data, {}",
+                        compressed.compressed_len,
+                        compressed.cluster_size.map_or_else(
+                            || "cluster size unknown, only what decodes the same with each"
+                                .to_string(),
+                            |size| format!("{size}-byte clusters")
+                        )
+                    ),
+                    None => log::info!("chunk {number}: offset {offset} ({offset:#x})"),
+                }
             }
             for record in lone {
                 let offset = record.offset;
@@ -749,8 +762,9 @@ fn run_cli() -> Result<()> {
                 .long("carve")
                 .action(ArgAction::SetTrue)
                 .help(indoc!("Treats INPUT as raw data (a disk image, unallocated space, a memory dump, a damaged log) and
-                parses the EVTX chunks found anywhere in it, skipping exact copies. Prints how many it found;
-                with -v, where each one is. Combine with --recover-records to also carve their slack.
+                parses the EVTX chunks found anywhere in it, skipping copies of a chunk already found. Also finds the chunks of logs
+                that NTFS compressed (LZNT1), with any cluster size. Prints how many it found; with -v, where
+                each one is, and which were compressed. Combine with --recover-records to also carve their slack.
                 It also finds records outside every chunk (their chunk header is gone) and finds their
                 templates: in the record itself, in the rest of its lost chunk, in the carved chunks and
                 other such records (by template GUID, or by template ID and value types), or in the

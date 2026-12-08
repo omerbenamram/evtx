@@ -54,3 +54,10 @@ path = "fuzz_targets/wevt_pe.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "carve"
+path = "fuzz_targets/carve.rs"
+test = false
+doc = false
+bench = false

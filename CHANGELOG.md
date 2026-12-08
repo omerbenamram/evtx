@@ -10,6 +10,26 @@ and this project adheres to
 
 ### Added
 
+- `evtx_dump --carve` (and `evtx::carve::CarvedEvtx`) also finds the chunks of logs that NTFS
+  compressed, as Windows often keeps `winevt\Logs`. Such a log is on disk as LZNT1 data, in
+  which a raw scan finds no chunks. Each chunk is decoded with the cluster size of its volume
+  (512 bytes to 4 KiB, found by trying each until the chunk's CRC32 matches), and is then
+  carved, deduplicated and parsed like any other, with `--recover-records` too. Raw carving is
+  as fast as before. `evtx_dump --carve -v` says which chunks were compressed, and
+  `CarvedEvtx::chunks()` lists each carved chunk: where it was found and, for a compressed one,
+  how many compressed bytes it took and the cluster size (`CarvedEvtx::compressed_chunk(n)`
+  gives the same for chunk `n`). A chunk whose file is fragmented where the chunk is keeps its
+  records up to the fragment's end. A chunk whose records end in the first compression unit of
+  more than one cluster size keeps only what those decode the same (its first 4, 12 or 28 KiB),
+  and its cluster size is `None`: nothing shows which is right. When the bytes before a raw
+  chunk look like the start of compressed data, the chunk whose CRC32 matches is kept, then the
+  one with more whole records (a record is whole only with a time stamp that reads, among other
+  checks), then the chunk as it is if it has records that hold up past its first 4 KiB, and else
+  the decoded one. What chunks decode to is limited to 64 MiB plus 32 bytes for each byte of the
+  source, so that a crafted source can't make a carve take more than linear time; a volume of
+  compressed logs uses about 2 bytes for each of its own.
+  `scripts/make_ntfs_compressed_fixture.sh` builds the test data on an NTFS volume made with
+  `mkntfs` and `ntfs-3g`.
 - `evtx_dump --carve` and `CarvedEvtx` now also find records outside every carved chunk, such
   as the records of a chunk whose header was overwritten. Before, they were skipped. Each one
   is checked (its size and the copy of it at its end, a time between 1990 and 2100, and a body
@@ -47,6 +67,13 @@ and this project adheres to
 
 ### Changed
 
+- `evtx_dump --carve` (and `CarvedEvtx`) takes two chunks to be copies when their header and
+  records, up to the free space offset, are the same, whatever is in their slack after that.
+  It took them to be copies only when all 64 KiB were the same. Of two copies, the one of which
+  the source holds more is now kept, at the place of the first one found: a copy cut short in
+  its slack, by the end of the source or by the next chunk, gives way to a whole one. A copy cut
+  short in its records is still a chunk of its own. So a chunk that is in the source twice with
+  different slack is now carved once, with the slack of the copy found first.
 - `evtx_dump --carve` fails only when it finds no chunks and no records. Its message is now
   `No EVTX chunks or records were found in …`. A record outside the carved chunks that is too
   large to write with its templates is left out, said so on standard error, and counted as a

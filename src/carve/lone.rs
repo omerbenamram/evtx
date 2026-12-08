@@ -9,6 +9,8 @@ use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use super::compressed::Layout;
+use super::lznt1::Prefix;
 use super::portable::{
     ChunkWriter, Fail, Footprint, RecordToWrite, Request, Space, Template, Templates, Tok,
     instance_layout, made_up_template, read_chunk_template, read_definition_body, read_stream,
@@ -536,6 +538,9 @@ pub(super) struct CarvedChunk {
     pub(super) offset: u64,
     /// Where the bytes read for it end.
     pub(super) end: u64,
+    /// For a chunk decoded from NTFS-compressed data, how it decodes and how many bytes of it
+    /// are kept. Its templates are read from it decoded.
+    pub(super) decoded: Option<(Layout, usize)>,
     /// The record IDs its header names.
     pub(super) ids: Option<RangeInclusive<u64>>,
     /// The offset and GUID of each template definition of its template table.
@@ -558,6 +563,29 @@ fn read_window<R: Read + Seek>(source: &mut R, offset: u64, end: u64) -> Vec<u8>
         // What can't be read stays zeros.
         let _ = super::read_or_zero(source, offset, &mut window[..len]);
     }
+    window
+}
+
+/// A 64 KiB buffer that templates are read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Window {
+    /// The bytes of the source from `offset` up to `end`.
+    Source { offset: u64, end: u64 },
+    /// A carved chunk, by its number among them, as the virtual file holds it.
+    Carved(usize),
+}
+
+/// The 64 KiB of carved chunk `chunk`, as the virtual file holds them: zeros after its bytes.
+fn read_carved<R: Read + Seek>(source: &mut R, chunk: &CarvedChunk) -> Vec<u8> {
+    let Some((mut layout, held)) = chunk.decoded else {
+        return read_window(source, chunk.offset, chunk.end);
+    };
+    let mut input = vec![0u8; layout.read_len];
+    // What can't be read stays zeros.
+    let _ = super::read_or_zero(source, chunk.offset, &mut input);
+    let mut window = vec![0u8; EVTX_CHUNK_SIZE];
+    layout.decode(&input, chunk.offset, &mut Prefix::default(), &mut window);
+    window[held.min(EVTX_CHUNK_SIZE)..].fill(0);
     window
 }
 
@@ -907,8 +935,8 @@ struct Resolver<'s, R> {
     by_guid: HashMap<[u8; 16], usize>,
     /// The groups by template ID (the first 4 bytes of their GUID), in the order to try them.
     by_id: HashMap<u32, Vec<usize>>,
-    /// 64 KiB buffers of the source, by where they start and end, the last used last.
-    windows: Vec<((u64, u64), Rc<Vec<u8>>)>,
+    /// 64 KiB buffers of the source and of carved chunks, the last used last.
+    windows: Vec<(Window, Rc<Vec<u8>>)>,
     /// Where the lost chunks started that lone records define templates in, by the template
     /// ID and definition offset, in order.
     lone_definitions: HashMap<(u32, u32), Vec<u64>>,
@@ -927,8 +955,7 @@ struct Resolver<'s, R> {
 
 impl<R: Read + Seek> Resolver<'_, R> {
     /// The 64 KiB of the source at `offset`, up to `end`.
-    fn window(&mut self, offset: u64, end: u64) -> Rc<Vec<u8>> {
-        let key = (offset, end);
+    fn window(&mut self, key: Window) -> Rc<Vec<u8>> {
         if let Some(i) = self.windows.iter().position(|(at, _)| *at == key) {
             let entry = self.windows.remove(i);
             self.windows.push(entry);
@@ -936,8 +963,11 @@ impl<R: Read + Seek> Resolver<'_, R> {
             if self.windows.len() == WINDOWS_KEPT {
                 self.windows.remove(0);
             }
-            let window = Rc::new(read_window(self.source, offset, end));
-            self.windows.push((key, window));
+            let window = match key {
+                Window::Source { offset, end } => read_window(self.source, offset, end),
+                Window::Carved(chunk) => read_carved(self.source, &self.carved[chunk]),
+            };
+            self.windows.push((key, Rc::new(window)));
         }
         Rc::clone(&self.windows.last().expect("just pushed").1)
     }
@@ -946,7 +976,7 @@ impl<R: Read + Seek> Resolver<'_, R> {
         let end = base
             .saturating_add(EVTX_CHUNK_SIZE as u64)
             .min(self.source_len);
-        self.window(base, end)
+        self.window(Window::Source { offset: base, end })
     }
 
     fn add_template(&mut self, template: Template) -> usize {
@@ -1025,7 +1055,7 @@ impl<R: Read + Seek> Resolver<'_, R> {
             if ids.get(first).is_none_or(|id| id > range.end()) {
                 continue;
             }
-            let data = read_window(self.source, chunk.offset, chunk.end);
+            let data = read_carved(self.source, chunk);
             // The chunk's records, live and stale.
             let mut at = EVTX_CHUNK_HEADER_SIZE;
             while let Some(hit) = memchr::memmem::find(&data[at..], EVTX_RECORD_MAGIC) {
@@ -1115,8 +1145,7 @@ impl<R: Read + Seek> Resolver<'_, R> {
     fn load(&mut self, candidate: &Candidate) -> Option<usize> {
         let template = match *candidate {
             Candidate::Carved { chunk, def_offset } => {
-                let chunk = &self.carved[chunk];
-                let data = self.window(chunk.offset, chunk.end);
+                let data = self.window(Window::Carved(chunk));
                 read_chunk_template(&data, def_offset)
             }
             Candidate::Lost { base, def_offset } => {
@@ -1216,7 +1245,9 @@ impl<R: Read + Seek> Resolver<'_, R> {
         let after = self
             .carved
             .partition_point(|chunk| chunk.offset <= record.offset);
+        // A compressed chunk's bytes in the source are not its records.
         if let Some(chunk) = after.checked_sub(1).map(|i| &self.carved[i])
+            && chunk.decoded.is_none()
             && fits(chunk.offset)
         {
             return Some(chunk.offset);

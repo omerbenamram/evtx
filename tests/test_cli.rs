@@ -664,3 +664,22 @@ fn extract_wevt_templates_refuses_inputs_it_would_read_nothing_from() {
         assert_eq!(twice, once);
     }
 }
+
+#[test]
+fn it_carves_and_names_the_chunks_of_a_log_that_ntfs_compressed() {
+    // `samples/post-Security.evtx` on a volume with 512-byte clusters, compressed.
+    let image = samples_dir().join("ntfs_compressed/post-Security_c512.bin");
+    let (status, carved, stderr) =
+        dump_jsonl(&["--carve".as_ref(), "-v".as_ref(), image.as_os_str()]);
+    assert_eq!(status, Some(0), "{stderr}");
+    assert!(stderr.contains("Carved 2 chunks from "), "{stderr}");
+    assert!(
+        stderr.contains("chunk 0: offset 364 (0x16c), NTFS-compressed: "),
+        "{stderr}"
+    );
+    assert!(stderr.contains(", 512-byte clusters"), "{stderr}");
+
+    let (status, intact, _) = dump_jsonl(&[samples_dir().join("post-Security.evtx").as_os_str()]);
+    assert_eq!(status, Some(0));
+    assert_eq!(carved, intact);
+}
