@@ -616,6 +616,52 @@ mod tests {
     }
 
     #[test]
+    fn a_lone_record_takes_its_template_from_a_compressed_chunk() {
+        // A record of the log's first chunk, after the compressed log, with another record ID
+        // so that it is not one of the chunk's: its template is defined by an earlier record of
+        // the chunk, and is read from the chunk decoded.
+        let chunk = log_chunk(0);
+        let header = EvtxChunkHeader::from_bytes(chunk).unwrap();
+        let ids = header.first_event_record_id..=header.last_event_record_id;
+        let whole: Vec<Range<usize>> = whole_records(chunk, &header).collect();
+        let record = &chunk[whole[20].clone()];
+        let id = bytes::read_u64_le(record, 8).unwrap();
+        let new_id = 1_000_000;
+        assert!(!ids.contains(&new_id));
+        let mut lone = record.to_vec();
+        lone[8..16].copy_from_slice(&new_id.to_le_bytes());
+
+        let (image, _, _) = COMPRESSED[3];
+        let mut source = image.to_vec();
+        source.extend_from_slice(&noise(1000));
+        let at = source.len() as u64;
+        source.extend_from_slice(&lone);
+        source.extend_from_slice(&noise(1000));
+        let carved = carve(source);
+        let chunk_offset = carved.chunk_offsets()[0];
+        assert!(carved.compressed_chunk(0).is_some());
+        let found = carved.lone_records();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].offset, at);
+        assert_eq!(
+            found[0].template,
+            crate::carve::TemplateOrigin::CarvedChunk { chunk_offset }
+        );
+
+        // It renders as the record of the log does, with its names.
+        let mut rendered = records_of(EvtxParser::from_read_seek(carved).unwrap());
+        let mut expected = records(EvtxParser::from_buffer(LOG.to_vec()).unwrap());
+        let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        let mut got = json(&rendered.remove(&new_id).unwrap());
+        let mut want = json(&expected.remove(&id).unwrap());
+        assert!(want["Event"]["EventData"].is_object(), "{want}");
+        for event in [&mut got, &mut want] {
+            event["Event"]["System"]["EventRecordID"] = serde_json::Value::Null;
+        }
+        assert_eq!(got, want);
+    }
+
+    #[test]
     fn the_magic_in_a_compressed_stream_is_not_a_raw_chunk() {
         for (image, _, _) in COMPRESSED {
             let finder = memchr::memmem::Finder::new(CHUNK_MAGIC);

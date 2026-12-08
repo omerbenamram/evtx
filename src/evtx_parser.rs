@@ -759,10 +759,10 @@ impl<T: ReadSeek> EvtxParser<T> {
             }
             // A header whose range is reversed says nothing about where its records belong.
             if let Ok(chunk) = EvtxChunkHeader::from_bytes(&header)
-                && chunk.first_event_record_id <= chunk.last_event_record_id
-                && chunk.first_event_record_id < oldest.0
+                && let Some(ids) = chunk.record_id_range()
+                && *ids.start() < oldest.0
             {
-                oldest = (chunk.first_event_record_id, chunk_number);
+                oldest = (*ids.start(), chunk_number);
             }
         }
         oldest.1

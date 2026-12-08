@@ -161,6 +161,19 @@ impl WevtCache {
         Ok(arena.alloc_slice_copy(&temp[TEMP_HEADER_SIZE..]))
     }
 
+    /// The GUIDs of the templates it holds, as it keys them.
+    pub(crate) fn template_guids(&self) -> impl Iterator<Item = &str> {
+        self.sources_by_guid.keys().map(String::as_str)
+    }
+
+    /// The BinXML fragment of the template with the GUID `guid` (as
+    /// [`template_guids`](Self::template_guids) gives it).
+    pub(crate) fn binxml_fragment(&self, guid: &str) -> Option<&[u8]> {
+        self.get_temp_bytes_for_guid(guid)
+            .ok()
+            .and_then(|temp| temp.get(TEMP_HEADER_SIZE..))
+    }
+
     fn get_temp_bytes_for_guid(&self, guid: &str) -> Result<&[u8], WevtCacheError> {
         let Some(src) = self.sources_by_guid.get(guid) else {
             return Err(WevtCacheError::TemplateNotFound {
