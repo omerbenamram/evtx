@@ -997,6 +997,10 @@ fn run_cli() -> Result<()> {
         Some(("dump-template-instances", m)) => return dump_template_instances::run(m),
         Some(("apply-wevt-cache", m)) => return apply_wevt_cache::run(m),
         Some(("info", m)) => return info::run(m),
+        Some(("rebuild", _)) if matches.args_present() => clap::Error::raw(
+            clap::error::ErrorKind::ArgumentConflict,
+            "Put 'rebuild' first, followed by its inputs and options. See 'evtx_dump rebuild --help'.\n",
+        ).exit(),
         Some(("rebuild", m)) => return rebuild::run(m),
         _ => {}
     }

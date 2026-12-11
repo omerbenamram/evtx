@@ -118,8 +118,9 @@ pub fn command() -> Command {
         .arg(
             Arg::new("chunk-provenance")
                 .long("chunk-provenance")
+                .requires("carve")
                 .action(ArgAction::SetTrue)
-                .help("List in the report, for each --carve source, the records found in each of its chunks and how many of them no INPUT has."),
+                .help("Count records in each virtual chunk of a --carve source and how many no INPUT has. This includes chunks generated from lone records. Chunk numbers are not disk offsets."),
         )
         .arg(
             Arg::new("verbose")

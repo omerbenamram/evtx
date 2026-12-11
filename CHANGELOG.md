@@ -253,6 +253,12 @@ and this project adheres to
   chunk's header names an ID range whose first ID is above its last, so that the parser never
   starts the log at it.
 
+### Fixed
+
+- `evtx_dump` rejects inputs and options before `rebuild` instead of silently ignoring
+  them. `--chunk-provenance` requires a `--carve` source. Both errors exit with status 2
+  before creating the output directory.
+
 ## [0.16.1 - 2026-12-05]
 
 0.16.0's release build failed, so 0.16.0 never reached crates.io: this is the first
