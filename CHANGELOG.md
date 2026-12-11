@@ -79,9 +79,9 @@ and this project adheres to
   no longer has its ID and time, or the carve leaves it out) is not written, and is counted.
   Then `records_lost`, `incomplete`, and `error` when the rebuild stopped.
   stderr has a short summary of it, and a warning when `DIR` holds other `.evtx` files that
-  the report does not list. The run exits with 3 exactly when the report says `incomplete`:
-  an input could not be read, or records, chunks or source bytes were lost; not for IDs missing
-  between the records found. An input that can't be read does not stop the others; nor does
+  the report does not list. A completed run exits with 3 if an input could not be read or
+  records, chunks or source bytes were lost. Missing IDs alone do not change the exit status.
+  An input that can't be read does not stop the others. Neither does
   an input that is not an EVTX file (a damaged header and no chunk after it), or a `--carve`
   source that can't be opened or carved: each is reported with its error.
   `rebuild` asks before it writes into a directory that holds files, and
@@ -258,6 +258,8 @@ and this project adheres to
 - `evtx_dump` rejects inputs and options before `rebuild` instead of silently ignoring
   them. `--chunk-provenance` requires a `--carve` source. Both errors exit with status 2
   before creating the output directory.
+- A fatal error now marks the saved `rebuild-report.json` as incomplete even when
+  the rebuild stopped before it could count any losses. The command still exits with 1.
 
 ## [0.16.1 - 2026-12-05]
 
