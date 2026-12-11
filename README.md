@@ -71,6 +71,13 @@ Clearing a log resets its chunks but leaves the old records in them. `--recover-
 
 A chunk holds the templates and strings its records need, so records are carved a chunk at a time. A record whose chunk header was overwritten can't be rendered. In the library, `evtx::carve::CarvedEvtx` turns a source into a virtual EVTX file for `EvtxParser::from_read_seek`.
 
+`--rebuild <DIR>` writes what a carve found back as `.evtx` files, one for each log, that Event Viewer and other tools can open. A log is the records of one computer and channel. When the same record IDs turn up twice with different contents (the log was cleared, or the computer was set up again), each run of IDs becomes a file of its own (`_gen1`, `_gen2`). Each record renders as it did where it was found. Next to the files, `rebuild-report.json` lists for each file its records, its first and last record, the IDs missing between them with the times on either side, and how many records came from whole chunks, NTFS-compressed chunks, chunk slack and records outside every chunk. `evtx_dump` prints a short summary of it, and no records:
+
+- `evtx_dump --carve --rebuild logs/ disk.raw`
+- `evtx_dump --rebuild logs/ damaged.evtx` does the same for a damaged log file.
+
+In the library, this is the `evtx::rebuild` module.
+
 ### Message text from `.MTA` files
 
 A record holds an event ID and its values. The text Event Viewer shows for it is not in the log. When a log is saved with display information (Event Viewer's *Save All Events As*, or `wevtutil al`), Windows writes that text, and the level, task, opcode and keyword names, to `LocaleMetaData\<log>_<LCID>.MTA` next to the `.evtx`. `evtx_dump` adds them to each record as a `RenderingInfo` element, like the one forwarded events have:

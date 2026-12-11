@@ -7,7 +7,7 @@ pub(crate) mod windows;
 pub(crate) use self::byte_cursor::ByteCursor;
 pub(crate) use self::parse_error::invalid_data;
 pub(crate) use self::utf16::{
-    Utf16LeSlice, decode_utf16le_bytes_to_bump_str, decode_utf16le_lossy_z,
+    Utf16LeSlice, decode_utf16le_bytes_to_bump_str, decode_utf16le_lossy_z, utf16le_units,
 };
 
 #[cfg(feature = "wevt_templates")]

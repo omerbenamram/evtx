@@ -20,7 +20,7 @@ pub mod manifest;
 pub mod messages;
 
 /// `TEMP` layout: a fixed 40-byte header, then the BinXML fragment.
-pub(crate) const TEMP_HEADER_SIZE: usize = 40;
+pub(crate) use crate::carve::manifests::TEMP_HEADER_SIZE;
 
 mod cache;
 mod error;

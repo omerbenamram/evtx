@@ -44,9 +44,12 @@
 //!    with that definition shows where the chunk started and this record lies in it;
 //! 3. a template with the same GUID (when 1 or 2 gave it), or else the same template ID (the
 //!    first 4 bytes of the GUID), whose substitutions take values of the record's types: from
-//!    a carved chunk, from another lone record, or from the WEVT cache
-//!    ([`CarveOptions::wevt_cache`]), in that order. A template GUID comes from the provider's
-//!    manifest, so other logs and other chunks of the same log hold the same templates;
+//!    a carved chunk, from another lone record, from the WEVT cache
+//!    ([`CarveOptions::wevt_cache`]), or from a template manifest that the source holds (see
+//!    [Template manifests](#template-manifests)), in that order. A template GUID comes from
+//!    the provider's manifest, so other logs and other chunks of the same log hold the same
+//!    templates. The WEVT cache comes before the manifests in the source because the user
+//!    chose it, and its manifests were read whole and checked;
 //! 4. if none of these has it, a template made up from the record's values, which names
 //!    nothing that was lost (see [`TemplateOrigin::MadeUp`]). The record still comes out, with
 //!    its record ID, timestamp and values.
@@ -63,6 +66,11 @@
 //! oldest one, if any (the source holds a log that wrapped around, or several logs). Their
 //! output is that of any record: all output formats and settings work on them.
 //!
+//! A lone record whose BinXML can't be read token by token, a BinXML value in it included, is
+//! left out, logged and counted in [`CarvedEvtx::lone_records_left_out`]: its bytes name
+//! things by where they were in its lost chunk, so that written as they are into another chunk
+//! they could render as something else.
+//!
 //! The lone records and their chunks are not held in memory. Of each record, [`CarvedEvtx`]
 //! keeps where it is, a hash of its bytes and the templates found for it (with its
 //! [`LoneRecord`], a few hundred bytes), and it keeps each template found once, and the
@@ -74,6 +82,49 @@
 //! layout and header it was planned with: the record's bytes are zeros, so that the parser
 //! reports it as a record it can't read, but for the names and template definitions that the
 //! records after it use. Its events CRC32 then no longer checks out.
+//!
+//! # Template manifests
+//!
+//! Windows keeps the templates of each event provider in the `WEVT_TEMPLATE` resource of the
+//! provider's DLL or EXE: a template manifest, which starts with `CRIM`. A disk image that holds
+//! event logs often holds those binaries too. So while it looks for lone records, the scan also
+//! looks for manifests, unless [`CarveOptions::template_manifests`] says not to, and lone
+//! records find templates in them (by GUID, or by template ID and value types, as above), with
+//! nothing for the user to supply. [`TemplateOrigin::Manifest`] says that a template came
+//! from one, and [`CarvedEvtx::template_manifests`] lists them.
+//!
+//! - A `CRIM` magic is a manifest when its header holds up: a version from 1 to 15, 1 to 1024
+//!   providers, a size that holds their descriptors, and a `WEVT` provider where the first
+//!   descriptor says. Noise rarely passes; each magic costs a few reads of bytes in memory.
+//! - Its templates are listed while the block of the source that holds it is in memory, on
+//!   the thread that searches the block for lone records: its providers, their template
+//!   tables, and each `TEMP` template definition in them, with its GUID and where it is. A
+//!   manifest that runs past the end of the block (the scan reads 8 MiB at a time) is read
+//!   from the source once the scan is done, up to 16 MiB of it, one at a time and as many
+//!   bytes in all as the source has at most. A template is read from the source again when a
+//!   lone record needs it. So the memory it takes is a few dozen bytes for each template
+//!   listed: at most 4 with each GUID (a template GUID is the same in each copy of a
+//!   provider) and 2^20 in all, of at most 2^16 manifests; and one manifest that ran past its
+//!   block, while it is listed.
+//! - A manifest is read leniently: a part of it that does not hold up (the DLL is fragmented,
+//!   or overwritten in part) is passed over, and the rest is still read. A `TEMP` is listed
+//!   only when the source holds all of it, as its size says, and its BinXML ends as a
+//!   template does, with its root element closed and the end-of-stream token. So a template
+//!   cut short, or with zeros over its end, is not taken for one with fewer elements, and
+//!   copies of it that do not read do not take the place of one that does. That check
+//!   applies to the templates of the WEVT cache too.
+//! - Each `CRIM` magic whose header holds up is read, also one inside a manifest found before
+//!   it: what a crafted or damaged manifest says about its size does not hide the manifests
+//!   after it. Reading a manifest takes a step for each descriptor and template (of each
+//!   provider, the first 64 element descriptors), and at most a step for each 4 of its bytes;
+//!   the manifests of a block of the scan take at most a step for each 4 bytes of the block.
+//!   When the steps run out, a warning says which manifests were not read whole.
+//! - A manifest that lists no template is left out of [`CarvedEvtx::template_manifests`].
+//! - Each kind of source keeps its own 4 templates with each GUID to try, so templates of
+//!   lone records or carved chunks that can't be read do not keep out those of the manifests.
+//! - The bytes that carved chunks hold are not searched, nor the NTFS-compressed data that
+//!   chunks are decoded from. A binary that NTFS compressed (or that Windows compressed with
+//!   WOF/XPRESS, as it does many system files) is not decoded: its manifest is not found.
 //!
 //! # Logs that NTFS compressed
 //!
@@ -209,7 +260,8 @@ mod compressed;
 mod fragments;
 mod lone;
 mod lznt1;
-mod portable;
+pub(crate) mod manifests;
+pub(crate) mod portable;
 mod stored;
 
 /// Calls `f` with each chunk of each sample log that starts with the chunk magic.
@@ -233,6 +285,7 @@ fn sample_chunks(mut f: impl FnMut(&[u8])) {
 
 use lone::{FoundRecord, LoneSearch};
 pub use lone::{LoneRecord, TemplateOrigin};
+pub use manifests::CarvedManifest;
 
 const CHUNK_MAGIC: &[u8; 8] = b"ElfChnk\0";
 /// Enough of a candidate to tell whether it is a chunk (see [`looks_like_a_chunk`]): its
@@ -285,6 +338,8 @@ pub struct CarvedEvtx<R> {
     lone: lone::LoneChunks,
     /// The last of them written, and its number among them.
     lone_chunk: Option<(usize, Vec<u8>)>,
+    /// The template manifests found in the source.
+    manifests: Vec<CarvedManifest>,
     source_len: u64,
     header: Vec<u8>,
     position: u64,
@@ -368,6 +423,7 @@ pub struct CompressedChunk {
 #[derive(Debug, Clone)]
 pub struct CarveOptions {
     lone_records: bool,
+    template_manifests: bool,
     #[cfg(feature = "wevt_templates")]
     wevt_cache: Option<std::sync::Arc<crate::wevt_templates::WevtCache>>,
 }
@@ -376,6 +432,7 @@ impl Default for CarveOptions {
     fn default() -> Self {
         CarveOptions {
             lone_records: true,
+            template_manifests: true,
             #[cfg(feature = "wevt_templates")]
             wevt_cache: None,
         }
@@ -383,7 +440,8 @@ impl Default for CarveOptions {
 }
 
 impl CarveOptions {
-    /// The defaults: chunks and lone records, without a WEVT cache.
+    /// The defaults: chunks and lone records, with the template manifests that the source
+    /// holds and without a WEVT cache.
     pub fn new() -> Self {
         Self::default()
     }
@@ -391,6 +449,26 @@ impl CarveOptions {
     /// Whether to look for lone records (see the [module docs](self)). On by default.
     pub fn lone_records(mut self, lone_records: bool) -> Self {
         self.lone_records = lone_records;
+        self
+    }
+
+    /// Whether to look for template manifests (the `WEVT_TEMPLATE` resources of event
+    /// providers' DLLs and EXEs) in the source, and find the templates of lone records in
+    /// them, after the WEVT cache (see the [module docs](self#template-manifests)). On by
+    /// default. Only lone records use them: without [`lone_records`](Self::lone_records), they
+    /// are not looked for.
+    ///
+    /// ```no_run
+    /// use evtx::carve::{CarveOptions, CarvedEvtx};
+    /// use std::fs::File;
+    ///
+    /// let options = CarveOptions::new().template_manifests(false);
+    /// let carved = CarvedEvtx::with_options(File::open("disk.img")?, options)?;
+    /// assert!(carved.template_manifests().is_empty());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn template_manifests(mut self, template_manifests: bool) -> Self {
+        self.template_manifests = template_manifests;
         self
     }
 
@@ -425,21 +503,27 @@ impl<R: Read + Seek> CarvedEvtx<R> {
             find_chunks(source, source_len, lone)
         };
         let ((mut found, after), lone_found) = if !options.lone_records {
-            (scan(&mut source, None)?, Vec::new())
+            (scan(&mut source, None)?, lone::LoneFound::default())
         } else if cfg!(feature = "multithreading") {
             std::thread::scope(|threads| {
-                let mut lone = LoneSearch::new(Some(threads));
+                let mut lone = LoneSearch::new(Some(threads), options.template_manifests);
                 let found = scan(&mut source, Some(&mut lone))?;
                 io::Result::Ok((found, lone.finish()))
             })?
         } else {
-            let mut lone = LoneSearch::new(None);
+            let mut lone = LoneSearch::new(None, options.template_manifests);
             let found = scan(&mut source, Some(&mut lone))?;
             (found, lone.finish())
         };
         // The chunks that the scan found cut short where their file is fragmented, put
         // together where the source proves how.
-        let joined = fragments::reassemble(&mut source, source_len, &mut found, after, &lone_found);
+        let joined = fragments::reassemble(
+            &mut source,
+            source_len,
+            &mut found,
+            after,
+            &lone_found.records,
+        );
         if joined.joined > 0 || joined.copies > 0 {
             log::info!(
                 "carving: {} chunks put together from pieces of the source, {} cut chunks \
@@ -448,10 +532,11 @@ impl<R: Read + Seek> CarvedEvtx<R> {
                 joined.copies
             );
         }
-        let lone_found = found.without_owned(lone_found);
+        let lone_records = found.without_owned(lone_found.records);
         let unreadable = found.unreadable();
         let next_record_id = found.next_record_id;
         let (chunks, mut carved) = found.finish();
+        let manifests = lone_found.manifests.finish(&mut source, source_len);
         // In the order of their starts: a copy of a chunk that holds more of it takes the
         // place of the first one found.
         carved.sort_by_key(|chunk| chunk.carved.stored.offset());
@@ -459,14 +544,15 @@ impl<R: Read + Seek> CarvedEvtx<R> {
             carved: &carved,
             #[cfg(feature = "wevt_templates")]
             wevt_cache: options.wevt_cache.as_deref(),
+            manifests: &manifests.templates,
         };
-        let lone = lone::build(&mut source, source_len, lone_found, &sources);
+        let lone = lone::build(&mut source, source_len, lone_records, &sources);
         let next_record_id = lone
             .records
             .iter()
             .map(|record| record.event_record_id.saturating_add(1))
             .fold(next_record_id, u64::max);
-        let header = file_header(chunks.len() + lone.len(), next_record_id);
+        let header = file_header(chunks.len() + lone.len(), next_record_id, true);
         Ok(CarvedEvtx {
             source,
             offsets: chunks.iter().map(|chunk| chunk.stored.offset()).collect(),
@@ -476,6 +562,7 @@ impl<R: Read + Seek> CarvedEvtx<R> {
             input: Vec::new(),
             lone,
             lone_chunk: None,
+            manifests: manifests.manifests,
             source_len,
             header,
             position: 0,
@@ -489,6 +576,28 @@ impl<R: Read + Seek> CarvedEvtx<R> {
     /// [module docs](self#lone-records)).
     pub fn lone_records(&self) -> &[LoneRecord] {
         &self.lone.records
+    }
+
+    /// The template manifests found in the source, in order: the `WEVT_TEMPLATE` resources of
+    /// event providers' DLLs and EXEs, which lone records find templates in (see the [module
+    /// docs](self#template-manifests)). Empty when they were not looked for
+    /// ([`CarveOptions::template_manifests`], [`CarveOptions::lone_records`]).
+    ///
+    /// ```no_run
+    /// use evtx::carve::CarvedEvtx;
+    /// use std::fs::File;
+    ///
+    /// let carved = CarvedEvtx::new(File::open("disk.img")?)?;
+    /// for manifest in carved.template_manifests() {
+    ///     eprintln!(
+    ///         "{} templates in the manifest at offset {}",
+    ///         manifest.templates, manifest.offset
+    ///     );
+    /// }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn template_manifests(&self) -> &[CarvedManifest] {
+        &self.manifests
     }
 
     /// How many lone records were found but are not in the virtual file, besides those too
@@ -515,6 +624,49 @@ impl<R: Read + Seek> CarvedEvtx<R> {
     /// ```
     pub fn lone_records_left_out(&self) -> u64 {
         self.lone.left_out()
+    }
+
+    /// Writes the records of the carve as EVTX files, one for each log (see
+    /// [`evtx::rebuild`](crate::rebuild)). `settings` say which records to take, as they say
+    /// which the parser gives: with `recover_records`, those in the chunks' slack too, and with
+    /// `validate_checksums`, none of a chunk whose CRC32s do not match.
+    ///
+    /// It reads the virtual file twice: [`lone_records_left_out`](Self::lone_records_left_out)
+    /// is exact afterwards.
+    ///
+    /// ```no_run
+    /// use evtx::ParserSettings;
+    /// use evtx::carve::CarvedEvtx;
+    /// use evtx::rebuild::DirectorySink;
+    /// use std::fs::File;
+    ///
+    /// let mut carved = CarvedEvtx::new(File::open("disk.img")?)?;
+    /// let report = carved.rebuild(&ParserSettings::new(), &mut DirectorySink::new("logs")?)?;
+    /// eprintln!("{} logs", report.logs.len());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn rebuild<S: crate::rebuild::LogSink>(
+        &mut self,
+        settings: &crate::ParserSettings,
+        sink: &mut S,
+    ) -> Result<crate::rebuild::RebuildReport, crate::rebuild::RebuildError> {
+        use crate::rebuild::RecordSource;
+        let sources: Vec<RecordSource> = self
+            .chunks
+            .iter()
+            .map(|chunk| match chunk.stored.layout() {
+                None => RecordSource::Chunk,
+                Some(_) => RecordSource::CompressedChunk,
+            })
+            .collect();
+        // The chunks after the carved ones hold the records found outside them.
+        let source_of = move |chunk: u64| {
+            usize::try_from(chunk)
+                .ok()
+                .and_then(|chunk| sources.get(chunk).copied())
+                .unwrap_or(RecordSource::LoneRecord)
+        };
+        crate::rebuild::rebuild_with(self, settings, &source_of, sink)
     }
 
     /// How many bytes of the source the scan did not search, because they could not be read.
@@ -1475,9 +1627,9 @@ fn chunk_identity(chunk: &[u8], header: &EvtxChunkHeader, verdict: &Verdict) -> 
     (crc32, range)
 }
 
-/// A file header for `chunk_count` carved chunks: the oldest chunk is the first, and the log is
-/// marked dirty, since it wasn't closed.
-fn file_header(chunk_count: usize, next_record_id: u64) -> Vec<u8> {
+/// A file header for `chunk_count` chunks: the oldest chunk is the first. A log of carved chunks
+/// is marked `dirty`, since it wasn't closed.
+pub(crate) fn file_header(chunk_count: usize, next_record_id: u64, dirty: bool) -> Vec<u8> {
     let mut file_header = vec![0u8; EVTX_FILE_HEADER_SIZE];
     file_header[..8].copy_from_slice(b"ElfFile\0");
     let last_chunk = chunk_count.saturating_sub(1) as u64;
@@ -1491,7 +1643,7 @@ fn file_header(chunk_count: usize, next_record_id: u64) -> Vec<u8> {
     let chunk_count = u16::try_from(chunk_count).unwrap_or(u16::MAX);
     file_header[42..44].copy_from_slice(&chunk_count.to_le_bytes());
     // DIRTY.
-    file_header[120..124].copy_from_slice(&1u32.to_le_bytes());
+    file_header[120..124].copy_from_slice(&u32::from(dirty).to_le_bytes());
     let checksum = checksum_ieee(&file_header[..120]);
     file_header[124..128].copy_from_slice(&checksum.to_le_bytes());
     file_header

@@ -7,8 +7,9 @@
 - wevt_template: the WEVT_TEMPLATE (CRIM) blobs in those PE files.
 - mta: the .MTA files.
 - carve: the NTFS-compressed logs in samples/ntfs_compressed, the first chunk of a log
-  without its file header, and chunks split in two with a gap between the pieces, raw and
-  compressed, for the search that puts them together.
+  without its file header, chunks split in two with a gap between the pieces, raw and
+  compressed, for the search that puts them together, and a chunk without its first 4 KiB
+  (its records are lone records) followed by the template manifest of services.exe.
 """
 
 import hashlib
@@ -43,16 +44,24 @@ for log in sorted(samples.rglob("*.evtx")):
     for chunk in chunks[:CHUNKS_PER_LOG]:
         seed("evtx_chunk", chunk)
 
-for pe in sorted((samples / "dlls").iterdir()):
-    data = pe.read_bytes()
-    seed("wevt_pe", data)
+
+
+def crim_blobs(data):
+    """Each CRIM blob in data whose size, as its header says, fits in data."""
     start = data.find(b"CRIM")
     while start != -1:
         if start + 8 <= len(data):
             (size,) = struct.unpack_from("<I", data, start + 4)
             if 16 <= size <= len(data) - start:
-                seed("wevt_template", data[start : start + size])
+                yield data[start : start + size]
         start = data.find(b"CRIM", start + 1)
+
+
+for pe in sorted((samples / "dlls").iterdir()):
+    data = pe.read_bytes()
+    seed("wevt_pe", data)
+    for blob in crim_blobs(data):
+        seed("wevt_template", blob)
 
 for mta in sorted(samples.rglob("*.MTA")):
     seed("mta", mta.read_bytes())
@@ -60,6 +69,10 @@ for mta in sorted(samples.rglob("*.MTA")):
 for image in sorted((samples / "ntfs_compressed").glob("*.bin")):
     seed("carve", image.read_bytes())
 seed("carve", (samples / "security.evtx").read_bytes()[FILE_HEADER : FILE_HEADER + CHUNK])
+log = (samples / "security.evtx").read_bytes()
+headless = log[FILE_HEADER + CHUNK + 4096 : FILE_HEADER + 2 * CHUNK]
+for blob in crim_blobs((samples / "dlls" / "services.exe").read_bytes()):
+    seed("carve", headless + blob)
 
 # A chunk is put together from pieces when its file is fragmented: one split 20 KiB into its
 # records with a sector of zeros in between, followed by the next chunk, and a compressed one

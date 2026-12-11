@@ -238,3 +238,10 @@ mod tests {
         }
     }
 }
+
+/// The UTF-16 code units of little-endian `bytes`; an odd last byte is left out.
+pub(crate) fn utf16le_units(bytes: &[u8]) -> impl Iterator<Item = u16> + '_ {
+    bytes
+        .chunks_exact(2)
+        .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+}
