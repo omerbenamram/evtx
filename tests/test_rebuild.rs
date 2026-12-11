@@ -936,3 +936,318 @@ fn a_record_that_would_render_otherwise_is_left_out() {
     assert_eq!(report.not_rewritten, 1, "{report:?}");
     assert!(records.is_empty());
 }
+
+/// Records that `evtx_dump` prints of `log` as XML, by ID: those of the chunk renderer.
+fn printed_by_chunks(log: &[u8], settings: &ParserSettings) -> Vec<u64> {
+    let mut parser = EvtxParser::from_buffer(log.to_vec())
+        .unwrap()
+        .with_configuration(settings.clone().num_threads(1));
+    let mut ids = Vec::new();
+    for chunk in parser.chunks_xml_bytes(true) {
+        let text = String::from_utf8(chunk.data).unwrap();
+        for line in text.lines() {
+            if let Some(banner) = line.strip_prefix("Record ") {
+                ids.push(banner.split(' ').next().unwrap().parse().unwrap());
+            }
+        }
+    }
+    ids
+}
+
+/// A record naming its log, with an `<x>` element whose attribute holds an element when
+/// `bad`: then it is read, and fails to render.
+fn record_that_may_not_render(binxml: &mut BinXml, bad: bool) {
+    let value_type = if bad { 0x21 } else { 0x01 };
+    binxml.fragment_header();
+    binxml.template_instance(
+        |body| {
+            body.open("Event", true)
+                .close_start()
+                .open("System", true)
+                .close_start()
+                .open("Computer", true)
+                .close_start()
+                .text("pc")
+                .end_element()
+                .open("Channel", true)
+                .close_start()
+                .text("Security")
+                .end_element()
+                .end_element();
+            body.open_with_attributes("x", true)
+                .attribute("k")
+                .substitution(0, value_type)
+                .close_start()
+                .end_element();
+            body.end_element();
+        },
+        vec![value(value_type, move |value: &mut BinXml| {
+            if bad {
+                value
+                    .fragment_header()
+                    .open("in", false)
+                    .close_empty()
+                    .eof();
+            } else {
+                value.utf16("v");
+            }
+        })],
+    );
+    binxml.eof();
+}
+
+#[test]
+fn records_inside_slack_noise_are_rebuilt_as_they_are_printed() {
+    // Record 1 is live. In the chunk's slack, record 2 claims the bytes of record 3 too, and
+    // fails to render: the parser carves record 3 from inside it, and so must the rebuild.
+    let mut log = synthetic_evtx_records(3, |i, binxml| record_that_may_not_render(binxml, i == 1));
+    let chunk = &mut log[EVTX_FILE_HEADER_SIZE..];
+    let size_at = |chunk: &[u8], at: usize| u32_at(chunk, at + 4) as usize;
+    let first = EVTX_CHUNK_HEADER_SIZE;
+    let noise = first + size_at(chunk, first);
+    let inside = noise + size_at(chunk, noise);
+    let end = inside + size_at(chunk, inside);
+    let claimed = (end + 4 - noise) as u32;
+    chunk[noise + 4..noise + 8].copy_from_slice(&claimed.to_le_bytes());
+    chunk[end..end + 4].copy_from_slice(&claimed.to_le_bytes());
+    // Only record 1 is live.
+    for (at, value) in [(16, 1u64), (32, 1)] {
+        chunk[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    chunk[44..48].copy_from_slice(&(first as u32).to_le_bytes());
+    chunk[48..52].copy_from_slice(&(noise as u32).to_le_bytes());
+    let events = evtx::checksum_ieee(&chunk[first..noise]);
+    chunk[52..56].copy_from_slice(&events.to_le_bytes());
+    let header = evtx::checksum_ieee(&[&chunk[..120], &chunk[128..first]].concat());
+    chunk[124..128].copy_from_slice(&header.to_le_bytes());
+
+    let settings = ParserSettings::new().recover_records(true);
+    assert_eq!(printed_by_chunks(&log, &settings), [1, 3]);
+    let mut sink = MemorySink::default();
+    let report = rebuild(Cursor::new(log), &settings, &mut sink).unwrap();
+    let files = parse_files(&sink, &report, encoding_rs::WINDOWS_1252);
+    let ids: Vec<u64> = files.values().flatten().map(|(id, _)| *id).collect();
+    assert_eq!(ids, [1, 3], "{report:?}");
+    assert_eq!(report.records_left_out(), 0);
+}
+
+#[test]
+fn finding_log_names_does_not_take_from_what_a_chunk_may_render() {
+    // 300 records of one template of 2,000 elements, more than one chunk may render: the
+    // parser prints the first 197. Their `Computer` is a literal and a value, which only a
+    // record's tree shows: finding it must not leave records unrendered that the parser prints.
+    let records = 300;
+    let log = synthetic_evtx_records(records, |i, binxml| {
+        let values = vec![value(0x01, |b: &mut BinXml| {
+            b.utf16("c");
+        })];
+        binxml.fragment_header();
+        if i == 0 {
+            binxml.template_instance(
+                |body| {
+                    body.open("Event", true)
+                        .close_start()
+                        .open("System", true)
+                        .close_start()
+                        .open("Computer", true)
+                        .close_start()
+                        .text("p")
+                        .substitution(0, 0x01)
+                        .end_element()
+                        .open("Channel", true)
+                        .close_start()
+                        .text("Security")
+                        .end_element()
+                        .end_element();
+                    body.open("e", true).close_empty();
+                    for _ in 1..2000 {
+                        body.reopen(true).close_empty();
+                    }
+                    body.end_element();
+                },
+                values,
+            );
+        } else {
+            binxml.template_ref(values);
+        }
+        binxml.eof();
+    });
+    let settings = ParserSettings::new();
+    let printed = printed_by_chunks(&log, &settings);
+    let mut sink = MemorySink::default();
+    let report = rebuild(Cursor::new(log), &settings, &mut sink).unwrap();
+    let files = parse_files(&sink, &report, encoding_rs::WINDOWS_1252);
+    assert_eq!(files.keys().collect::<Vec<_>>(), ["Security_pc.evtx"]);
+    let ids: Vec<u64> = files["Security_pc.evtx"]
+        .iter()
+        .map(|(id, _)| *id)
+        .collect();
+    assert!(printed.len() > 150);
+    assert_eq!(ids, printed);
+}
+
+/// `chunk` with its records numbered from `first_id`, and its CRC32s computed again.
+fn renumbered(chunk: &[u8], first_id: u64) -> Vec<u8> {
+    let mut chunk = chunk.to_vec();
+    let free = u32_at(&chunk, 48) as usize;
+    let mut at = EVTX_CHUNK_HEADER_SIZE;
+    let mut id = first_id;
+    while at < free && chunk[at..].starts_with(EVTX_RECORD_MAGIC) {
+        chunk[at + 8..at + 16].copy_from_slice(&id.to_le_bytes());
+        at += u32_at(&chunk, at + 4) as usize;
+        id += 1;
+    }
+    chunk[24..32].copy_from_slice(&first_id.to_le_bytes());
+    chunk[32..40].copy_from_slice(&(id - 1).to_le_bytes());
+    let events = crc32fast::hash(&chunk[EVTX_CHUNK_HEADER_SIZE..free]);
+    chunk[52..56].copy_from_slice(&events.to_le_bytes());
+    let header = crc32fast::hash(&[&chunk[..120], &chunk[128..512]].concat());
+    chunk[124..128].copy_from_slice(&header.to_le_bytes());
+    chunk
+}
+
+/// A one-record chunk of the log `pc`/`Security`, with ID `id`, whose template has `elements`
+/// more elements called `name`. With `bad`, it holds a BinXML value that the parser renders
+/// and the rebuild can't read (see `a_record_that_would_render_otherwise_is_left_out`).
+fn chunk_of_one_record(id: u64, name: &str, elements: usize, bad: bool) -> Vec<u8> {
+    let log = synthetic_evtx(|binxml| {
+        binxml.fragment_header();
+        binxml.template_instance(
+            |body| {
+                body.open("Event", true)
+                    .close_start()
+                    .open("System", true)
+                    .close_start()
+                    .open("Computer", true)
+                    .close_start()
+                    .text("pc")
+                    .end_element()
+                    .open("Channel", true)
+                    .close_start()
+                    .text("Security")
+                    .end_element()
+                    .end_element()
+                    .open("Data", true)
+                    .close_start()
+                    .substitution(0, 0x21)
+                    .end_element();
+                body.open(name, true).close_empty();
+                for _ in 1..elements {
+                    body.reopen(true).close_empty();
+                }
+                body.end_element();
+            },
+            vec![value(0x21, move |b: &mut BinXml| {
+                b.fragment_header().open("x", false).close_start();
+                if bad {
+                    b.raw(&[0x05, 0x21, 0x00, 0x00]);
+                }
+                b.end_element().eof();
+            })],
+        );
+        binxml.eof();
+    });
+    renumbered(&log[EVTX_FILE_HEADER_SIZE..], id)
+}
+
+#[test]
+fn templates_read_for_records_that_could_not_be_written_are_not_kept() {
+    // 60 records whose templates of 5,000 elements each are read, more than 16 MiB in all,
+    // but whose BinXML can't be written; then one that can. What was read for the first ones
+    // is let go once it takes too much: the last record is still written.
+    let mut image = Vec::new();
+    for id in 1..=60 {
+        image.extend(chunk_of_one_record(id, &format!("e{id}"), 5000, true));
+    }
+    image.extend(chunk_of_one_record(61, "e", 10, false));
+    let mut carved = CarvedEvtx::with_options(Cursor::new(image), CarveOptions::new()).unwrap();
+    let settings = ParserSettings::new();
+    let mut sink = MemorySink::default();
+    let report = carved.rebuild(&settings, &mut sink).unwrap();
+    assert_eq!(report.unreadable_records, 0, "{report:?}");
+    assert_eq!(report.not_rewritten, 60, "{report:?}");
+    let files = parse_files(&sink, &report, encoding_rs::WINDOWS_1252);
+    let ids: Vec<u64> = files.values().flatten().map(|(id, _)| *id).collect();
+    assert_eq!(ids, [61], "{report:?}");
+}
+
+/// Reads `inner`, and fails once more than `limit` bytes were read.
+struct FailsAfter<R> {
+    inner: R,
+    read: usize,
+    limit: usize,
+}
+
+impl<R: std::io::Read> std::io::Read for FailsAfter<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.read > self.limit {
+            return Err(std::io::Error::other("the disk is gone"));
+        }
+        let n = self.inner.read(buf)?;
+        self.read += n;
+        Ok(n)
+    }
+}
+
+impl<R: std::io::Seek> std::io::Seek for FailsAfter<R> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+#[test]
+fn a_rebuild_that_stops_leaves_no_file_that_looks_like_a_log() {
+    // The source can be read once, and 8 chunks more: the rebuild stops while it writes the
+    // log of `WIN-03DLIIOFRRA`.
+    let log = sample("security.evtx");
+    let source = FailsAfter {
+        limit: log.len() + 8 * EVTX_CHUNK_SIZE,
+        inner: Cursor::new(log),
+        read: 0,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut sink = DirectorySink::new(dir.path()).unwrap();
+    let err = rebuild(source, &ParserSettings::new(), &mut sink).unwrap_err();
+    assert!(
+        matches!(err, evtx::rebuild::RebuildError::Read { .. }),
+        "{err:?}"
+    );
+    // The logs written before are whole; the one being written is not there.
+    let mut left: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["Security_37L4247F27-25.evtx"]);
+    let file = std::fs::read(dir.path().join(&left[0])).unwrap();
+    check_evtx_file(&left[0], &file);
+}
+
+#[test]
+fn a_generation_with_no_record_that_can_be_written_has_no_file_nor_number() {
+    // Records 1 and 2 of a log, twice: a day apart, and the older ones can't be written. The
+    // log has one generation with a file, named and counted as the only one.
+    const DAY: u64 = 24 * 3600 * 10_000_000;
+    let mut image = Vec::new();
+    for id in 1..=2 {
+        image.extend(chunk_of_one_record(id, "e", 1, true));
+    }
+    for id in 1..=2 {
+        image.extend(later_generation(
+            &chunk_of_one_record(id, "e", 1, false),
+            DAY,
+        ));
+    }
+    let mut carved = CarvedEvtx::with_options(Cursor::new(image), CarveOptions::new()).unwrap();
+    let mut sink = MemorySink::default();
+    let report = carved.rebuild(&ParserSettings::new(), &mut sink).unwrap();
+    assert_eq!(report.generations_not_written, 1, "{report:?}");
+    assert_eq!(report.not_rewritten, 2);
+    assert_eq!(report.logs.len(), 1);
+    let log = &report.logs[0];
+    assert_eq!(log.file_name, "Security_pc.evtx");
+    assert_eq!((log.generation, log.generations), (1, 1));
+    let files = parse_files(&sink, &report, encoding_rs::WINDOWS_1252);
+    let ids: Vec<u64> = files.values().flatten().map(|(id, _)| *id).collect();
+    assert_eq!(ids, [1, 2]);
+}

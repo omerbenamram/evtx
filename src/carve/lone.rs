@@ -716,14 +716,6 @@ impl Templates for Replay<'_> {
         index
     }
 
-    fn mark(&self) -> usize {
-        self.next
-    }
-
-    fn rewind(&mut self, mark: usize) {
-        self.next = mark;
-    }
-
     fn names(&mut self) -> &mut Names {
         &mut self.names
     }
@@ -1358,15 +1350,6 @@ impl<R: Read + Seek> Templates for Resolver<'_, R> {
         self.origins.push(origin);
         self.found.push(index);
         index
-    }
-
-    fn mark(&self) -> usize {
-        self.found.len()
-    }
-
-    fn rewind(&mut self, mark: usize) {
-        self.origins.truncate(mark);
-        self.found.truncate(mark);
     }
 
     fn names(&mut self) -> &mut Names {

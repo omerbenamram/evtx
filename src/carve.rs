@@ -63,6 +63,11 @@
 //! oldest one, if any (the source holds a log that wrapped around, or several logs). Their
 //! output is that of any record: all output formats and settings work on them.
 //!
+//! A lone record whose BinXML can't be read token by token, a BinXML value in it included, is
+//! left out, logged and counted in [`CarvedEvtx::lone_records_left_out`]: its bytes name
+//! things by where they were in its lost chunk, so that written as they are into another chunk
+//! they could render as something else.
+//!
 //! The lone records and their chunks are not held in memory. Of each record, [`CarvedEvtx`]
 //! keeps where it is, a hash of its bytes and the templates found for it (with its
 //! [`LoneRecord`], a few hundred bytes), and it keeps each template found once, and the

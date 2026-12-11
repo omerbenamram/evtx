@@ -19,9 +19,12 @@ and this project adheres to
   (`Security_WIN-03DLIIOFRRA.evtx`; a `/` in a channel name becomes `%4`, as Windows names its
   own files). When record IDs of one log repeat with other contents, as after the log was
   cleared or the computer set up again, each run of IDs is a file of its own (`_gen1`, `_gen2`,
-  numbered by time). A copy of a record (same log, ID and time, rendering the same) is written
+  numbered by time); a generation none of whose records can be written has no file and no
+  number, and the report counts it. A copy of a record (same log, ID and time, rendering the
+  same, as a 128-bit hash of the rendering under a key chosen for each run says) is written
   once, from the most certain place it was found; records with the same ID and other contents
-  are all kept. Records whose `System` does not name both as text go to `unknown-log.evtx`.
+  are all kept. When two logs would have the same file name, the second gets `~2` once, before
+  `_gen` and `_part`, in all its files. Records whose `System` does not name both as text go to `unknown-log.evtx`.
   Each file is a complete log with its file header, chunk headers, string and template tables
   and CRC32s, and its records keep their record IDs, in order; its chunks are new, so the
   records of a file can come from many chunks of the image. `rebuild-report.json` in `DIR`
@@ -32,10 +35,11 @@ and this project adheres to
   list. As with a carve, the run exits with 3 when it found records or chunks that it could not
   read or write, not for IDs missing between the records it found. `--rebuild` asks before it
   writes into a directory that holds files, as `-f` asks before it replaces one, and
-  `--no-confirm-overwrite` skips the question. It cannot be used with `-f` or `--events`. It
-  reads the input twice and keeps an index of 48 bytes for each record and up to 512 chunks of
-  the input, not the records: rebuilding 100,107 records carved from a 2 GiB image took 1.2 s
-  and 63 MiB. In the library, this is the new `evtx::rebuild` module (`evtx::rebuild::rebuild`
+  `--no-confirm-overwrite` skips the question. It cannot be used with `-f` or `--events`. Each
+  file is written as `<name>.partial` and renamed when it is whole, so a run that stops on an
+  error leaves no file that passes for a log. It reads the input twice and keeps an index of
+  56 bytes for each record and up to 512 chunks of the input, not the records: rebuilding
+  100,107 records carved from a 2 GiB image took 0.94 s and 56 MiB. In the library, this is the new `evtx::rebuild` module (`evtx::rebuild::rebuild`
   for a file, `CarvedEvtx::rebuild` for a carve), writing to a `DirectorySink`, a `MemorySink`
   or any `LogSink`.
 
@@ -86,7 +90,10 @@ and this project adheres to
   `LoneRecord::is_rendered` says whether the virtual file holds it, and
   `LoneRecord::has_made_up_template` whether any of its templates was made up.
   `CarvedEvtx::lone_records_left_out()` counts the records found that could not be read again
-  from the source, had changed there, or whose BinXML could not be read. It is exact once the
+  from the source, had changed there, or whose BinXML could not be read. A BinXML value whose
+  tokens can't be read counts as BinXML that can't be read: its bytes name things by where
+  they were in the record's lost chunk, so written as they are into a new chunk they could
+  render as something else. It is exact once the
   virtual file has been read: such a record's chunk keeps its layout, with zeros for the
   record, so the parser gives one error for it.
 - `evtx_dump --carve` prints `Found N records outside the carved chunks` on standard error

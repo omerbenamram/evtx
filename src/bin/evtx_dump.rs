@@ -339,7 +339,8 @@ impl EvtxDump {
             if left_out > 0 {
                 eprintln!(
                     "Left out {left_out} records outside the carved chunks: they could not be \
-                     read again from {} (see the warnings above)",
+                     read again from {}, or their BinXML could not be read to be written into a \
+                     chunk (see the warnings above)",
                     self.input.display()
                 );
                 self.missing.records += left_out;
@@ -410,9 +411,16 @@ impl EvtxDump {
         let report_path = dir.join(REBUILD_REPORT);
         (|| -> io::Result<()> {
             let mut file = sink.create(REBUILD_REPORT)?;
-            serde_json::to_writer_pretty(&mut file, &report.to_json())?;
-            writeln!(file)?;
-            sink.finish(REBUILD_REPORT, file)
+            let written = serde_json::to_writer_pretty(&mut file, &report.to_json())
+                .map_err(io::Error::from)
+                .and_then(|_| writeln!(file));
+            match written {
+                Ok(()) => sink.finish(REBUILD_REPORT, file),
+                Err(err) => {
+                    let _ = sink.abort(REBUILD_REPORT, file);
+                    Err(err)
+                }
+            }
         })()
         .with_context(|| format!("Failed to write {}", report_path.display()))?;
 
@@ -460,6 +468,17 @@ impl EvtxDump {
             eprintln!(
                 "Dropped {} copies of records found more than once",
                 report.duplicates
+            );
+        }
+        if report.generations_not_written > 0 {
+            eprintln!(
+                "{} generation{} of a log had no record that could be written, and no file",
+                report.generations_not_written,
+                if report.generations_not_written == 1 {
+                    ""
+                } else {
+                    "s"
+                }
             );
         }
         let left_out = report.records_left_out();
@@ -861,6 +880,10 @@ impl LogSink for RebuildSink {
 
     fn finish(&mut self, file_name: &str, file: File) -> io::Result<()> {
         self.inner.finish(file_name, file)
+    }
+
+    fn abort(&mut self, file_name: &str, file: File) -> io::Result<()> {
+        self.inner.abort(file_name, file)
     }
 }
 

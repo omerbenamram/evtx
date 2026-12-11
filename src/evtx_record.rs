@@ -194,24 +194,24 @@ impl<'a> EvtxRecord<'a> {
         })
     }
 
-    /// What `f` gives for the record's tree, built as rendering builds it, within the chunk's
-    /// budget.
+    /// What `f` gives for the record's tree, built as rendering builds it, within `budget`:
+    /// one of the caller's, so that it does not take from what the chunk's records may still
+    /// render.
     pub(crate) fn with_tree<T>(
         &self,
+        budget: &crate::binxml::compiled::ChunkBudget,
         f: impl FnOnce(&crate::model::ir::IrTree<'_>) -> T,
     ) -> Result<T> {
         let mut out = None;
-        self.chunk
-            .render_budget
-            .render(self.nodes, &mut Vec::new(), |budget, _| {
-                out = Some(match &self.content {
-                    RecordContent::Tree(tree) => f(tree),
-                    RecordContent::Template(content) => {
-                        f(&content.materialize(&self.chunk.arena, budget)?)
-                    }
-                });
-                Ok(())
-            })?;
+        budget.render(self.nodes, &mut Vec::new(), |budget, _| {
+            out = Some(match &self.content {
+                RecordContent::Tree(tree) => f(tree),
+                RecordContent::Template(content) => {
+                    f(&content.materialize(&self.chunk.arena, budget)?)
+                }
+            });
+            Ok(())
+        })?;
         Ok(out.expect("rendered"))
     }
 

@@ -64,8 +64,16 @@ impl Names {
     }
 
     /// How many code units the names kept hold.
+    #[cfg(test)]
     pub(crate) fn units(&self) -> usize {
         self.units
+    }
+
+    /// About what the names kept take in memory, in bytes: their code units, and for each
+    /// its counts and its place in the set.
+    pub(crate) fn bytes(&self) -> usize {
+        const EACH: usize = 2 * std::mem::size_of::<usize>() + std::mem::size_of::<Name>() + 8;
+        self.units * 2 + self.seen.len() * EACH
     }
 
     /// The name of the code units in `scratch`, if it is an XML name.
@@ -142,6 +150,33 @@ pub(crate) enum ValueData {
     BinXml(Vec<Tok>),
 }
 
+/// About what `toks` take in memory, in bytes, but for their names (see [`Names::bytes`]).
+pub(crate) fn heap_size(toks: &[Tok]) -> usize {
+    toks.iter()
+        .map(|tok| {
+            std::mem::size_of::<Tok>()
+                + match tok {
+                    Tok::Raw(bytes) => bytes.capacity(),
+                    Tok::Instance(instance) => {
+                        std::mem::size_of::<Instance>()
+                            + instance
+                                .values
+                                .iter()
+                                .map(|value| {
+                                    std::mem::size_of::<Value>()
+                                        + match &value.data {
+                                            ValueData::Bytes(bytes) => bytes.capacity(),
+                                            ValueData::BinXml(toks) => heap_size(toks),
+                                        }
+                                })
+                                .sum::<usize>()
+                    }
+                    _ => 0,
+                }
+        })
+        .sum()
+}
+
 /// A template definition with its names read.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Template {
@@ -203,25 +238,8 @@ pub(crate) trait Templates {
     /// The index of the template for the instance that `request` describes.
     fn find(&mut self, request: &Request<'_>) -> usize;
 
-    /// How many templates were found so far, for [`rewind`](Self::rewind).
-    fn mark(&self) -> usize {
-        0
-    }
-
-    /// Forgets the templates found since `mark`: the instances they were for are not read
-    /// after all (a BinXML value that could not be read is kept as its bytes).
-    fn rewind(&mut self, _mark: usize) {}
-
     /// The names read so far, which say how names are read.
     fn names(&mut self) -> &mut Names;
-
-    /// Whether a BinXML value whose tokens can't be read is kept as its bytes (see
-    /// [`ValueData::Bytes`]), for the parser to fail on that value alone; else the stream it
-    /// is in can't be read. Such bytes name things by their offsets in the chunk that they were
-    /// read from, so they render as they did only in a chunk laid out as that one.
-    fn keeps_unreadable_values(&self) -> bool {
-        true
-    }
 }
 
 /// What is known of the template of one template instance.
@@ -547,19 +565,17 @@ fn read_instance(
         let range = at..at + usize::from(size);
         at = range.end;
         let data = if value_type == BIN_XML && size > 0 {
-            // A BinXML value whose names can't be read is kept as its bytes, if the caller
-            // takes that: the parser then reads it as it would have, and fails on that value
-            // alone.
-            let mark = templates.mark();
-            match read_stream(space, range.start, range.end, false, templates, depth + 1) {
-                Ok(toks) => ValueData::BinXml(toks),
-                Err(err) if !templates.keeps_unreadable_values() => return Err(err),
-                Err(err) => {
-                    log::debug!("carving: a BinXML value kept as it is: {err}");
-                    templates.rewind(mark);
-                    ValueData::Bytes(bytes[range].to_vec())
-                }
-            }
+            // One whose tokens can't be read can't be written either: its bytes name things by
+            // their offsets in the chunk that they were read from, so that they would render
+            // otherwise in another chunk. The stream it is in can't be read.
+            ValueData::BinXml(read_stream(
+                space,
+                range.start,
+                range.end,
+                false,
+                templates,
+                depth + 1,
+            )?)
         } else {
             ValueData::Bytes(bytes[range].to_vec())
         };

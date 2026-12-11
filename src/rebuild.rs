@@ -27,7 +27,9 @@
 //! *generations* of a log have record IDs in common. They are told apart as follows:
 //!
 //! - Two records of a log with the same ID and timestamp that render the same are one record,
-//!   found twice (in a volume shadow copy, a backup, or a chunk's slack): it is written once,
+//!   found twice (in a volume shadow copy, a backup, or a chunk's slack). Their renderings are
+//!   compared by a 128-bit SipHash under a key chosen for each run, which whoever wrote the
+//!   source can't know to make two that differ match. It is written once,
 //!   from the most certain place it was found (a whole chunk, then a compressed chunk, then a
 //!   chunk's slack, then a record outside every chunk; of copies in the same kind of place,
 //!   the first chunk). [`RebuildReport::duplicates`] counts the copies dropped.
@@ -38,7 +40,12 @@
 //!   timestamps are to those of the generations' last records; one that is left starts a
 //!   generation of its own.
 //! - Each generation is a file. They are numbered in the order of their first records'
-//!   timestamps: `<channel>_<computer>_gen1.evtx` is the oldest.
+//!   timestamps: `<channel>_<computer>_gen1.evtx` is the oldest. A generation none of whose
+//!   records can be written has no file and no number
+//!   ([`RebuildReport::generations_not_written`]).
+//! - When two logs would have the same file name (compared without case), the second's files
+//!   all get `~2` after its channel and computer, before `_gen` and `_part`; and no file of a
+//!   log is named as one of another log's could be.
 //!
 //! Two records with the same ID are never in one file, and none is dropped but a copy. Two
 //! generations whose record IDs do not overlap are one file, whose missing IDs show where one
@@ -77,7 +84,7 @@
 //!
 //! # Limits
 //!
-//! The rebuild holds an index of the records in memory (48 bytes for each) and up to 512
+//! The rebuild holds an index of the records in memory (56 bytes for each) and up to 512
 //! chunks of the source (32 MiB); not the records. It reads the source twice: once to index
 //! the records, as the parser reads them (on its threads), and once to write each log, from
 //! the chunks where its records are. The templates and names that it reads to write a chunk
@@ -120,12 +127,13 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
+use crate::binxml::compiled::ChunkBudget;
 use crate::binxml::ir::{RecordContent, ValidatedValue};
 use crate::binxml::value_variant::BinXmlValue;
 use crate::carve::file_header;
 use crate::carve::portable::{
     ChunkWriter, Fail, Names, Packed, RecordToWrite, Request, Space, Template, Templates, Tok,
-    read_chunk_template, read_stream,
+    heap_size, read_chunk_template, read_stream,
 };
 use crate::err::{ChunkError, EvtxError};
 use crate::evtx_parser::read_chunk_bytes;
@@ -252,7 +260,9 @@ pub struct RebuiltLog {
     pub log: Option<LogName>,
     /// Which generation of the log it holds, from 1 (see the [module docs](self)).
     pub generation: usize,
-    /// How many generations the log has: as many files, but for parts.
+    /// How many generations of the log have files: as many files, but for parts. A generation
+    /// none of whose records could be written has none, and is counted in
+    /// [`RebuildReport::generations_not_written`].
     pub generations: usize,
     /// Which part of the generation it is, from 1: a generation of more than 65,535 chunks is
     /// written in parts.
@@ -302,6 +312,10 @@ pub struct RebuildReport {
     pub too_large: u64,
     /// Records left out because their log had too many generations, or all logs too many files.
     pub over_limit: u64,
+    /// Generations of a log none of whose records could be written (each counted in
+    /// [`not_rewritten`](Self::not_rewritten) or [`too_large`](Self::too_large)): they have no
+    /// file, and no number among the log's generations.
+    pub generations_not_written: u64,
 }
 
 impl RebuildReport {
@@ -359,6 +373,7 @@ impl RebuildReport {
             "not_rewritten": self.not_rewritten,
             "too_large": self.too_large,
             "over_limit": self.over_limit,
+            "generations_not_written": self.generations_not_written,
         })
     }
 }
@@ -397,10 +412,21 @@ pub trait LogSink {
     fn create(&mut self, file_name: &str) -> io::Result<Self::File>;
     /// The file is written.
     fn finish(&mut self, file_name: &str, file: Self::File) -> io::Result<()>;
+    /// The file could not be written whole, as the rebuild stopped on an error: it is not a
+    /// log, and is not to be kept. It is dropped unless the sink does more.
+    fn abort(&mut self, file_name: &str, file: Self::File) -> io::Result<()> {
+        let _ = file_name;
+        drop(file);
+        Ok(())
+    }
 }
 
 /// Writes rebuilt logs into a directory. It refuses to replace a file that is there, unless
 /// told to with [`overwrite`](Self::overwrite).
+///
+/// A file is written as `<name>.partial`, and gets its name only once it is whole: a rebuild
+/// that stops on an error removes the one it was writing, and one that is killed leaves it as
+/// `.partial`, not as a log.
 #[derive(Debug, Clone)]
 pub struct DirectorySink {
     dir: PathBuf,
@@ -429,6 +455,24 @@ impl DirectorySink {
     pub fn dir(&self) -> &Path {
         &self.dir
     }
+
+    /// Fails when `path` is there and is not to be replaced.
+    fn refuse_to_replace(&self, path: &Path) -> io::Result<()> {
+        if !self.overwrite && std::fs::symlink_metadata(path).is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} is there already", path.display()),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Where the file that goes to `path` is written until it is whole.
+fn partial(path: &Path) -> PathBuf {
+    let mut partial = path.as_os_str().to_owned();
+    partial.push(".partial");
+    PathBuf::from(partial)
 }
 
 impl LogSink for DirectorySink {
@@ -443,6 +487,8 @@ impl LogSink for DirectorySink {
                 format!("`{file_name}` is not a safe file name"),
             ));
         }
+        let path = self.dir.join(file_name);
+        self.refuse_to_replace(&path)?;
         let mut options = File::options();
         options.write(true);
         if self.overwrite {
@@ -450,12 +496,26 @@ impl LogSink for DirectorySink {
         } else {
             options.create_new(true);
         }
-        options.open(self.dir.join(file_name))
+        options.open(partial(&path))
     }
 
-    fn finish(&mut self, _file_name: &str, mut file: File) -> io::Result<()> {
-        file.flush()?;
-        file.sync_all()
+    fn finish(&mut self, file_name: &str, mut file: File) -> io::Result<()> {
+        let path = self.dir.join(file_name);
+        let written = file
+            .flush()
+            .and_then(|_| file.sync_all())
+            .and_then(|_| self.refuse_to_replace(&path));
+        drop(file);
+        if let Err(err) = written.and_then(|_| std::fs::rename(partial(&path), &path)) {
+            let _ = std::fs::remove_file(partial(&path));
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn abort(&mut self, file_name: &str, file: File) -> io::Result<()> {
+        drop(file);
+        std::fs::remove_file(partial(&self.dir.join(file_name)))
     }
 }
 
@@ -515,21 +575,21 @@ pub(crate) fn rebuild_with<R: Read + Seek, S: LogSink>(
     source_of: &dyn Fn(u64) -> RecordSource,
     sink: &mut S,
 ) -> Result<RebuildReport, RebuildError> {
-    rebuild_in_parts(source, settings, source_of, sink, MAX_CHUNKS)
+    rebuild_in_parts(source, settings, source_of, sink, LIMITS)
 }
 
-/// [`rebuild_with`], with files of at most `max_chunks` chunks.
+/// [`rebuild_with`], within `limits`.
 fn rebuild_in_parts<R: Read + Seek, S: LogSink>(
     source: &mut R,
     settings: &ParserSettings,
     source_of: &dyn Fn(u64) -> RecordSource,
     sink: &mut S,
-    max_chunks: u64,
+    limits: Limits,
 ) -> Result<RebuildReport, RebuildError> {
     let mut index = Index::default();
     index_records(source, settings, source_of, &mut index)?;
     assign_generations(&mut index);
-    write_logs(source, &mut index, sink, max_chunks)?;
+    write_logs(source, &mut index, sink, limits)?;
     let mut report = index.report;
     report.logs.sort_by(|a, b| a.file_name.cmp(&b.file_name));
     Ok(report)
@@ -544,8 +604,8 @@ struct Entry {
     generation: u32,
     id: u64,
     filetime: u64,
-    /// The hash of what it renders: copies have the same.
-    hash: u64,
+    /// What it renders, hashed (see [`RenderHash`]): copies have the same.
+    hash: RenderHash,
     /// The chunk it is in, by number in the file, and where its BinXML is in it.
     chunk: u64,
     binxml_offset: u16,
@@ -581,11 +641,30 @@ impl Index {
     }
 }
 
+/// A record's rendered XML, hashed with SipHash under a key chosen for each run, twice (each
+/// time after another byte): 128 bits. Records of a log with the same ID and timestamp whose
+/// hashes are the same are taken for copies of one record, without their XML compared: two
+/// that differ hash the same with a chance of about 2^-128, and whoever wrote the source could
+/// not know the key to make two hash the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RenderHash([u64; 2]);
+
+impl RenderHash {
+    fn of(key: &std::hash::RandomState, xml: &[u8]) -> Self {
+        RenderHash([0u8, 1].map(|domain| {
+            let mut hasher = key.build_hasher();
+            hasher.write_u8(domain);
+            hasher.write(xml);
+            hasher.finish()
+        }))
+    }
+}
+
 /// A record of one chunk that the first pass found.
 struct Found {
     id: u64,
     filetime: u64,
-    hash: u64,
+    hash: RenderHash,
     binxml_offset: u16,
     binxml_len: u16,
     recovered: bool,
@@ -617,7 +696,9 @@ fn index_records<R: Read + Seek>(
         .seek(SeekFrom::Start(0))
         .map_err(|err| RebuildError::Parse(err.into()))?;
     let mut parser = EvtxParser::from_read_seek(&mut *source)?.with_configuration(settings.clone());
-    for chunk in parser.chunk_pipeline(Err, |chunk| Ok(index_chunk(chunk))) {
+    // One key for every thread, so that copies hash the same; another for each run.
+    let key = std::hash::RandomState::new();
+    for chunk in parser.chunk_pipeline(Err, move |chunk| Ok(index_chunk(chunk, &key))) {
         let chunk = match chunk {
             Ok(chunk) => chunk,
             Err(err) => {
@@ -656,8 +737,9 @@ fn index_records<R: Read + Seek>(
 }
 
 /// Indexes the records of `chunk` that the parser gives, as it prints them: a record carved
-/// from the chunk's slack that does not render is noise, and is not counted.
-fn index_chunk(chunk: &mut EvtxChunk<'_>) -> ChunkIndex {
+/// from the chunk's slack that does not render is noise, and is not counted, and records are
+/// looked for again inside it.
+fn index_chunk(chunk: &mut EvtxChunk<'_>, key: &std::hash::RandomState) -> ChunkIndex {
     let number = chunk.number.unwrap_or_default();
     let data = chunk.data;
     let mut index = ChunkIndex {
@@ -669,9 +751,11 @@ fn index_chunk(chunk: &mut EvtxChunk<'_>) -> ChunkIndex {
     };
     let mut names: HashMap<LogName, u32> = HashMap::new();
     let mut xml = Vec::new();
-    // The same in every thread, so that copies hash the same.
-    let hashing = ahash::RandomState::with_seeds(1, 2, 3, 4);
-    for record in chunk.iter() {
+    // The trees built to find log names: within a budget of their own, as the parser does not
+    // build them when it prints the records.
+    let naming = ChunkBudget::default();
+    let mut records = chunk.iter();
+    while let Some(record) = records.next() {
         let record = match record {
             Ok(record) => record,
             Err(err) => {
@@ -682,7 +766,9 @@ fn index_chunk(chunk: &mut EvtxChunk<'_>) -> ChunkIndex {
         };
         xml.clear();
         if let Err(err) = record.render_into(false, &mut xml) {
-            if !record.recovered {
+            if record.recovered {
+                records.skip_noise(&record);
+            } else {
                 log::warn!(
                     "rebuild: record {} of chunk {number} is left out: {err}",
                     record.event_record_id
@@ -704,7 +790,7 @@ fn index_chunk(chunk: &mut EvtxChunk<'_>) -> ChunkIndex {
             index.not_rewritten += 1;
             continue;
         };
-        let name = match log_name(&record) {
+        let name = match log_name(&record, &naming) {
             Some(name) => {
                 let next = index.names.len() as u32;
                 *names.entry(name).or_insert_with_key(|name| {
@@ -714,12 +800,10 @@ fn index_chunk(chunk: &mut EvtxChunk<'_>) -> ChunkIndex {
             }
             None => UNKNOWN,
         };
-        let mut hasher = hashing.build_hasher();
-        xml.hash(&mut hasher);
         index.records.push(Found {
             id: record.event_record_id,
             filetime,
-            hash: hasher.finish(),
+            hash: RenderHash::of(key, &xml),
             binxml_offset,
             binxml_len,
             recovered: record.recovered,
@@ -740,7 +824,7 @@ enum Field {
 
 /// The `Computer` and `Channel` of a record's `System` element, as the parser renders them,
 /// if it names both as text.
-fn log_name(record: &EvtxRecord<'_>) -> Option<LogName> {
+fn log_name(record: &EvtxRecord<'_>, naming: &ChunkBudget) -> Option<LogName> {
     let from_template = match &record.content {
         RecordContent::Tree(tree) => log_name_in(tree, &[]),
         RecordContent::Template(content) => {
@@ -750,7 +834,7 @@ fn log_name(record: &EvtxRecord<'_>) -> Option<LogName> {
     let fields = match from_template {
         Some(fields) => fields,
         None => record
-            .with_tree(|tree| log_name_in(tree, &[]))
+            .with_tree(naming, |tree| log_name_in(tree, &[]))
             .ok()
             .flatten()?,
     };
@@ -795,22 +879,22 @@ enum Children<'t, 'a> {
     Placeholder,
 }
 
-/// The first child element of `parent` called `name`.
+/// The first child element of `parent` called `name`. A substitution after it can't come
+/// first; one before it can.
 fn child<'t, 'a>(tree: &'t IrTree<'a>, parent: &Element<'a>, name: &str) -> Children<'t, 'a> {
-    let mut found = Children::None;
     for node in &parent.children {
         match node {
             Node::Placeholder(_) => return Children::Placeholder,
-            Node::Element(id) if matches!(found, Children::None) => {
+            Node::Element(id) => {
                 let element = tree.element(*id);
                 if element.name.as_str() == name {
-                    found = Children::Found(element);
+                    return Children::Found(element);
                 }
             }
             _ => {}
         }
     }
-    found
+    Children::None
 }
 
 /// The text of `element`, whose substitutions are `values`.
@@ -1003,22 +1087,27 @@ impl ChunkCache {
 /// The templates and names of the records of the chunk being written, read from the chunks of
 /// the source; each template once, by its contents. They are kept only while that chunk is
 /// written: a new chunk reads its records' templates again.
-#[derive(Default)]
 struct ChunkContext {
     templates: Vec<Template>,
     by_hash: HashMap<u64, Vec<usize>>,
     /// The template at each definition offset of each chunk read, `None` when it can't be read.
     defs: HashMap<(u64, u32), Option<usize>>,
     names: Names,
-    /// The tokens of the templates kept.
-    toks: usize,
+    /// About what the templates kept take in memory, in bytes.
+    template_bytes: usize,
+    /// What it may take (see [`ChunkContext::size`]): past that, no more templates are read.
+    limit: usize,
 }
 
 impl ChunkContext {
-    fn new() -> Self {
+    fn new(limit: usize) -> Self {
         ChunkContext {
+            templates: Vec::new(),
+            by_hash: HashMap::new(),
+            defs: HashMap::new(),
             names: Names::as_parser_reads(),
-            ..ChunkContext::default()
+            template_bytes: 0,
+            limit,
         }
     }
 
@@ -1032,14 +1121,23 @@ impl ChunkContext {
             return index;
         }
         same.push(self.templates.len());
-        self.toks += template.body.len();
+        self.template_bytes += std::mem::size_of::<Template>()
+            + heap_size(&template.body)
+            + std::mem::size_of::<usize>();
         self.templates.push(template);
         self.templates.len() - 1
     }
 
-    /// About what it takes in memory, in bytes.
+    /// About what it takes in memory, in bytes: its templates, the definition offsets and
+    /// template hashes that find them, and its names.
     fn size(&self) -> usize {
-        self.toks * std::mem::size_of::<Tok>() + self.names.units() * 2
+        const DEF: usize = std::mem::size_of::<((u64, u32), Option<usize>)>() + 8;
+        const HASH: usize = std::mem::size_of::<(u64, Vec<usize>)>() + 8;
+        self.template_bytes + self.defs.len() * DEF + self.by_hash.len() * HASH + self.names.bytes()
+    }
+
+    fn is_over(&self) -> bool {
+        self.size() > self.limit
     }
 }
 
@@ -1057,6 +1155,8 @@ impl Templates for RecordTemplates<'_> {
         let key = (self.number, request.def_offset);
         let found = match self.context.defs.get(&key) {
             Some(&found) => found,
+            // No more: the record is written into a chunk of its own, or not at all.
+            None if self.context.is_over() => None,
             None => {
                 let template =
                     read_chunk_template(self.chunk, request.def_offset, &mut self.context.names);
@@ -1071,21 +1171,8 @@ impl Templates for RecordTemplates<'_> {
         })
     }
 
-    fn mark(&self) -> usize {
-        usize::from(self.failed)
-    }
-
-    fn rewind(&mut self, mark: usize) {
-        self.failed = mark != 0;
-    }
-
     fn names(&mut self) -> &mut Names {
         &mut self.context.names
-    }
-
-    fn keeps_unreadable_values(&self) -> bool {
-        // Its names and templates would be looked for where they were in the chunk read.
-        false
     }
 }
 
@@ -1110,32 +1197,109 @@ fn read_record_body(
     Ok(body)
 }
 
+/// How much the second pass may write into one file, and hold while it writes a chunk.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    /// Chunks in a file: past them, a generation goes on in another part.
+    chunks: u64,
+    /// What the templates and names read for one chunk may take (see [`ChunkContext::size`]).
+    context: usize,
+}
+
+/// The limits of a rebuild.
+const LIMITS: Limits = Limits {
+    chunks: MAX_CHUNKS,
+    context: MAX_CHUNK_CONTEXT,
+};
+
+/// Why records of a generation were not written.
+#[derive(Debug, Default)]
+struct NotWritten {
+    not_rewritten: u64,
+    too_large: u64,
+}
+
+/// `None` when a record of `entries` can be written, as [`write_log`] writes the first one:
+/// it can be read, and fits in a chunk of its own. Else why none can.
+fn none_written<R: Read + Seek>(
+    source: &mut R,
+    cache: &mut ChunkCache,
+    entries: &[Entry],
+    limits: Limits,
+) -> Result<Option<NotWritten>, RebuildError> {
+    let mut why = NotWritten::default();
+    for entry in entries {
+        let mut context = ChunkContext::new(limits.context);
+        let chunk = cache.get(source, entry.chunk)?;
+        match read_record_body(chunk, entry, &mut context) {
+            Ok(body) if !context.is_over() => {
+                let record = RecordToWrite {
+                    event_record_id: entry.id,
+                    filetime: entry.filetime,
+                    body: &body,
+                };
+                match ChunkWriter::new().pack(&record, &context.templates) {
+                    Packed::TooLarge => why.too_large += 1,
+                    Packed::In(_) | Packed::Full(_) => return Ok(None),
+                }
+            }
+            _ => why.not_rewritten += 1,
+        }
+    }
+    Ok(Some(why))
+}
+
 /// The second pass: each generation of each log written as a file.
 fn write_logs<R: Read + Seek, S: LogSink>(
     source: &mut R,
     index: &mut Index,
     sink: &mut S,
-    max_chunks: u64,
+    limits: Limits,
 ) -> Result<(), RebuildError> {
     let mut cache = ChunkCache::default();
     let mut names = FileNames::default();
     let entries = std::mem::take(&mut index.entries);
     for log in entries.chunk_by(|a, b| a.log == b.log) {
-        // Sorted by generation, with the records left out last.
-        let generations = log
-            .iter()
-            .rev()
-            .find(|e| e.generation != LEFT_OUT)
-            .map_or(0, |e| e.generation as usize + 1);
         let name = (log[0].log != UNKNOWN).then(|| index.logs[log[0].log as usize].clone());
-        for generation in log.chunk_by(|a, b| a.generation == b.generation) {
-            if generation[0].generation == LEFT_OUT {
-                continue;
+        // Sorted by generation, with the records left out last.
+        let generations: Vec<&[Entry]> = log
+            .chunk_by(|a, b| a.generation == b.generation)
+            .filter(|generation| generation[0].generation != LEFT_OUT)
+            .collect();
+        // Only the generations with a record that can be written have files, and numbers.
+        let mut written = Vec::with_capacity(generations.len());
+        for generation in &generations {
+            match none_written(source, &mut cache, generation, limits)? {
+                None => written.push(true),
+                Some(why) => {
+                    log::warn!(
+                        "rebuild: none of the {} records of a generation of the log {:?} can be \
+                         written: it has no file",
+                        generation.len(),
+                        name.as_ref().map(|name| (&name.computer, &name.channel))
+                    );
+                    index.report.not_rewritten += why.not_rewritten;
+                    index.report.too_large += why.too_large;
+                    index.report.generations_not_written += 1;
+                    written.push(false);
+                }
             }
+        }
+        let count = written.iter().filter(|&&written| written).count();
+        if count == 0 {
+            continue;
+        }
+        let base = names.base(name.as_ref());
+        let generations = generations
+            .into_iter()
+            .zip(written)
+            .filter_map(|(generation, written)| written.then_some(generation));
+        for (number, generation) in generations.enumerate() {
             let mut file = LogFile {
                 name: name.clone(),
-                generation: generation[0].generation as usize + 1,
-                generations,
+                base: base.clone(),
+                generation: number + 1,
+                generations: count,
                 part: 1,
             };
             let mut rest = generation;
@@ -1150,7 +1314,7 @@ fn write_logs<R: Read + Seek, S: LogSink>(
                     rest,
                     previous,
                     sink,
-                    max_chunks,
+                    limits,
                 )?;
                 rest = &rest[taken..];
                 previous = last;
@@ -1164,6 +1328,8 @@ fn write_logs<R: Read + Seek, S: LogSink>(
 /// Which file is being written.
 struct LogFile {
     name: Option<LogName>,
+    /// The start of the names of its log's files (see [`FileNames::base`]).
+    base: String,
     generation: usize,
     generations: usize,
     part: usize,
@@ -1200,21 +1366,44 @@ impl<S: LogSink> OutFile<'_, S> {
     }
 
     /// Writes the file header and hands the file to the sink. Gives whether there is a file.
-    fn finish(self, next_record_id: u64) -> io::Result<bool> {
-        let Some(mut file) = self.file else {
+    fn finish(mut self, next_record_id: u64) -> io::Result<bool> {
+        let Some(mut file) = self.file.take() else {
             return Ok(false);
         };
         let header = file_header(self.chunks as usize, next_record_id, false);
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(&header)?;
-        self.sink.finish(self.name, file)?;
+        let written = file
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| file.write_all(&header));
+        match written {
+            Ok(()) => self.sink.finish(self.name, file)?,
+            Err(err) => {
+                abort(&mut *self.sink, self.name, file);
+                return Err(err);
+            }
+        }
         Ok(true)
     }
 }
 
+impl<S: LogSink> Drop for OutFile<'_, S> {
+    /// A file that is not finished is not a log.
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            abort(&mut *self.sink, self.name, file);
+        }
+    }
+}
+
+/// Hands `file`, which could not be written whole, back to `sink`.
+fn abort<S: LogSink>(sink: &mut S, name: &str, file: S::File) {
+    if let Err(err) = sink.abort(name, file) {
+        log::warn!("rebuild: {name}, which could not be written whole, is still there: {err}");
+    }
+}
+
 /// Writes `entries` (of one generation, in the order of their IDs) into one file, as many as
-/// fit in it (`max_chunks` chunks), after the part whose last record was `previous`. Gives how
-/// many it took, and the last record written so far.
+/// fit in it, after the part whose last record was `previous`. Gives how many it took, and the
+/// last record written so far.
 #[allow(clippy::too_many_arguments)]
 fn write_log<R: Read + Seek, S: LogSink>(
     source: &mut R,
@@ -1225,9 +1414,9 @@ fn write_log<R: Read + Seek, S: LogSink>(
     entries: &[Entry],
     previous: Option<RecordPoint>,
     sink: &mut S,
-    max_chunks: u64,
+    limits: Limits,
 ) -> Result<(usize, Option<RecordPoint>), RebuildError> {
-    let file_name = names.next(log);
+    let file_name = names.file(log);
     let write_err = |source| RebuildError::Write {
         file: file_name.clone(),
         source,
@@ -1240,7 +1429,7 @@ fn write_log<R: Read + Seek, S: LogSink>(
         records: 0,
     };
     let mut writer = ChunkWriter::new();
-    let mut context = ChunkContext::new();
+    let mut context = ChunkContext::new(limits.context);
     let mut first: Option<RecordPoint> = None;
     let mut last = previous;
     let mut missing = Vec::new();
@@ -1248,10 +1437,37 @@ fn write_log<R: Read + Seek, S: LogSink>(
     let mut too_large = 0;
     let mut taken = entries.len();
     'records: for (at, entry) in entries.iter().enumerate() {
-        // Twice when the chunk is full: once to find it full, once into the next chunk.
+        // Again when the chunk is full, or its templates take too much: into the next chunk.
         loop {
+            let fresh = context.size() == 0;
             let chunk = cache.get(source, entry.chunk)?;
-            let body = match read_record_body(chunk, entry, &mut context) {
+            let read = read_record_body(chunk, entry, &mut context);
+            if context.is_over() {
+                // What this record and the ones before it read takes too much: the chunk is
+                // done, and the record is read again into the next.
+                if fresh {
+                    log::warn!(
+                        "rebuild: record {} in chunk {} takes too much to write",
+                        entry.id,
+                        entry.chunk
+                    );
+                    report.not_rewritten += 1;
+                    context = ChunkContext::new(limits.context);
+                    break;
+                }
+                context = ChunkContext::new(limits.context);
+                if writer.is_empty() {
+                    continue;
+                }
+                out.write(std::mem::replace(&mut writer, ChunkWriter::new()))
+                    .map_err(write_err)?;
+                if out.chunks == limits.chunks {
+                    taken = at;
+                    break 'records;
+                }
+                continue;
+            }
+            let body = match read {
                 Ok(body) => body,
                 Err(err) => {
                     log::warn!(
@@ -1268,22 +1484,7 @@ fn write_log<R: Read + Seek, S: LogSink>(
                 filetime: entry.filetime,
                 body: &body,
             };
-            let packed = if context.size() <= MAX_CHUNK_CONTEXT {
-                writer.pack(&record, &context.templates)
-            } else if writer.is_empty() {
-                log::warn!(
-                    "rebuild: record {} in chunk {} takes too much to write",
-                    entry.id,
-                    entry.chunk
-                );
-                report.not_rewritten += 1;
-                context = ChunkContext::new();
-                break;
-            } else {
-                // The records that could not be written left too much behind.
-                Packed::Full(std::mem::replace(&mut writer, ChunkWriter::new()))
-            };
-            match packed {
+            match writer.pack(&record, &context.templates) {
                 Packed::In(_) => {}
                 Packed::TooLarge => {
                     log::warn!(
@@ -1293,13 +1494,13 @@ fn write_log<R: Read + Seek, S: LogSink>(
                         entry.chunk
                     );
                     too_large += 1;
-                    context = ChunkContext::new();
+                    context = ChunkContext::new(limits.context);
                     break;
                 }
                 Packed::Full(full) => {
                     out.write(full).map_err(write_err)?;
-                    context = ChunkContext::new();
-                    if out.chunks == max_chunks {
+                    context = ChunkContext::new(limits.context);
+                    if out.chunks == limits.chunks {
                         // The file is full: the record goes in the next part.
                         taken = at;
                         break 'records;
@@ -1358,14 +1559,23 @@ fn write_log<R: Read + Seek, S: LogSink>(
 
 /// The file names given so far, to give none twice. Compared without case, as Windows and
 /// macOS compare them.
+///
+/// Each log's files are named from one base, its channel and computer, which is given a `~2`
+/// (and on) once when another log has it: then `_gen2` or `_part2` after it is of the same log.
+/// No base is another's with such an ending, so no file name can pass for another log's.
 #[derive(Default)]
 struct FileNames {
+    /// The bases given, and each of them without the endings that a file's name can add.
+    bases: HashSet<String>,
+    stems: HashSet<String>,
     used: HashSet<String>,
 }
 
 impl FileNames {
-    fn next(&mut self, log: &LogFile) -> String {
-        let mut stem = match &log.name {
+    /// The start of the names of the files of the log called `name` (`None` for records whose
+    /// log is not known).
+    fn base(&mut self, name: Option<&LogName>) -> String {
+        let stem = match name {
             Some(name) => format!(
                 "{}_{}",
                 name_part(&name.channel, MAX_CHANNEL_PART),
@@ -1373,6 +1583,27 @@ impl FileNames {
             ),
             None => UNKNOWN_LOG.to_string(),
         };
+        let mut base = stem.clone();
+        let mut n = 2;
+        loop {
+            let lower = base.to_lowercase();
+            let stripped = endings_stripped(&lower);
+            // Not another's, nor another's with an ending, nor one that another is with one.
+            if !self.stems.contains(&lower)
+                && !stripped[1..].iter().any(|stem| self.bases.contains(stem))
+            {
+                self.bases.insert(lower);
+                self.stems.extend(stripped);
+                return base;
+            }
+            base = format!("{stem}~{n}");
+            n += 1;
+        }
+    }
+
+    /// The name of `log`'s file.
+    fn file(&mut self, log: &LogFile) -> String {
+        let mut stem = log.base.clone();
         if log.generations > 1 {
             stem.push_str(&format!("_gen{}", log.generation));
         }
@@ -1380,6 +1611,7 @@ impl FileNames {
             stem.push_str(&format!("_part{}", log.part));
         }
         let mut name = format!("{stem}.evtx");
+        // Bases never give two files one name: this is only a second check.
         let mut n = 2;
         while !self.used.insert(name.to_lowercase()) {
             name = format!("{stem}~{n}.evtx");
@@ -1392,6 +1624,20 @@ impl FileNames {
     fn forget(&mut self, name: &str) {
         self.used.remove(&name.to_lowercase());
     }
+}
+
+/// `name`, then `name` without each ending that [`FileNames::file`] can add: `_part<n>`,
+/// `_gen<n>`, or both.
+fn endings_stripped(name: &str) -> Vec<String> {
+    fn strip<'n>(name: &'n str, ending: &str) -> Option<&'n str> {
+        let (start, number) = name.rsplit_once(ending)?;
+        (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some(start)
+    }
+    let mut stems = vec![name.to_string()];
+    let without_part = strip(name, "_part");
+    stems.extend(without_part.map(str::to_string));
+    stems.extend(strip(without_part.unwrap_or(name), "_gen").map(str::to_string));
+    stems
 }
 
 /// A part of a file name made from `text`, of at most `max` bytes: `/` is `%4`, as Windows
@@ -1471,7 +1717,11 @@ mod tests {
             index_records(&mut source, &settings, &|_| RecordSource::Chunk, &mut index).unwrap();
             index.entries.retain(|entry| !gone.contains(&entry.id));
             assign_generations(&mut index);
-            write_logs(&mut source, &mut index, &mut MemorySink::default(), 2).unwrap();
+            let limits = Limits {
+                chunks: 2,
+                ..LIMITS
+            };
+            write_logs(&mut source, &mut index, &mut MemorySink::default(), limits).unwrap();
             let mut parts: Vec<RebuiltLog> = index
                 .report
                 .logs
@@ -1498,6 +1748,18 @@ mod tests {
         );
         let missing: u64 = parts.iter().map(RebuiltLog::missing_records).sum();
         assert_eq!(missing, 50);
+    }
+
+    #[test]
+    fn a_chunk_context_counts_the_bytes_that_its_templates_hold() {
+        let mut context = ChunkContext::new(50_000);
+        assert_eq!(context.size(), 0);
+        context.add(Template {
+            guid: [0; 16],
+            body: vec![Tok::Raw(vec![0; 100_000])],
+        });
+        assert!(context.size() > 100_000);
+        assert!(context.is_over());
     }
 
     #[test]
@@ -1532,20 +1794,111 @@ mod tests {
         assert!(name_part(&wide, 128).len() <= 128);
     }
 
+    /// The names of the files of the log of `computer` (in `Security`), of `generations`
+    /// generations and `parts` parts each.
+    fn names_of(
+        names: &mut FileNames,
+        computer: &str,
+        generations: usize,
+        parts: usize,
+    ) -> Vec<String> {
+        let name = LogName {
+            computer: computer.to_string(),
+            channel: "Security".to_string(),
+        };
+        let base = names.base(Some(&name));
+        let mut files = Vec::new();
+        for generation in 1..=generations {
+            for part in 1..=parts {
+                files.push(names.file(&LogFile {
+                    name: Some(name.clone()),
+                    base: base.clone(),
+                    generation,
+                    generations,
+                    part,
+                }));
+            }
+        }
+        files
+    }
+
     #[test]
     fn file_names_differ_without_case() {
         let mut names = FileNames::default();
-        let log = |computer: &str| LogFile {
-            name: Some(LogName {
-                computer: computer.to_string(),
-                channel: "Security".to_string(),
-            }),
-            generation: 1,
-            generations: 1,
-            part: 1,
-        };
-        assert_eq!(names.next(&log("PC")), "Security_PC.evtx");
-        assert_eq!(names.next(&log("pc")), "Security_pc~2.evtx");
-        assert_eq!(names.next(&log("P/C")), "Security_P%4C.evtx");
+        assert_eq!(names_of(&mut names, "PC", 1, 1), ["Security_PC.evtx"]);
+        assert_eq!(names_of(&mut names, "pc", 1, 1), ["Security_pc~2.evtx"]);
+        assert_eq!(names_of(&mut names, "P/C", 1, 1), ["Security_P%4C.evtx"]);
+    }
+
+    #[test]
+    fn the_files_of_a_log_share_the_start_of_their_names() {
+        // A log whose base another log has keeps one `~2` in every file, before `_gen` and
+        // `_part`.
+        let mut names = FileNames::default();
+        assert_eq!(
+            names_of(&mut names, "PC", 2, 2),
+            [
+                "Security_PC_gen1.evtx",
+                "Security_PC_gen1_part2.evtx",
+                "Security_PC_gen2.evtx",
+                "Security_PC_gen2_part2.evtx"
+            ]
+        );
+        assert_eq!(
+            names_of(&mut names, "pc", 2, 2),
+            [
+                "Security_pc~2_gen1.evtx",
+                "Security_pc~2_gen1_part2.evtx",
+                "Security_pc~2_gen2.evtx",
+                "Security_pc~2_gen2_part2.evtx"
+            ]
+        );
+    }
+
+    #[test]
+    fn no_file_name_passes_for_another_logs() {
+        // Computers named as another's file would be: their logs get bases of their own,
+        // whichever comes first.
+        let mut names = FileNames::default();
+        assert_eq!(
+            names_of(&mut names, "PC", 2, 2)[1],
+            "Security_PC_gen1_part2.evtx"
+        );
+        assert_eq!(
+            names_of(&mut names, "PC_gen1", 1, 2),
+            ["Security_PC_gen1~2.evtx", "Security_PC_gen1~2_part2.evtx"]
+        );
+        assert_eq!(
+            names_of(&mut names, "PC_part2", 1, 1),
+            ["Security_PC_part2~2.evtx"]
+        );
+        assert_eq!(
+            names_of(&mut names, "PC_gen2_part2", 1, 1),
+            ["Security_PC_gen2_part2~2.evtx"]
+        );
+
+        let mut names = FileNames::default();
+        assert_eq!(
+            names_of(&mut names, "PC_gen1", 1, 1),
+            ["Security_PC_gen1.evtx"]
+        );
+        assert_eq!(
+            names_of(&mut names, "PC_part2", 1, 1),
+            ["Security_PC_part2.evtx"]
+        );
+        assert_eq!(
+            names_of(&mut names, "PC", 2, 2),
+            [
+                "Security_PC~2_gen1.evtx",
+                "Security_PC~2_gen1_part2.evtx",
+                "Security_PC~2_gen2.evtx",
+                "Security_PC~2_gen2_part2.evtx",
+            ]
+        );
+        // Only endings that a file's name can have count.
+        assert_eq!(
+            names_of(&mut names, "PC_genX", 1, 1),
+            ["Security_PC_genX.evtx"]
+        );
     }
 }
