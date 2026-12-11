@@ -293,8 +293,8 @@ jq 'del(.logs)' logs/rebuild-report.json
     {
       "label": "disk.raw",
       "kind": "carve",
+      "unreadable_bytes": 0,
       "error": null,
-      "damaged_file_header": false,
       "records": 2304,
       "written": 2304,
       "duplicates": 0,
@@ -310,16 +310,15 @@ jq 'del(.logs)' logs/rebuild-report.json
           "unparsable": 0
         }
       },
-      "unreadable_chunks": 0,
-      "unreadable_bytes": 0
+      "unreadable_chunks": 0
     }
   ],
-  "records_left_out": 0,
+  "records_lost": 0,
   "incomplete": false
 }
 ```
 
-For each input, `records` is `written` plus `duplicates` (copies of a record written from elsewhere) plus every loss: the records that could not be read (`unreadable`), the records outside every chunk that the carve could not write (`lone_records`), and the records that could not be written again (`not_rewritten`, `too_large`, `over_file_limit`). With `--chunk-provenance`, each carve also has `chunks`: for each of its chunks that holds records, how many it holds and how many of them no `.evtx` input holds. It is off by default, because a large image has thousands of chunks. `records_left_out` adds up the losses of all inputs, and `incomplete` is `true` exactly when the run exits with status 3: an input could not be read, or some record, chunk or byte of an input is in no file. Each log's `past_log_limit` counts records that went to `unknown-log.evtx` because their log was the 4,097th or later; they are not lost.
+For each input, `records` is `written` plus `duplicates` (copies of a record written from elsewhere) plus every loss: the records that could not be read (`unreadable`), the records outside every chunk that the carve could not write (`lone_records`), and the records that could not be written again (`not_rewritten`, `too_large`, `over_file_limit`). A carve also has `unreadable_bytes`, the bytes of the source that could not be read, and an `.evtx` input has `damaged_file_header` in its place. With `--chunk-provenance`, each carve also has `chunk_provenance`: for each of its chunks that holds records, how many it holds (`records`) and how many of them no `.evtx` input holds (`carve_only`). It is off by default, because a large image has thousands of chunks. `records_lost` adds up the losses of all inputs, and `incomplete` is `true` exactly when the run exits with status 3: an input could not be read, or some record, chunk or byte of an input is in no file. Each log's `past_log_limit` counts records that went to `unknown-log.evtx` because their log was the 4,097th or later; they are not lost.
 
 #### Logs and carves together
 
@@ -359,16 +358,16 @@ Things to know:
 - The same inputs and options give the same files, byte for byte, on every run and with any number of threads.
 - The file header says the log was closed cleanly, and has none of the log's settings, such as its maximum size: Windows keeps those in the registry.
 - A record whose `System` does not name a computer and a channel as text goes to `unknown-log.evtx`. So does a record whose template was not found, which comes out as `UnknownTemplate`.
-- The records written are the ones that `evtx_dump` prints of each input with the same options, and each one renders as it did where it was found. A record that can't be written that way, such as one whose template only `--wevt-cache` gives, is left out, counted in the report, and the run exits with status 3.
+- The records written are the ones that `evtx_dump` prints of each input with the same options, and each one renders as it did where it was found. A record that can't be written that way, such as one whose template only `--wevt-cache` gives, is lost: the report counts it, and the run exits with status 3.
 - A missing range is a gap in the IDs between records found. It does not say that the records were deleted: the chunk may simply not be in the image. IDs before the first record and after the last one are not counted.
-- A `.evtx` input whose file header is damaged or gone is still read: its chunks are at fixed places after the header. The report says `damaged_file_header`. An input that can't be read at all, or that is no `.evtx` file (its header is not one, and no chunk follows it), is named in the report with its `error`, the others are rebuilt, and the run exits with status 3. So is a `--carve` source that can't be opened or read.
+- A `.evtx` input whose file header is damaged or gone is still read: its chunks are at fixed places after the header. The report says `damaged_file_header`. An input that can't be read at all, or that is not an `.evtx` file (its header is not one, and no chunk follows it), is named in the report with its `error`, the others are rebuilt, and the run exits with status 3. So is a `--carve` source that can't be opened or read.
 - If `logs` already holds files, it asks before it writes there. `--no-confirm-overwrite` skips the question. It writes over files with the same name and leaves the others, and then warns about each `.evtx` file there that the report does not list. Without a terminal to ask and without `--no-confirm-overwrite`, it replaces nothing.
 - It never writes over an input, a `--carve` source or the `--wevt-cache` file, even with `--no-confirm-overwrite`.
 - Each file's name is taken first, by creating an empty file, and the file is written under a temporary name that ends in `.partial` and renamed over its name when it is whole: a run that stops on an error does not leave a file that passes for a log. It still writes the report, with the `error` and the files that it completed. When the report can't be written, because one is there and may not be replaced, the run stops before it reads anything.
 - It takes `--recover-records`, `--validate-checksums`, `--threads`, `--ansi-codec`, `--chunk-provenance`, `-v`, and `--wevt-cache` with `--carve`. `--validate-checksums` skips the chunks whose CRC32s do not match, in `.evtx` inputs and carves alike, but not the chunks that the carve writes for records outside every chunk: their CRC32s are the carve's own. The options that only change how records are printed are not options of `rebuild`: the files hold the records as they are.
 - It reads each input twice and keeps a 48-byte entry for each record and up to 512 chunks of the inputs (32 MiB), not the records: rebuilding the 100,107 records carved from a 2 GiB test image took about 1.6 seconds and 57 MiB of memory on 4 cores. All inputs go through one parsing pipeline, so thousands of small `.evtx` files rebuild about as fast as one large one: 3,000 took 85 ms.
 
-In Rust it is the `evtx::rebuild` module: `Rebuild::new()`, with inputs added by `.input(EvtxInput::path(path))`, `.input(EvtxInput::open_with(label, open))` (opened only while it is read) and `.input(CarveInput::new(label, &mut carved))` or `.input(CarveInput::open_with(label, carve))` (carved when it is read; an error is the input's), then `.write_to(&OutputDir::new("logs"))` or `.write_to_memory()`. A record found in several inputs is written once, and the report says how many records of each file came from each input.
+In Rust it is the `evtx::rebuild` module: `Rebuild::new()`, with `.evtx` inputs added by `.evtx(EvtxInput::from_path(path))` or `.evtx(EvtxInput::open_with(label, open))` (opened only while it is read), and carves by `.carve(CarveInput::new(label, &mut carved))` or `.carve(CarveInput::from_fn(label, carve))` (carved when it is read; an error is the input's), then `.write_to(&OutputDir::new("logs"))` or `.write_to_memory()`. A record found in several inputs is written once, and the report says how many records of each file came from each input.
 
 ## What is wrong with this log: `info`
 

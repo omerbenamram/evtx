@@ -24,8 +24,8 @@ and this project adheres to
   A copy of a chunk cut short in its records is now dropped too when the chunk is found whole
   elsewhere in the source, before or after the copy: its records up to the cut are the whole
   chunk's.
-  `CarvedEvtx::chunk_origins()` gives the extents of each chunk, where its bytes are in the
-  source: one range for a chunk in one place, more for one put together. `evtx_dump --carve`
+  `CarvedEvtx::chunk_origins()` and `CarvedEvtx::chunk_origin(n)` give the extents of each
+  chunk, where its bytes are in the source: one range for a chunk in one place, more for one put together. `evtx_dump --carve`
   prints how many on stderr, and `-v` where. On test NTFS volumes that hold 28 sample logs compressed and
   fragmented, a carve with 512-byte clusters missed 1,660 of 100,025 records before and 1
   after (35 chunks put together), and one with 1 KiB clusters 327 before and 1 after; the
@@ -55,8 +55,8 @@ and this project adheres to
   written, depend only on the inputs and options: two runs write the same files. When two
   logs would have the same file name, the second gets `~2` once, before `_gen` and `_part`, in
   all its files. Records whose `System` does not name both as text go to `unknown-log.evtx`,
-  and so do the records of a log first seen after 4,096 others, which the report counts as
-  `past_log_limit`.
+  and so do the records of a log first seen after 4,096 others (`evtx::rebuild::MAX_LOGS`),
+  which the report counts as `past_log_limit`.
   Each file is a complete log with its file header, chunk headers, string and template tables
   and CRC32s, and its records keep their record IDs, in order; its chunks are new, so the
   records of a file can come from many chunks and inputs. `rebuild-report.json` in `DIR` is
@@ -68,20 +68,21 @@ and this project adheres to
   ones were written), how many records came from whole chunks, NTFS-compressed chunks, chunk
   slack and records outside every chunk (`sources`), how many were found only in EVTX inputs,
   only in carves, or in both (`found_in`), and how many came from each input. Under `inputs`,
-  for each input its label (its path), kind, the error if it could not be read at all (with
-  each error under it), whether its file header was damaged, and its records: `records` =
-  `written` + `duplicates` + `losses`, with the losses by reason (unreadable, not rewritten,
-  too large, over the file limit, and the lone records that the carve left out, also those of
-  a chunk that can't be parsed); for a carve, its unreadable source bytes and, with
-  `--chunk-provenance`, for each chunk of its virtual file its records and those of them found
-  in no EVTX input. A record that is not the same when it is read the second time (its header
+  for each input its label (its path), `kind` (`evtx` or `carve`), the error if it could not
+  be read at all (with each error under it), and its records: `records` = `written` +
+  `duplicates` + `losses`, with the losses by reason (unreadable, not rewritten, too large,
+  over the file limit, and the lone records that the carve left out, also those of a chunk
+  that can't be parsed). An EVTX input also has `damaged_file_header`. A carve also has
+  `unreadable_bytes`, its unreadable source bytes, and, with `--chunk-provenance`,
+  `chunk_provenance`: for each chunk of its virtual file, its records and those of them found
+  in no EVTX input (`carve_only`). A record that is not the same when it is read the second time (its header
   no longer has its ID and time, or the carve leaves it out) is not written, and is counted.
-  Then `records_left_out`, `incomplete`, and `error` when the rebuild stopped.
+  Then `records_lost`, `incomplete`, and `error` when the rebuild stopped.
   stderr has a short summary of it, and a warning when `DIR` holds other `.evtx` files that
   the report does not list. The run exits with 3 exactly when the report says `incomplete`:
   an input could not be read, or records, chunks or source bytes were lost; not for IDs missing
   between the records found. An input that can't be read does not stop the others; nor does
-  an input that is no EVTX file (a damaged header and no chunk after it), or a `--carve`
+  an input that is not an EVTX file (a damaged header and no chunk after it), or a `--carve`
   source that can't be opened or carved: each is reported with its error.
   `rebuild` asks before it writes into a directory that holds files, and
   `--no-confirm-overwrite` skips the question. It takes `--recover-records`,
@@ -100,22 +101,26 @@ and this project adheres to
   about 1.6 s and 57 MiB here. All inputs are read through one parsing pipeline: rebuilding
   3,000 small EVTX files takes about 85 ms, where reading them one after the other took about
   450 ms.
-  In the library, this is the new `evtx::rebuild` module. `Rebuild::new()` takes inputs with
-  `.input()`: `EvtxInput::path(path)`, `EvtxInput::reader(label, reader)`,
-  `EvtxInput::open_with(label, function)`, which opens the input only while it is read, at
-  most 64 at once, `CarveInput::new(label, &mut carved)`, and
-  `CarveInput::open_with(label, function)`, which carves when the input is read and reports an
-  error as the input's. A bare reader is not an input:
-  each input has a label, which the report and errors name. The options are setters on
-  `Rebuild` (`recover_records`, `validate_checksums`, `threads`, `ansi_codec`,
-  `chunk_provenance`, off by default, for `InputReport::chunks`; the rendering
-  that tells copies apart is fixed). `.write_to(&OutputDir)` writes the files and
+  In the library, this is the new `evtx::rebuild` module. `Rebuild::new()` takes EVTX inputs
+  with `.evtx()`: `EvtxInput::from_path(path)`, `EvtxInput::from_reader(label, reader)`, or
+  `EvtxInput::open_with(label, closure)`, which opens the input only while it is read, at most
+  64 at once. It takes carves with `.carve()`: `CarveInput::new(label, &mut carved)`, or
+  `CarveInput::from_fn(label, closure)`, which carves when the input is read and reports an
+  error as the input's. A bare reader is not an input: each input has a label, which the
+  report and errors name. The options are setters on `Rebuild` (`recover_records`,
+  `validate_checksums`, `threads`, `ansi_codec`, and `chunk_provenance`, off by default; the
+  rendering that tells copies apart is fixed). `.write_to(&OutputDir)` writes the files and
   `REPORT_FILE_NAME` into a directory (`OnExisting::Fail` by default, or `Replace`;
   `OutputDir::protect` names more files never to replace, and `OutputDir::write_json` writes
   another JSON file the same way), and `.write_to_memory()` returns the files as
-  `MemoryFile { name, bytes }` with the report. Both return a `RebuildReport`, or a
-  `RebuildError` with its `kind` (`RebuildErrorKind`) and the report of what was done. With no
-  inputs, a rebuild writes no logs and an empty report.
+  `MemoryFile { file_name, bytes }` with the report. Both return a `RebuildReport`, or a
+  `RebuildError` with its `kind` (`RebuildErrorKind`), the report of what was done, and, from
+  `write_to_memory`, the files that are complete (`files`). `RebuildReport` sums its inputs
+  with `records_lost()`, `duplicates()`, `unreadable_chunks()`, `unreadable_bytes()` and
+  `inputs_not_read()`. `InputReport::kind` is an `InputKind`: `Evtx { damaged_file_header }`
+  or `Carve { unreadable_bytes, chunk_provenance }`. A `MissingRange` has the fields
+  `first_id`, `last_id`, `count`, `previous` and `next`, and `ids()`. A `RebuiltLog` has
+  `name` and `generations`. With no inputs, a rebuild writes no logs and an empty report.
 
 - `evtx_dump --carve` (and `evtx::carve::CarvedEvtx`) also finds the chunks of logs that NTFS
   compressed, as Windows often keeps `winevt\Logs`. Such a log is on disk as LZNT1 data, in
@@ -159,7 +164,7 @@ and this project adheres to
   each record, its templates, and each chunk's 512-byte header.
 - `CarveOptions` and `CarvedEvtx::with_options` choose what the scan looks for (`scan`:
   `Scan::ChunksOnly`, `Scan::LoneRecords`, or `Scan::LoneRecordsAndManifests`, the default)
-  and lend a WEVT cache to find templates in (`wevt_cache(Some(Arc<WevtCache>))`, with the
+  and lend a WEVT cache to find templates in (`wevt_cache(Arc<WevtCache>)`, with the
   `wevt_templates` feature). `CarvedEvtx::lone_records()` lists the records found, as
   `LoneRecord`s: offset, size, record ID, time, the chunk of the virtual file that holds it
   (`chunk`, `None` when it was too large for one), and for its template and each nested

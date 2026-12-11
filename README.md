@@ -77,7 +77,7 @@ A chunk holds the templates and strings its records need, so records are carved 
 - `evtx_dump rebuild damaged.evtx -o logs/` does the same for a damaged log file, even one whose file header is gone.
 - `evtx_dump rebuild Security.evtx System.evtx --carve unallocated.bin -o logs/` merges the logs of both.
 
-In the library, this is the `evtx::rebuild` module: `Rebuild::new().input(EvtxInput::path("Security.evtx")).input(CarveInput::new("disk.raw", &mut carved))`, then `.write_to(&OutputDir::new("logs"))` or `.write_to_memory()`.
+In the library, this is the `evtx::rebuild` module: `Rebuild::new().evtx(EvtxInput::from_path("Security.evtx")).carve(CarveInput::new("disk.raw", &mut carved))`, then `.write_to(&OutputDir::new("logs"))` or `.write_to_memory()`.
 
 ### Message text from `.MTA` files
 
