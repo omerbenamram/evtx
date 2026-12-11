@@ -253,7 +253,8 @@ impl EvtxDump {
             // Known once their chunks have been read. A lone record left out of its chunk
             // yields no error of its own: it is counted here.
             let losses = carved.lone_record_losses();
-            let left_out = losses.when_written();
+            // Those too large were said when the source was carved.
+            let left_out = losses.total() - losses.too_large;
             if left_out > 0 {
                 eprintln!(
                     "Left out {left_out} records outside the carved chunks: {} could not be read \

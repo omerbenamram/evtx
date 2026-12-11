@@ -808,14 +808,31 @@ fn change_a_lone_record_after_carving(changed: usize) {
     // The record's value changes in the source before its chunk is read: its last byte is
     // before the end of the stream and the copy of the record's size.
     data.borrow_mut()[ends[changed] - 4 - 1 - 1] ^= 0xff;
-    // The chunk is laid out as planned, and its header is the one read before.
+    // The chunk is laid out as planned, and its header is the one read before but for its
+    // CRC32s, which are those of what it holds now.
     let mut written = vec![0u8; EVTX_CHUNK_SIZE];
     carved.seek(SeekFrom::Start(chunk)).unwrap();
     carved.read_exact(&mut written).unwrap();
+    let crc32s = [52..56, 124..128];
+    for at in 0..512 {
+        let is_crc32 = crc32s.iter().any(|crc32| crc32.contains(&at));
+        if !is_crc32 {
+            assert_eq!(written[at], header[at], "byte {at}");
+        }
+    }
+    assert_ne!(written[52..56], header[52..56]);
+    let checked = evtx::EvtxChunkData::new(written.clone(), true);
+    assert!(checked.is_ok(), "{:?}", checked.err());
+    // A header read alone now is the one written.
+    carved.seek(SeekFrom::Start(chunk)).unwrap();
+    carved.read_exact(&mut header).unwrap();
     assert!(written[..512] == header[..]);
     assert_eq!(carved.lone_record_losses().total(), 1);
+    // So the parser takes the chunk when it checks CRC32s.
     carved.seek(SeekFrom::Start(0)).unwrap();
-    let mut parser = EvtxParser::from_read_seek(&mut carved).unwrap();
+    let mut parser = EvtxParser::from_read_seek(&mut carved)
+        .unwrap()
+        .with_configuration(ParserSettings::new().validate_checksums(true));
     let mut ids = Vec::new();
     let mut errors = 0;
     for record in parser.records() {
@@ -847,7 +864,8 @@ fn a_lone_record_whose_template_others_use_can_be_left_out() {
 fn printing_a_carve_counts_a_lone_record_left_out_once() {
     // `evtx_dump --carve` prints the chunks that `rendered_chunks` gives, and adds the lone
     // records left out. A record left out of its chunk is no parser error there as well. The
-    // chunk's CRC32s are the carve's, so checking them does not leave the others out.
+    // chunk's CRC32s are the carve's, of what it holds, so checking them does not leave the
+    // others out.
     for validate in [false, true] {
         let (image, ends) = ten_lone_records();
         let source = Shared::new(image);
@@ -1461,8 +1479,7 @@ fn a_rebuild_writes_a_lone_record_as_its_first_read_found_it() {
 
 #[test]
 fn a_rebuild_that_checks_crc32s_keeps_a_chunk_of_lone_records_with_one_left_out() {
-    // The chunk keeps the header planned for it, whose CRC32 no longer matches once a record
-    // is left out: the carve wrote that header, so its CRC32 says nothing about the source.
+    // The chunk's CRC32s are those of what it holds once the record is left out.
     use evtx::rebuild::{CarveInput, Rebuild};
     let (image, ends) = ten_lone_records();
     let source = Shared::new(image);

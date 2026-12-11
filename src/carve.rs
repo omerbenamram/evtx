@@ -376,15 +376,14 @@ impl ChunkRead {
     }
 
     /// Parses the chunk as the parser parses a chunk of a file: `None` for a chunk of zeros.
-    /// With `validate_checksums`, a carved chunk whose CRC32s do not match is an error. A chunk
-    /// of lone records is never checked: the carve wrote its header and CRC32s, which say
-    /// nothing of the source, and the records left out of it make its events CRC32 stale.
+    /// With `validate_checksums`, a chunk whose CRC32s do not match is an error. The CRC32s of
+    /// a chunk of lone records are the carve's, of what it holds, so they always match.
     pub(crate) fn parse(
         self,
         validate_checksums: bool,
     ) -> (crate::err::Result<Option<EvtxChunkData>>, LeftOutRecords) {
-        let validate = validate_checksums && !self.lone;
-        let chunk = crate::evtx_parser::chunk_from_bytes(self.bytes, self.number, validate);
+        let chunk =
+            crate::evtx_parser::chunk_from_bytes(self.bytes, self.number, validate_checksums);
         (chunk, self.left_out)
     }
 }

@@ -311,12 +311,6 @@ impl LoneRecordLosses {
         self.too_large + self.unreadable + self.changed + self.unparsable
     }
 
-    /// Returns the number of records lost when their chunks were written: all but
-    /// [`too_large`](Self::too_large).
-    pub fn when_written(&self) -> u64 {
-        self.total() - self.too_large
-    }
-
     /// Counts `count` records lost for `loss`.
     pub(crate) fn add(&mut self, loss: LoneLoss, count: u64) {
         *match loss {
@@ -1097,10 +1091,15 @@ impl LoneChunks {
                 writer.stand_in(&planned.footprint, templates);
             }
         }
-        let mut chunk = writer.finish();
-        // The same but for the events CRC32, when a record was left out: so the chunk no
-        // longer checks out, as it no longer holds what it did.
-        chunk[..EVTX_CHUNK_HEADER_SIZE].copy_from_slice(&self.headers[index]);
+        let chunk = writer.finish();
+        // The header planned, but for its CRC32s when a record was left out: those of what the
+        // chunk holds now, so that it checks out as a chunk the carve wrote. Its header is
+        // read alone as it was written from now on.
+        if left_out.is_empty() {
+            debug_assert!(chunk[..EVTX_CHUNK_HEADER_SIZE] == self.headers[index][..]);
+        } else {
+            self.headers[index] = chunk[..EVTX_CHUNK_HEADER_SIZE].into();
+        }
         (chunk, left_out)
     }
 }
