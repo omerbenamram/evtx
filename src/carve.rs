@@ -1214,8 +1214,14 @@ fn find_unit_starts(
     let start = (*from).max(block_start).max(skip).next_multiple_of(512);
     let end = to.min(block_start + block.len() as u64);
     if start < end && starts.len() < fragments::MAX_UNIT_STARTS {
-        for at in (start..end).step_by(512) {
-            if compressed::unit_start(&block[(at - block_start) as usize..]) {
+        let (first, last) = ((start - block_start) as usize, (end - block_start) as usize);
+        // The high byte of the sub-block header that each sector would start with.
+        let highs = &block[first + 1..(last + 1).min(block.len())];
+        for (n, &high) in highs.iter().step_by(512).enumerate() {
+            let at_block = first + n * 512;
+            let at = block_start + at_block as u64;
+            // Checked here first, as most sectors fail it.
+            if high & 0x70 == 0x30 && compressed::unit_start(&block[at_block..]) {
                 if starts.len() == fragments::MAX_UNIT_STARTS {
                     log::warn!(
                         "carving: too many places where a compressed unit could start; those \

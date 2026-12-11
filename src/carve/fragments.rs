@@ -532,18 +532,29 @@ fn index_units<R: Read + Seek>(
     starts: &[u64],
     wanted: &[RangeInclusive<u64>],
 ) -> HashMap<u64, Vec<UnitRecord>> {
-    /// How much of the source is read at once: units are at most 64 KiB.
+    /// How much of the source is read at once, at most.
     const WINDOW: usize = 1 << 20;
+    /// How many bytes a unit takes, at most: 16 clusters of 4 KiB.
+    const UNIT_MAX: usize = CLUSTERS_PER_UNIT * 4096;
     let mut index: HashMap<u64, Vec<UnitRecord>> = HashMap::new();
     let mut kept = 0usize;
     let mut window = Vec::new();
     let mut window_start = 0u64;
     let mut out = [0u8; SUB_BLOCK_SIZE];
     let finder = memchr::memmem::Finder::new(EVTX_RECORD_MAGIC);
-    'units: for &start in starts {
+    'units: for (n, &start) in starts.iter().enumerate() {
         let window_end = window_start + window.len() as u64;
-        if start < window_start || start + (CLUSTERS_PER_UNIT * 4096) as u64 > window_end {
-            window = search.read(start, WINDOW);
+        if start < window_start || start + UNIT_MAX as u64 > window_end {
+            // Up to the end of the last unit that fits in a window, so that units far apart
+            // are read alone.
+            let len = starts[n..]
+                .iter()
+                .take_while(|&&next| {
+                    next >= start && next - start + UNIT_MAX as u64 <= WINDOW as u64
+                })
+                .last()
+                .map_or(UNIT_MAX, |&last| (last - start) as usize + UNIT_MAX);
+            window = search.read(start, len);
             window_start = start;
         }
         let mut input = &window[(start - window_start) as usize..];
