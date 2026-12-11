@@ -1222,6 +1222,15 @@ impl<'a> Input<'a> {
 /// With no inputs, a rebuild writes no logs, and [`write_to`](Self::write_to) writes only a
 /// report that lists none.
 ///
+/// # Memory
+///
+/// A rebuild reads each input twice. Between the reads it keeps an index entry of 48 bytes for
+/// each record found, until the records are written: 480 MB for ten million records, whether
+/// the files go to a directory or into memory. It also keeps up to 512 chunks of the inputs
+/// (32 MiB), and the templates and names of the chunks being written (up to 16 MiB). It does not
+/// keep the records themselves. [`write_to_memory`](Self::write_to_memory) holds the files
+/// written as well.
+///
 /// ```no_run
 /// use evtx::carve::CarvedEvtx;
 /// use evtx::rebuild::{CarveInput, EvtxInput, Rebuild};
@@ -2130,6 +2139,10 @@ impl FirstRead<'_, '_> {
         };
         started
             .map_err(|err| {
+                // An input that opened and failed to start is closed.
+                if let Input::Evtx(input) = &mut self.inputs[number] {
+                    input.close();
+                }
                 self.notes.push(InputNote::Error {
                     input: number,
                     error: error_chain(&err),
@@ -2977,18 +2990,29 @@ impl ChunkCache {
             chunk: place.chunk,
             source,
         };
-        let evtx = match &mut inputs[number] {
-            Input::Evtx(evtx) => evtx,
-            input @ Input::Carve(_) => {
-                let chunk = usize::try_from(place.chunk).unwrap_or(usize::MAX);
-                let read = match input.carve() {
-                    Some(carved) => carved.read_chunk(chunk).map_err(read_error),
-                    None => Err(io::Error::other("the carve was not created")),
-                };
-                return read
-                    .map(ChunkRead::into_parts)
-                    .map_err(|source| read_err(input, source));
+        if let input @ Input::Carve(_) = &mut inputs[number] {
+            let chunk = usize::try_from(place.chunk).unwrap_or(usize::MAX);
+            let read = match input.carve() {
+                Some(carved) => carved.read_chunk(chunk).map_err(read_error),
+                None => Err(io::Error::other("the carve was not created")),
+            };
+            return read
+                .map(ChunkRead::into_parts)
+                .map_err(|source| read_err(input, source));
+        }
+        // The least recently used input that can be opened again is closed first.
+        let opens = !self.open.contains(&number);
+        if opens && self.open.len() >= OPEN_INPUTS {
+            let oldest = self.open.remove(0);
+            if let Input::Evtx(input) = &mut inputs[oldest] {
+                input.close();
             }
+        }
+        let Input::Evtx(evtx) = &mut inputs[number] else {
+            return Err(read_err(
+                &inputs[number],
+                io::Error::other("not an EVTX input"),
+            ));
         };
         let reader = match evtx.reader() {
             Ok(reader) => reader,
@@ -3000,15 +3024,8 @@ impl ChunkCache {
             }
         };
         let data = read_chunk_bytes(&mut &mut *reader, place.chunk);
-        // The least recently used input that can be opened again is closed.
         self.open.retain(|&open| open != number);
         self.open.push(number);
-        if self.open.len() > OPEN_INPUTS {
-            let oldest = self.open.remove(0);
-            if let Input::Evtx(input) = &mut inputs[oldest] {
-                input.close();
-            }
-        }
         data.map(|data| (data, LeftOutRecords::default()))
             .map_err(|err| read_error(EvtxError::chunk(place.chunk, err)))
             .map_err(|source| read_err(&inputs[number], source))

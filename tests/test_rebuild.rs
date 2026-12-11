@@ -1603,27 +1603,48 @@ fn an_input_that_cannot_be_opened_is_lost_alone() {
 
 #[test]
 fn many_inputs_that_open_themselves_are_not_all_held_open() {
-    // 300 copies of a log, each opened when it is read: they are rebuilt as one copy is, and
-    // at most 64 are open at once.
+    // 300 logs, each a chunk of one log with record IDs of its own, so that the records of
+    // every input are written; and 100 inputs that open but are not EVTX files. Each is opened
+    // when it is read, and at most 64 are open at once.
     use std::cell::Cell;
     use std::rc::Rc;
-    let log: std::sync::Arc<[u8]> = sample("security.evtx").into();
+    let log = sample("security.evtx");
+    let header = &log[..EVTX_FILE_HEADER_SIZE];
+    let chunk = &log[EVTX_FILE_HEADER_SIZE..EVTX_FILE_HEADER_SIZE + EVTX_CHUNK_SIZE];
     let (open, most, opened) = (
         Rc::new(Cell::new(0)),
         Rc::new(Cell::new(0)),
         Rc::new(Cell::new(0)),
     );
+    /// An input whose length can't be found: it opens, and can't be read.
+    struct NoLength(Counted, bool);
+    impl std::io::Read for NoLength {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+    impl std::io::Seek for NoLength {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            match pos {
+                std::io::SeekFrom::End(_) if self.1 => Err(std::io::Error::other("no length")),
+                pos => self.0.seek(pos),
+            }
+        }
+    }
     let mut rebuild = Rebuild::new();
-    for n in 0..300 {
-        let (log, open, most, opened) = (log.clone(), open.clone(), most.clone(), opened.clone());
-        rebuild = rebuild.evtx(EvtxInput::open_with(format!("copy {n}"), move || {
+    for n in 0..400u64 {
+        let fails = n % 4 == 3;
+        let data: std::sync::Arc<[u8]> = [header, &renumbered(chunk, 1 + n * 1000)].concat().into();
+        let (open, most, opened) = (open.clone(), most.clone(), opened.clone());
+        rebuild = rebuild.evtx(EvtxInput::open_with(format!("input {n}"), move || {
             open.set(open.get() + 1);
             most.set(most.get().max(open.get()));
             opened.set(opened.get() + 1);
-            Ok(Counted {
-                inner: Cursor::new(log.clone()),
+            let counted = Counted {
+                inner: Cursor::new(data.clone()),
                 open: open.clone(),
-            })
+            };
+            Ok(NoLength(counted, fails))
         }));
     }
     let rebuilt = rebuild.write_to_memory().unwrap();
@@ -1631,15 +1652,20 @@ fn many_inputs_that_open_themselves_are_not_all_held_open() {
     check_balance(report);
     assert_eq!(open.get(), 0);
     assert!(most.get() <= 64, "{}", most.get());
-    assert!(opened.get() >= 300);
-    let records = report.inputs[0].records;
-    assert_eq!(report.duplicates(), 299 * records);
-    assert_eq!(report.inputs[17].label, "copy 17");
-    let alone = rebuild_evtx(log.to_vec()).write_to_memory().unwrap();
-    assert_eq!(
-        parse_files(&rebuilt, encoding_rs::WINDOWS_1252),
-        parse_files(&alone, encoding_rs::WINDOWS_1252)
-    );
+    // Each log is opened to be read, and again to write its records.
+    assert!(opened.get() >= 300 * 2 + 100, "{}", opened.get());
+    assert_eq!(report.duplicates(), 0);
+    for (n, input) in report.inputs.iter().enumerate() {
+        assert_eq!(input.label, format!("input {n}"));
+        if n % 4 == 3 {
+            assert!(input.error.is_some(), "{input:?}");
+        } else {
+            assert!(
+                input.written > 0 && input.written == input.records,
+                "{input:?}"
+            );
+        }
+    }
 }
 
 #[test]
