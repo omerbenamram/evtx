@@ -1893,6 +1893,7 @@ fn the_report_of_a_rebuild_that_stopped_says_why_in_full() {
     .unwrap();
     let error = json["error"].as_str().unwrap();
     assert!(error.contains("the disk is gone"), "{error}");
+    assert_eq!(json["incomplete"], true, "{json}");
 }
 
 #[test]

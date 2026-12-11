@@ -589,8 +589,9 @@ impl InputReport {
 
 /// What a rebuild wrote, and what it lost.
 ///
-/// It serializes with three computed fields after its own: `records_lost`, `incomplete`, and,
-/// in the report that [`Rebuild::write_to`] writes after a failure, `error`.
+/// The JSON includes `records_lost` and `incomplete`. If [`Rebuild::write_to`] stops on an
+/// error, the report it writes also includes `error` and sets `incomplete` to true, even
+/// when no individual input has a recorded loss.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RebuildReport {
@@ -652,7 +653,7 @@ impl RebuildReport {
             logs,
             inputs,
             records_lost: self.records_lost(),
-            incomplete: self.is_incomplete(),
+            incomplete: error.is_some() || self.is_incomplete(),
             error: error.map(|error| error_chain(&error.kind)),
         }
     }
