@@ -63,6 +63,11 @@
 //! oldest one, if any (the source holds a log that wrapped around, or several logs). Their
 //! output is that of any record: all output formats and settings work on them.
 //!
+//! A lone record whose BinXML can't be read token by token, a BinXML value in it included, is
+//! left out, logged and counted in [`CarvedEvtx::lone_records_left_out`]: its bytes name
+//! things by where they were in its lost chunk, so that written as they are into another chunk
+//! they could render as something else.
+//!
 //! The lone records and their chunks are not held in memory. Of each record, [`CarvedEvtx`]
 //! keeps where it is, a hash of its bytes and the templates found for it (with its
 //! [`LoneRecord`], a few hundred bytes), and it keeps each template found once, and the
@@ -175,7 +180,7 @@ use crate::utils::bytes;
 mod compressed;
 mod lone;
 mod lznt1;
-mod portable;
+pub(crate) mod portable;
 
 /// Calls `f` with each chunk of each sample log that starts with the chunk magic.
 #[cfg(test)]
@@ -418,7 +423,7 @@ impl<R: Read + Seek> CarvedEvtx<R> {
             .iter()
             .map(|record| record.event_record_id.saturating_add(1))
             .fold(found.next_record_id, u64::max);
-        let header = file_header(found.offsets.len() + lone.len(), next_record_id);
+        let header = file_header(found.offsets.len() + lone.len(), next_record_id, true);
         let unreadable = found.unreadable();
         Ok(CarvedEvtx {
             source,
@@ -468,6 +473,49 @@ impl<R: Read + Seek> CarvedEvtx<R> {
     /// ```
     pub fn lone_records_left_out(&self) -> u64 {
         self.lone.left_out()
+    }
+
+    /// Writes the records of the carve as EVTX files, one for each log (see
+    /// [`evtx::rebuild`](crate::rebuild)). `settings` say which records to take, as they say
+    /// which the parser gives: with `recover_records`, those in the chunks' slack too, and with
+    /// `validate_checksums`, none of a chunk whose CRC32s do not match.
+    ///
+    /// It reads the virtual file twice: [`lone_records_left_out`](Self::lone_records_left_out)
+    /// is exact afterwards.
+    ///
+    /// ```no_run
+    /// use evtx::ParserSettings;
+    /// use evtx::carve::CarvedEvtx;
+    /// use evtx::rebuild::DirectorySink;
+    /// use std::fs::File;
+    ///
+    /// let mut carved = CarvedEvtx::new(File::open("disk.img")?)?;
+    /// let report = carved.rebuild(&ParserSettings::new(), &mut DirectorySink::new("logs")?)?;
+    /// eprintln!("{} logs", report.logs.len());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn rebuild<S: crate::rebuild::LogSink>(
+        &mut self,
+        settings: &crate::ParserSettings,
+        sink: &mut S,
+    ) -> Result<crate::rebuild::RebuildReport, crate::rebuild::RebuildError> {
+        use crate::rebuild::RecordSource;
+        let sources: Vec<RecordSource> = self
+            .chunks
+            .iter()
+            .map(|chunk| match chunk.source {
+                Source::Raw => RecordSource::Chunk,
+                Source::Lznt1(_) => RecordSource::CompressedChunk,
+            })
+            .collect();
+        // The chunks after the carved ones hold the records found outside them.
+        let source_of = move |chunk: u64| {
+            usize::try_from(chunk)
+                .ok()
+                .and_then(|chunk| sources.get(chunk).copied())
+                .unwrap_or(RecordSource::LoneRecord)
+        };
+        crate::rebuild::rebuild_with(self, settings, &source_of, sink)
     }
 
     /// How many bytes of the source the scan did not search, because they could not be read.
@@ -1154,9 +1202,9 @@ fn chunk_identity(chunk: &[u8], header: &EvtxChunkHeader, crc32_matches: bool) -
     (crc32, range)
 }
 
-/// A file header for `chunk_count` carved chunks: the oldest chunk is the first, and the log is
-/// marked dirty, since it wasn't closed.
-fn file_header(chunk_count: usize, next_record_id: u64) -> Vec<u8> {
+/// A file header for `chunk_count` chunks: the oldest chunk is the first. A log of carved chunks
+/// is marked `dirty`, since it wasn't closed.
+pub(crate) fn file_header(chunk_count: usize, next_record_id: u64, dirty: bool) -> Vec<u8> {
     let mut file_header = vec![0u8; EVTX_FILE_HEADER_SIZE];
     file_header[..8].copy_from_slice(b"ElfFile\0");
     let last_chunk = chunk_count.saturating_sub(1) as u64;
@@ -1170,7 +1218,7 @@ fn file_header(chunk_count: usize, next_record_id: u64) -> Vec<u8> {
     let chunk_count = u16::try_from(chunk_count).unwrap_or(u16::MAX);
     file_header[42..44].copy_from_slice(&chunk_count.to_le_bytes());
     // DIRTY.
-    file_header[120..124].copy_from_slice(&1u32.to_le_bytes());
+    file_header[120..124].copy_from_slice(&u32::from(dirty).to_le_bytes());
     let checksum = checksum_ieee(&file_header[..120]);
     file_header[124..128].copy_from_slice(&checksum.to_le_bytes());
     file_header

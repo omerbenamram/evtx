@@ -10,6 +10,7 @@ An event log is a file of 64 KiB chunks. Windows reuses chunks, and clearing a l
 | You have the `.evtx`, and want the old records still inside it | `--recover-records` |
 | You have no usable `.evtx`: a disk image, unallocated space, a memory dump, a log with a broken header | `--carve` |
 | A raw image, and you want the old records inside every chunk found in it | `--carve --recover-records` |
+| You want what was carved as `.evtx` files, one for each log, to open in other tools | `--carve --rebuild DIR` |
 | A log looks wrong and you want to see why before parsing it | `evtx_dump info -i` |
 
 ## Old records inside a log: `--recover-records`
@@ -163,6 +164,74 @@ jq -r '.Event.System.Channel' carved.jsonl | sort | uniq -c
 - Such a chunk, and a damaged one, fails its CRC32, and its records are then checked one by one: each must be whole and have a record ID in the chunk's range. On the same test volume, 29 records passed that check with some values from another copy of the same log stored after the piece. Records of a chunk whose CRC32 matches are the log's.
 - Of the slack after a chunk's records, only the part in the same 16-cluster compression unit comes back, so `--recover-records` finds fewer old records in a compressed log than in the same log uncompressed. When the same chunk is also on the disk uncompressed, the uncompressed copy is kept.
 - A chunk whose records all end in the first compression unit of more than one cluster size keeps only what those cluster sizes decode the same, since nothing shows which is right for the rest: its first 4 KiB when its records end there, and its first 12 or 28 KiB when they end within those. `-v` then says `cluster size unknown, only what decodes the same with each`.
+
+### Logs back as files: `--rebuild`
+
+<Callout title="Not in a release yet" type="warn">
+`--rebuild` is merged but not released: it ships with the next release of `evtx`.
+</Callout>
+
+A carve gives one stream of records from every log it found. When the records have to go into a tool that reads `.evtx` files, such as Event Viewer or a timeline tool, or to someone else, `--rebuild` writes them as logs again, one file for each:
+
+```bash
+evtx_dump --carve --rebuild logs disk.raw
+```
+
+```text
+Carved 27 chunks from disk.raw
+Rebuilt 4 logs in logs (report: logs/rebuild-report.json)
+  Security_37L4247F27-25_gen1.evtx: 42 records, IDs 1 to 42 (2016-07-08 18:12:51 to 2016-07-08 18:14:59 UTC), no IDs missing; 42 in chunks
+  Security_37L4247F27-25_gen2.evtx: 38 records, IDs 1 to 38 (2017-12-13 14:48:10 to 2017-12-13 14:49:47 UTC), no IDs missing; 38 in compressed chunks
+  Security_John-PC.evtx: 88 records, IDs 39 to 126 (2017-12-13 14:50:02 to 2017-12-13 15:12:27 UTC), no IDs missing; 88 in compressed chunks
+  Security_WIN-03DLIIOFRRA.evtx: 2136 records, IDs 43 to 2261 (2016-07-08 18:15:19 to 2017-04-14 01:21:10 UTC), 83 IDs missing in 1 gap; 2136 in chunks
+```
+
+`disk.raw` here is a third test image, of 2.2 MB: the chunks of `security.evtx` without its file header and without its third chunk, and, after them, the NTFS-compressed copy of `post-Security.evtx`, with random data before and between them. The records are not printed: they are in the files.
+
+A log is the records of one computer and one channel, as the `System` element of each record names them. A file is named after both, and a `/` in a channel name becomes `%4`, as Windows writes it: `Microsoft-Windows-CAPI2%4Operational_WIN-M5327EF98B9.evtx`. The Security log of `security.evtx` comes out as two files because the computer was renamed after record 42.
+
+When the same record IDs of one log turn up twice with other records, the log was cleared or the computer was set up again, and the two runs of IDs are two logs: one file can't hold both. Each comes out as a file of its own, numbered by time: `_gen1` and `_gen2` above are two installations that both called themselves `37L4247F27-25`. A record found twice, the same in both places, is written once. Two records with the same ID and different contents are never merged or dropped. When two logs would get the same file name, such as computers `PC` and `pc`, the second log's files all get `~2` before `_gen` and `_part`: `Security_pc~2_gen1.evtx`.
+
+`rebuild-report.json` says what each file holds, and where the gaps are:
+
+```bash
+jq '.logs[] | select(.file == "Security_WIN-03DLIIOFRRA.evtx") | .missing' logs/rebuild-report.json
+```
+
+```json
+[
+  {
+    "first_id": 178,
+    "last_id": 260,
+    "count": 83,
+    "previous": {
+      "event_record_id": 177,
+      "timestamp": "2016-07-08T22:17:01.053053Z"
+    },
+    "next": {
+      "event_record_id": 261,
+      "timestamp": "2016-07-08T22:51:36.8360002Z"
+    }
+  }
+]
+```
+
+Records 178 to 260 were in the chunk that is not in the image, and they were written between 22:17:01 and 22:51:36 that day. For each file the report also gives the first and last record, and how many records came from whole chunks, NTFS-compressed chunks, chunk slack (with `--recover-records`) and records outside every chunk.
+
+Things to know:
+
+- Each file is a complete log: file header, chunk headers, string and template tables, and CRC32s, as Windows writes them. `evtx_dump info -i` and libevtx read the files of this page and of the sample logs with every check passing. We have not opened them in Event Viewer: test that before you rely on it.
+- A record keeps its record ID, its time and its contents, byte for byte apart from where its strings and templates are in the chunk. The chunks are new, so a chunk of the file does not match a chunk of the image, and the record numbers in the chunk headers count from 1 in each file. Keep the image and the report for the record of where each record was found.
+- The file header says the log was closed cleanly, and has none of the log's settings, such as its maximum size: Windows keeps those in the registry.
+- A record whose `System` does not name a computer and a channel as text goes to `unknown-log.evtx`. So does a record whose template was not found, which comes out as `UnknownTemplate`.
+- The records written are the ones that `evtx_dump` prints with the same options, and each one renders as it did where it was found. A record that can't be written that way, such as one whose template only `--wevt-cache` gives, is left out, counted in the report, and the run exits with status 3.
+- A missing range is a gap in the IDs between records found. It does not say that the records were deleted: the chunk may simply not be in the image. IDs before the first record and after the last one are not counted.
+- `--rebuild` also takes a damaged `.evtx` without `--carve`. The records it can read are written into new files, with the same report.
+- If `logs` already holds files, it asks before it writes there, as `-f` asks before it replaces a file. `--no-confirm-overwrite` skips the question. It writes over files with the same name and leaves the others, and then warns about each `.evtx` file there that the report does not list.
+- Each file is written as `<name>.partial` and gets its name when it is whole: a run that stops on an error does not leave a file that passes for a log.
+- It reads the input twice and keeps a 56-byte entry for each record and up to 512 chunks of the input (32 MiB), not the records: rebuilding the 100,107 records carved from a 2 GiB test image took 0.94 seconds and 56 MiB of memory on 4 cores.
+
+In Rust it is `CarvedEvtx::rebuild`, or `evtx::rebuild::rebuild` for a file, which write to a `DirectorySink` or any other `LogSink`.
 
 ## What is wrong with this log: `info`
 

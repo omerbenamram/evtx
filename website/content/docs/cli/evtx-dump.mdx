@@ -151,6 +151,7 @@ In a script, treat 3 as "keep the output, and keep stderr next to it".
 | You want the sentence Event Viewer shows ("An account was successfully logged on...") | `--mta` or `--messages` | [Event messages](/docs/guides/event-messages) |
 | The log was cleared, or you want the old records still inside the file | `--recover-records` | [Deleted and damaged logs](/docs/guides/deleted-events) |
 | You have a disk image or unallocated space, not a `.evtx` | `--carve` | [Deleted and damaged logs](/docs/guides/deleted-events) |
+| You want the carved records back as `.evtx` files, one for each log | `--carve --rebuild DIR` | [Deleted and damaged logs](/docs/guides/deleted-events) |
 | Your SIEM rejects a field that is a number in one event and an object in the next | `--separate-json-attributes` | [Feeding a SIEM](/docs/guides/siem-pipelines) |
 | Text from a system with a non-Western code page comes out garbled | `--ansi-codec windows-1251` (or `gbk`, `shift_jis`, ...) | |
 | A log looks damaged and you want to see its chunks before parsing it | `evtx_dump info -i Security.evtx` | [Deleted and damaged logs](/docs/guides/deleted-events) |

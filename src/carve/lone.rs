@@ -12,8 +12,9 @@ use std::sync::Arc;
 use super::compressed::Layout;
 use super::lznt1::Prefix;
 use super::portable::{
-    ChunkWriter, Fail, Footprint, RecordToWrite, Request, Space, Template, Templates, Tok,
-    instance_layout, made_up_template, read_chunk_template, read_definition_body, read_stream,
+    ChunkWriter, Fail, Footprint, Names, Packed, RecordToWrite, Request, Space, Template,
+    Templates, Tok, instance_layout, made_up_template, read_chunk_template, read_definition_body,
+    read_stream,
 };
 use crate::Guid;
 use crate::binxml::tokens::{ends_stream, single_instance_offset, token};
@@ -703,6 +704,7 @@ struct Planned {
 struct Replay<'p> {
     templates: &'p [usize],
     next: usize,
+    names: Names,
 }
 
 impl Templates for Replay<'_> {
@@ -714,12 +716,8 @@ impl Templates for Replay<'_> {
         index
     }
 
-    fn mark(&self) -> usize {
-        self.next
-    }
-
-    fn rewind(&mut self, mark: usize) {
-        self.next = mark;
+    fn names(&mut self) -> &mut Names {
+        &mut self.names
     }
 }
 
@@ -766,6 +764,7 @@ impl LoneChunks {
                 let mut replay = Replay {
                     templates: &planned.templates,
                     next: 0,
+                    names: Names::checked(),
                 };
                 let tokens = read_lone_stream(record, record_body(&bytes), chunk, &mut replay)
                     .map_err(|_| LeftOut::Changed)?;
@@ -827,6 +826,7 @@ pub(super) fn build<R: Read + Seek>(
         origins: Vec::new(),
         found: Vec::new(),
         base: None,
+        names: Names::checked(),
     };
     let records = resolver.index_lone_records(found);
     let records = resolver.index_carved_chunks(records);
@@ -865,12 +865,13 @@ pub(super) fn build<R: Read + Seek>(
             body: &read.tokens,
         };
         // Only to see where it fits: the chunk is written again when it is read.
-        let mut footprint = writer.add(&to_write, &resolver.templates);
-        if footprint.is_none() && !writer.is_empty() {
-            let full = std::mem::replace(&mut writer, ChunkWriter::new());
-            end_chunk(&mut out, full, std::mem::take(&mut planned));
-            footprint = writer.add(&to_write, &resolver.templates);
-        }
+        let footprint = loop {
+            match writer.pack(&to_write, &resolver.templates) {
+                Packed::In(footprint) => break Some(footprint),
+                Packed::TooLarge => break None,
+                Packed::Full(full) => end_chunk(&mut out, full, std::mem::take(&mut planned)),
+            }
+        };
         let chunk = footprint
             .is_some()
             .then(|| first_chunk + out.chunks.len() as u64);
@@ -951,6 +952,8 @@ struct Resolver<'s, R> {
     found: Vec<usize>,
     /// Where the lost chunk of the record being read started, when that is known.
     base: Option<u64>,
+    /// The names of the templates and records read.
+    names: Names,
 }
 
 impl<R: Read + Seek> Resolver<'_, R> {
@@ -1146,11 +1149,11 @@ impl<R: Read + Seek> Resolver<'_, R> {
         let template = match *candidate {
             Candidate::Carved { chunk, def_offset } => {
                 let data = self.window(Window::Carved(chunk));
-                read_chunk_template(&data, def_offset)
+                read_chunk_template(&data, def_offset, &mut self.names)
             }
             Candidate::Lost { base, def_offset } => {
                 let data = self.lost_chunk(base);
-                read_chunk_template(&data, def_offset)
+                read_chunk_template(&data, def_offset, &mut self.names)
             }
             Candidate::Wevt { ref key, guid } => self.wevt_template(key, guid),
         };
@@ -1167,7 +1170,7 @@ impl<R: Read + Seek> Resolver<'_, R> {
     fn wevt_template(&mut self, key: &str, guid: Guid) -> Result<Template, Fail> {
         let cache = self.wevt_cache.ok_or("no WEVT cache")?;
         let fragment = cache.binxml_fragment(key).ok_or("not in the WEVT cache")?;
-        let body = read_definition_body(Space::Wevt(fragment), 0, fragment.len())?;
+        let body = read_definition_body(Space::Wevt(fragment), 0, fragment.len(), &mut self.names)?;
         Ok(Template {
             guid: guid.to_bytes(),
             body,
@@ -1270,7 +1273,7 @@ impl<R: Read + Seek> Resolver<'_, R> {
         if let Some(&known) = self.lost_templates.get(&(base, def_offset)) {
             return known;
         }
-        let index = read_chunk_template(chunk, def_offset)
+        let index = read_chunk_template(chunk, def_offset, &mut self.names)
             .inspect_err(|err| log::debug!("carving: a template in a lost chunk: {err}"))
             .ok()
             .map(|template| self.add_template(template));
@@ -1287,7 +1290,7 @@ impl<R: Read + Seek> Resolver<'_, R> {
             && template_id(&own_guid) == id
         {
             guid = Some(own_guid);
-            match read_definition_body(request.space, body.start, body.end) {
+            match read_definition_body(request.space, body.start, body.end, &mut self.names) {
                 Ok(body) => {
                     let index = self.add_template(Template {
                         guid: own_guid,
@@ -1349,13 +1352,8 @@ impl<R: Read + Seek> Templates for Resolver<'_, R> {
         index
     }
 
-    fn mark(&self) -> usize {
-        self.found.len()
-    }
-
-    fn rewind(&mut self, mark: usize) {
-        self.origins.truncate(mark);
-        self.found.truncate(mark);
+    fn names(&mut self) -> &mut Names {
+        &mut self.names
     }
 }
 
@@ -1480,7 +1478,8 @@ mod tests {
         let mut checked = 0;
         let mut misfits = std::collections::BTreeMap::new();
         sample_instances(|chunk, layout| {
-            let Ok(template) = read_chunk_template(chunk, layout.def_offset) else {
+            let Ok(template) = read_chunk_template(chunk, layout.def_offset, &mut Names::checked())
+            else {
                 return;
             };
             assert_eq!(template.guid[..4], layout.template_id.to_le_bytes());
