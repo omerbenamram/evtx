@@ -247,6 +247,15 @@ impl EvtxDump {
                 carved.chunk_offsets().len(),
                 self.input.display()
             );
+            let manifests = carved.template_manifests();
+            if !manifests.is_empty() {
+                let templates: usize = manifests.iter().map(|manifest| manifest.templates).sum();
+                eprintln!(
+                    "Found {} template manifests ({templates} templates) of event providers in {}",
+                    manifests.len(),
+                    self.input.display()
+                );
+            }
             let lone = carved.lone_records();
             let rendered = lone.iter().filter(|record| record.is_rendered()).count();
             let left_out = lone.len() - rendered;
@@ -303,6 +312,14 @@ impl EvtxDump {
                     ),
                     None => log::info!("chunk {number}: offset {offset} ({offset:#x})"),
                 }
+            }
+            for manifest in manifests {
+                let offset = manifest.offset;
+                log::info!(
+                    "template manifest: offset {offset} ({offset:#x}), {} bytes, {} templates",
+                    manifest.size,
+                    manifest.templates
+                );
             }
             for record in lone {
                 let offset = record.offset;
@@ -995,9 +1012,11 @@ fn run_cli() -> Result<()> {
                 It also finds records outside every chunk (their chunk header is gone) and finds their
                 templates: in the record itself, in the rest of its lost chunk, in the carved chunks and
                 other such records (by template GUID, or by template ID and value types), or in the
-                --wevt-cache. A record whose template is found nowhere comes out with its values under
-                <UnknownTemplate>, one <ValueN Type=\"...\"> element each. With -v, it lists each such
-                record and where its template came from.")),
+                --wevt-cache, or in the template manifests (WEVT_TEMPLATE resources) of the event
+                providers' DLLs and EXEs that INPUT holds, which it also finds. A record whose template is
+                found nowhere comes out with its values under <UnknownTemplate>, one <ValueN Type=\"...\">
+                element each. With -v, it lists each such record and where its template came from, and
+                where each template manifest is.")),
         )
         .arg(
             Arg::new("rebuild")

@@ -100,6 +100,40 @@ and this project adheres to
   when it writes any, and how many of them have a template that was not found. With `-v` it
   prints one line for each, with its offset and the origin of its templates.
   `--wevt-cache` is used to find their templates too.
+- `evtx_dump --carve` and `CarvedEvtx` also find the template manifests that the source holds
+  (the `WEVT_TEMPLATE` resource, which starts with `CRIM`, of each event provider's DLL or
+  EXE), and take the templates of records outside the carved chunks from them, after
+  `--wevt-cache`, by template GUID or by template ID and value types. A disk image with event
+  logs on it usually holds those binaries, so such records get their names with nothing to
+  supply: in a test image of a Security chunk without its first 4 KiB and the binaries of
+  `samples/dlls`, the event data of 69 of 72 records comes out named, where before it came out
+  as `Value0`, `Value1` and so on. A `CRIM` magic counts only when its header holds up, and a
+  manifest is read leniently: one cut short or damaged gives the templates that are still
+  whole. Each such magic is read, also one inside a manifest found before it, so that a
+  crafted or damaged header does not hide the manifests after it; the steps a manifest takes
+  are bounded by its bytes, and those of a block of the scan by the block's, with a warning
+  when they run out. A template is listed only when the source holds all of it and its BinXML
+  ends with its root element closed and the end-of-stream token, so that a template cut short
+  or zeroed at its end is not taken for one with fewer elements, and copies of a template that
+  do not read do not keep out one that does; templates from `--wevt-cache` for lone records
+  are checked the same way. Only the bytes outside carved chunks are searched, and
+  a binary that NTFS or WOF compressed is not decoded. Each manifest is listed while its block
+  of the source is in memory, on the thread that searches it for lone records; one that runs
+  past its block is read again after the scan. Then each template is read from the source when
+  a record needs it. `TemplateOrigin::Manifest` says that a template came from one,
+  `CarvedEvtx::template_manifests()` lists those that list templates (`CarvedManifest`:
+  offset, size, number of templates), and `CarveOptions::template_manifests(false)` turns the
+  search off. `evtx_dump --carve` prints `Found N template manifests (M templates) of event
+  providers in …` when it finds any, and with `-v` a line for each. On a 517 MiB image with
+  2,000 manifests, 20 logs and 583 lone records, `--carve` takes 20 to 25% more CPU time than
+  without the search (about 296 against 248 ms), and 4 to 18% more wall time, the more the
+  busier the machine; on a 2 GiB image without manifests, the same wall time within noise and
+  10 to 15% more CPU time.
+- A lone record's template is looked for among up to 4 templates with its GUID from each kind
+  of source, tried in this order: carved chunks, other lone records, the WEVT cache, manifests.
+  Templates of one kind that can't be read do not keep out those of the next. Carved chunks
+  now come before other lone records, as documented: a carved chunk's definition is whole and
+  checked, while a lost chunk's is read from where a lone record says the chunk started.
 
 ### Changed
 

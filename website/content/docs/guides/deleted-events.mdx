@@ -93,6 +93,7 @@ A record is only its values. Their names and the shape of the event are in a tem
 2. Elsewhere in the lost chunk: a record that defines a template also gives away where its chunk started, so the templates and names that other records refer to are read from the image, each checked against its hash.
 3. In a carved chunk or in another record outside the chunks, with the same template.
 4. In the cache of `--wevt-cache`, built from the provider binaries of the machine (see [Event messages](/docs/guides/event-messages)).
+5. In the provider binaries that the input itself holds (see below).
 
 The Security chunk lost only its header, so all of its records come back with their names. The Application chunk lost the first records' bytes with the header, and most of its templates with them. Three of its records are gone, and 20 come out with a template that was made up from the types of their values:
 
@@ -119,6 +120,33 @@ jq -c 'select(.Event.UnknownTemplate) | .Event.UnknownTemplate
 
 Each value of such a record is an element `Value0`, `Value1` and so on, with its type, in the order of the record. The record's ID and time are right, but which value means what is a guess that you make: in these, which have the values of the System element first, `Value6` is the time and `Value10` the record ID.
 
+Windows keeps every provider's templates in its DLL or EXE, in a `WEVT_TEMPLATE` resource that starts with `CRIM`. A disk image with event logs on it usually has those files too, so `--carve` also looks for these template manifests while it scans, and takes the templates of records outside the chunks from them, with nothing to give on the command line. `system32.raw` here is a third test image (8 MB): one chunk of `samples/2-system-Security-dirty.evtx` without its first 4 KiB, then the five files of `samples/dlls` (`adtschema.dll` is the Security auditing provider), in random data:
+
+```bash
+evtx_dump --carve -o jsonl system32.raw > carved.jsonl
+```
+
+```text
+Carved 0 chunks from system32.raw
+Found 4 template manifests (620 templates) of event providers in system32.raw
+Found 72 records outside the carved chunks; 72 of them have a template that was not found, and come out with their values without names
+```
+
+The outer template of each record, which holds the System element, is written by the event log service and is in no manifest: it was in the lost 4 KiB, so it is made up. The event data is a value of its own with its own template, which the manifest of `adtschema.dll` has. So 69 of the 72 records come out with their event data (`EventData` or `UserData`) named, as in the intact log:
+
+```bash
+jq -c '.Event.UnknownTemplate | to_entries[] | select(.value."#attributes".Type == "BinXml")
+  | .value.EventData | select(.LogonType) | {TargetUserName, LogonType, IpAddress}' carved.jsonl | head -n 3
+```
+
+```json
+{"TargetUserName":"SYSTEM","LogonType":5,"IpAddress":"-"}
+{"TargetUserName":"SYSTEM","LogonType":5,"IpAddress":"-"}
+{"TargetUserName":"SYSTEM","LogonType":5,"IpAddress":"-"}
+```
+
+Without the manifests, each of these values is `Value0`, `Value1` and so on. `-v` lists each manifest with its offset, and says for each record which manifest its template came from. A manifest is found only where its file is not fragmented and not compressed (by NTFS, or by Windows' WOF compression of system files); one cut short gives the templates it still holds whole.
+
 Things to know:
 
 - `-v` prints a line for each of these records with its offset and where its template came from: `lone record 92: offset 1118720 (0x111200), chunk 77, template defined in the record; nested template defined in the record`.
@@ -126,8 +154,8 @@ Things to know:
 - A chunk with a bad sector in it is carved up to it, and its records after it, up to its free space, are found as these records are, with the chunk's templates. Its slack after the bad sector is not searched, and a record with a bad sector in it is not taken.
 - They are read from the input again when their output is written, and are not held in memory. A record that can't be read again then, or that changed, is left out with an error, and `evtx_dump` exits with status 3.
 - A record that is also inside a carved chunk, or that is found twice, comes out once. One exception: with `--recover-records`, a copy of an old record in a carved chunk's slack, whose ID is outside the range that chunk's header names, can come out twice.
-- A record that the overwrite cut in two is lost. So is a template whose names were in the overwritten part, unless another chunk or `--wevt-cache` has it.
-- `--carve --recover-records` still decides on the old records in the slack of a carved chunk. Records outside every chunk are always looked for; the Rust API can turn that off with `CarveOptions::lone_records(false)`.
+- A record that the overwrite cut in two is lost. So is a template whose names were in the overwritten part, unless another chunk, `--wevt-cache` or a provider binary in the input has it.
+- `--carve --recover-records` still decides on the old records in the slack of a carved chunk. Records outside every chunk are always looked for; the Rust API can turn that off with `CarveOptions::lone_records(false)`, and the search for template manifests with `CarveOptions::template_manifests(false)`.
 
 In Python it is `PyEvtxParser("disk.raw", carve=True)`, and `parser.carved_chunk_offsets` holds the offset of each chunk. It needs version 0.17 or later of the `evtx` package. See [evtx in Python](/docs/python/evtx).
 
