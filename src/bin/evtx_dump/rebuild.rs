@@ -154,7 +154,7 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
     }
     // A source that can't be opened or carved is reported as an input that can't be read.
     for path in carve_paths {
-        let options = carve_options(wevt_cache.as_ref());
+        let options = carve_options(wevt_cache.as_ref(), threads as usize);
         rebuild = rebuild.carve(CarveInput::from_fn(path.display().to_string(), move || {
             let carved = CarvedEvtx::with_options(File::open(path)?, options)?;
             if !describe_carve(path, &carved) {

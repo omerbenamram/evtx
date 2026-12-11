@@ -221,6 +221,17 @@ and this project adheres to
   Templates of one kind that can't be read do not keep out those of the next. Carved chunks
   now come before other lone records, as documented: a carved chunk's definition is whole and
   checked, while a lost chunk's is read from where a lone record says the chunk started.
+- A carve decodes the chunks of NTFS-compressed logs on all cores: `CarveOptions::threads(n)`
+  sets how many threads (`0`, the default, for one for each CPU, as
+  `ParserSettings::num_threads` does), and `evtx_dump -t` sets it for `--carve` and for each
+  `rebuild --carve`. The source is still read and searched on the calling thread; the workers
+  decode the candidates after the one the scan is at, and the scan takes a decode only when it
+  would have decoded the same, so what a carve finds does not change with the thread count.
+  With 4 threads on a 4-CPU machine and the image in the page cache, the scan of a 256 MiB
+  volume of compressed logs took 477 ms instead of 788 ms with 512-byte clusters, and 383 ms
+  instead of 717 ms with 4 KiB clusters. A raw image is not faster: its scan already runs
+  about as fast as memory can be read. A carve on more threads holds up to 16 MiB more for
+  the chunks decoded ahead. `-t 1` carves as before.
 
 ### Changed
 

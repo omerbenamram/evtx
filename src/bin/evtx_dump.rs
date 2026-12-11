@@ -71,6 +71,8 @@ struct EvtxDump {
     missing: Incomplete,
     /// Whether the input is raw data to carve chunks from, rather than an EVTX file.
     carve: bool,
+    /// The `-t` count, which the carve's scan uses too.
+    threads: usize,
     /// The `--wevt-cache`, which carving also finds lone records' templates in.
     wevt_cache: Option<std::sync::Arc<evtx::wevt_templates::WevtCache>>,
 }
@@ -208,6 +210,7 @@ impl EvtxDump {
             ranges: event_ranges,
             missing: Incomplete::default(),
             carve,
+            threads: num_threads as usize,
             wevt_cache,
         })
     }
@@ -218,7 +221,7 @@ impl EvtxDump {
 
         let input = self.open_input()?;
         if self.carve {
-            let options = carve_options(self.wevt_cache.as_ref());
+            let options = carve_options(self.wevt_cache.as_ref(), self.threads);
             let mut carved = CarvedEvtx::with_options(input, options)
                 .with_context(|| format!("Failed to carve chunks from {}", self.input.display()))?;
             if !describe_carve(&self.input, &carved) {
@@ -522,13 +525,16 @@ fn load_wevt_cache(
         .map_err(Into::into)
 }
 
-/// The options of a carve that finds the templates of lone records in `wevt_cache` too.
+/// The options of a carve on `threads` threads (`-t`) that finds the templates of lone records
+/// in `wevt_cache` too.
 fn carve_options(
     wevt_cache: Option<&std::sync::Arc<evtx::wevt_templates::WevtCache>>,
+    threads: usize,
 ) -> CarveOptions {
+    let options = CarveOptions::new().threads(threads);
     match wevt_cache {
-        Some(cache) => CarveOptions::new().wevt_cache(std::sync::Arc::clone(cache)),
-        None => CarveOptions::new(),
+        Some(cache) => options.wevt_cache(std::sync::Arc::clone(cache)),
+        None => options,
     }
 }
 

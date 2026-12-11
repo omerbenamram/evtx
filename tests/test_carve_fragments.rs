@@ -12,7 +12,9 @@ use evtx::EvtxParser;
 use evtx::carve::{CarveOptions, CarvedChunk, CarvedEvtx, ChunkOrigin};
 
 mod fixtures;
-use fixtures::{Counting, chunk_of, json_by_id, noise, records_in, sample, samples_dir};
+use fixtures::{
+    Counting, carve, carve_everywhere, chunk_of, json_by_id, noise, records_in, sample, samples_dir,
+};
 
 /// The records of chunk `n` of `log`, by record ID.
 fn chunk_records(log: &[u8], n: usize) -> BTreeMap<u64, String> {
@@ -36,11 +38,6 @@ fn extents(carved: &CarvedEvtx<Cursor<Vec<u8>>>, n: usize) -> Vec<Range<u64>> {
 /// Whether chunk `n` of `carved` was put together from more than one piece of the source.
 fn reassembled(carved: &CarvedEvtx<Cursor<Vec<u8>>>, n: usize) -> bool {
     extents(carved, n).len() > 1
-}
-
-/// Carves `image`, and gives the carver, which has not been read yet.
-fn carve(image: Vec<u8>) -> CarvedEvtx<Cursor<Vec<u8>>> {
-    CarvedEvtx::new(Cursor::new(image)).unwrap()
 }
 
 /// The image laid out in pieces, each at least its gap after the one before, at a multiple of
@@ -239,7 +236,7 @@ fn a_chunk_cut_short_with_nothing_to_go_on_with_is_carved_as_before() {
     let chunk = chunk_of(&log, 0);
     let options = || CarveOptions::new();
     let (image, _) = lay_out(&[(&chunk[..8192], 4096)]);
-    let carved = CarvedEvtx::with_options(Cursor::new(image), options()).unwrap();
+    let carved = carve_everywhere(image, options());
     assert_eq!(carved.chunk_offsets().len(), 1);
     assert!(!reassembled(&carved, 0));
 }

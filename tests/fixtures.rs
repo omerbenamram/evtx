@@ -204,6 +204,54 @@ pub fn render_everywhere(evtx: &[u8]) -> [Result<String, String>; 4] {
     ]
 }
 
+/// Carves `image` with `options` on one thread, and checks that 2, 4 and 8 threads find the
+/// same: the same chunks from the same places, the same lone records, manifests and losses, and
+/// the same virtual file, byte for byte. Gives the carve on one thread.
+pub fn carve_everywhere(
+    image: Vec<u8>,
+    options: evtx::carve::CarveOptions,
+) -> evtx::carve::CarvedEvtx<std::io::Cursor<Vec<u8>>> {
+    use std::io::{Read, Seek, SeekFrom};
+    fn everything<R: Read + Seek>(carved: &mut evtx::carve::CarvedEvtx<R>) -> (String, Vec<u8>) {
+        let found = format!(
+            "{:?}",
+            (
+                carved.chunk_offsets(),
+                carved.chunk_origins().collect::<Vec<_>>(),
+                carved.lone_records(),
+                carved.template_manifests(),
+                carved.lone_record_losses(),
+                carved.unreadable_bytes(),
+            )
+        );
+        let mut file = Vec::new();
+        carved.seek(SeekFrom::Start(0)).unwrap();
+        carved.read_to_end(&mut file).unwrap();
+        carved.seek(SeekFrom::Start(0)).unwrap();
+        (found, file)
+    }
+    let carve = |threads: usize| {
+        let source = std::io::Cursor::new(image.clone());
+        evtx::carve::CarvedEvtx::with_options(source, options.clone().threads(threads)).unwrap()
+    };
+    let mut one = carve(1);
+    let (found, file) = everything(&mut one);
+    for threads in [2, 4, 8] {
+        let (found_now, file_now) = everything(&mut carve(threads));
+        assert_eq!(found_now, found, "what a carve on {threads} threads finds");
+        assert!(
+            file_now == file,
+            "the virtual file of a carve on {threads} threads"
+        );
+    }
+    one
+}
+
+/// Carves `image` as [`carve_everywhere`] does, with the default options.
+pub fn carve(image: Vec<u8>) -> evtx::carve::CarvedEvtx<std::io::Cursor<Vec<u8>>> {
+    carve_everywhere(image, evtx::carve::CarveOptions::new())
+}
+
 /// BinXML for synthetic records, written at a known chunk offset: inline names and inline
 /// template definitions point at their own offset.
 pub struct BinXml {

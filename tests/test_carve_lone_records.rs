@@ -10,8 +10,9 @@ use evtx::{EvtxParser, ParserSettings};
 
 mod fixtures;
 use fixtures::{
-    BadSectors, CLUSTER, EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE, EVTX_RECORD_MAGIC, chunk_of,
-    crafted_definition, crafted_instance, crafted_record, noise, records_in, sample,
+    BadSectors, CLUSTER, EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE, EVTX_RECORD_MAGIC,
+    carve_everywhere, chunk_of, crafted_definition, crafted_instance, crafted_record, noise,
+    records_in, sample,
 };
 
 /// Each record's JSON, by record ID, from a parser over `data`. Unlike
@@ -41,7 +42,7 @@ fn carve(
     image: Vec<u8>,
     options: CarveOptions,
 ) -> (Vec<evtx::carve::LoneRecord>, BTreeMap<u64, String>) {
-    let carved = CarvedEvtx::with_options(Cursor::new(image), options).unwrap();
+    let carved = carve_everywhere(image, options);
     let lone = carved.lone_records().to_vec();
     (
         lone,
@@ -212,7 +213,7 @@ fn a_record_whose_template_is_lost_still_comes_out() {
             })
             .collect()
     };
-    let carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let carved = fixtures::carve(image);
     let lone = carved.lone_records().to_vec();
     assert_eq!(lone.len(), expected.len());
     let mut parser = EvtxParser::from_read_seek(carved).unwrap();
@@ -305,7 +306,7 @@ fn carve_crafted(
         image.extend_from_slice(record);
         image.extend(noise(100, record.len() as u64));
     }
-    let mut carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let mut carved = fixtures::carve(image);
     let lone = carved.lone_records().to_vec();
     let mut parser = EvtxParser::from_read_seek(&mut carved).unwrap();
     let xml = parser
@@ -426,7 +427,7 @@ fn a_template_table_that_loops_does_not_hang_the_search() {
         &crafted_instance(0x1234, 600, &[], &[(0x08, vec![1, 0, 0, 0])]),
     ));
     image.extend(noise(300, 5));
-    let carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let carved = fixtures::carve(image);
     assert_eq!(carved.chunk_offsets(), [0]);
     assert_eq!(carved.lone_records().len(), 1);
     assert_eq!(carved.lone_records()[0].template, LoneTemplate::Synthetic);
@@ -439,7 +440,7 @@ fn an_intact_log_has_no_lone_records() {
     image.extend_from_slice(&log[EVTX_FILE_HEADER_SIZE..]);
     image.extend(noise(5000, 12));
     for recover in [false, true] {
-        let carved = CarvedEvtx::new(Cursor::new(image.clone())).unwrap();
+        let carved = fixtures::carve(image.clone());
         assert!(carved.lone_records().is_empty());
         assert_eq!(carved.chunk_offsets().len(), 26);
         let settings = ParserSettings::new().recover_records(recover);
@@ -526,7 +527,7 @@ fn many_lone_definitions_and_guids_of_one_template_id_carve_in_linear_time() {
         image.extend(user);
     }
     let started = std::time::Instant::now();
-    let carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let carved = fixtures::carve(image);
     let lone = carved.lone_records().to_vec();
     let elapsed = started.elapsed();
     assert_eq!(lone.len() as u64, 2 * PAIRS);
@@ -667,7 +668,7 @@ fn a_bad_record_in_a_lone_records_chunk_costs_only_itself() {
         ));
         image.extend(noise(50, id));
     }
-    let mut carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let mut carved = fixtures::carve(image);
     assert_eq!(carved.lone_records().len(), 30);
     assert!(
         carved
@@ -701,7 +702,7 @@ fn a_bad_record_in_a_lone_records_chunk_costs_only_itself() {
 fn the_chunks_of_lone_records_read_the_same_each_time() {
     use std::io::{Read, Seek, SeekFrom};
     let (_, image, _) = damaged_security_log();
-    let mut carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let mut carved = fixtures::carve(image);
     let lone_chunks: BTreeSet<u64> = carved
         .lone_records()
         .iter()
@@ -1075,7 +1076,7 @@ fn temps_of(manifest: &[u8]) -> Vec<(usize, usize)> {
 /// event data from one. Each of those comes out as in the intact log, and all records come out.
 fn carve_with_manifests(image: Vec<u8>) -> (Vec<evtx::carve::CarvedManifest>, usize) {
     let intact = intact(&security_log());
-    let carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let carved = fixtures::carve(image);
     let manifests = carved.template_manifests().to_vec();
     let lone = carved.lone_records().to_vec();
     let carved = all_json_by_id(EvtxParser::from_read_seek(carved).unwrap());
@@ -1144,7 +1145,7 @@ fn template_manifests_in_the_source_give_lost_templates() {
 
     // Without them, those templates are made up.
     let options = CarveOptions::new().scan(Scan::LoneRecords);
-    let carved = CarvedEvtx::with_options(Cursor::new(image), options).unwrap();
+    let carved = carve_everywhere(image, options);
     assert!(carved.template_manifests().is_empty());
     assert_eq!(from_manifests(carved.lone_records()), 0);
     let made_up = carved
@@ -1363,7 +1364,7 @@ fn a_manifest_template_is_tried_after_templates_that_cannot_be_read() {
     }
     image.extend(manifest);
     image.extend(noise(300, 60));
-    let carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let carved = fixtures::carve(image);
     let lone = carved.lone_records().to_vec();
     assert_eq!(lone.len(), 6);
     for record in &lone {
@@ -1420,7 +1421,7 @@ fn many_fake_template_manifests_carve_in_linear_time() {
         image.extend_from_slice(b"CRIM\0\0\0\0");
     }
     let started = std::time::Instant::now();
-    let carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let carved = fixtures::carve(image);
     // Only the first 2^16 are kept.
     assert_eq!(carved.template_manifests().len(), 1 << 16);
     assert!(

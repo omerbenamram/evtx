@@ -132,6 +132,7 @@ use std::sync::Arc;
 use self::compressed::Layout;
 use self::lznt1::{Clusters, SUB_BLOCK_SIZE};
 use self::stored::Stored;
+use self::workers::{Candidate, DecodedAhead, Workers};
 use crate::checksum_ieee;
 use crate::err::{ChunkError, EvtxError};
 use crate::evtx_chunk::{
@@ -150,6 +151,7 @@ mod lone;
 mod lznt1;
 pub(crate) mod manifests;
 mod stored;
+mod workers;
 
 use lone::LeftOut;
 pub(crate) use lone::LoneLoss;
@@ -316,6 +318,7 @@ pub enum Scan {
 #[derive(Debug, Clone, Default)]
 pub struct CarveOptions {
     scan: Scan,
+    threads: usize,
     #[cfg(feature = "wevt_templates")]
     wevt_cache: Option<Arc<WevtCache>>,
 }
@@ -332,6 +335,22 @@ impl CarveOptions {
         self
     }
 
+    /// Sets how many threads the scan uses: `0` (the default) for one for each CPU, as
+    /// [`ParserSettings::num_threads`](crate::ParserSettings::num_threads) does. The source is
+    /// read and searched on the calling thread whatever the count, and what the carve finds is
+    /// the same with any count: the workers decode the chunks in NTFS-compressed data ahead of
+    /// the scan, which is most of the time that a carve of a compressed volume takes. With more
+    /// than one, the carve starts its own pool of that many threads, and holds more memory: the
+    /// chunks decoded ahead (up to 16 for each thread and 256 in all, of 64 KiB each: 16 MiB at
+    /// most), and the offsets of the chunk magics of the 8 MiB block being scanned (8 bytes
+    /// each). With `1`, the scan runs on the calling thread, and the search for lone records on
+    /// one thread more, as before. Without the `multithreading` feature, the scan always runs
+    /// on the calling thread.
+    pub fn threads(mut self, threads: usize) -> Self {
+        self.threads = threads;
+        self
+    }
+
     /// Sets a WEVT cache in which to look for the templates of lone records, after the carved
     /// chunks and the other lone records, and before the template manifests in the source.
     /// Only [`CarvedEvtx::with_options`] uses it, and only for lone records: to render the
@@ -341,6 +360,15 @@ impl CarveOptions {
     pub fn wevt_cache(mut self, cache: Arc<WevtCache>) -> Self {
         self.wevt_cache = Some(cache);
         self
+    }
+
+    /// How many threads the scan uses.
+    fn thread_count(&self) -> usize {
+        #[cfg(feature = "multithreading")]
+        if self.threads == 0 {
+            return rayon::current_num_threads();
+        }
+        self.threads
     }
 }
 
@@ -440,8 +468,9 @@ impl<R: Read + Seek> CarvedEvtx<R> {
     /// Fails as [`new`](Self::new) does.
     pub fn with_options(mut source: R, options: CarveOptions) -> io::Result<Self> {
         let source_len = source.seek(SeekFrom::End(0))?;
+        let workers = Workers::new(options.thread_count());
         let scan = |source: &mut R, lone: Option<&mut LoneSearch<'_, '_>>| {
-            find_chunks(source, source_len, lone)
+            find_chunks(source, source_len, lone, &workers)
         };
         let manifests = options.scan == Scan::LoneRecordsAndManifests;
         let ((mut found, after), lone_found) = if options.scan == Scan::ChunksOnly {
@@ -1061,8 +1090,10 @@ fn find_chunks<R: Read + Seek>(
     source: &mut R,
     source_len: u64,
     mut lone: Option<&mut LoneSearch<'_, '_>>,
+    workers: &Workers,
 ) -> io::Result<(Found, fragments::AfterScan)> {
     let finder = memchr::memmem::Finder::new(CHUNK_MAGIC);
+    let mut ahead = DecodedAhead::new(DECODE_BUDGET);
     let mut found = Found::new(lone.is_some());
     let mut after = fragments::AfterScan::default();
     // Each block is searched with the end of the one before it in front: a chunk that starts
@@ -1124,6 +1155,8 @@ fn find_chunks<R: Read + Seek>(
         let block_start = read_to - carried as u64;
         read_to += len as u64;
         budget = budget.saturating_add(DECODE_BUDGET_PER_BYTE * len as u64);
+        ahead.add_budget(DECODE_BUDGET_PER_BYTE * len as u64);
+        ahead.next_block();
         // A source that has stopped answering is not one with a bad sector, and could go on
         // failing without end: a directory is as long as a file can be.
         if dead_run >= GIVE_UP_AFTER && read_to < scan_end {
@@ -1142,10 +1175,16 @@ fn find_chunks<R: Read + Seek>(
             _ => &block[..carried + len.min(lookahead)],
         };
 
-        for at in finder
-            .find_iter(&searched[context..])
-            .map(|at| context + at)
-        {
+        // With workers, the magics are listed first, and the candidates in NTFS-compressed
+        // data after the one looked at are decoded ahead (see `workers`).
+        let found_magics: Option<Vec<usize>> = workers
+            .are_there()
+            .then(|| finder.find_iter(&searched[context..]).collect());
+        let magics: Box<dyn Iterator<Item = usize>> = match &found_magics {
+            Some(magics) => Box::new(magics.iter().copied()),
+            None => Box::new(finder.find_iter(&searched[context..])),
+        };
+        for (n, at) in magics.map(|at| context + at).enumerate() {
             let offset = block_start + at as u64;
             // A chunk's records could hold the magic as data. Only intact records are skipped:
             // a chunk cut short can be followed by another chunk at any offset.
@@ -1171,11 +1210,7 @@ fn find_chunks<R: Read + Seek>(
             }
             // It ends at the first of its bytes that could not be read: the zeros there would
             // read as a record's values.
-            let next_hole = found.holes.partition_point(|hole| hole.end <= offset);
-            let hole = found
-                .holes
-                .get(next_hole)
-                .map_or(u64::MAX, |hole| hole.start);
+            let hole = next_hole(&found.holes, offset);
 
             // The chunk as it is. Look at the header first: most candidates are the magic by
             // chance.
@@ -1197,19 +1232,31 @@ fn find_chunks<R: Read + Seek>(
                 }
             });
             // The chunk decoded, if the magic starts an LZNT1 sub-block.
-            let before = &searched[at.saturating_sub(compressed::BEFORE_MAGIC)..at];
-            let lznt1 = compressed::sub_block_before(before).and_then(|back| {
-                let start = offset - back as u64;
-                let input = &searched[at - back..];
-                let len = input.len().min(compressed::MAX_INPUT_LEN);
-                let len = len.min(hole.saturating_sub(start) as usize);
-                let chunk = compressed::decode_chunk(
-                    &input[..len],
-                    start,
-                    &mut clusters,
-                    &mut budget,
-                    &mut decoded,
-                )?;
+            let sub_block = lznt1_input(searched, at, block_start, hole);
+            if let (Some(magics), Some(_)) = (&found_magics, &sub_block)
+                && ahead.wants(workers, at)
+            {
+                let candidates: Vec<Candidate<'_>> = magics[n..]
+                    .iter()
+                    .map(|&at| context + at)
+                    .take_while(|&at| at_end || searched.len() - at >= lookahead)
+                    .filter(|&at| block_start + at as u64 >= records_end)
+                    .filter_map(|at| {
+                        let offset = block_start + at as u64;
+                        let hole = next_hole(&found.holes, offset);
+                        let (start, input) = lznt1_input(searched, at, block_start, hole)?;
+                        Some(Candidate { at, input, start })
+                    })
+                    .take(DecodedAhead::batch(workers))
+                    .collect();
+                ahead.decode(workers, &candidates, clusters);
+            }
+            let lznt1 = sub_block.and_then(|(start, input)| {
+                let chunk = if found_magics.is_some() {
+                    ahead.decode_chunk(at, input, start, &mut clusters, &mut budget, &mut decoded)
+                } else {
+                    compressed::decode_chunk(input, start, &mut clusters, &mut budget, &mut decoded)
+                }?;
                 Some(Reading {
                     offset: start,
                     verdict: verdict_after_crc(
@@ -1360,6 +1407,27 @@ fn find_chunks<R: Read + Seek>(
         Some(error) if found.unreadable() == source_len => Err(error),
         _ => Ok((found, after)),
     }
+}
+
+/// Where the first byte of the source at or after `offset` that could not be read is, in
+/// `holes`, or `u64::MAX`.
+fn next_hole(holes: &[Range<u64>], offset: u64) -> u64 {
+    let next = holes.partition_point(|hole| hole.end <= offset);
+    holes.get(next).map_or(u64::MAX, |hole| hole.start)
+}
+
+/// Where the LZNT1 sub-block that holds the chunk magic at `at` in `searched` starts in the
+/// source, if the bytes before the magic can start one, and the bytes that decoding the chunk
+/// there may look at: up to `hole`, the first byte that could not be read. `searched` holds
+/// the source from `block_start`.
+fn lznt1_input(searched: &[u8], at: usize, block_start: u64, hole: u64) -> Option<(u64, &[u8])> {
+    let before = &searched[at.saturating_sub(compressed::BEFORE_MAGIC)..at];
+    let back = compressed::sub_block_before(before)?;
+    let start = block_start + (at - back) as u64;
+    let input = &searched[at - back..];
+    let len = input.len().min(compressed::MAX_INPUT_LEN);
+    let len = len.min(hole.saturating_sub(start) as usize);
+    Some((start, &input[..len]))
 }
 
 /// Notes the places from `from` up to `to` in the source, at 512-byte sectors and not before
@@ -1592,6 +1660,44 @@ mod tests {
     use std::collections::BTreeSet;
     use std::io::Cursor;
 
+    /// Carves `image` on one thread, and checks that 2, 4 and 8 threads find the same and give
+    /// the same virtual file (as `carve_everywhere` in `tests/fixtures.rs` does).
+    pub(super) fn carve(image: Vec<u8>) -> CarvedEvtx<Cursor<Vec<u8>>> {
+        let carve = |threads| {
+            let options = CarveOptions::new().threads(threads);
+            CarvedEvtx::with_options(Cursor::new(image.clone()), options).unwrap()
+        };
+        let everything = |carved: &mut CarvedEvtx<Cursor<Vec<u8>>>| {
+            let found = format!(
+                "{:?}",
+                (
+                    carved.chunk_offsets(),
+                    carved.chunk_origins().collect::<Vec<_>>(),
+                    carved.lone_records(),
+                    carved.template_manifests(),
+                    carved.lone_record_losses(),
+                    carved.unreadable_bytes(),
+                )
+            );
+            let mut file = Vec::new();
+            carved.seek(SeekFrom::Start(0)).unwrap();
+            carved.read_to_end(&mut file).unwrap();
+            carved.seek(SeekFrom::Start(0)).unwrap();
+            (found, file)
+        };
+        let mut one = carve(1);
+        let (found, file) = everything(&mut one);
+        for threads in [2, 4, 8] {
+            let (found_now, file_now) = everything(&mut carve(threads));
+            assert_eq!(found_now, found, "what a carve on {threads} threads finds");
+            assert!(
+                file_now == file,
+                "the virtual file of a carve on {threads} threads"
+            );
+        }
+        one
+    }
+
     fn record_ids(parser: &mut EvtxParser<impl crate::evtx_parser::ReadSeek>) -> BTreeSet<u64> {
         parser
             .records()
@@ -1733,7 +1839,7 @@ mod tests {
         for before_block_end in 1..CHUNK_MAGIC.len() {
             let mut image = vec![0u8; SCAN_BLOCK_SIZE - before_block_end];
             image.extend_from_slice(chunk);
-            let carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+            let carved = carve(image);
             let at = (SCAN_BLOCK_SIZE - before_block_end) as u64;
             assert_eq!(carved.chunk_offsets(), [at]);
         }
@@ -1850,7 +1956,7 @@ mod tests {
         image.extend_from_slice(b"ElfChnk\0 but not a chunk");
         image.extend_from_slice(&[0; 4096]);
 
-        let carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+        let carved = carve(image);
         // The file has room for more chunks than it has used, and those are zeros.
         let offsets: Vec<u64> = (0..chunks.len() / EVTX_CHUNK_SIZE)
             .filter(|i| chunks[i * EVTX_CHUNK_SIZE..].starts_with(CHUNK_MAGIC))
@@ -1885,7 +1991,7 @@ mod tests {
         image.extend_from_slice(chunk(2));
         image.extend_from_slice(&[0; 4096]);
 
-        let mut carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+        let mut carved = carve(image);
         assert_eq!(carved.chunk_offsets(), [whole_at, next_at]);
         let mut read = vec![0u8; EVTX_CHUNK_SIZE];
         carved
@@ -1903,7 +2009,7 @@ mod tests {
         // Cut right after its last record.
         let image = first[..chunk.free_space_offset as usize].to_vec();
 
-        let carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+        let carved = carve(image);
         assert_eq!(carved.chunk_offsets(), [0]);
         let mut parser = EvtxParser::from_read_seek(carved).unwrap();
         let ids = record_ids(&mut parser);
@@ -1942,12 +2048,12 @@ mod tests {
         let mut image = chunks[..4096].to_vec();
         image.extend_from_slice(&chunks[EVTX_CHUNK_SIZE..2 * EVTX_CHUNK_SIZE]);
 
-        let carved = CarvedEvtx::new(Cursor::new(image.clone())).unwrap();
+        let carved = carve(image.clone());
         assert_eq!(carved.chunk_offsets(), [0, 4096]);
         // Records 1 and 2 are whole in the first 4 KiB. The first chunk doesn't read the
         // second one's bytes as its own: its string table would point into them.
         for recover in [false, true] {
-            let carved = CarvedEvtx::new(Cursor::new(image.clone())).unwrap();
+            let carved = carve(image.clone());
             let ids = ids_by_chunk(carved, recover);
             assert_eq!(ids, [vec![1, 2], (92..=177).collect()], "{recover}");
         }
@@ -1962,7 +2068,7 @@ mod tests {
         let mut image = security[EVTX_FILE_HEADER_SIZE..EVTX_FILE_HEADER_SIZE + 32768].to_vec();
         image.extend_from_slice(&system[EVTX_FILE_HEADER_SIZE..EVTX_FILE_HEADER_SIZE + 65536]);
 
-        let carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+        let carved = carve(image);
         assert_eq!(carved.chunk_offsets(), [0, 32768]);
         // Records 1 to 42 are whole in the first 32 KiB.
         let ids = ids_by_chunk(carved, true);
@@ -1976,7 +2082,7 @@ mod tests {
         // after the cut would read as its values.
         let image = log[EVTX_FILE_HEADER_SIZE..EVTX_FILE_HEADER_SIZE + 8192].to_vec();
         for recover in [false, true] {
-            let carved = CarvedEvtx::new(Cursor::new(image.clone())).unwrap();
+            let carved = carve(image.clone());
             assert_eq!(ids_by_chunk(carved, recover), [(1..=9).collect::<Vec<_>>()]);
         }
     }
@@ -1990,7 +2096,7 @@ mod tests {
         let mut image = no_crc32[EVTX_FILE_HEADER_SIZE..EVTX_FILE_HEADER_SIZE + 8192].to_vec();
         image.extend_from_slice(&security[EVTX_FILE_HEADER_SIZE..EVTX_FILE_HEADER_SIZE + 65536]);
 
-        let carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+        let carved = carve(image);
         assert_eq!(carved.chunk_offsets(), [0, 8192]);
     }
 
@@ -1998,13 +2104,13 @@ mod tests {
     fn a_chunk_header_cut_short_is_not_an_error() {
         let log = include_bytes!("../samples/security.evtx");
         let image = log[EVTX_FILE_HEADER_SIZE..EVTX_FILE_HEADER_SIZE + 300].to_vec();
-        let carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+        let carved = carve(image);
         assert!(carved.chunk_offsets().is_empty());
     }
 
     #[test]
     fn a_source_without_chunks_is_an_empty_log() {
-        let carved = CarvedEvtx::new(Cursor::new(vec![0u8; 10_000])).unwrap();
+        let carved = carve(vec![0u8; 10_000]);
         assert!(carved.chunk_offsets().is_empty());
         let mut parser = EvtxParser::from_read_seek(carved).unwrap();
         assert!(record_ids(&mut parser).is_empty());
@@ -2026,7 +2132,7 @@ mod tests {
     fn search_in(image: Vec<u8>, budget: Option<u64>) -> Searched {
         let len = image.len() as u64;
         let mut source = Counting::new(Cursor::new(image));
-        let (mut found, mut after) = find_chunks(&mut source, len, None).unwrap();
+        let (mut found, mut after) = find_chunks(&mut source, len, None, &Workers::new(1)).unwrap();
         after.budget = budget.unwrap_or(after.budget);
         let cut: Vec<&Entry> = found
             .entries

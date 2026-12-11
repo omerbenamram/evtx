@@ -565,7 +565,7 @@ mod tests {
     }
 
     fn carve(image: Vec<u8>) -> CarvedEvtx<Cursor<Vec<u8>>> {
-        CarvedEvtx::new(Cursor::new(image)).unwrap()
+        crate::carve::tests::carve(image)
     }
 
     #[test]
@@ -624,6 +624,69 @@ mod tests {
                     original[..records_end],
                     "{cluster_size} {n}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_chunk_decoded_ahead_is_taken_only_when_the_scan_would_decode_it_the_same() {
+        use crate::carve::workers::{Candidate, DecodedAhead, Workers};
+        // What a decode gives, and leaves: the cluster size to try first, and the budget.
+        type Outcome = (
+            Option<(usize, Layout, bool, usize)>,
+            Option<Clusters>,
+            u64,
+            Vec<u8>,
+        );
+        let outcome = |found: Option<DecodedChunk>, first, budget, chunk| -> Outcome {
+            let found = found.map(|f| (f.held, f.layout, f.crc32_matches, f.data_len));
+            (found, first, budget, chunk)
+        };
+        let workers = Workers::new(2);
+        for (image, _, _) in COMPRESSED {
+            let magic = memchr::memmem::find(image, CHUNK_MAGIC).unwrap();
+            let start = magic - sub_block_before(&image[magic - 3..magic]).unwrap();
+            let input = &image[start..][..(image.len() - start).min(MAX_INPUT_LEN)];
+            let mut right = None;
+            let mut chunk = vec![0u8; EVTX_CHUNK_SIZE];
+            let mut unlimited = u64::MAX;
+            decode_chunk(input, start as u64, &mut right, &mut unlimited, &mut chunk).unwrap();
+            assert!(right.is_some());
+            let wrong = Clusters::all().find(|clusters| Some(*clusters) != right);
+            let budgets = [u64::MAX, 0, 3 * EVTX_CHUNK_SIZE as u64, 200_000, 1_000_000];
+            for ahead_first in [None, right, wrong] {
+                for scan_first in [None, right, wrong] {
+                    for budget in budgets {
+                        let (mut first, mut left) = (scan_first, budget);
+                        let mut chunk = vec![0u8; EVTX_CHUNK_SIZE];
+                        let found =
+                            decode_chunk(input, start as u64, &mut first, &mut left, &mut chunk);
+                        let serial = outcome(found, first, left, chunk);
+
+                        let mut ahead = DecodedAhead::new(u64::MAX);
+                        let candidate = Candidate {
+                            at: 7,
+                            input,
+                            start: start as u64,
+                        };
+                        ahead.decode(&workers, &[candidate], ahead_first);
+                        let (mut first, mut left) = (scan_first, budget);
+                        let mut chunk = vec![0xAAu8; EVTX_CHUNK_SIZE];
+                        let found = ahead.decode_chunk(
+                            7,
+                            input,
+                            start as u64,
+                            &mut first,
+                            &mut left,
+                            &mut chunk,
+                        );
+                        assert!(
+                            outcome(found, first, left, chunk) == serial,
+                            "decoded ahead trying {ahead_first:?} first, by the scan trying \
+                             {scan_first:?} first with a budget of {budget}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -1153,6 +1216,17 @@ mod tests {
         let read = carved.source.bytes;
         assert!(read <= 2 * len, "{read} bytes read of {len}");
         assert!(!carved.chunk_offsets().is_empty());
+        // The budget runs out during the scan: the same on any thread count, where the workers
+        // decode the candidates ahead of the scan.
+        let carved = carve(source.clone());
+        assert!(
+            carved.chunk_origins().any(|origin| matches!(
+                origin,
+                crate::carve::ChunkOrigin::Carved(chunk)
+                    if chunk.compression.is_some_and(|c| c.cluster_size.is_none())
+            )),
+            "no chunk past the budget"
+        );
 
         // Each decode of the chunk's compression units takes from the budget, and none is
         // tried without it: then only the first sub-block is kept. With it, the copies of the

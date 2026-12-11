@@ -13,8 +13,9 @@ use evtx::{EvtxParser, ParserSettings};
 mod fixtures;
 use fixtures::{
     BinXml, CLUSTER, Counted, EVTX_CHUNK_HEADER_SIZE, EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE,
-    EVTX_RECORD_MAGIC, FailsAfter, crafted_instance, crafted_record, json_by_id, noise, records_in,
-    sample, samples_dir, synthetic_evtx, synthetic_evtx_records, value,
+    EVTX_RECORD_MAGIC, FailsAfter, carve, carve_everywhere, crafted_instance, crafted_record,
+    json_by_id, noise, records_in, sample, samples_dir, synthetic_evtx, synthetic_evtx_records,
+    value,
 };
 
 /// A rebuild of the EVTX file `log`, held in memory.
@@ -242,7 +243,7 @@ struct Rebuilt {
 }
 
 fn carve_and_rebuild(image: Vec<u8>, options: CarveOptions, recover: bool) -> Rebuilt {
-    let mut carved = CarvedEvtx::with_options(Cursor::new(image), options).unwrap();
+    let mut carved = carve_everywhere(image, options);
     let settings = ParserSettings::new().recover_records(recover);
     let printed = records_json(EvtxParser::from_read_seek(&mut carved).unwrap(), &settings);
     let rebuilt = rebuild_carve(&mut carved)
@@ -590,7 +591,7 @@ fn a_chunk_put_together_from_pieces_is_rebuilt_whole() {
     image.extend(noise(3 * CLUSTER, 6));
     image.extend_from_slice(&split[at_break..free]);
     image.extend(noise(CLUSTER, 7));
-    let carved = CarvedEvtx::new(Cursor::new(image.clone())).unwrap();
+    let carved = carve(image.clone());
     let reassembled = carved
         .chunk_origins()
         .filter(|origin| match origin {
@@ -848,7 +849,7 @@ fn a_log_name_in_every_record_does_not_open_a_file_for_each() {
         let records: Vec<(&str, &str)> = part.iter().map(|n| (n.as_str(), "Security")).collect();
         image.extend_from_slice(&log_naming(&records)[EVTX_FILE_HEADER_SIZE..]);
     }
-    let mut carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let mut carved = carve(image);
     let rebuilt = rebuild_carve(&mut carved).write_to_memory().unwrap();
     let report = &rebuilt.report;
     check_balance(report);
@@ -877,7 +878,7 @@ fn many_copies_of_one_record_id_are_bounded() {
         log.extend(chunk);
         image.extend_from_slice(&log[EVTX_FILE_HEADER_SIZE..]);
     }
-    let mut carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let mut carved = carve(image);
     let report = rebuild_carve(&mut carved).write_to_memory().unwrap().report;
     check_balance(&report);
     assert_eq!(report.files().count(), 128);
@@ -1266,7 +1267,7 @@ fn templates_read_for_records_that_could_not_be_written_are_not_kept() {
         image.extend(chunk_of_one_record(id, &format!("e{id}"), 5000, true));
     }
     image.extend(chunk_of_one_record(61, "e", 10, false));
-    let mut carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let mut carved = carve(image);
     let rebuilt = rebuild_carve(&mut carved).write_to_memory().unwrap();
     let report = &rebuilt.report;
     check_balance(report);
@@ -1343,7 +1344,7 @@ fn a_generation_with_no_record_that_can_be_written_has_no_file_nor_number() {
             DAY,
         ));
     }
-    let mut carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let mut carved = carve(image);
     let rebuilt = rebuild_carve(&mut carved).write_to_memory().unwrap();
     let report = &rebuilt.report;
     check_balance(report);
@@ -1368,7 +1369,7 @@ fn the_report_counts_the_lone_records_that_the_carve_left_out() {
     let mut image = noise(1000, 3);
     image.extend(crafted_record(8, &crafted_instance(0x66, 600, &[], &many)));
     image.extend(noise(1000, 4));
-    let mut carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let mut carved = carve(image);
     assert_eq!(carved.lone_records().len(), 1);
     assert_eq!(carved.lone_records()[0].chunk, None);
     let report = rebuild_carve(&mut carved).write_to_memory().unwrap().report;
@@ -1394,7 +1395,7 @@ fn a_carve_s_rebuild_says_which_records_came_from_compressed_chunks() {
     // Every rebuild of a carve counts the chunks that it decoded from LZNT1 data as such.
     let image =
         std::fs::read(samples_dir().join("ntfs_compressed/post-Security_c512.bin")).unwrap();
-    let mut carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let mut carved = carve(image);
     let report = rebuild_carve(&mut carved).write_to_memory().unwrap().report;
     assert!(report.files().count() > 0);
     for file in report.files() {
@@ -1411,7 +1412,7 @@ fn records_found_in_several_inputs_come_out_once() {
     let log = sample("post-Security.evtx");
     let mut image = noise(1000, 1);
     image.extend_from_slice(&log[4096..]);
-    let mut carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let mut carved = carve(image);
     let alone = rebuild_evtx(log.clone()).write_to_memory().unwrap();
     let both = Rebuild::new()
         .evtx(EvtxInput::from_reader("log", Cursor::new(log)))
@@ -1459,7 +1460,7 @@ fn a_lone_record_that_the_parser_cannot_build_is_counted() {
         &crafted_instance(0x1234, 600, &[], &[(0x0f, vec![1, 2, 3])]),
     ));
     image.extend(noise(1000, 4));
-    let mut carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let mut carved = carve(image);
     assert_eq!(carved.lone_records().len(), 1);
     let report = rebuild_carve(&mut carved).write_to_memory().unwrap().report;
     check_balance(&report);
@@ -1755,7 +1756,7 @@ fn a_rebuild_writes_the_same_bytes_on_every_run() {
     }
     let log = sample("security.evtx");
     let run = |threads: usize| {
-        let mut carved = CarvedEvtx::new(Cursor::new(image.clone())).unwrap();
+        let mut carved = carve(image.clone());
         let rebuilt = Rebuild::new()
             .evtx(EvtxInput::from_reader("log", Cursor::new(log.clone())))
             .carve(CarveInput::new("image", &mut carved))
@@ -1901,7 +1902,7 @@ fn the_records_of_each_chunk_of_a_carve_are_listed_when_asked() {
     let mut image = noise(1000, 9);
     image.extend_from_slice(&log[EVTX_FILE_HEADER_SIZE..]);
     for provenance in [false, true] {
-        let mut carved = CarvedEvtx::new(Cursor::new(image.clone())).unwrap();
+        let mut carved = carve(image.clone());
         let report = rebuild_carve(&mut carved)
             .chunk_provenance(provenance)
             .write_to_memory()
