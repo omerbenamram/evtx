@@ -491,9 +491,8 @@ pub struct CarvedChunkRecords {
 
 /// What a rebuild read from one input, and what it lost there.
 ///
-/// Its counts balance: `records == written + duplicates + losses.total()`. In the report of a
-/// rebuild that stopped ([`RebuildError::report`]), a record that was not yet written or lost
-/// is in none of the counts, `records` included.
+/// Its counts balance: `records == written + duplicates + losses.total() + not_processed`.
+/// `not_processed` is zero unless the rebuild stopped ([`RebuildError::report`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct InputReport {
@@ -513,6 +512,9 @@ pub struct InputReport {
     pub duplicates: u64,
     /// Its records that no file contains, by reason.
     pub losses: Losses,
+    /// The number of its records that were found but neither written, dropped as copies nor
+    /// lost when the rebuild stopped. Zero for a rebuild that finished.
+    pub not_processed: u64,
     /// The number of chunks that the parser could not read. Their records are lost, and are
     /// not counted in `records`.
     pub unreadable_chunks: u64,
@@ -528,6 +530,7 @@ impl InputReport {
             written: 0,
             duplicates: 0,
             losses: Losses::default(),
+            not_processed: 0,
             unreadable_chunks: 0,
         }
     }
@@ -545,15 +548,24 @@ impl InputReport {
     /// Returns `true` if the input contained something that no file contains.
     pub fn is_incomplete(&self) -> bool {
         self.error.is_some()
+            || self.not_processed > 0
             || self.losses.total() > 0
             || self.unreadable_chunks > 0
             || self.unreadable_bytes() > 0
     }
 
-    /// Counts `n` records found in the input whose fate is `fate`. Every count of records goes
-    /// through here, so that the counts balance.
-    fn count(&mut self, fate: Fate, n: u64) {
+    /// Counts `n` records found in the input, whose fate is not decided yet. They are counted
+    /// again by [`count`](Self::count) once it is.
+    fn found(&mut self, n: u64) {
         self.records += n;
+        self.not_processed += n;
+    }
+
+    /// Counts `n` records found already ([`found`](Self::found)) whose fate is `fate`. Every
+    /// count of records goes through these two, so that the counts balance.
+    fn count(&mut self, fate: Fate, n: u64) {
+        debug_assert!(self.not_processed >= n, "{n} records counted twice");
+        self.not_processed = self.not_processed.saturating_sub(n);
         match fate {
             Fate::Written => self.written += n,
             Fate::Duplicate => self.duplicates += n,
@@ -570,8 +582,8 @@ impl InputReport {
         }
     }
 
-    /// Counts one record lost for `loss`, and logs `why` if it is given. A carve logs the lone
-    /// records that it leaves out itself.
+    /// Counts one record found already lost for `loss`, and logs `why` if it is given. A
+    /// carve logs the lone records that it leaves out itself.
     fn lose(&mut self, loss: Loss, why: Option<fmt::Arguments<'_>>) {
         self.count(Fate::Lost(loss), 1);
         if let Some(why) = why {
@@ -579,10 +591,16 @@ impl InputReport {
         }
     }
 
+    /// Counts one record found and lost at once, as [`lose`](Self::lose) does.
+    fn lose_found(&mut self, loss: Loss, why: Option<fmt::Arguments<'_>>) {
+        self.found(1);
+        self.lose(loss, why);
+    }
+
     /// Counts the lone records that a carve left out of a chunk: found, and lost.
     fn lose_left_out(&mut self, left_out: &LeftOutRecords) {
         for loss in left_out.losses() {
-            self.lose(Loss::LoneRecord(loss), None);
+            self.lose_found(Loss::LoneRecord(loss), None);
         }
     }
 }
@@ -652,7 +670,7 @@ impl RebuildReport {
             logs,
             inputs,
             records_lost: self.records_lost(),
-            incomplete: self.is_incomplete(),
+            incomplete: self.is_incomplete() || error.is_some(),
             error: error.map(|error| error_chain(&error.kind)),
         }
     }
@@ -2195,6 +2213,7 @@ fn index_inputs(
                     *unreadable = unreadable_bytes;
                 }
                 for (loss, n) in lost.by_reason() {
+                    report.found(n);
                     report.count(Fate::Lost(Loss::LoneRecord(loss)), n);
                 }
             }
@@ -2209,8 +2228,9 @@ fn add_chunk(index: &mut Index, chunk: ChunkIndex, kinds: &[Flags]) {
     let report = &mut index.report.inputs[usize::from(input)];
     report.lose_left_out(&chunk.tag.left_out);
     for (loss, why) in &chunk.lost {
-        report.lose(*loss, Some(format_args!("chunk {}: {why}", chunk.number)));
+        report.lose_found(*loss, Some(format_args!("chunk {}: {why}", chunk.number)));
     }
+    report.found(chunk.records.len() as u64);
     let kind = kinds[usize::from(input)];
     let logs: Vec<u32> = chunk
         .names
@@ -3666,6 +3686,25 @@ mod tests {
         assert_eq!(failure.report.files().count(), 0);
         assert_eq!(sink.begun, 1);
         assert_eq!(sink.dropped.get(), 1);
+    }
+
+    #[test]
+    fn a_rebuild_that_stops_counts_what_it_found_and_is_incomplete() {
+        let log = security_log();
+        let failure = Rebuild::new()
+            .evtx(EvtxInput::from_reader("log", Cursor::new(&log)))
+            .run(&mut FailingSink::default(), LIMITS)
+            .unwrap_err();
+        let input = &failure.report.inputs[0];
+        assert!(input.records > 0, "{input:?}");
+        assert_eq!(input.not_processed, input.records, "{input:?}");
+        assert_eq!(
+            input.records,
+            input.written + input.duplicates + input.losses.total() + input.not_processed
+        );
+        assert!(failure.report.is_incomplete());
+        let json = serde_json::to_value(failure.report.to_json(Some(&failure))).unwrap();
+        assert_eq!(json["incomplete"], true, "{json}");
     }
 
     /// A source whose byte `flip.0` changes on the read that covers it after `flip.1` more.
