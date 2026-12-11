@@ -73,8 +73,8 @@
 //!   as an uncompressed chunk, and its bytes after the first unit are not its own.
 //! - Lone records inside compressed data are not found.
 //!
-//! The decoding is bounded: all chunks together decode to at most 64 MiB, and at most 32 bytes
-//! for each byte of the source. Past that, a chunk keeps only its first 4 KiB.
+//! The decoding is bounded: all chunks together decode to at most 64 MiB plus 32 bytes for each
+//! byte of the source scanned so far. Past that, a chunk keeps only its first 4 KiB.
 //!
 //! # Chunks split across fragments
 //!
@@ -233,6 +233,8 @@ struct Carved {
     /// The rest reads as zeros.
     held: usize,
     stored: Stored,
+    /// For a chunk put together from more than one piece, what proves the join.
+    joined_by: Option<JoinedBy>,
 }
 
 /// Where a chunk of the virtual file came from: see [`CarvedEvtx::chunk_origins`].
@@ -259,6 +261,24 @@ pub struct CarvedChunk<'a> {
     pub extents: &'a [Range<u64>],
     /// How the chunk was compressed, or `None` for a chunk stored uncompressed in the source.
     pub compression: Option<NtfsCompression>,
+    /// For a chunk reassembled from more than one piece, what proves that the pieces belong
+    /// together. `None` for a chunk in one piece.
+    pub joined_by: Option<JoinedBy>,
+}
+
+/// What proves that the pieces of a reassembled chunk belong together (see [Chunks split
+/// across fragments](crate::carve#chunks-split-across-fragments)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum JoinedBy {
+    /// The chunk's events CRC32 matches its records.
+    Crc32,
+    /// The chunk is flagged as having no CRC32, and its records follow each other to its free
+    /// space with record IDs one apart. This is weaker: two pieces can fit the records' IDs
+    /// and sizes with other values. Such a join is made only when no piece with other bytes
+    /// fits as well.
+    RecordChain,
 }
 
 impl CarvedChunk<'_> {
@@ -270,7 +290,7 @@ impl CarvedChunk<'_> {
 
 /// How a carved chunk was compressed (see
 /// [Logs that NTFS compressed](crate::carve#logs-that-ntfs-compressed)).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct NtfsCompression {
     /// The number of bytes of LZNT1 data that the decoded part of the chunk takes, counted along
@@ -364,11 +384,7 @@ impl CarveOptions {
 
     /// How many threads the scan uses.
     fn thread_count(&self) -> usize {
-        #[cfg(feature = "multithreading")]
-        if self.threads == 0 {
-            return rayon::current_num_threads();
-        }
-        self.threads
+        crate::evtx_parser::threads_for(self.threads)
     }
 }
 
@@ -404,15 +420,14 @@ impl ChunkRead {
     }
 
     /// Parses the chunk as the parser parses a chunk of a file: `None` for a chunk of zeros.
-    /// With `validate_checksums`, a carved chunk whose CRC32s do not match is an error. A chunk
-    /// of lone records is never checked: the carve wrote its header and CRC32s, which say
-    /// nothing of the source, and the records left out of it make its events CRC32 stale.
+    /// With `validate_checksums`, a chunk whose CRC32s do not match is an error. The CRC32s of
+    /// a chunk of lone records are the carve's, of what it holds, so they always match.
     pub(crate) fn parse(
         self,
         validate_checksums: bool,
     ) -> (crate::err::Result<Option<EvtxChunkData>>, LeftOutRecords) {
-        let validate = validate_checksums && !self.lone;
-        let chunk = crate::evtx_parser::chunk_from_bytes(self.bytes, self.number, validate);
+        let chunk =
+            crate::evtx_parser::chunk_from_bytes(self.bytes, self.number, validate_checksums);
         (chunk, self.left_out)
     }
 }
@@ -645,7 +660,9 @@ impl<R: Read + Seek> CarvedEvtx<R> {
 
     /// Where carved chunk `n` came from.
     fn carved_origin(&self, n: usize) -> ChunkOrigin<'_> {
-        let stored = &self.chunks[n].stored;
+        let Carved {
+            stored, joined_by, ..
+        } = &self.chunks[n];
         ChunkOrigin::Carved(CarvedChunk {
             offset: self.offsets[n],
             extents: stored.extents(),
@@ -653,6 +670,7 @@ impl<R: Read + Seek> CarvedEvtx<R> {
                 compressed_len: layout.input_len as u64,
                 cluster_size: layout.units.map(|units| units.clusters.size),
             }),
+            joined_by: *joined_by,
         })
     }
 
@@ -751,7 +769,7 @@ impl<R: Read + Seek> CarvedEvtx<R> {
         } else {
             (&mut self.decoded, EVTX_CHUNK_SIZE)
         };
-        let Carved { held, stored } = &self.chunks[index];
+        let Carved { held, stored, .. } = &self.chunks[index];
         decoded.index = None;
         decoded.bytes.resize(len, 0);
         stored.materialize(
@@ -771,7 +789,7 @@ impl<R: Read + Seek> CarvedEvtx<R> {
         let held = self.chunks[index].held;
         let available = held.saturating_sub(within).min(buf.len());
         if available > 0 {
-            let Carved { held, stored } = &self.chunks[index];
+            let Carved { held, stored, .. } = &self.chunks[index];
             if stored.layout().is_none() {
                 let range = within..within + available;
                 stored.read_raw(&mut self.source, *held, range, &mut buf[..available])?;
@@ -885,6 +903,44 @@ struct Entry {
     dropped: bool,
 }
 
+impl Entry {
+    /// The source bytes that the chunk, kept as it is, is known to own. A chunk found whole,
+    /// or put together and proven by its events CRC32, owns all of its pieces. A cut chunk owns
+    /// only its records up to the break, though the parser is given all of the bytes the source
+    /// holds after it: they are another file's. A chunk put together because its records follow
+    /// each other, which its flags say has no CRC32, owns only its first piece: the pieces after
+    /// it are not proven to be its own (two pieces could fit its records alike).
+    fn owned(&self) -> Vec<Range<u64>> {
+        let extents = self.carved.stored.extents();
+        match self.owned_len() {
+            Some(len) => extents
+                .first()
+                .map(|first| first.start..first.end.min(first.start + len as u64))
+                .into_iter()
+                .collect(),
+            None => extents.to_vec(),
+        }
+    }
+
+    /// How much of the chunk, from its start, it is known to own (see [`Entry::owned`]), or
+    /// `None` for all of it. Of a chunk in NTFS-compressed data put together by its records,
+    /// none: its decoded bytes do not map to its first piece alone.
+    fn owned_len(&self) -> Option<usize> {
+        let extents = self.carved.stored.extents();
+        if self.verdict.is_cut(&self.header) {
+            Some(self.verdict.chain.end)
+        } else if extents.len() > 1 && !self.verdict.crc32_matches {
+            let first = extents.first().map_or(0, |first| first.end - first.start);
+            Some(match self.carved.stored.layout() {
+                None => first as usize,
+                Some(_) => 0,
+            })
+        } else {
+            None
+        }
+    }
+}
+
 impl Found {
     fn new(want_tables: bool) -> Found {
         Found {
@@ -911,8 +967,17 @@ impl Found {
         header: &EvtxChunkHeader,
         verdict: &Verdict,
     ) -> Entry {
+        let joined_by = (stored.extents().len() > 1).then_some(if verdict.crc32_matches {
+            JoinedBy::Crc32
+        } else {
+            JoinedBy::RecordChain
+        });
         Entry {
-            carved: Carved { held, stored },
+            carved: Carved {
+                held,
+                stored,
+                joined_by,
+            },
             identity: chunk_identity(chunk, header, verdict),
             head_crc: checksum_ieee(&chunk[..EVTX_CHUNK_HEADER_SIZE]),
             header: header.clone(),
@@ -986,7 +1051,7 @@ impl Found {
         }
     }
 
-    /// The lone records of `lone` without those whose bytes a chunk kept as it is holds: they
+    /// The lone records of `lone` without those whose bytes a chunk kept as it is owns: they
     /// are its records, or its slack. The scan looks for lone records past where the records
     /// of a cut chunk stop, as they can go on elsewhere: the rest of the chunk then holds them.
     fn without_owned(&self, mut lone: Vec<FoundRecord>) -> Vec<FoundRecord> {
@@ -994,7 +1059,7 @@ impl Found {
             .entries
             .iter()
             .filter(|entry| !entry.dropped && entry.carved.stored.layout().is_none())
-            .flat_map(|entry| entry.carved.stored.extents().iter().cloned())
+            .flat_map(Entry::owned)
             .collect();
         held.sort_unstable_by_key(|range| range.start);
         let mut merged: Vec<Range<u64>> = Vec::with_capacity(held.len());
@@ -1025,6 +1090,7 @@ impl Found {
                 carved: entry.carved.clone(),
                 ids: entry.header.record_id_range(),
                 templates: entry.templates.clone(),
+                owned: entry.owned_len().unwrap_or(usize::MAX),
             })
             .collect();
         (kept.into_iter().map(|entry| entry.carved).collect(), tables)
@@ -1510,7 +1576,7 @@ fn add(
     // The next chunk of the log, which starts with the record ID after a cut chunk's last,
     // shows where the cut chunk's last piece ends: copies count too, as each copy of a log
     // can be fragmented elsewhere.
-    after.chunk_starts.push(fragments::ChunkStart {
+    after.note_chunk_start(fragments::ChunkStart {
         first_id: header.first_event_record_id,
         offset: reading.offset,
         compressed: stored.layout().is_some(),

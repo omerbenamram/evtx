@@ -40,9 +40,9 @@
 //!   the records of a decoded chunk are the chunk's. A decoded chunk is a source of templates
 //!   for lone records as a raw one is, read from it decoded.
 //! - A crafted source could have a chunk header that holds up every few hundred bytes, each
-//!   decoded in up to 30 ways. What all chunks decode to is limited to 64 MiB, and 32 bytes for
-//!   each byte of the source, so that the time a carve takes grows with the source and no
-//!   faster. A volume of compressed logs takes about 2 bytes for each of its own; past the
+//!   decoded in up to 30 ways. What all chunks decode to is limited to 64 MiB plus 32 bytes for
+//!   each byte of the source scanned so far, so that the time a carve takes grows with the
+//!   source and no faster. A volume of compressed logs takes about 2 bytes for each of its own; past the
 //!   limit, a chunk keeps only its first 4 KiB.
 //!
 //! What is not handled:

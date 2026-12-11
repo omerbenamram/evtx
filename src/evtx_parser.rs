@@ -159,7 +159,13 @@ where
     T: Send + 'static,
     P: Send + 'static,
 {
-    let num_threads = max(settings.num_threads, 1);
+    // On a rayon worker, work queued to the pool could wait for this very thread, which would
+    // block waiting for it: the chunks are processed inline there.
+    let num_threads = if on_a_rayon_worker() {
+        1
+    } else {
+        max(settings.num_threads, 1)
+    };
     let program_store = Arc::new(crate::binxml::compiled::ProgramStore::default());
     // Parse chunk `chunk_number` into a reused `arena` and build its payload.
     let work = move |chunk_res: Result<EvtxChunkData>, chunk_number: u64, tag: T, arena: Bump| {
@@ -264,6 +270,32 @@ where
             }
         }
     })
+}
+
+/// The number of threads that a count of threads asks for: `0` for one for each CPU (the size of
+/// rayon's pool), and always 1 without the `multithreading` feature.
+pub(crate) fn threads_for(count: usize) -> usize {
+    #[cfg(feature = "multithreading")]
+    {
+        if count == 0 {
+            rayon::current_num_threads()
+        } else {
+            count
+        }
+    }
+    #[cfg(not(feature = "multithreading"))]
+    {
+        let _ = count;
+        1
+    }
+}
+
+/// Whether this thread is a worker of a rayon pool.
+fn on_a_rayon_worker() -> bool {
+    #[cfg(feature = "multithreading")]
+    return rayon::current_thread_index().is_some();
+    #[cfg(not(feature = "multithreading"))]
+    false
 }
 
 /// How records are rendered into a [`RenderedChunk`]. `evtx_dump` uses it; it is not part of
@@ -651,15 +683,11 @@ impl ParserSettings {
     }
 
     /// Sets the number of worker threads.
-    /// `0` will let rayon decide.
+    /// `0` will let rayon decide: one for each CPU, the size of its pool.
     ///
     #[cfg(feature = "multithreading")]
     pub fn num_threads(mut self, num_threads: usize) -> Self {
-        self.num_threads = if num_threads == 0 {
-            rayon::current_num_threads()
-        } else {
-            num_threads
-        };
+        self.num_threads = threads_for(num_threads);
         self
     }
 
@@ -1159,6 +1187,33 @@ mod tests {
 
     use super::*;
     use crate::ensure_env_logger_initialized;
+
+    #[cfg(feature = "multithreading")]
+    #[test]
+    fn records_on_threads_are_read_from_a_rayon_worker_without_a_deadlock() {
+        // The only worker of a pool asks for records on 2 threads: work it queued to its own
+        // pool would never run while it waits for it.
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap();
+            let count = pool.install(|| {
+                let buffer = include_bytes!("../samples/security.evtx").to_vec();
+                let settings = ParserSettings::new().num_threads(2);
+                let mut parser = EvtxParser::from_buffer(buffer)
+                    .unwrap()
+                    .with_configuration(settings);
+                parser.records().count()
+            });
+            let _ = done.send(count);
+        });
+        let count = wait
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the records were not read within a minute");
+        assert!(count > 0);
+    }
 
     fn process_90_records(buffer: &'static [u8]) -> crate::err::Result<()> {
         let mut parser = EvtxParser::from_buffer(buffer.to_vec())?;

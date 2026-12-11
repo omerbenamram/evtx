@@ -706,7 +706,7 @@ pub(crate) fn verdict_after_crc(
         .filter(|rest| rest.starts_with(EVTX_RECORD_MAGIC))
         .and_then(|_| bytes::read_u32_le(chunk, at + 4))
         .map(|size| size as usize)
-        .filter(|&size| size >= EVTX_RECORD_HEADER_SIZE + 4 && at + size <= live_end);
+        .filter(|&size| size >= EVTX_RECORD_HEADER_SIZE + 4 && size <= live_end.saturating_sub(at));
     let chain = Chain {
         end: at,
         next_id: id,
@@ -734,6 +734,20 @@ mod tests {
     use crate::ensure_env_logger_initialized;
     use crate::evtx_parser::EVTX_CHUNK_SIZE;
     use crate::evtx_parser::EVTX_FILE_HEADER_SIZE;
+
+    #[test]
+    fn a_cut_record_that_claims_4_gib_has_no_cut_size() {
+        // The record after the last whole one claims u32::MAX bytes: `at + size` would overflow
+        // where `usize` is 32 bits (wasm32).
+        let evtx_file = include_bytes!("../samples/security.evtx");
+        let mut chunk = evtx_file[EVTX_FILE_HEADER_SIZE..][..EVTX_CHUNK_SIZE].to_vec();
+        let header = EvtxChunkHeader::from_bytes(&chunk).unwrap();
+        let at = EVTX_CHUNK_HEADER_SIZE;
+        chunk[at + 4..at + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+        let verdict = verdict_after_crc(&chunk, &header, false);
+        assert_eq!(verdict.chain.end, at);
+        assert_eq!(verdict.chain.cut_size, None);
+    }
 
     #[test]
     fn test_parses_evtx_chunk_header() {

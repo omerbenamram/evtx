@@ -35,6 +35,14 @@ fn extents(carved: &CarvedEvtx<Cursor<Vec<u8>>>, n: usize) -> Vec<Range<u64>> {
     }
 }
 
+/// What proves the join of chunk `n` of `carved`.
+fn joined_by(carved: &CarvedEvtx<Cursor<Vec<u8>>>, n: usize) -> Option<evtx::carve::JoinedBy> {
+    match carved.chunk_origin(n) {
+        Some(ChunkOrigin::Carved(chunk)) => chunk.joined_by,
+        other => panic!("chunk {n} is not a carved chunk: {other:?}"),
+    }
+}
+
 /// Whether chunk `n` of `carved` was put together from more than one piece of the source.
 fn reassembled(carved: &CarvedEvtx<Cursor<Vec<u8>>>, n: usize) -> bool {
     extents(carved, n).len() > 1
@@ -87,6 +95,11 @@ fn a_raw_chunk_split_in_two_is_put_together() {
                         .position(|&offset| offset == head_at)
                         .unwrap_or_else(|| panic!("{what}: the head was not carved"));
                     assert!(reassembled(&carved, n), "{what}");
+                    assert_eq!(
+                        joined_by(&carved, n),
+                        Some(evtx::carve::JoinedBy::Crc32),
+                        "{what}"
+                    );
                     assert_eq!(
                         extents(&carved, n),
                         [
@@ -224,10 +237,71 @@ fn a_chunk_without_crc32s_is_put_together_when_all_of_its_records_follow_each_ot
         .position(|&offset| offset == at[1])
         .unwrap();
     assert!(reassembled(&carved, n));
-    let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
-    for (id, json) in chunk_records(&log, 0) {
-        assert_eq!(got.get(&id), Some(&json), "record {id}");
+    assert_eq!(
+        joined_by(&carved, n),
+        Some(evtx::carve::JoinedBy::RecordChain)
+    );
+    // A chunk in one piece needs no join.
+    assert!(
+        (0..carved.chunk_offsets().len())
+            .filter(|&other| !reassembled(&carved, other))
+            .all(|other| joined_by(&carved, other).is_none())
+    );
+    // Its records alone prove it, which another piece could do as well: the piece is not
+    // known to be its own, and the lone records in it are kept.
+    let lone: Vec<u64> = carved
+        .lone_records()
+        .iter()
+        .map(|record| record.event_record_id)
+        .collect();
+    let in_tail = records_in(chunk)
+        .into_iter()
+        .filter(|record| record.start >= at_break + 512)
+        .count();
+    assert!(lone.len() >= in_tail.saturating_sub(1), "{lone:?}");
+    // So the records of the piece come out twice: in the chunk, and as lone records.
+    let mut got: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+    let mut parser = EvtxParser::from_read_seek(carved)
+        .unwrap()
+        .with_configuration(evtx::ParserSettings::new().num_threads(1));
+    for record in parser.records_json().flatten() {
+        got.entry(record.event_record_id)
+            .or_default()
+            .push(record.data);
     }
+    for (id, json) in chunk_records(&log, 0) {
+        assert!(
+            got.get(&id).is_some_and(|all| all.contains(&json)),
+            "record {id}"
+        );
+    }
+}
+
+#[test]
+fn a_chunk_without_crc32s_is_not_put_together_when_two_pieces_fit_its_records() {
+    // Two pieces that go on with the head alike: the same records, with a value changed in a
+    // record of one of them past the first, which shows where each piece is. The records' IDs,
+    // sizes and places fit both, and no CRC32 tells them apart: neither is taken.
+    let log = sample("Application_no_crc32.evtx");
+    let chunk = chunk_of(&log, 0);
+    let free = u32::from_le_bytes(chunk[48..52].try_into().unwrap()) as usize;
+    let at_break = 6 * 1024;
+    let tail = &chunk[at_break..free];
+    let record = records_in(chunk)
+        .into_iter()
+        .filter(|record| record.start > at_break + 512)
+        .nth(3)
+        .unwrap();
+    let mut other = tail.to_vec();
+    other[record.end - at_break - 16] ^= 0x20;
+    let (image, at) = lay_out(&[(tail, 4096), (&chunk[..at_break], 4096), (&other, 4096)]);
+    let carved = carve(image);
+    let n = carved
+        .chunk_offsets()
+        .iter()
+        .position(|&offset| offset == at[1])
+        .unwrap();
+    assert!(!reassembled(&carved, n));
 }
 
 #[test]
@@ -245,7 +319,8 @@ fn a_chunk_cut_short_with_nothing_to_go_on_with_is_carved_as_before() {
 fn a_chunk_whose_records_end_at_the_largest_id_is_carved_without_a_panic() {
     // First and last record IDs of u64::MAX, and a first record with that ID: the walk over the
     // records stops there instead of counting past it, and nothing outside the header's range
-    // is taken as one of its records.
+    // is taken as one of its records. The chunk is cut short after that record, so it owns
+    // none of the bytes after it: the records there are lone records.
     let log = sample("security.evtx");
     let mut chunk = chunk_of(&log, 0).to_vec();
     chunk[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
@@ -253,8 +328,17 @@ fn a_chunk_whose_records_end_at_the_largest_id_is_carved_without_a_panic() {
     chunk[512 + 8..512 + 16].copy_from_slice(&u64::MAX.to_le_bytes());
     let (image, _) = lay_out(&[(&chunk, 4096)]);
     let carved = carve(image);
+    let lone: Vec<u64> = carved
+        .lone_records()
+        .iter()
+        .map(|record| record.event_record_id)
+        .collect();
     let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
-    assert!(got.keys().all(|&id| id == u64::MAX), "{:?}", got.keys());
+    assert!(
+        got.keys().all(|&id| id == u64::MAX || lone.contains(&id)),
+        "{:?}",
+        got.keys()
+    );
 }
 
 /// Whether the chunk carved at `offset` was put together from pieces of the source.
@@ -408,6 +492,41 @@ fn lone_records_after_the_break_of_a_cut_copy_of_a_chunk_are_kept() {
     for id in lone {
         assert!(got.contains_key(&id), "record {id}");
     }
+}
+
+#[test]
+fn lone_records_after_the_break_of_a_cut_chunk_that_is_kept_are_kept() {
+    // Chunk 0 cut short, whose bytes after the break are the records of chunk 1, whose first
+    // cluster, with its header, is lost; the rest of chunk 0 is nowhere. The cut chunk is kept
+    // with all of its 64 KiB, as the source holds them, but it owns only its records up to the
+    // break: the records of chunk 1 after it are lone records.
+    let log = sample("security.evtx");
+    let chunk = chunk_of(&log, 0);
+    let next = chunk_of(&log, 1);
+    let at_break = 8 * 1024;
+    let mut cut = chunk[..at_break].to_vec();
+    cut.extend_from_slice(&next[4096..]);
+    let (image, at) = lay_out(&[(&cut, 4096)]);
+    let carved = carve(image);
+    assert_eq!(carved.chunk_offsets(), [at[0]]);
+    let lone: Vec<u64> = records_in(next)
+        .into_iter()
+        .filter(|record| record.start >= 4096)
+        .map(|record| {
+            u64::from_le_bytes(
+                next[record.start + 8..record.start + 16]
+                    .try_into()
+                    .unwrap(),
+            )
+        })
+        .collect();
+    assert!(!lone.is_empty());
+    let found: Vec<u64> = carved
+        .lone_records()
+        .iter()
+        .map(|record| record.event_record_id)
+        .collect();
+    assert_eq!(found, lone);
 }
 
 /// The places where the compression units of a log stored compressed as `image` start, from

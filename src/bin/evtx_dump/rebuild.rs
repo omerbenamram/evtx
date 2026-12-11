@@ -1,14 +1,13 @@
 //! `evtx_dump rebuild`: writes the records of EVTX files and carves back out as EVTX files, a
 //! set of files for each log, with a report.
 
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use indoc::indoc;
 
-use evtx::carve::CarvedEvtx;
 use evtx::rebuild::{
     CarveInput, EvtxInput, InputKind, MAX_LOGS, OnExisting, OutputDir, REPORT_FILE_NAME, Rebuild,
     RebuildReport,
@@ -136,10 +135,10 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
     let wevt_cache_path = matches.get_one::<PathBuf>("wevt-cache");
     let dir = matches.get_one::<PathBuf>("output").expect("required");
     let on_existing = check_dir(dir, !matches.get_flag("no-confirm-overwrite"))?;
-    // The EVTX inputs are protected as inputs given by their paths.
+    // The inputs are protected as inputs given by their paths.
     let dir = OutputDir::new(dir)
         .on_existing(on_existing)
-        .protect(carve_paths.iter().copied().chain(wevt_cache_path));
+        .protect(wevt_cache_path);
 
     let wevt_cache = load_wevt_cache(wevt_cache_path.map(PathBuf::as_path))?;
     let threads: u32 = *matches.get_one("num-threads").expect("has default");
@@ -155,16 +154,18 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
     // A source that can't be opened or carved is reported as an input that can't be read.
     for path in carve_paths {
         let options = carve_options(wevt_cache.as_ref(), threads as usize);
-        rebuild = rebuild.carve(CarveInput::from_fn(path.display().to_string(), move || {
-            let carved = CarvedEvtx::with_options(File::open(path)?, options)?;
-            if !describe_carve(path, &carved) {
-                eprintln!(
-                    "warning: no EVTX chunks or records were found in {}",
-                    path.display()
-                );
-            }
-            Ok(carved)
-        }));
+        rebuild = rebuild.carve(CarveInput::from_path_inspected(
+            path,
+            options,
+            move |carved| {
+                if !describe_carve(path, carved) {
+                    eprintln!(
+                        "warning: no EVTX chunks or records were found in {}",
+                        path.display()
+                    );
+                }
+            },
+        ));
     }
     let report = match rebuild.write_to(&dir) {
         Ok(report) => report,

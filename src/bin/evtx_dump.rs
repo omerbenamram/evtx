@@ -256,7 +256,8 @@ impl EvtxDump {
             // Known once their chunks have been read. A lone record left out of its chunk
             // yields no error of its own: it is counted here.
             let losses = carved.lone_record_losses();
-            let left_out = losses.when_written();
+            // Those too large were said when the source was carved.
+            let left_out = losses.total() - losses.too_large;
             if left_out > 0 {
                 eprintln!(
                     "Left out {left_out} records outside the carved chunks: {} could not be read \
@@ -610,7 +611,8 @@ fn describe_carve<R: Read + Seek>(input: &Path, carved: &CarvedEvtx<R>) -> bool 
             carved.unreadable_bytes(),
         );
     }
-    let pieces = |extents: &[std::ops::Range<u64>]| {
+    let pieces = |chunk: &evtx::carve::CarvedChunk<'_>| {
+        let extents = chunk.extents;
         if extents.len() > 1 {
             let pieces: Vec<String> = extents
                 .iter()
@@ -621,8 +623,14 @@ fn describe_carve<R: Read + Seek>(input: &Path, carved: &CarvedEvtx<R>) -> bool 
                     )
                 })
                 .collect();
+            let proof = match chunk.joined_by {
+                Some(evtx::carve::JoinedBy::RecordChain) => {
+                    "its records follow each other (it has no CRC32)"
+                }
+                _ => "its CRC32 matches",
+            };
             format!(
-                "; put together from {} pieces of the input: {}",
+                "; put together from {} pieces of the input, as {proof}: {}",
                 pieces.len(),
                 pieces.join(", ")
             )
@@ -635,7 +643,7 @@ fn describe_carve<R: Read + Seek>(input: &Path, carved: &CarvedEvtx<R>) -> bool 
         match chunk.compression {
             None => log::info!(
                 "chunk {number}: offset {offset} ({offset:#x}){}",
-                pieces(chunk.extents)
+                pieces(&chunk)
             ),
             Some(compression) => log::info!(
                 "chunk {number}: offset {offset} ({offset:#x}), NTFS-compressed: \
@@ -645,7 +653,7 @@ fn describe_carve<R: Read + Seek>(input: &Path, carved: &CarvedEvtx<R>) -> bool 
                     || "cluster size unknown, only what decodes the same with each".to_string(),
                     |size| format!("{size}-byte clusters")
                 ),
-                pieces(chunk.extents)
+                pieces(&chunk)
             ),
         }
     }

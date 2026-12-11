@@ -311,12 +311,6 @@ impl LoneRecordLosses {
         self.too_large + self.unreadable + self.changed + self.unparsable
     }
 
-    /// Returns the number of records lost when their chunks were written: all but
-    /// [`too_large`](Self::too_large).
-    pub fn when_written(&self) -> u64 {
-        self.total() - self.too_large
-    }
-
     /// Counts `count` records lost for `loss`.
     pub(crate) fn add(&mut self, loss: LoneLoss, count: u64) {
         *match loss {
@@ -847,6 +841,9 @@ pub(super) struct KnownChunk {
     pub(super) ids: Option<RangeInclusive<u64>>,
     /// The offset and GUID of each template definition of its template table.
     pub(super) templates: Vec<(u32, [u8; 16])>,
+    /// How much of it, from its start, is known to be its own: a lone record that is a copy of
+    /// one of its records past that is kept (see `Entry::owned` in the parent module).
+    pub(super) owned: usize,
 }
 
 /// Where to find lone records' templates.
@@ -882,7 +879,7 @@ enum Window {
 /// The 64 KiB of carved chunk `chunk`, as the virtual file holds them: zeros after its bytes,
 /// and all zeros if they can't be read.
 fn read_carved<R: Read + Seek>(source: &mut R, chunk: &KnownChunk) -> Vec<u8> {
-    let Carved { held, stored } = &chunk.carved;
+    let Carved { held, stored, .. } = &chunk.carved;
     let mut window = vec![0u8; EVTX_CHUNK_SIZE];
     if let Err(error) =
         stored.materialize(source, *held, EVTX_CHUNK_SIZE, &mut Vec::new(), &mut window)
@@ -1094,10 +1091,15 @@ impl LoneChunks {
                 writer.stand_in(&planned.footprint, templates);
             }
         }
-        let mut chunk = writer.finish();
-        // The same but for the events CRC32, when a record was left out: so the chunk no
-        // longer checks out, as it no longer holds what it did.
-        chunk[..EVTX_CHUNK_HEADER_SIZE].copy_from_slice(&self.headers[index]);
+        let chunk = writer.finish();
+        // The header planned, but for its CRC32s when a record was left out: those of what the
+        // chunk holds now, so that it checks out as a chunk the carve wrote. Its header is
+        // read alone as it was written from now on.
+        if left_out.is_empty() {
+            debug_assert!(chunk[..EVTX_CHUNK_HEADER_SIZE] == self.headers[index][..]);
+        } else {
+            self.headers[index] = chunk[..EVTX_CHUNK_HEADER_SIZE].into();
+        }
         (chunk, left_out)
     }
 }
@@ -1367,6 +1369,9 @@ impl<R: Read + Seek> Resolver<'_, R> {
             while let Some(hit) = memchr::memmem::find(&data[at..], EVTX_RECORD_MAGIC) {
                 let start = at + hit;
                 at = start + 1;
+                if start >= chunk.owned {
+                    break;
+                }
                 let Some(header) = record_header(&data, start) else {
                     continue;
                 };

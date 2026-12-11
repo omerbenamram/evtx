@@ -44,7 +44,7 @@ fn check_balance(report: &RebuildReport) {
     for input in &report.inputs {
         assert_eq!(
             input.records,
-            input.written + input.duplicates + input.losses.total(),
+            input.written + input.duplicates + input.losses.total() + input.not_processed,
             "{input:?}"
         );
     }
@@ -1551,6 +1551,22 @@ fn a_rebuild_says_which_kinds_of_input_contained_each_record() {
         })
         .collect();
     assert_eq!(provenance, expected);
+    // And where each came from in the image.
+    for (n, chunk) in chunk_provenance.iter().enumerate() {
+        let offset = 1000 + (n * EVTX_CHUNK_SIZE) as u64;
+        let evtx::rebuild::ChunkSource::Carved {
+            offset: at,
+            extents,
+            compression: None,
+            joined_by: None,
+            ..
+        } = &chunk.source
+        else {
+            panic!("{chunk:?}");
+        };
+        assert_eq!(*at, offset);
+        assert_eq!(*extents, [offset..offset + EVTX_CHUNK_SIZE as u64]);
+    }
 
     // The same as JSON.
     let json = serde_json::to_value(report).unwrap();
@@ -1569,7 +1585,57 @@ fn a_rebuild_says_which_kinds_of_input_contained_each_record() {
         json["inputs"][1]["chunk_provenance"][0]["carve_only"], 0,
         "{json}"
     );
+    let source = &json["inputs"][1]["chunk_provenance"][0]["source"];
+    assert_eq!(source["kind"], "carved", "{json}");
+    assert_eq!(source["offset"], 1000, "{json}");
+    assert_eq!(source["extents"][0]["start"], 1000, "{json}");
+    assert!(source["compression"].is_null(), "{json}");
+    assert!(source["joined_by"].is_null(), "{json}");
     assert!(json["logs"][0]["files"][0]["found_in"]["evtx_only"].is_u64());
+}
+
+#[test]
+fn the_provenance_of_a_chunk_of_lone_records_lists_where_they_were() {
+    let mut image = noise(1000, 31);
+    for id in 1..=3u64 {
+        image.extend(crafted_record(
+            id,
+            &crafted_instance(0x1234, 600, &[], &[(0x0a, id.to_le_bytes().to_vec())]),
+        ));
+        image.extend(noise(50, id));
+    }
+    let mut carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let offsets: Vec<u64> = carved.lone_records().iter().map(|r| r.offset).collect();
+    assert_eq!(offsets.len(), 3);
+    let report = rebuild_carve(&mut carved)
+        .chunk_provenance(true)
+        .write_to_memory()
+        .unwrap()
+        .report;
+    let InputKind::Carve {
+        chunk_provenance, ..
+    } = &report.inputs[0].kind
+    else {
+        panic!("{report:?}");
+    };
+    assert_eq!(chunk_provenance.len(), 1, "{chunk_provenance:?}");
+    assert_eq!(chunk_provenance[0].records, 3);
+    assert!(
+        matches!(
+            &chunk_provenance[0].source,
+            evtx::rebuild::ChunkSource::LoneRecords { record_offsets, .. }
+                if *record_offsets == offsets
+        ),
+        "{chunk_provenance:?}"
+    );
+    let json = serde_json::to_value(&report).unwrap();
+    let source = &json["inputs"][0]["chunk_provenance"][0]["source"];
+    assert_eq!(source["kind"], "lone_records", "{json}");
+    assert_eq!(
+        source["record_offsets"],
+        serde_json::json!(offsets),
+        "{json}"
+    );
 }
 
 #[test]
@@ -1604,27 +1670,48 @@ fn an_input_that_cannot_be_opened_is_lost_alone() {
 
 #[test]
 fn many_inputs_that_open_themselves_are_not_all_held_open() {
-    // 300 copies of a log, each opened when it is read: they are rebuilt as one copy is, and
-    // at most 64 are open at once.
+    // 300 logs, each a chunk of one log with record IDs of its own, so that the records of
+    // every input are written; and 100 inputs that open but are not EVTX files. Each is opened
+    // when it is read, and at most 64 are open at once.
     use std::cell::Cell;
     use std::rc::Rc;
-    let log: std::sync::Arc<[u8]> = sample("security.evtx").into();
+    let log = sample("security.evtx");
+    let header = &log[..EVTX_FILE_HEADER_SIZE];
+    let chunk = &log[EVTX_FILE_HEADER_SIZE..EVTX_FILE_HEADER_SIZE + EVTX_CHUNK_SIZE];
     let (open, most, opened) = (
         Rc::new(Cell::new(0)),
         Rc::new(Cell::new(0)),
         Rc::new(Cell::new(0)),
     );
+    /// An input whose length can't be found: it opens, and can't be read.
+    struct NoLength(Counted, bool);
+    impl std::io::Read for NoLength {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+    impl std::io::Seek for NoLength {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            match pos {
+                std::io::SeekFrom::End(_) if self.1 => Err(std::io::Error::other("no length")),
+                pos => self.0.seek(pos),
+            }
+        }
+    }
     let mut rebuild = Rebuild::new();
-    for n in 0..300 {
-        let (log, open, most, opened) = (log.clone(), open.clone(), most.clone(), opened.clone());
-        rebuild = rebuild.evtx(EvtxInput::open_with(format!("copy {n}"), move || {
+    for n in 0..400u64 {
+        let fails = n % 4 == 3;
+        let data: std::sync::Arc<[u8]> = [header, &renumbered(chunk, 1 + n * 1000)].concat().into();
+        let (open, most, opened) = (open.clone(), most.clone(), opened.clone());
+        rebuild = rebuild.evtx(EvtxInput::open_with(format!("input {n}"), move || {
             open.set(open.get() + 1);
             most.set(most.get().max(open.get()));
             opened.set(opened.get() + 1);
-            Ok(Counted {
-                inner: Cursor::new(log.clone()),
+            let counted = Counted {
+                inner: Cursor::new(data.clone()),
                 open: open.clone(),
-            })
+            };
+            Ok(NoLength(counted, fails))
         }));
     }
     let rebuilt = rebuild.write_to_memory().unwrap();
@@ -1632,15 +1719,20 @@ fn many_inputs_that_open_themselves_are_not_all_held_open() {
     check_balance(report);
     assert_eq!(open.get(), 0);
     assert!(most.get() <= 64, "{}", most.get());
-    assert!(opened.get() >= 300);
-    let records = report.inputs[0].records;
-    assert_eq!(report.duplicates(), 299 * records);
-    assert_eq!(report.inputs[17].label, "copy 17");
-    let alone = rebuild_evtx(log.to_vec()).write_to_memory().unwrap();
-    assert_eq!(
-        parse_files(&rebuilt, encoding_rs::WINDOWS_1252),
-        parse_files(&alone, encoding_rs::WINDOWS_1252)
-    );
+    // Each log is opened to be read, and again to write its records.
+    assert!(opened.get() >= 300 * 2 + 100, "{}", opened.get());
+    assert_eq!(report.duplicates(), 0);
+    for (n, input) in report.inputs.iter().enumerate() {
+        assert_eq!(input.label, format!("input {n}"));
+        if n % 4 == 3 {
+            assert!(input.error.is_some(), "{input:?}");
+        } else {
+            assert!(
+                input.written > 0 && input.written == input.records,
+                "{input:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1685,32 +1777,6 @@ fn a_rebuild_into_a_directory_with_a_report_fails_before_it_reads_anything() {
 }
 
 #[test]
-fn an_output_directory_writes_json_as_it_writes_logs() {
-    let dir = tempfile::tempdir().unwrap();
-    let out = OutputDir::new(dir.path().join("out"));
-    let path = out
-        .write_json("notes.json", &serde_json::json!({"a": 1}))
-        .unwrap();
-    assert_eq!(path, dir.path().join("out").join("notes.json"));
-    let written: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(written["a"], 1);
-    // Not over a file, unless told to; never out of the directory.
-    let err = out.write_json("notes.json", &2).unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
-    let out = out.on_existing(OnExisting::Replace);
-    out.write_json("notes.json", &2).unwrap();
-    assert_eq!(std::fs::read(&path).unwrap(), b"2\n");
-    assert!(out.write_json("../escape.json", &3).is_err());
-    assert!(!dir.path().join("escape.json").exists());
-    // No temporary file is left.
-    assert_eq!(
-        std::fs::read_dir(dir.path().join("out")).unwrap().count(),
-        1
-    );
-}
-
-#[test]
 fn an_input_given_by_its_path_is_never_replaced() {
     // The input is in the output directory under the name of a file that the rebuild writes.
     let dir = tempfile::tempdir().unwrap();
@@ -1736,6 +1802,60 @@ fn an_input_given_by_its_path_is_never_replaced() {
         let _ = std::fs::remove_file(dir.path().join(evtx::rebuild::REPORT_FILE_NAME));
         let _ = std::fs::remove_file(dir.path().join("Security_37L4247F27-25.evtx"));
     }
+}
+
+#[test]
+fn a_carve_given_by_its_path_is_never_replaced() {
+    // The source of the carve is in the output directory under the name of a file that the
+    // rebuild writes.
+    let dir = tempfile::tempdir().unwrap();
+    let log = sample("post-Security.evtx");
+    let input = dir.path().join("Security_John-PC.evtx");
+    std::fs::write(&input, &log).unwrap();
+    let inspected = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = inspected.clone();
+    let failure = Rebuild::new()
+        .carve(CarveInput::from_path_inspected(
+            &input,
+            CarveOptions::new(),
+            move |carved| seen.set(carved.chunk_offsets().len()),
+        ))
+        .write_to(&OutputDir::new(dir.path()).on_existing(OnExisting::Replace))
+        .unwrap_err();
+    assert!(
+        matches!(&failure.kind, RebuildErrorKind::Write { path, .. } if *path == input),
+        "{failure:?}"
+    );
+    assert_eq!(std::fs::read(&input).unwrap(), log);
+    assert_eq!(failure.report.inputs[0].label, input.display().to_string());
+    assert!(inspected.get() > 0);
+    // Elsewhere it is carved and rebuilt as a carve lent to the rebuild is, or given to it.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let report = Rebuild::new()
+        .carve(CarveInput::from_path(&input, CarveOptions::new()))
+        .write_to(&OutputDir::new(elsewhere.path()))
+        .unwrap();
+    let mut carved = CarvedEvtx::new(Cursor::new(log.clone())).unwrap();
+    let lent = rebuild_carve(&mut carved).write_to_memory().unwrap();
+    let given = Rebuild::new()
+        .carve(CarveInput::new(
+            "carve",
+            CarvedEvtx::new(Cursor::new(log)).unwrap(),
+        ))
+        .write_to_memory()
+        .unwrap();
+    assert_eq!(report.logs, lent.report.logs);
+    assert_eq!(given.report.logs, lent.report.logs);
+    // A source that is not there is an input that could not be read.
+    let report = Rebuild::new()
+        .carve(CarveInput::from_path(
+            dir.path().join("none.img"),
+            CarveOptions::new(),
+        ))
+        .write_to_memory()
+        .unwrap()
+        .report;
+    assert!(report.inputs[0].error.is_some(), "{report:?}");
 }
 
 #[test]
@@ -1863,6 +1983,112 @@ fn a_record_that_changed_between_the_two_reads_is_not_written() {
     let files = parse_files(&rebuilt, encoding_rs::WINDOWS_1252);
     let written: usize = files.values().map(Vec::len).sum();
     assert_eq!(written as u64, input.written);
+}
+
+#[test]
+fn a_value_that_changed_between_the_two_reads_is_not_written() {
+    // The second time the log is opened, a letter of a text in the last record of its second
+    // chunk is another: the record's header is the same, and it still renders. No record is
+    // written as it renders now, and the records of the chunk that changed are counted as not
+    // rewritten.
+    let log = sample("security.evtx");
+    let chunks = chunks_of(&log);
+    let second = EVTX_FILE_HEADER_SIZE + EVTX_CHUNK_SIZE;
+    let record = records_in(chunks[1]).pop().unwrap();
+    let letter = (record.start + 24..record.end - 4)
+        .rev()
+        .find(|&at| {
+            let chunk = chunks[1];
+            chunk[at].is_ascii_lowercase()
+                && chunk[at] != b'z'
+                && chunk[at + 1] == 0
+                && chunk[at - 1] == 0
+        })
+        .unwrap();
+    let mut changed = log.clone();
+    changed[second + letter] += 1;
+    let opened = std::cell::Cell::new(0);
+    let rebuilt = Rebuild::new()
+        .evtx(EvtxInput::open_with("log", || {
+            opened.set(opened.get() + 1);
+            Ok(Cursor::new(if opened.get() == 1 {
+                log.clone()
+            } else {
+                changed.clone()
+            }))
+        }))
+        .write_to_memory()
+        .unwrap();
+    assert!(opened.get() >= 2);
+    let report = &rebuilt.report;
+    check_balance(report);
+    let input = &report.inputs[0];
+    assert_eq!(
+        input.losses.not_rewritten,
+        records_in(chunks[1]).len() as u64,
+        "{input:?}"
+    );
+    assert!(report.is_incomplete());
+    // What is written renders as it did when it was first read.
+    let settings = ParserSettings::new().validate_checksums(true);
+    let original: BTreeSet<String> =
+        records_json(EvtxParser::from_buffer(log.clone()).unwrap(), &settings)
+            .into_iter()
+            .map(|(_, json)| json)
+            .collect();
+    let files = parse_files(&rebuilt, encoding_rs::WINDOWS_1252);
+    let written: Vec<&String> = files.values().flatten().map(|(_, json)| json).collect();
+    assert_eq!(written.len() as u64, input.written);
+    for json in written {
+        assert!(original.contains(json), "{json}");
+    }
+}
+
+#[test]
+fn a_record_whose_copy_kept_cant_be_written_is_written_from_another_copy() {
+    // Two copies of a log. The second time the first is opened, the records of its second
+    // chunk are zeros: they are written from the second copy, which the report says.
+    let log = sample("security.evtx");
+    let chunks = chunks_of(&log);
+    let mut changed = log.clone();
+    let second = EVTX_FILE_HEADER_SIZE + EVTX_CHUNK_SIZE;
+    changed[second + EVTX_CHUNK_HEADER_SIZE..second + EVTX_CHUNK_SIZE].fill(0);
+    let opened = std::cell::Cell::new(0);
+    let rebuilt = Rebuild::new()
+        .evtx(EvtxInput::open_with("changes", || {
+            opened.set(opened.get() + 1);
+            Ok(Cursor::new(if opened.get() == 1 {
+                log.clone()
+            } else {
+                changed.clone()
+            }))
+        }))
+        .evtx(EvtxInput::from_reader("copy", Cursor::new(log.clone())))
+        .write_to_memory()
+        .unwrap();
+    assert!(opened.get() >= 2);
+    let report = &rebuilt.report;
+    check_balance(report);
+    assert!(!report.is_incomplete(), "{report:?}");
+    let in_second = records_in(chunks[1]).len() as u64;
+    let (first, copy) = (&report.inputs[0], &report.inputs[1]);
+    assert_eq!(first.losses.total(), 0, "{first:?}");
+    assert_eq!(copy.written, in_second, "{copy:?}");
+    assert_eq!(first.written, first.records - in_second, "{first:?}");
+    assert_eq!(first.duplicates, in_second, "{first:?}");
+    let from_copy: u64 = report
+        .files()
+        .flat_map(|file| &file.from_inputs)
+        .filter(|from| from.input == 1)
+        .map(|from| from.records)
+        .sum();
+    assert_eq!(from_copy, in_second);
+    // The same records as one copy alone gives.
+    let alone = rebuild_evtx(log).write_to_memory().unwrap();
+    assert_eq!(
+        parse_files(&rebuilt, encoding_rs::WINDOWS_1252),
+        parse_files(&alone, encoding_rs::WINDOWS_1252)
+    );
 }
 
 #[test]
