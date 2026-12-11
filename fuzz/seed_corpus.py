@@ -43,16 +43,24 @@ for log in sorted(samples.rglob("*.evtx")):
     for chunk in chunks[:CHUNKS_PER_LOG]:
         seed("evtx_chunk", chunk)
 
-for pe in sorted((samples / "dlls").iterdir()):
-    data = pe.read_bytes()
-    seed("wevt_pe", data)
+
+
+def crim_blobs(data):
+    """Each CRIM blob in data whose size, as its header says, fits in data."""
     start = data.find(b"CRIM")
     while start != -1:
         if start + 8 <= len(data):
             (size,) = struct.unpack_from("<I", data, start + 4)
             if 16 <= size <= len(data) - start:
-                seed("wevt_template", data[start : start + size])
+                yield data[start : start + size]
         start = data.find(b"CRIM", start + 1)
+
+
+for pe in sorted((samples / "dlls").iterdir()):
+    data = pe.read_bytes()
+    seed("wevt_pe", data)
+    for blob in crim_blobs(data):
+        seed("wevt_template", blob)
 
 for mta in sorted(samples.rglob("*.MTA")):
     seed("mta", mta.read_bytes())
@@ -60,13 +68,10 @@ for mta in sorted(samples.rglob("*.MTA")):
 for image in sorted((samples / "ntfs_compressed").glob("*.bin")):
     seed("carve", image.read_bytes())
 seed("carve", (samples / "security.evtx").read_bytes()[FILE_HEADER : FILE_HEADER + CHUNK])
-services = (samples / "dlls" / "services.exe").read_bytes()
-start = services.find(b"CRIM")
-if start >= 0:
-    (size,) = struct.unpack_from("<I", services, start + 4)
-    log = (samples / "security.evtx").read_bytes()
-    headless = log[FILE_HEADER + CHUNK + 4096 : FILE_HEADER + 2 * CHUNK]
-    seed("carve", headless + services[start : start + size])
+log = (samples / "security.evtx").read_bytes()
+headless = log[FILE_HEADER + CHUNK + 4096 : FILE_HEADER + 2 * CHUNK]
+for blob in crim_blobs((samples / "dlls" / "services.exe").read_bytes()):
+    seed("carve", headless + blob)
 
 for target, count in sorted(seeds.items()):
     print(f"{target}: {count} seeds")

@@ -1,7 +1,7 @@
 //! Template manifests that the source holds: the `WEVT_TEMPLATE` resource of each event
 //! provider's DLL or EXE, a blob that starts with `CRIM` (see the [carve module
-//! docs](super#template-manifests)). They are found while the source is scanned, and their
-//! templates are listed, so that lone records can use them.
+//! docs](super#template-manifests)). They are found and listed while the source is scanned, so
+//! that lone records can use their templates.
 //!
 //! The manifest format (from libfwevt, "Windows Event manifest binary format"):
 //!
@@ -23,10 +23,13 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 
+use super::lone::CANDIDATES_KEPT;
 use crate::utils::bytes;
 
 /// The magic that a manifest starts with.
 pub(super) const MANIFEST_MAGIC: &[u8; 4] = b"CRIM";
+/// The size of a `TEMP` header: its BinXML follows it.
+pub(crate) const TEMP_HEADER_SIZE: usize = 40;
 /// The size of a manifest's header, and of each of its provider descriptors.
 const HEADER_SIZE: usize = 16;
 const PROVIDER_DESCRIPTOR_SIZE: usize = 20;
@@ -35,30 +38,18 @@ const WEVT_HEADER_SIZE: usize = 20;
 const ELEMENT_DESCRIPTOR_SIZE: usize = 8;
 /// The size of a `TTBL` header.
 const TTBL_HEADER_SIZE: usize = 12;
-/// The size of a `TEMP` header: its BinXML follows it.
-pub(super) const TEMP_HEADER_SIZE: usize = 40;
 /// The most providers a manifest found in a scan may have. Windows' own have one to a few
 /// dozen. Their descriptors (20 KiB at most) are within the 64 KiB that the scan has after
 /// each byte it searches, so that a manifest is checked where it is found.
 const MAX_PROVIDERS: u32 = 1024;
 /// How much of a manifest is read. Windows' largest are a few MiB. A manifest that says it is
 /// larger is read up to this, and its templates there are used.
-pub(super) const MAX_MANIFEST_SIZE: u32 = 16 << 20;
+const MAX_MANIFEST_SIZE: u32 = 16 << 20;
 /// How many manifests are kept. A Windows volume holds a few thousand, with the copies under
 /// `WinSxS`.
-pub(super) const MAX_MANIFESTS: usize = 1 << 16;
-/// How many templates of the manifests are listed in all, and with each GUID. A template with
-/// one GUID is the same in each copy of its provider, and the first one of them that can be
-/// read is the one used.
+const MAX_MANIFESTS: usize = 1 << 16;
+/// How many templates of the manifests are listed in all.
 const MAX_TEMPLATES: usize = 1 << 20;
-const MAX_TEMPLATES_PER_GUID: u8 = 4;
-
-/// A manifest found in the scan: where, and its size as its header says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct FoundManifest {
-    pub(super) offset: u64,
-    pub(super) size: u32,
-}
 
 /// A template manifest that [`CarvedEvtx`](super::CarvedEvtx) found in the source: the
 /// `WEVT_TEMPLATE` resource of an event provider's DLL or EXE (see the [module
@@ -71,8 +62,9 @@ pub struct CarvedManifest {
     /// Its size, as its header says. The source can hold less of it: it ends there, or the
     /// DLL is fragmented. At most 16 MiB of it is read.
     pub size: u32,
-    /// How many template definitions (`TEMP`) of it could be listed. A template is read from
-    /// it only when a lone record needs it, so some of these may not parse.
+    /// How many template definitions (`TEMP`) of it the source holds whole. A template is read
+    /// from it only when a lone record needs it, so some of these may not parse. Never 0: a
+    /// manifest without any is not listed.
     pub templates: usize,
 }
 
@@ -83,15 +75,34 @@ pub(super) struct ManifestTemplate {
     /// Where in the source its manifest, and its `TEMP`, start.
     pub(super) manifest_offset: u64,
     pub(super) offset: u64,
-    /// How many bytes of the source it takes, up to where its manifest was read to.
+    /// Its size, as its header says, all of which the source held.
     pub(super) size: u32,
+}
+
+/// A `TEMP` that a manifest holds whole: its offset in the manifest, its size and its GUID.
+type Temp = (u32, u32, [u8; 16]);
+
+/// A manifest found in a block of the scan, and listed there.
+pub(super) struct BlockManifest {
+    offset: u64,
+    size: u32,
+    /// How far into it the parts that were read reach: a magic before that is its data.
+    reach: u64,
+    /// Its templates, when the block held all of it that is read; else it is read again from
+    /// the source once the scan is done.
+    temps: Option<Vec<Temp>>,
+}
+
+/// How much of a manifest that says it has `size` bytes is read.
+fn read_len(size: u32) -> u32 {
+    size.min(MAX_MANIFEST_SIZE)
 }
 
 /// The size that the manifest at the start of `bytes` says it has, if its start holds up: its
 /// version, a provider count from 1 to 1024, a size that holds their descriptors, and a `WEVT`
 /// where the first provider descriptor says, which `bytes` must hold. Noise that holds the
 /// magic by chance almost never passes.
-pub(super) fn manifest_size(bytes: &[u8]) -> Option<u32> {
+fn manifest_size(bytes: &[u8]) -> Option<u32> {
     if !bytes.starts_with(MANIFEST_MAGIC) {
         return None;
     }
@@ -103,86 +114,138 @@ pub(super) fn manifest_size(bytes: &[u8]) -> Option<u32> {
     if !(1..=15).contains(&major) || minor > 15 || !(1..=MAX_PROVIDERS).contains(&count) {
         return None;
     }
+    // At most 16 + 20 * 1024: no overflow.
     let providers_end = HEADER_SIZE + count as usize * PROVIDER_DESCRIPTOR_SIZE;
-    if (size as usize) < providers_end + WEVT_HEADER_SIZE {
+    let size_usize = size as usize;
+    if size_usize < providers_end + WEVT_HEADER_SIZE {
         return None;
     }
     let first = bytes::read_u32_le(bytes, HEADER_SIZE + 16)? as usize;
-    if first < providers_end || first + WEVT_HEADER_SIZE > size as usize {
+    if first < providers_end || first.saturating_add(WEVT_HEADER_SIZE) > size_usize {
         return None;
     }
-    (bytes::read_array::<4>(bytes, first)? == *b"WEVT").then_some(size)
+    (bytes::read_sig(bytes, first)? == *b"WEVT").then_some(size)
 }
 
-/// Lists the templates of a manifest whose first bytes are `blob`: calls `f` with the offset
-/// and size of each `TEMP` whose header `blob` holds, and its GUID. The size is cut to what
-/// `blob` holds.
+/// Finds the manifests at `hits` (in order) of `block`, the bytes of the source at `start`,
+/// and lists their templates. `at_end` says that the block ends where the source does. A hit
+/// inside what a manifest found before it reaches is passed over. All the manifests of the
+/// block take at most a step for each 4 bytes of it, so that a crafted block costs no more
+/// than a real one.
+pub(super) fn find_manifests(
+    block: &[u8],
+    start: u64,
+    at_end: bool,
+    hits: impl Iterator<Item = u64>,
+) -> Vec<BlockManifest> {
+    let mut steps = block.len() / 4;
+    let mut found = Vec::new();
+    let mut reached = 0;
+    for offset in hits {
+        if offset < reached || steps == 0 {
+            continue;
+        }
+        let bytes = &block[(offset - start) as usize..];
+        let Some(size) = manifest_size(bytes) else {
+            continue;
+        };
+        let len = read_len(size) as usize;
+        let whole = at_end || len <= bytes.len();
+        let mut temps = Vec::new();
+        let reach = walk(&bytes[..len.min(bytes.len())], &mut steps, |temp| {
+            temps.push(temp)
+        });
+        reached = offset + reach as u64;
+        found.push(BlockManifest {
+            offset,
+            size,
+            reach: reach as u64,
+            temps: whole.then_some(temps),
+        });
+    }
+    found
+}
+
+/// Lists the templates of a manifest whose first bytes are `blob`: calls `f` with each `TEMP`
+/// that `blob` holds whole. Gives how far into `blob` the parts read reach.
 ///
 /// A part that does not hold up is passed over, and the rest is still read: each provider, and
 /// each template table, on its own. A template table is read until a template in it does not
 /// hold up, as the next one starts where that one ends. Each provider and template table is
-/// read once, and all of it takes at most a step for each 4 bytes of `blob`: a crafted manifest
-/// whose providers all point at the same bytes costs no more than a real one.
-pub(super) fn manifest_templates(blob: &[u8], mut f: impl FnMut(usize, u32, [u8; 16])) {
-    let Some(size) = bytes::read_u32_le(blob, 4) else {
-        return;
-    };
-    let blob = &blob[..blob.len().min(size as usize)];
+/// read once, and each descriptor and template read takes one of `steps`.
+fn walk(blob: &[u8], steps: &mut usize, mut f: impl FnMut(Temp)) -> usize {
+    let size = bytes::read_u32_le(blob, 4).unwrap_or(0) as usize;
+    let blob = &blob[..blob.len().min(size)];
     let mut walk = Walk {
         blob,
-        steps: blob.len() / 4,
+        steps,
+        reach: HEADER_SIZE.min(blob.len()),
+        // Without it, providers that are all the same one would each read its descriptors,
+        // and use up the steps of the block for nothing.
         providers: HashSet::new(),
         tables: HashSet::new(),
         f: &mut f,
     };
-    let count = bytes::read_u32_le(blob, 12).unwrap_or(0);
-    for i in 0..count as usize {
-        let at = HEADER_SIZE + i * PROVIDER_DESCRIPTOR_SIZE;
-        let Some(offset) = bytes::read_u32_le(blob, at + 16) else {
+    let count = bytes::read_u32_le(blob, 12).unwrap_or(0) as usize;
+    for i in 0..count {
+        let at = HEADER_SIZE.saturating_add(i.saturating_mul(PROVIDER_DESCRIPTOR_SIZE));
+        let Some(offset) = bytes::read_u32_le(blob, at.saturating_add(16)) else {
             break;
         };
         if !walk.step() {
             break;
         }
+        walk.reached(at, PROVIDER_DESCRIPTOR_SIZE);
         if walk.providers.insert(offset) {
             walk.provider(offset as usize);
         }
     }
+    walk.reach
 }
 
-struct Walk<'b, 'f> {
+struct Walk<'b, 's, 'f> {
     blob: &'b [u8],
     /// How many more descriptors and templates may be read.
-    steps: usize,
+    steps: &'s mut usize,
+    reach: usize,
     providers: HashSet<u32>,
     tables: HashSet<u32>,
-    f: &'f mut dyn FnMut(usize, u32, [u8; 16]),
+    f: &'f mut dyn FnMut(Temp),
 }
 
-impl Walk<'_, '_> {
+impl Walk<'_, '_, '_> {
     fn step(&mut self) -> bool {
-        self.steps = self.steps.saturating_sub(1);
-        self.steps > 0
+        *self.steps = self.steps.saturating_sub(1);
+        *self.steps > 0
     }
 
-    fn sig(&self, at: usize) -> Option<[u8; 4]> {
-        bytes::read_array::<4>(self.blob, at)
+    /// The `len` bytes at `at` were read.
+    fn reached(&mut self, at: usize, len: usize) {
+        self.reach = self.reach.max(at.saturating_add(len));
     }
 
     fn provider(&mut self, at: usize) {
-        if self.sig(at) != Some(*b"WEVT") {
+        let blob = self.blob;
+        if bytes::read_sig(blob, at) != Some(*b"WEVT") {
             return;
         }
-        let count = bytes::read_u32_le(self.blob, at + 12).unwrap_or(0);
+        let Some(count) = bytes::read_u32_le(blob, at.saturating_add(12)) else {
+            return;
+        };
+        self.reached(at, WEVT_HEADER_SIZE);
+        let descriptors = at.saturating_add(WEVT_HEADER_SIZE);
         for i in 0..count as usize {
-            let descriptor = at + WEVT_HEADER_SIZE + i * ELEMENT_DESCRIPTOR_SIZE;
-            let Some(element) = bytes::read_u32_le(self.blob, descriptor) else {
+            let descriptor = descriptors.saturating_add(i.saturating_mul(ELEMENT_DESCRIPTOR_SIZE));
+            let Some(element) = bytes::read_u32_le(blob, descriptor) else {
                 return;
             };
             if !self.step() {
                 return;
             }
-            if self.sig(element as usize) == Some(*b"TTBL") && self.tables.insert(element) {
+            self.reached(descriptor, ELEMENT_DESCRIPTOR_SIZE);
+            if bytes::read_sig(blob, element as usize) == Some(*b"TTBL")
+                && self.tables.insert(element)
+            {
                 self.template_table(element as usize);
             }
         }
@@ -190,96 +253,164 @@ impl Walk<'_, '_> {
 
     fn template_table(&mut self, at: usize) {
         let blob = self.blob;
-        let (Some(size), Some(count)) = (
-            bytes::read_u32_le(blob, at + 4),
-            bytes::read_u32_le(blob, at + 8),
-        ) else {
+        let Some(header) = bytes::read_array::<TTBL_HEADER_SIZE>(blob, at) else {
             return;
         };
+        self.reached(at, TTBL_HEADER_SIZE);
+        let size = u32::from_le_bytes(bytes::le(&header[4..8])) as usize;
+        let count = u32::from_le_bytes(bytes::le(&header[8..12]));
         // A size of 0 is taken to mean "to the end", as libfwevt does.
         let end = match size {
             0 => blob.len(),
-            size => at.saturating_add(size as usize).min(blob.len()),
+            size => at.saturating_add(size).min(blob.len()),
         };
-        let mut temp = at + TTBL_HEADER_SIZE;
+        let mut temp = at.saturating_add(TTBL_HEADER_SIZE);
         for _ in 0..count {
-            if !self.step() || temp + TEMP_HEADER_SIZE > end || self.sig(temp) != Some(*b"TEMP") {
+            if !self.step() {
                 return;
             }
-            let Some(temp_size) = bytes::read_u32_le(blob, temp + 4) else {
+            let Some(header) = bytes::read_array::<TEMP_HEADER_SIZE>(blob, temp) else {
                 return;
             };
-            if (temp_size as usize) < TEMP_HEADER_SIZE {
+            let temp_size = u32::from_le_bytes(bytes::le(&header[4..8]));
+            let temp_end = temp.saturating_add(temp_size as usize);
+            // A template that is not all there would read as one that ends early.
+            if !header.starts_with(b"TEMP")
+                || (temp_size as usize) < TEMP_HEADER_SIZE
+                || temp_end > end
+            {
                 return;
             }
-            let guid = bytes::read_array::<16>(blob, temp + 24).expect("in the header");
-            let held = (temp_size as usize).min(end - temp) as u32;
-            (self.f)(temp, held, guid);
-            temp = temp.saturating_add(temp_size as usize);
+            self.reached(temp, temp_size as usize);
+            (self.f)((temp as u32, temp_size, bytes::le(&header[24..40])));
+            temp = temp_end;
         }
     }
 }
 
-/// Reads the manifests `found` from `source` and lists their templates: each manifest, and the
-/// templates that lone records can use, at most 4 with each GUID. One manifest is held at a
-/// time.
-pub(super) fn index<R: Read + Seek>(
-    source: &mut R,
-    source_len: u64,
-    found: &[FoundManifest],
-) -> (Vec<CarvedManifest>, Vec<ManifestTemplate>) {
-    let mut manifests = Vec::with_capacity(found.len());
-    let mut templates = Vec::new();
-    let mut per_guid: HashMap<[u8; 16], u8> = HashMap::new();
-    let mut blob = Vec::new();
-    let mut full = false;
-    for manifest in found {
-        let len = u64::from(manifest.size.min(MAX_MANIFEST_SIZE))
-            .min(source_len.saturating_sub(manifest.offset)) as usize;
-        blob.clear();
-        blob.resize(len, 0);
-        // What can't be read stays zeros.
-        let _ = super::read_or_zero(source, manifest.offset, &mut blob);
-        let mut count = 0;
-        manifest_templates(&blob, |at, size, guid| {
-            count += 1;
-            let kept = per_guid.entry(guid).or_insert(0);
-            if *kept >= MAX_TEMPLATES_PER_GUID {
+/// The manifests found in the scan, as the blocks of the source are searched in order, and the
+/// templates that lone records can use.
+#[derive(Default)]
+pub(super) struct ManifestScan {
+    manifests: Vec<CarvedManifest>,
+    /// Those that the block they were found in did not hold whole: where, and their size.
+    unlisted: Vec<(u64, u32)>,
+    templates: Vec<ManifestTemplate>,
+    /// How many templates with each GUID are listed: no more than a lone record's template is
+    /// looked for in.
+    per_guid: HashMap<[u8; 16], usize>,
+    full: bool,
+    /// Where the last manifest found reaches to.
+    reached: u64,
+}
+
+/// The manifests found, and the templates that lone records can use.
+#[derive(Default)]
+pub(super) struct Manifests {
+    pub(super) manifests: Vec<CarvedManifest>,
+    pub(super) templates: Vec<ManifestTemplate>,
+}
+
+impl ManifestScan {
+    /// Whether more manifests may be kept.
+    pub(super) fn wants_more(&self) -> bool {
+        self.manifests.len() + self.unlisted.len() < MAX_MANIFESTS
+    }
+
+    /// Takes the manifests that the search of a block found, in order.
+    pub(super) fn take(&mut self, found: Vec<BlockManifest>) {
+        for manifest in found {
+            if manifest.offset < self.reached {
+                continue;
+            }
+            if !self.wants_more() {
+                log::warn!(
+                    "carving: more than {MAX_MANIFESTS} template manifests; the one at offset \
+                     {} and those after it are not used",
+                    manifest.offset
+                );
                 return;
             }
-            if templates.len() == MAX_TEMPLATES {
-                full = true;
-                return;
+            self.reached = manifest.offset + manifest.reach;
+            match manifest.temps {
+                Some(temps) => self.list(manifest.offset, manifest.size, &temps),
+                None => self.unlisted.push((manifest.offset, manifest.size)),
+            }
+        }
+    }
+
+    fn list(&mut self, offset: u64, size: u32, temps: &[Temp]) {
+        if temps.is_empty() {
+            return;
+        }
+        for &(at, temp_size, guid) in temps {
+            if self.templates.len() == MAX_TEMPLATES {
+                self.full = true;
+                break;
+            }
+            let kept = self.per_guid.entry(guid).or_insert(0);
+            if *kept == CANDIDATES_KEPT {
+                continue;
             }
             *kept += 1;
-            templates.push(ManifestTemplate {
+            self.templates.push(ManifestTemplate {
                 guid,
-                manifest_offset: manifest.offset,
-                offset: manifest.offset + at as u64,
-                size,
+                manifest_offset: offset,
+                offset: offset + u64::from(at),
+                size: temp_size,
             });
-        });
+        }
         log::debug!(
-            "carving: the template manifest at offset {} lists {count} templates",
-            manifest.offset
+            "carving: the template manifest at offset {offset} lists {} templates",
+            temps.len()
         );
-        manifests.push(CarvedManifest {
-            offset: manifest.offset,
-            size: manifest.size,
-            templates: count,
+        self.manifests.push(CarvedManifest {
+            offset,
+            size,
+            templates: temps.len(),
         });
     }
-    if full {
-        log::warn!(
-            "carving: the template manifests list more than {MAX_TEMPLATES} templates; the \
-             rest are not used"
-        );
+
+    /// Reads the manifests that their block did not hold whole from `source` (one at a time,
+    /// and as many bytes in all as the source has at most) and lists them too.
+    pub(super) fn finish<R: Read + Seek>(mut self, source: &mut R, source_len: u64) -> Manifests {
+        let mut budget = source_len;
+        let mut blob = Vec::new();
+        for (offset, size) in std::mem::take(&mut self.unlisted) {
+            let len = u64::from(read_len(size)).min(source_len.saturating_sub(offset));
+            if len > budget {
+                log::warn!(
+                    "carving: the template manifests that cross the scan's blocks are too many \
+                     to read; the one at offset {offset} and those after it are not used"
+                );
+                break;
+            }
+            budget -= len;
+            // `read_or_zero` writes each byte: what can't be read is zeros.
+            blob.resize(len as usize, 0);
+            let _ = super::read_or_zero(source, offset, &mut blob);
+            let mut steps = blob.len() / 4;
+            let mut temps = Vec::new();
+            walk(&blob, &mut steps, |temp| temps.push(temp));
+            self.list(offset, size, &temps);
+        }
+        if self.full {
+            log::warn!(
+                "carving: the template manifests list more than {MAX_TEMPLATES} templates; the \
+                 rest are not used"
+            );
+        }
+        self.manifests
+            .sort_unstable_by_key(|manifest| manifest.offset);
+        Manifests {
+            manifests: self.manifests,
+            templates: self.templates,
+        }
     }
-    (manifests, templates)
 }
 
 /// The BinXML of the template `template`, read from `source`, if it is still there: a `TEMP`
-/// with its GUID.
+/// with its size and GUID.
 pub(super) fn read_template<R: Read + Seek>(
     source: &mut R,
     template: &ManifestTemplate,
@@ -289,8 +420,9 @@ pub(super) fn read_template<R: Read + Seek>(
         .seek(std::io::SeekFrom::Start(template.offset))
         .ok()?;
     source.read_exact(&mut bytes).ok()?;
-    let same =
-        bytes.starts_with(b"TEMP") && bytes::read_array::<16>(&bytes, 24) == Some(template.guid);
+    let same = bytes.starts_with(b"TEMP")
+        && bytes::read_u32_le(&bytes, 4) == Some(template.size)
+        && bytes::read_array::<16>(&bytes, 24) == Some(template.guid);
     same.then(|| bytes.split_off(TEMP_HEADER_SIZE))
 }
 
@@ -339,30 +471,32 @@ mod tests {
         out
     }
 
-    fn listed(blob: &[u8]) -> Vec<(usize, u32, [u8; 16])> {
+    fn listed(blob: &[u8]) -> (Vec<Temp>, usize) {
         let mut out = Vec::new();
-        manifest_templates(blob, |at, size, guid| out.push((at, size, guid)));
-        out
+        let mut steps = usize::MAX;
+        let reach = walk(blob, &mut steps, |temp| out.push(temp));
+        (out, reach)
     }
 
     #[test]
     fn a_crafted_manifest_lists_its_templates() {
         let blob = crafted_manifest(&[([1; 16], vec![0; 10]), ([2; 16], vec![0; 20])]);
         assert_eq!(manifest_size(&blob), Some(blob.len() as u32));
-        let found = listed(&blob);
+        let (found, reach) = listed(&blob);
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].1, 50);
         assert_eq!(found[1].2, [2; 16]);
+        assert_eq!(reach, blob.len());
     }
 
     #[test]
-    fn a_manifest_cut_short_lists_the_templates_it_holds() {
+    fn a_manifest_cut_short_lists_the_templates_it_holds_whole() {
         let blob = crafted_manifest(&[([1; 16], vec![0; 10]), ([2; 16], vec![0; 200])]);
-        let found = listed(&blob[..blob.len() - 100]);
-        assert_eq!(found.len(), 2);
-        assert_eq!(found[1].1, 140);
-        let found = listed(&blob[..blob.len() - 220]);
+        // The second template is cut: it is left out.
+        let (found, reach) = listed(&blob[..blob.len() - 100]);
         assert_eq!(found.len(), 1);
+        assert_eq!(found[0].2, [1; 16]);
+        assert_eq!(reach, blob.len() - 240);
     }
 
     #[test]
@@ -377,14 +511,21 @@ mod tests {
                     continue;
                 };
                 let blob = &dll[at..at + size as usize];
-                let found = listed(blob);
+                let (found, reach) = listed(blob);
+                assert!(reach <= blob.len());
+                // Each reads as a whole template.
+                for &(at, size, guid) in &found {
+                    let temp = &blob[at as usize..][..size as usize];
+                    let fragment = &temp[TEMP_HEADER_SIZE..];
+                    super::super::portable::read_wevt_template(guid, fragment).unwrap();
+                }
                 #[cfg(feature = "wevt_templates")]
                 {
                     let manifest =
                         crate::wevt_templates::manifest::CrimManifest::parse(blob).unwrap();
                     let strict: Vec<_> = manifest
                         .templates()
-                        .map(|t| (t.offset as usize, t.size, t.guid.to_bytes()))
+                        .map(|t| (t.offset, t.size, t.guid.to_bytes()))
                         .collect();
                     assert_eq!(found, strict);
                 }
@@ -392,5 +533,38 @@ mod tests {
             }
         }
         assert!(checked > 100, "{checked}");
+    }
+
+    #[test]
+    fn a_crafted_block_of_manifests_takes_linear_steps() {
+        // Manifests 64 bytes apart whose provider says it has 2^32 elements: each reads the
+        // descriptors to the end of the block, as far as the steps go.
+        let mut fake = crafted_manifest(&[]);
+        fake[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        let provider = HEADER_SIZE + PROVIDER_DESCRIPTOR_SIZE;
+        fake[provider + 12..provider + 16].copy_from_slice(&u32::MAX.to_le_bytes());
+        fake.resize(64, 0);
+        let block: Vec<u8> = fake.iter().copied().cycle().take(4 << 20).collect();
+        let hits = memchr::memmem::find_iter(&block, MANIFEST_MAGIC).map(|at| at as u64);
+        let found = find_manifests(&block, 0, false, hits);
+        // The first one reaches to the end of the block: the others are its data.
+        assert_eq!(found.len(), 1);
+        assert!(found[0].temps.is_none());
+    }
+
+    #[test]
+    fn templates_past_the_cap_add_no_guids() {
+        let mut scan = ManifestScan::default();
+        let temps: Vec<Temp> = (0..MAX_TEMPLATES as u32 + 1000)
+            .map(|i| {
+                let mut guid = [0u8; 16];
+                guid[..4].copy_from_slice(&i.to_le_bytes());
+                (0, 40, guid)
+            })
+            .collect();
+        scan.list(0, 100, &temps);
+        assert!(scan.full);
+        assert_eq!(scan.templates.len(), MAX_TEMPLATES);
+        assert_eq!(scan.per_guid.len(), MAX_TEMPLATES);
     }
 }

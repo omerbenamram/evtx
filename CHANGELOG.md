@@ -73,16 +73,24 @@ and this project adheres to
   `samples/dlls`, the event data of 69 of 72 records comes out named, where before it came out
   as `Value0`, `Value1` and so on. A `CRIM` magic counts only when its header holds up, and a
   manifest is read leniently: one cut short or damaged gives the templates that are still
-  whole. Only the bytes outside carved chunks are searched, and a binary that NTFS or WOF
-  compressed is not decoded. One manifest is held at a time while their templates are listed;
-  then each template is read from the source when a record needs it. `TemplateOrigin::Manifest`
-  says that a template came from one, `CarvedEvtx::template_manifests()` lists them
-  (`CarvedManifest`: offset, size, number of templates), and
-  `CarveOptions::template_manifests(false)` turns the search off. `evtx_dump --carve` prints
-  `Found N template manifests (M templates) of event providers in …` when it finds any, and
-  with `-v` a line for each. On a 2 GiB image without manifests, `--carve` takes the same wall
-  time and about 10% more CPU time, for one more search of the bytes outside the chunks on the
-  thread that already searches them for records.
+  whole. A template is used only when the source holds all of it and its BinXML ends with its
+  root element closed and the end-of-stream token, so that a template cut short or zeroed at
+  its end is not taken for one with fewer elements; templates from `--wevt-cache` for lone
+  records are checked the same way. Only the bytes outside carved chunks are searched, and
+  a binary that NTFS or WOF compressed is not decoded. Each manifest is listed while its block
+  of the source is in memory, on the thread that searches it for lone records; one that runs
+  past its block is read again after the scan. Then each template is read from the source when
+  a record needs it. `TemplateOrigin::Manifest` says that a template came from one,
+  `CarvedEvtx::template_manifests()` lists those that list templates (`CarvedManifest`:
+  offset, size, number of templates), and `CarveOptions::template_manifests(false)` turns the
+  search off. `evtx_dump --carve` prints `Found N template manifests (M templates) of event
+  providers in …` when it finds any, and with `-v` a line for each. On a 517 MiB image with
+  2,000 manifests, 9 logs and 583 lone records, `--carve` took 4% more wall time and 20% more
+  CPU time than before (176 against 169 ms, and 296 against 248 ms); on a 2 GiB image without
+  manifests, about the same wall time and 10% more CPU time.
+- A lone record's template is looked for among up to 4 templates with its GUID from each kind
+  of source (carved chunks, lone records, the WEVT cache, manifests), so that templates of one
+  kind that can't be read do not keep out those of the next.
 
 ### Changed
 

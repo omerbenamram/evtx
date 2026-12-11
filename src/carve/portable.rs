@@ -527,6 +527,33 @@ pub(super) fn read_chunk_template(chunk: &[u8], def_offset: u32) -> Result<Templ
     Ok(Template { guid, body })
 }
 
+/// Reads the template with `guid` whose BinXML (with its names inline, from a provider's
+/// manifest) is `fragment`. Its BinXML must end as a template does: with its root element
+/// closed and the end-of-stream token. A template cut short, or with zeros over its end, would
+/// otherwise read as one with fewer elements, and leave values out without a word.
+pub(super) fn read_wevt_template(guid: [u8; 16], fragment: &[u8]) -> Result<Template, Fail> {
+    let body = read_definition_body(Space::Wevt(fragment), 0, fragment.len())?;
+    if !matches!(body.last(), Some(Tok::Raw(raw)) if raw == &[EOF]) {
+        return Err("a template without its end");
+    }
+    let mut depth = 0usize;
+    for tok in &body {
+        match tok {
+            Tok::Open { .. } => depth += 1,
+            Tok::CloseEmpty | Tok::CloseElement => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or("a template that closes more than it opens")?
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err("a template whose elements are not all closed");
+    }
+    Ok(Template { guid, body })
+}
+
 /// Reads a template definition's body, which holds no instances.
 pub(super) fn read_definition_body(
     space: Space<'_>,

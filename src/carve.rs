@@ -91,20 +91,31 @@
 //! - A `CRIM` magic is a manifest when its header holds up: a version from 1 to 15, 1 to 1024
 //!   providers, a size that holds their descriptors, and a `WEVT` provider where the first
 //!   descriptor says. Noise rarely passes; each magic costs a few reads of bytes in memory.
-//! - Its templates are listed when the scan is done: each manifest is read from the source in
-//!   turn (up to 16 MiB of it), its `TEMP` template definitions are listed with their GUID and
-//!   where they are, and the manifest is let go. A template is read from the source again when
-//!   a lone record needs it. So the memory it takes is one manifest, and a few dozen bytes for
-//!   each template listed: at most 4 with each GUID (a template GUID is the same in each copy
-//!   of a provider) and 2^20 in all, of at most 2^16 manifests.
+//! - Its templates are listed while the block of the source that holds it is in memory, on
+//!   the thread that searches the block for lone records: its providers, their template
+//!   tables, and each `TEMP` template definition in them, with its GUID and where it is. A
+//!   manifest that runs past the end of the block (the scan reads 8 MiB at a time) is read
+//!   from the source once the scan is done, up to 16 MiB of it, one at a time and as many
+//!   bytes in all as the source has at most. A template is read from the source again when a
+//!   lone record needs it. So the memory it takes is a few dozen bytes for each template
+//!   listed: at most 4 with each GUID (a template GUID is the same in each copy of a
+//!   provider) and 2^20 in all, of at most 2^16 manifests; and one manifest that ran past its
+//!   block, while it is listed.
 //! - A manifest is read leniently: a part of it that does not hold up (the DLL is fragmented,
-//!   or overwritten in part) is passed over, and the templates that are whole are used. A
-//!   template that is not whole does not parse, and is not used. A `CRIM` magic inside a
-//!   manifest already found is not looked at, so that each byte of the source is read once.
+//!   or overwritten in part) is passed over, and the rest is still read. A `TEMP` is listed
+//!   only when the source holds all of it, as its size says; and it is used only when its
+//!   BinXML ends as a template does, with its root element closed and the end-of-stream token.
+//!   So a template cut short, or with zeros over its end, is not taken for one with fewer
+//!   elements. That check applies to the templates of the WEVT cache too.
+//! - A `CRIM` magic inside the parts of a manifest already found (its header, descriptors,
+//!   template tables and templates) is not looked at. A manifest whose header holds up but
+//!   whose parts do not reach far does not hide the manifests after it.
+//! - A manifest that lists no template is left out of [`CarvedEvtx::template_manifests`].
+//! - Each kind of source keeps its own 4 templates with each GUID to try, so templates of
+//!   lone records or carved chunks that can't be read do not keep out those of the manifests.
 //! - The bytes that carved chunks hold are not searched, nor the NTFS-compressed data that
-//!   chunks are decoded from. A binary that NTFS compressed (or that
-//!   Windows compressed with WOF/XPRESS, as it does many system files) is not decoded: its
-//!   manifest is not found.
+//!   chunks are decoded from. A binary that NTFS compressed (or that Windows compressed with
+//!   WOF/XPRESS, as it does many system files) is not decoded: its manifest is not found.
 //!
 //! # Logs that NTFS compressed
 //!
@@ -206,7 +217,7 @@ use crate::utils::bytes;
 mod compressed;
 mod lone;
 mod lznt1;
-mod manifests;
+pub(crate) mod manifests;
 mod portable;
 
 /// Calls `f` with each chunk of each sample log that starts with the chunk magic.
@@ -448,22 +459,20 @@ impl<R: Read + Seek> CarvedEvtx<R> {
         let scan = |source: &mut R, lone: Option<&mut LoneSearch<'_, '_>>| {
             find_chunks(source, source_len, lone)
         };
-        let want_manifests = options.template_manifests;
-        let (mut found, (lone_found, manifests_found)) = if !options.lone_records {
+        let (mut found, lone_found) = if !options.lone_records {
             (scan(&mut source, None)?, Default::default())
         } else if cfg!(feature = "multithreading") {
             std::thread::scope(|threads| {
-                let mut lone = LoneSearch::new(Some(threads), want_manifests);
+                let mut lone = LoneSearch::new(Some(threads), options.template_manifests);
                 let found = scan(&mut source, Some(&mut lone))?;
                 io::Result::Ok((found, lone.finish()))
             })?
         } else {
-            let mut lone = LoneSearch::new(None, want_manifests);
+            let mut lone = LoneSearch::new(None, options.template_manifests);
             let found = scan(&mut source, Some(&mut lone))?;
             (found, lone.finish())
         };
-        let (manifests, manifest_templates) =
-            manifests::index(&mut source, source_len, &manifests_found);
+        let manifests = lone_found.manifests.finish(&mut source, source_len);
         // In the order of their starts: a copy of a chunk that holds more of it takes the
         // place of the first one found.
         let mut carved: Vec<lone::CarvedChunk> = std::mem::take(&mut found.tables);
@@ -472,9 +481,9 @@ impl<R: Read + Seek> CarvedEvtx<R> {
             carved: &carved,
             #[cfg(feature = "wevt_templates")]
             wevt_cache: options.wevt_cache.as_deref(),
-            manifests: &manifest_templates,
+            manifests: &manifests.templates,
         };
-        let lone = lone::build(&mut source, source_len, lone_found, &sources);
+        let lone = lone::build(&mut source, source_len, lone_found.records, &sources);
         let next_record_id = lone
             .records
             .iter()
@@ -491,7 +500,7 @@ impl<R: Read + Seek> CarvedEvtx<R> {
             input: Vec::new(),
             lone,
             lone_chunk: None,
-            manifests,
+            manifests: manifests.manifests,
             source_len,
             header,
             position: 0,
