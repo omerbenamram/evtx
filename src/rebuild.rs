@@ -1172,7 +1172,7 @@ impl fmt::Debug for Rebuild<'_> {
 
 impl<'a> Rebuild<'a> {
     /// Creates a rebuild with no inputs. By default, it takes no records from chunk slack,
-    /// reads chunks whose CRC32s do not match, uses as many threads as there are CPUs, and
+    /// reads chunks whose CRC32s do not match, uses automatic [parallelism](Self::threads), and
     /// decodes ANSI strings as windows-1252.
     pub fn new() -> Self {
         Self::default()
@@ -1204,8 +1204,12 @@ impl<'a> Rebuild<'a> {
         self
     }
 
-    /// Sets the number of threads that parse the inputs: 0 (the default) for as many as there
-    /// are CPUs. Without the `multithreading` feature, one thread is used.
+    /// Sets the parallelism for parsing input chunks. Zero (the default) uses the size of
+    /// the Rayon pool. With values above one, the parser queues up to twice that many
+    /// chunks on the shared pool. This does not resize the pool or limit which workers run.
+    ///
+    /// With one thread, without `multithreading`, or inside a Rayon worker, the caller
+    /// parses the chunks itself.
     pub fn threads(mut self, threads: usize) -> Self {
         self.settings = self.settings.num_threads(threads);
         self
@@ -2104,6 +2108,19 @@ fn error_chain(err: &dyn std::error::Error) -> String {
     text
 }
 
+// Resolve the default only when parsing starts. A caller that sets one thread never has
+// to start Rayon's pool. Inside Rayon, blocking on the pipeline could leave every worker
+// waiting for tasks queued on the same pool.
+#[cfg(feature = "multithreading")]
+fn rebuild_parallelism(settings: ParserSettings) -> ParserSettings {
+    let threads = if rayon::current_thread_index().is_some() {
+        1
+    } else {
+        settings.get_num_threads()
+    };
+    settings.num_threads(threads)
+}
+
 /// The first read of each input: each record's log, ID, timestamp, hash and place. One
 /// pipeline reads all the inputs, so that their chunks are parsed in parallel and share the
 /// templates compiled. Returns up to `max_seeds` of the chunks of lone records read, to be read
@@ -2126,6 +2143,8 @@ fn index_inputs(
     };
     // One key for every thread and input, so that copies hash the same; another for each run.
     let key = std::hash::RandomState::new();
+    #[cfg(feature = "multithreading")]
+    let settings = rebuild_parallelism(settings);
     let chunks = chunk_pipeline_over(
         Arc::new(settings),
         &mut read,
@@ -3531,6 +3550,21 @@ mod tests {
 
     fn input_of(log: &[u8]) -> Input<'_> {
         Input::Evtx(EvtxInput::from_reader("log", Cursor::new(log)))
+    }
+
+    #[test]
+    #[cfg(feature = "multithreading")]
+    fn a_rebuild_defaults_to_the_pool_size_and_runs_inline_inside_rayon() {
+        let threads =
+            |rebuild: Rebuild<'_>| rebuild_parallelism(rebuild.settings).get_num_threads();
+        assert_eq!(threads(Rebuild::new()), rayon::current_num_threads());
+        assert_eq!(
+            threads(Rebuild::default()),
+            threads(Rebuild::new().threads(0))
+        );
+        assert_eq!(threads(Rebuild::new().threads(1)), 1);
+        assert_eq!(threads(Rebuild::new().threads(3)), 3);
+        rayon::scope(|_| assert_eq!(threads(Rebuild::new().threads(3)), 1));
     }
 
     #[test]
