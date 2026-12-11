@@ -34,16 +34,22 @@
 //! A chunk put together this way is kept only when it is proven: its events CRC32 matches the
 //! bytes put together, or, if its flags say that it has no CRC32, its records follow each other
 //! from its header to its free space, with each record ID one more than the one before, from the
-//! first to the last that its header names. Nothing else is taken for proof: a chunk whose events
+//! first to the last that its header names. That second proof is weaker: two pieces can fit the
+//! records' IDs, sizes and places alike with other values. So a chunk without a CRC32 is not put
+//! together when two pieces at a break prove it with other bytes, and the pieces after its first
+//! are not taken to be its own: the lone records in them are kept. Nothing else is taken for proof: a chunk whose events
 //! CRC32 is wrong (stale, as in a log that was not closed) is not put together, as a piece that
 //! fits its records but not its CRC32 could be another chunk's. A chunk put together is kept up
 //! to its free space: its slack is not. A cut chunk that is a copy of a chunk that is proven,
 //! found whole or put together, is dropped. A cut chunk that is not put together keeps its
 //! records up to the break, as before.
 //!
-//! Each lone record comes out once: one in the bytes of a chunk that is kept stored as it is
-//! (its pieces, put together or not) is that chunk's, and is dropped (see
-//! [`Found::without_owned`]); the others stay lone records.
+//! A lone record in the bytes that a chunk kept stored as it is owns is that chunk's, and is
+//! dropped (see [`Found::without_owned`]); the others stay lone records. A chunk found whole, or
+//! put together and proven by its CRC32, owns all of its pieces. A cut chunk owns its records up
+//! to the break, though the bytes after it, which the source holds, are read as the rest of the
+//! chunk. A chunk without a CRC32 put together by its records owns its first piece: the records
+//! of the pieces after it come out twice, in the chunk and as lone records.
 //!
 //! Limits: a chunk stored as it is is put together from a lone record after each break, so only
 //! with [`super::CarveOptions::lone_records`] on and when that record holds up alone, or from
@@ -88,6 +94,8 @@ const MAX_LOOKED: usize = 1024;
 const SMALLEST_UNIT: usize = CLUSTERS_PER_UNIT * 512;
 /// How many records in the units that may go on with a cut chunk are kept, at most.
 const MAX_INDEXED: usize = 1 << 20;
+/// How many chunk starts are kept for finding the next chunk of a cut one, at most: 24 MiB.
+pub(super) const MAX_CHUNK_STARTS: usize = 1 << 20;
 /// How many places where a compression unit could start are kept, at most.
 pub(super) const MAX_UNIT_STARTS: usize = 1 << 22;
 
@@ -104,6 +112,25 @@ pub(super) struct AfterScan {
     /// Where each chunk found starts, copies too: the next chunk of a log shows where the last
     /// piece of a cut chunk ends, and each copy of a log can be fragmented elsewhere.
     pub(super) chunk_starts: Vec<ChunkStart>,
+    /// Whether `chunk_starts` reached [`MAX_CHUNK_STARTS`].
+    chunk_starts_full: bool,
+}
+
+impl AfterScan {
+    /// Notes where a chunk found starts, up to [`MAX_CHUNK_STARTS`]: past that, a cut chunk
+    /// is not looked for before the chunks found later.
+    pub(super) fn note_chunk_start(&mut self, start: ChunkStart) {
+        if self.chunk_starts.len() < MAX_CHUNK_STARTS {
+            self.chunk_starts.push(start);
+        } else if !self.chunk_starts_full {
+            self.chunk_starts_full = true;
+            log::warn!(
+                "carving: too many chunks found; those from offset {} on are not looked at as \
+                 the next chunk of a cut one",
+                start.offset
+            );
+        }
+    }
 }
 
 /// Where a chunk found starts, and its first record ID.
@@ -675,11 +702,23 @@ struct Splice {
     past: usize,
 }
 
+impl Splice {
+    /// Which piece of the source goes on with the chunk: how far its bytes are from where they
+    /// are in the chunk's data. Splices of the same piece at other places have the same shift.
+    fn shift(&self) -> i128 {
+        i128::from(self.from) - self.at as i128
+    }
+}
+
 /// What a way of going on with a cut chunk showed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Weight {
     /// It proves the chunk.
     Proven,
+    /// It proves the chunk by its records alone, as one without a CRC32 (see [`Verdict`]): the
+    /// other ways at this break are weighed too, and when another one does as well with other
+    /// bytes, neither is taken.
+    ProvenByRecords,
     /// Its records go on further than those of any other tried so far at this break.
     Lead,
     Nothing,
@@ -720,6 +759,9 @@ struct Break<'h> {
     decoded: Vec<(Units, Decoded)>,
     lead: Option<Lead>,
     proven: Option<(Joined, Option<Units>)>,
+    /// When its records alone prove `proven`: where its piece goes on (as for [`Splice::shift`]),
+    /// and the chunk it makes.
+    proven_by_records: Option<(i128, Vec<u8>)>,
     /// The way being tried, and what it decodes to.
     trial: Joined,
     chunk: Vec<u8>,
@@ -779,6 +821,7 @@ fn put_together<R: Read + Seek>(
         decoded: Vec::new(),
         lead: None,
         proven: None,
+        proven_by_records: None,
         chunk,
         window,
     };
@@ -826,7 +869,7 @@ impl Break<'_> {
         };
         for _ in 1..MAX_FRAGMENTS {
             match self.look(search, &next_chunk_units) {
-                Weight::Proven => {
+                Weight::Proven | Weight::ProvenByRecords => {
                     let (joined, units) = self.proven.take()?;
                     return self.finish(&joined, units);
                 }
@@ -894,7 +937,8 @@ impl Break<'_> {
         self.lead.as_ref().map(|lead| lead.chain.end)
     }
 
-    /// Weighs each of `splices`, up to the first that proves the chunk.
+    /// Weighs each of `splices`, up to the first that proves the chunk by its events CRC32.
+    /// One proven by its records alone is taken only when no other one is, with other bytes.
     fn weigh_all<R: Read + Seek>(
         &mut self,
         search: &mut Search<'_, R>,
@@ -904,11 +948,15 @@ impl Break<'_> {
         for splice in splices {
             match self.weigh(search, splice) {
                 weight @ (Weight::Proven | Weight::Spent) => return weight,
-                Weight::Lead => any = Weight::Lead,
-                Weight::Nothing => {}
+                Weight::ProvenByRecords => any = Weight::ProvenByRecords,
+                Weight::Lead if any != Weight::ProvenByRecords => any = Weight::Lead,
+                Weight::Lead | Weight::Nothing => {}
             }
         }
-        any
+        match any {
+            Weight::ProvenByRecords => Weight::Proven,
+            any => any,
+        }
     }
 
     /// Weighs the chunk that `splice` makes: proven, or a lead when its records follow each
@@ -939,9 +987,34 @@ impl Break<'_> {
             }
         };
         let verdict = verdict(&self.chunk, self.header);
-        if verdict.proven {
+        if verdict.proven && verdict.crc32_matches {
             self.proven = Some((self.trial.clone(), splice.units));
+            self.proven_by_records = None;
             return Weight::Proven;
+        }
+        if verdict.proven {
+            return match &self.proven_by_records {
+                None => {
+                    self.proven = Some((self.trial.clone(), splice.units));
+                    self.proven_by_records = Some((splice.shift(), self.chunk.clone()));
+                    Weight::ProvenByRecords
+                }
+                // The same piece, broken off elsewhere in the cut record: the record's bytes
+                // between the two places are not checked, so neither is more proven. Or a copy
+                // of the same piece, as in a copy of the log.
+                Some((shift, chunk)) if *shift == splice.shift() || *chunk == self.chunk => {
+                    Weight::Nothing
+                }
+                Some(_) => {
+                    log::info!(
+                        "carving: the chunk at offset {} is not put together: more than one \
+                         piece of the source fits its records, and it has no CRC32 to tell \
+                         which",
+                        self.offset
+                    );
+                    Weight::Spent
+                }
+            };
         }
         let end = verdict.chain.end;
         if end <= splice.past || self.lead_end().is_some_and(|lead| end <= lead) {
@@ -1338,4 +1411,23 @@ fn unit_before<R: Read + Seek>(search: &mut Search<'_, R>, next_chunk: u64) -> V
                 .is_some_and(|len| at + len as u64 == next_chunk)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_chunk_starts_kept_are_bounded() {
+        let mut after = AfterScan::default();
+        for n in 0..MAX_CHUNK_STARTS as u64 + 10 {
+            after.note_chunk_start(ChunkStart {
+                first_id: n,
+                offset: n * 512,
+                compressed: false,
+            });
+        }
+        assert_eq!(after.chunk_starts.len(), MAX_CHUNK_STARTS);
+        assert!(after.chunk_starts_full);
+    }
 }
