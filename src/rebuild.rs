@@ -1145,7 +1145,6 @@ impl<'a> Input<'a> {
 /// }
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-#[derive(Default)]
 pub struct Rebuild<'a> {
     inputs: Vec<Input<'a>>,
     /// How the parser reads the inputs. Only the options that `Rebuild` sets differ from the
@@ -1166,6 +1165,20 @@ impl fmt::Debug for Rebuild<'_> {
             .field("ansi_codec", &settings.get_ansi_codec().name())
             .field("chunk_provenance", &self.chunk_provenance)
             .finish()
+    }
+}
+
+impl Default for Rebuild<'_> {
+    fn default() -> Self {
+        let settings = ParserSettings::default();
+        // As many threads as there are CPUs, as `threads(0)` asks.
+        #[cfg(feature = "multithreading")]
+        let settings = settings.num_threads(0);
+        Rebuild {
+            inputs: Vec::new(),
+            settings,
+            chunk_provenance: false,
+        }
     }
 }
 
@@ -3530,6 +3543,15 @@ mod tests {
 
     fn input_of(log: &[u8]) -> Input<'_> {
         Input::Evtx(EvtxInput::from_reader("log", Cursor::new(log)))
+    }
+
+    #[cfg(feature = "multithreading")]
+    #[test]
+    fn a_rebuild_uses_as_many_threads_as_there_are_cpus_by_default() {
+        let cpus = rayon::current_num_threads();
+        assert_eq!(Rebuild::new().settings.get_num_threads(), cpus);
+        assert_eq!(Rebuild::new().threads(0).settings.get_num_threads(), cpus);
+        assert_eq!(Rebuild::new().threads(3).settings.get_num_threads(), 3);
     }
 
     #[test]
