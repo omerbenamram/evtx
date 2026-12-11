@@ -631,9 +631,9 @@ fn raw_search<R: Read + Seek>(
     let &(last_at, last_from) = pieces.last()?;
     // Where the sectors are, in the source: the chunk starts at one.
     let grid = pieces[0].1 % SECTOR as u64;
-    // Where the chunk's offset 0 would be in the source if the last piece started there, and
-    // the first and last place in the chunk where it can start.
-    let mut starts: Vec<(u64, usize, usize)> = Vec::new();
+    // A place in the source that the next piece holds, where it is in the chunk, and the first
+    // and last place in the chunk where the piece can start.
+    let mut starts: Vec<(u64, usize, usize, usize)> = Vec::new();
     let after_last = (last_at + 1).next_multiple_of(SECTOR);
     for (id, record_at) in keys(&chain, header) {
         if record_at >= fso || record_at < chain.end {
@@ -648,9 +648,7 @@ fn raw_search<R: Read + Seek>(
         };
         let places = search.lone.get(&id).cloned().unwrap_or_default();
         for place in places.into_iter().take(MAX_PLACES) {
-            if let Some(start) = place.checked_sub(record_at as u64) {
-                starts.push((start, first.max(after_last), record_at));
-            }
+            starts.push((place, record_at, first.max(after_last), record_at));
         }
     }
     // The next chunk of the log, when the last piece goes on up to it: the break is in the
@@ -664,26 +662,25 @@ fn raw_search<R: Read + Seek>(
         .max(chain.end + EVTX_RECORD_HEADER_SIZE)
         .min(fso - 1);
     for (next_chunk, compressed) in next_chunks.into_iter().take(MAX_PLACES) {
-        if let (false, Some(start)) = (compressed, next_chunk.checked_sub(EVTX_CHUNK_SIZE as u64)) {
-            starts.push((
-                start,
-                chain.end.next_multiple_of(SECTOR).max(after_last),
-                last,
-            ));
+        if !compressed {
+            let first = chain.end.next_multiple_of(SECTOR).max(after_last);
+            starts.push((next_chunk, EVTX_CHUNK_SIZE, first, last));
         }
     }
     let mut next = Vec::new();
-    for (piece_start, first, last) in starts {
-        if piece_start % SECTOR as u64 != grid {
+    for (place, place_at, first, last) in starts {
+        if place.wrapping_sub(place_at as u64) % SECTOR as u64 != grid {
             continue;
         }
-        for at in (first..=last).step_by(SECTOR) {
-            let from = piece_start + at as u64;
+        for at in (first..=last).filter(|at| at % SECTOR == 0) {
+            let Some(from) = place.checked_sub((place_at - at) as u64) else {
+                continue;
+            };
             // Not the bytes it already has from the last piece.
             if from == last_from + (at - last_at) as u64 {
                 continue;
             }
-            if from + (fso - at) as u64 > search.source_len {
+            if from >= search.source_len {
                 continue;
             }
             if !search.spend(fso) {
@@ -869,61 +866,94 @@ impl Break<'_> {
     /// where the anchor starts.
     fn anchored<R: Read + Seek>(&mut self, search: &mut Search<'_, R>, anchor: u64, which: Anchor) {
         for way in ways(self.units, anchor) {
-            let cluster = way.clusters.size as usize;
             let size = way.clusters.unit_size();
-            let broken = (self.chain.end + compressed::CHUNK_IN_UNIT) / size;
-            let anchor_unit = match which {
-                Anchor::AfterBreak => broken + 1,
-                Anchor::Last => EVTX_CHUNK_SIZE / size,
-            };
-            if anchor_unit <= broken || anchor_unit * size > EVTX_CHUNK_SIZE {
-                continue;
-            }
-            let Some(decoded) = decode(search, &self.joined, self.offset, way, &mut self.chunk)
-            else {
-                return;
-            };
-            let Some(&(unit_in, _)) = decoded.unit_starts().get(broken) else {
-                continue;
-            };
-            // The clusters before the anchor that the units from the break on can take.
-            let most = (anchor_unit - broken) * size;
-            let window_start = anchor.saturating_sub(most as u64);
-            let window = search.read(window_start, (anchor - window_start) as usize + 2);
-            let joined = self.joined.clone();
-            let walk = Walk {
-                joined: &joined,
-                offset: self.offset,
-                units: way,
-                unit_in,
-                units_from: broken,
-                units_to: anchor_unit,
-                window: &window,
-                window_start,
-            };
-            let first_break = way.clusters.next_boundary(self.offset + unit_in as u64 + 1);
-            let breaks = (first_break - self.offset..)
-                .step_by(cluster)
-                .map(|at| at as usize)
-                .take_while(|&at| at <= unit_in + size && at <= joined.input.len());
-            for at_break in breaks {
-                for clusters in 1..=most / cluster {
-                    let Some(from) = anchor.checked_sub((clusters * cluster) as u64) else {
-                        break;
-                    };
-                    if from < window_start || !search.charge(64) {
-                        break;
-                    }
-                    if walk.end(at_break, from) != Some(at_break + clusters * cluster) {
-                        continue;
-                    }
-                    let spliced = joined.splice(search, at_break, from);
-                    if self.weigh(search, spliced, way, self.chain.end) {
+            // The break is in the unit where the record cut by it starts, or in one that the
+            // rest of that record would be in.
+            let unit_of = |at: usize| (at + compressed::CHUNK_IN_UNIT) / size;
+            let first = unit_of(self.chain.end);
+            let last = unit_of(self.chain.end + self.chain.cut_size.unwrap_or(1) - 1);
+            let mut decoded = None;
+            for broken in first..=last {
+                let anchor_unit = match which {
+                    Anchor::AfterBreak => broken + 1,
+                    Anchor::Last => EVTX_CHUNK_SIZE / size,
+                };
+                if anchor_unit <= broken || anchor_unit * size > EVTX_CHUNK_SIZE {
+                    continue;
+                }
+                if decoded.is_none() {
+                    let Some(this) =
+                        decode(search, &self.joined, self.offset, way, &mut self.chunk)
+                    else {
                         return;
-                    }
+                    };
+                    decoded = Some(this);
+                }
+                let Some(&(unit_in, _)) = decoded
+                    .as_ref()
+                    .and_then(|decoded| decoded.unit_starts().get(broken))
+                else {
+                    continue;
+                };
+                if self.across(search, way, anchor, broken, anchor_unit, unit_in) {
+                    return;
                 }
             }
         }
+    }
+
+    /// Tries each break at a cluster boundary in unit `broken`, which starts at `unit_in` in
+    /// the data, with the data after it in the clusters right before `anchor`, which is where
+    /// unit `anchor_unit` starts. True when nothing more can be tried.
+    fn across<R: Read + Seek>(
+        &mut self,
+        search: &mut Search<'_, R>,
+        way: Units,
+        anchor: u64,
+        broken: usize,
+        anchor_unit: usize,
+        unit_in: usize,
+    ) -> bool {
+        let cluster = way.clusters.size as usize;
+        let size = way.clusters.unit_size();
+        // The clusters before the anchor that the units from the break on can take.
+        let most = (anchor_unit - broken) * size;
+        let window_start = anchor.saturating_sub(most as u64);
+        let window = search.read(window_start, (anchor - window_start) as usize + 2);
+        let joined = self.joined.clone();
+        let walk = Walk {
+            joined: &joined,
+            offset: self.offset,
+            units: way,
+            unit_in,
+            units_from: broken,
+            units_to: anchor_unit,
+            window: &window,
+            window_start,
+        };
+        let first_break = way.clusters.next_boundary(self.offset + unit_in as u64 + 1);
+        let breaks = (first_break - self.offset..)
+            .step_by(cluster)
+            .map(|at| at as usize)
+            .take_while(|&at| at <= unit_in + size && at <= joined.input.len());
+        for at_break in breaks {
+            for clusters in 1..=most / cluster {
+                let Some(from) = anchor.checked_sub((clusters * cluster) as u64) else {
+                    break;
+                };
+                if from < window_start || !search.charge(64) {
+                    break;
+                }
+                if walk.end(at_break, from) != Some(at_break + clusters * cluster) {
+                    continue;
+                }
+                let spliced = joined.splice(search, at_break, from);
+                if self.weigh(search, spliced, way, self.chain.end) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -1027,6 +1057,16 @@ fn put_compressed<R: Read + Seek>(
     };
     let mut units = layout.units;
     let mut chunk = vec![0u8; EVTX_CHUNK_SIZE];
+    // The scan takes the cluster size that decodes the most bytes of whole records. When the
+    // records that follow each other end in the first unit, a unit from elsewhere can decode
+    // whole records with another cluster size, at other places in the chunk: then the cluster
+    // size is not known.
+    if let Some(known) = units {
+        decode(search, &joined, offset, known, &mut chunk)?;
+        if chain(&chunk, header).end <= first_unit_len(known.clusters.size) {
+            units = None;
+        }
+    }
     // The units that the next chunk of the log starts in.
     let next_chunks: Vec<u64> = search
         .next_chunks
@@ -1060,18 +1100,24 @@ fn put_compressed<R: Read + Seek>(
             proven: None,
         };
         at_break.between_units(search);
-        if at_break.proven.is_none() && at_break.lead.is_none() {
+        // A unit that goes on with the records after a break between units can also come after
+        // a break inside a unit, with the end of the broken unit wrong: its lead does not keep
+        // the search for the data after a break inside the unit from running.
+        let leads = |at_break: &Break<'_>| at_break.lead.as_ref().map(|lead| lead.chain_end);
+        let between = leads(&at_break);
+        if at_break.proven.is_none() {
             for anchor in units_after_break(search, &at_break.chain, header) {
                 at_break.anchored(search, anchor, Anchor::AfterBreak);
-                if at_break.proven.is_some() || at_break.lead.is_some() {
+                if at_break.proven.is_some() || leads(&at_break) != between {
                     break;
                 }
             }
         }
-        if at_break.proven.is_none() && at_break.lead.is_none() {
+        let after_break = leads(&at_break);
+        if at_break.proven.is_none() {
             for &anchor in &next_chunks {
                 at_break.anchored(search, anchor, Anchor::Last);
-                if at_break.proven.is_some() || at_break.lead.is_some() {
+                if at_break.proven.is_some() || leads(&at_break) != after_break {
                     break;
                 }
             }
