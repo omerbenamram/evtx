@@ -117,11 +117,7 @@ fn read_wevt_inline_name(cursor: &mut ByteCursor<'_>) -> Result<ChunkOffset> {
         cursor.u16_named("wevt_inline_name_code_unit")?;
     }
     let units = &cursor.buf()[units_at..cursor.pos()];
-    let expected_hash = name_hash(
-        units
-            .chunks_exact(2)
-            .map(|unit| u16::from_le_bytes([unit[0], unit[1]])),
-    );
+    let expected_hash = name_hash(crate::utils::utf16le_units(units));
 
     let nul = cursor.u16_named("wevt_inline_name_nul")?;
     if nul != 0 {

@@ -1,36 +1,17 @@
-//! Carved and damaged logs rebuilt as EVTX files, one for each log (`evtx::carve::rebuild`).
+//! Carved and damaged logs rebuilt as EVTX files, one for each log (`evtx::rebuild`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 
-use evtx::carve::rebuild::{DirectorySink, LogSink, MemorySink, RebuildReport, rebuild};
 use evtx::carve::{CarveOptions, CarvedEvtx};
+use evtx::rebuild::{DirectorySink, LogSink, MemorySink, RebuildReport, rebuild};
 use evtx::{EvtxParser, ParserSettings};
 
 mod fixtures;
 use fixtures::{
-    BinXml, EVTX_CHUNK_HEADER_SIZE, EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE, EVTX_RECORD_MAGIC,
-    samples_dir, synthetic_evtx_records, value,
+    BinXml, CLUSTER, EVTX_CHUNK_HEADER_SIZE, EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE,
+    EVTX_RECORD_MAGIC, noise, sample, samples_dir, synthetic_evtx, synthetic_evtx_records, value,
 };
-
-const CLUSTER: usize = 4096;
-
-fn sample(name: &str) -> Vec<u8> {
-    std::fs::read(samples_dir().join(name)).unwrap()
-}
-
-/// Bytes that are not EVTX, the same each run.
-fn noise(len: usize, seed: u64) -> Vec<u8> {
-    let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-    (0..len)
-        .map(|_| {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (state >> 33) as u8
-        })
-        .collect()
-}
 
 fn chunks_of(log: &[u8]) -> Vec<&[u8]> {
     log[EVTX_FILE_HEADER_SIZE..]
@@ -228,17 +209,24 @@ fn carve_and_rebuild(image: Vec<u8>, options: CarveOptions, settings: ParserSett
     let report = carved.rebuild(&settings, &mut sink).unwrap();
     Rebuilt {
         printed,
-        files: parse_files(&sink, &report),
+        files: parse_files(&sink, &report, encoding_rs::WINDOWS_1252),
         report,
     }
 }
 
-fn parse_files(sink: &MemorySink, report: &RebuildReport) -> BTreeMap<String, Vec<(u64, String)>> {
+/// The files of `sink`, read with ANSI strings in `ansi`.
+fn parse_files(
+    sink: &MemorySink,
+    report: &RebuildReport,
+    ansi: evtx::AnsiCodec,
+) -> BTreeMap<String, Vec<(u64, String)>> {
     assert_eq!(sink.files.len(), report.logs.len());
     let mut files = BTreeMap::new();
     for (name, bytes) in &sink.files {
         let ids = check_evtx_file(name, bytes);
-        let settings = ParserSettings::new().validate_checksums(true);
+        let settings = ParserSettings::new()
+            .ansi_codec(ansi)
+            .validate_checksums(true);
         let parser = EvtxParser::from_buffer(bytes.clone()).unwrap();
         assert!(parser.header().validate_checksum(), "{name}");
         let records = records_json(parser, &settings);
@@ -396,9 +384,28 @@ fn a_carve_rebuilds_as_logs_with_the_records_it_prints() {
     }
 }
 
+/// The records that the parser prints of `log`, and how many errors it prints.
+fn printed(log: &[u8], settings: &ParserSettings) -> (Vec<(u64, String)>, u64) {
+    let mut parser = EvtxParser::from_buffer(log.to_vec())
+        .unwrap()
+        .with_configuration(settings.clone().num_threads(1));
+    let (mut records, mut errors) = (Vec::new(), 0);
+    for record in parser.records_json() {
+        match record {
+            Ok(record) => records.push((record.event_record_id, record.data)),
+            Err(_) => errors += 1,
+        }
+    }
+    (records, errors)
+}
+
 #[test]
-fn a_log_rebuilds_as_it_was() {
-    // Every sample log that parses without errors comes out with the same records, in order.
+fn every_sample_log_rebuilds_record_by_record() {
+    // Each record that the parser prints of a sample log, damaged ones too, is in the rebuilt
+    // files once, and renders the same there; nothing else is. The parser's errors are the
+    // records and chunks that the report says it could not read.
+    let mut differences = Vec::new();
+    let mut checked = 0;
     for entry in std::fs::read_dir(samples_dir()).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_none_or(|ext| ext != "evtx") {
@@ -406,32 +413,49 @@ fn a_log_rebuilds_as_it_was() {
         }
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         let log = std::fs::read(&path).unwrap();
-        let settings = ParserSettings::new();
-        let mut parser = EvtxParser::from_buffer(log.clone())
-            .unwrap()
-            .with_configuration(settings.clone().num_threads(1));
-        let Ok(mut expected) = parser
-            .records_json()
-            .map(|r| r.map(|r| (r.event_record_id, r.data)))
-            .collect::<Result<Vec<_>, _>>()
-        else {
-            continue;
-        };
-        let mut sink = MemorySink::default();
-        let report = rebuild(Cursor::new(log), &settings, &mut sink).unwrap();
-        assert_eq!(report.records_left_out(), 0, "{name}: {report:?}");
-        let files = parse_files(&sink, &report);
-        let mut got: Vec<(u64, String)> = files.into_values().flatten().collect();
-        got.sort();
-        expected.sort();
-        expected.dedup();
-        assert_eq!(
-            got.len(),
-            expected.len() - report.duplicates as usize,
-            "{name}"
-        );
-        assert_eq!(rendered_set(&got), rendered_set(&expected), "{name}");
+        for recover in [false, true] {
+            let settings = ParserSettings::new().recover_records(recover);
+            let (expected, errors) = printed(&log, &settings);
+            let mut sink = MemorySink::default();
+            let report = match rebuild(Cursor::new(log.clone()), &settings, &mut sink) {
+                Ok(report) => report,
+                Err(err) => {
+                    // The parser can't read the file at all.
+                    assert!(expected.is_empty(), "{name}: {err}");
+                    continue;
+                }
+            };
+            checked += expected.len();
+            assert_eq!(
+                errors,
+                report.unreadable_records + report.unreadable_chunks,
+                "{name}, recover {recover}: {report:?}"
+            );
+            let files = parse_files(&sink, &report, encoding_rs::WINDOWS_1252);
+            let got: Vec<(u64, String)> = files.into_values().flatten().collect();
+            let got_set: BTreeSet<&(u64, String)> = got.iter().collect();
+            assert_eq!(got_set.len(), got.len(), "{name}: a record written twice");
+            let expected_set: BTreeSet<&(u64, String)> = expected.iter().collect();
+            for record in got_set.difference(&expected_set) {
+                differences.push(format!(
+                    "{name} (recover {recover}): not printed: {record:?}"
+                ));
+            }
+            // Every record that the parser prints can be written again.
+            assert_eq!(
+                report.records_left_out(),
+                report.unreadable_records,
+                "{name}: {report:?}"
+            );
+            for record in expected_set.difference(&got_set) {
+                differences.push(format!(
+                    "{name} (recover {recover}): not rebuilt: {record:?}"
+                ));
+            }
+        }
     }
+    assert!(checked > 50_000, "{checked}");
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
 }
 
 /// Security log record IDs by chunk.
@@ -758,4 +782,157 @@ fn many_copies_of_one_record_id_are_bounded() {
     let written: u64 = report.logs.iter().map(|l| l.records).sum();
     assert_eq!(written + report.over_limit, 3000);
     assert_eq!(report.over_limit, 3000 - 1280);
+}
+
+/// A one-record log whose `System` element `system` writes in the template, with `values`.
+fn log_with_system(system: impl FnOnce(&mut BinXml), values: Vec<fixtures::Value<'_>>) -> Vec<u8> {
+    let mut system = Some(system);
+    let mut values = Some(values);
+    synthetic_evtx(|binxml| {
+        binxml.fragment_header();
+        binxml.template_instance(
+            |body| {
+                body.open("Event", true)
+                    .close_start()
+                    .open("System", true)
+                    .close_start();
+                system.take().unwrap()(body);
+                body.end_element().end_element();
+            },
+            values.take().unwrap(),
+        );
+        binxml.eof();
+    })
+}
+
+/// The one log that rebuilding `log` writes.
+fn rebuild_one(
+    log: Vec<u8>,
+    settings: &ParserSettings,
+    ansi: evtx::AnsiCodec,
+) -> (RebuildReport, Vec<(u64, String)>) {
+    let (printed, errors) = printed(&log, settings);
+    if errors > 0 {
+        let mut parser = EvtxParser::from_buffer(log.clone()).unwrap();
+        let errors: Vec<String> = parser
+            .records_json()
+            .filter_map(|r| r.err())
+            .map(|err| fixtures::causes(&err))
+            .collect();
+        panic!("{errors:?}");
+    }
+    let mut sink = MemorySink::default();
+    let report = rebuild(Cursor::new(log), settings, &mut sink).unwrap();
+    let files = parse_files(&sink, &report, ansi);
+    let got: Vec<_> = files.into_values().flatten().collect();
+    if report.records_left_out() == 0 {
+        assert_eq!(got, printed);
+    }
+    (report, got)
+}
+
+#[test]
+fn a_computer_that_holds_an_element_names_no_log() {
+    // `<Computer><x>Security</x></Computer>`: not a name, whether the template or a value
+    // holds the element.
+    let literal = log_with_system(
+        |body| {
+            body.open("Computer", true)
+                .close_start()
+                .open("x", true)
+                .close_start()
+                .text("Security")
+                .end_element()
+                .end_element()
+                .open("Channel", true)
+                .close_start()
+                .text("Security")
+                .end_element();
+        },
+        vec![],
+    );
+    let in_value = log_with_system(
+        |body| {
+            body.open("Computer", true)
+                .close_start()
+                .substitution(0, 0x21)
+                .end_element()
+                .open("Channel", true)
+                .close_start()
+                .text("Security")
+                .end_element();
+        },
+        vec![value(0x21, |b: &mut BinXml| {
+            b.fragment_header()
+                .open("x", false)
+                .close_start()
+                .text("Security")
+                .end_element()
+                .eof();
+        })],
+    );
+    for log in [literal, in_value] {
+        let (report, records) = rebuild_one(log, &ParserSettings::new(), encoding_rs::WINDOWS_1252);
+        assert_eq!(records.len(), 1);
+        assert_eq!(report.logs.len(), 1);
+        assert_eq!(report.logs[0].log, None);
+        assert_eq!(report.logs[0].file_name, "unknown-log.evtx");
+    }
+}
+
+#[test]
+fn an_ansi_computer_name_is_read_with_the_ansi_codec() {
+    let log = log_with_system(
+        |body| {
+            body.open("Computer", true)
+                .close_start()
+                .substitution(0, 0x02)
+                .end_element()
+                .open("Channel", true)
+                .close_start()
+                .text("Security")
+                .end_element();
+        },
+        vec![value(0x02, |b: &mut BinXml| {
+            b.raw(b"PC-\xc0");
+        })],
+    );
+    let settings = ParserSettings::new().ansi_codec(encoding_rs::WINDOWS_1251);
+    let (report, _) = rebuild_one(log, &settings, encoding_rs::WINDOWS_1251);
+    let name = report.logs[0].log.as_ref().unwrap();
+    assert_eq!(name.computer, "PC-\u{410}");
+    assert_eq!(report.logs[0].file_name, "Security_PC-\u{410}.evtx");
+}
+
+#[test]
+fn a_record_that_would_render_otherwise_is_left_out() {
+    // A BinXML value that the rebuild can't read token by token: its bytes name things by
+    // their place in this chunk, so it is not written as it is into another.
+    let log = log_with_system(
+        |body| {
+            body.open("Computer", true)
+                .close_start()
+                .text("pc")
+                .end_element()
+                .open("Channel", true)
+                .close_start()
+                .text("Security")
+                .end_element()
+                .open("Data", true)
+                .close_start()
+                .substitution(0, 0x21)
+                .end_element();
+        },
+        vec![value(0x21, |b: &mut BinXml| {
+            b.fragment_header()
+                .open("x", false)
+                .close_start()
+                .raw(&[0x05, 0x21, 0x00, 0x00])
+                .end_element()
+                .eof();
+        })],
+    );
+    let (report, records) = rebuild_one(log, &ParserSettings::new(), encoding_rs::WINDOWS_1252);
+    assert_eq!(report.not_rewritten, 1, "{report:?}");
+    assert!(records.is_empty());
 }

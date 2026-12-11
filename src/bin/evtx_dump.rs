@@ -5,9 +5,9 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 use dialoguer::Confirm;
 use indoc::indoc;
 
-use evtx::carve::rebuild::{DirectorySink, LogSink, RebuildReport};
 use evtx::carve::{CarveOptions, CarvedEvtx};
 use evtx::err::EvtxError;
+use evtx::rebuild::{DirectorySink, LogSink, RebuildError, RebuildReport};
 use evtx::{AnsiCodec, EvtxParser, ParserSettings, RenderedChunk, RenderedChunkItem};
 use log::Level;
 use std::fs::{self, File};
@@ -188,7 +188,10 @@ impl EvtxDump {
 
         let rebuild = matches
             .get_one::<PathBuf>("rebuild")
-            .map(|dir| Self::check_rebuild_dir(dir, !matches.get_flag("no-confirm-overwrite")))
+            .map(|dir| -> Result<_> {
+                let prompt = !matches.get_flag("no-confirm-overwrite");
+                Ok((dir.clone(), Self::check_rebuild_dir(dir, prompt)?))
+            })
             .transpose()?;
 
         let carve = matches.get_flag("carve");
@@ -318,9 +321,10 @@ impl EvtxDump {
                     record.template
                 );
             }
-            if self.rebuild.is_some() {
-                let report = self.rebuild(|settings, sink| carved.rebuild(settings, sink))?;
-                self.report_rebuild(&report)?;
+            if let Some((dir, overwrite)) = self.rebuild.clone() {
+                self.rebuild(&dir, overwrite, |settings, sink| {
+                    carved.rebuild(settings, sink)
+                })?;
             } else {
                 let parser = EvtxParser::from_read_seek(&mut carved).with_context(|| {
                     format!(
@@ -342,10 +346,10 @@ impl EvtxDump {
             }
             return self.finish();
         }
-        if self.rebuild.is_some() {
-            let report = self
-                .rebuild(|settings, sink| evtx::carve::rebuild::rebuild(input, settings, sink))?;
-            self.report_rebuild(&report)?;
+        if let Some((dir, overwrite)) = self.rebuild.clone() {
+            self.rebuild(&dir, overwrite, |settings, sink| {
+                evtx::rebuild::rebuild(input, settings, sink)
+            })?;
             return self.finish();
         }
         let parser = if Self::is_stdin_input(&self.input) {
@@ -361,8 +365,8 @@ impl EvtxDump {
     /// Refuse a `--rebuild` directory that this run can't or mustn't write into, without
     /// touching it. A directory that holds files already is written into only when the user
     /// agrees (or passed `--no-confirm-overwrite`): files there with the names of the logs are
-    /// replaced. Gives the directory and whether files there may be replaced.
-    fn check_rebuild_dir(dir: &Path, prompt: bool) -> Result<(PathBuf, bool)> {
+    /// replaced. Gives whether files there may be replaced.
+    fn check_rebuild_dir(dir: &Path, prompt: bool) -> Result<bool> {
         if dir.exists() && !dir.is_dir() {
             bail!(
                 "--rebuild needs a directory, and {} is not one",
@@ -375,35 +379,26 @@ impl EvtxDump {
                 .next()
                 .is_some();
         if !has_files {
-            return Ok((dir.to_path_buf(), false));
+            return Ok(false);
         }
         if prompt {
-            match Confirm::new()
-                .with_prompt(format!(
-                    "{} is not empty: replace the files there that have the names of the rebuilt logs?",
-                    dir.display()
-                ))
-                .default(false)
-                .interact()
-            {
-                Ok(true) => {}
-                Ok(false) => bail!("Cancelled"),
-                Err(_e) => bail!("Failed to display confirmation prompt"),
-            }
+            confirm(format!(
+                "{} is not empty: replace the files there that have the names of the rebuilt logs?",
+                dir.display()
+            ))?;
         }
-        Ok((dir.to_path_buf(), true))
+        Ok(true)
     }
 
-    /// Runs `rebuild` into the `--rebuild` directory, then writes its report there.
+    /// Runs `rebuild` into `dir` (replacing files there when `overwrite`), writes its report
+    /// there, and prints a summary of it.
     fn rebuild(
-        &self,
-        rebuild: impl FnOnce(
-            &ParserSettings,
-            &mut RebuildSink,
-        ) -> Result<RebuildReport, evtx::carve::rebuild::RebuildError>,
-    ) -> Result<RebuildReport> {
-        let (dir, overwrite) = self.rebuild.clone().expect("--rebuild");
-        let sink = DirectorySink::new(&dir)
+        &mut self,
+        dir: &Path,
+        overwrite: bool,
+        rebuild: impl FnOnce(&ParserSettings, &mut RebuildSink) -> Result<RebuildReport, RebuildError>,
+    ) -> Result<()> {
+        let sink = DirectorySink::new(dir)
             .with_context(|| format!("Failed to create the directory {}", dir.display()))?
             .overwrite(overwrite);
         let mut sink = RebuildSink {
@@ -412,30 +407,21 @@ impl EvtxDump {
         };
         let report = rebuild(&self.parser_settings, &mut sink)
             .with_context(|| format!("Failed to rebuild the logs of {}", self.input.display()))?;
-        let path = dir.join(REBUILD_REPORT);
-        let mut options = File::options();
-        options.write(true);
-        if overwrite {
-            options.create(true).truncate(true);
-        } else {
-            options.create_new(true);
-        }
-        let mut file = options
-            .open(&path)
-            .with_context(|| format!("Failed to create {}", path.display()))?;
-        serde_json::to_writer_pretty(&mut file, &report.to_json())?;
-        writeln!(file)?;
-        Ok(report)
-    }
+        let report_path = dir.join(REBUILD_REPORT);
+        (|| -> io::Result<()> {
+            let mut file = sink.create(REBUILD_REPORT)?;
+            serde_json::to_writer_pretty(&mut file, &report.to_json())?;
+            writeln!(file)?;
+            sink.finish(REBUILD_REPORT, file)
+        })()
+        .with_context(|| format!("Failed to write {}", report_path.display()))?;
 
-    /// The summary of a rebuild, on stderr, and what it left out.
-    fn report_rebuild(&mut self, report: &RebuildReport) -> Result<()> {
-        let (dir, _) = self.rebuild.clone().expect("--rebuild");
         eprintln!(
-            "Rebuilt {} logs in {} (report: {})",
+            "Rebuilt {} log{} in {} (report: {})",
             report.logs.len(),
+            if report.logs.len() == 1 { "" } else { "s" },
             dir.display(),
-            dir.join(REBUILD_REPORT).display()
+            report_path.display()
         );
         let time = |t: evtx::Timestamp| t.strftime("%Y-%m-%d %H:%M:%S").to_string();
         for log in &report.logs {
@@ -480,12 +466,35 @@ impl EvtxDump {
         if left_out > 0 {
             eprintln!(
                 "Left out {left_out} records that could not be read or written again \
-                 ({} unreadable, {} with names or templates that can't be read, {} too large \
+                 ({} unreadable, {} that can't be written to render the same, {} too large \
                  for a chunk, {} past the limit of files; see the warnings with -v)",
                 report.unreadable_records,
                 report.not_rewritten,
                 report.too_large,
                 report.over_limit
+            );
+        }
+        // Files of another run, which the report does not name, would pass for this run's.
+        let written: std::collections::HashSet<&str> = report
+            .logs
+            .iter()
+            .map(|log| log.file_name.as_str())
+            .collect();
+        let others = fs::read_dir(dir)
+            .with_context(|| format!("Failed to read the directory {}", dir.display()))?
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.to_lowercase().ends_with(".evtx") && !written.contains(name.as_ref())
+            })
+            .count();
+        if others > 0 {
+            eprintln!(
+                "warning: {} holds {others} other .evtx file{} that this run did not write and \
+                 its report does not list",
+                dir.display(),
+                if others == 1 { "" } else { "s" }
             );
         }
         self.missing.records += left_out;
@@ -606,7 +615,7 @@ impl EvtxDump {
         }
         // Creating the output empties it, under any of its names (a link, another spelling).
         for input in inputs {
-            if same_file::is_same_file(input, p).unwrap_or(false) {
+            if is_same_file(input, p) {
                 bail!(
                     "The output file {} is {}, which this run reads: refusing to overwrite it",
                     p.display(),
@@ -615,18 +624,10 @@ impl EvtxDump {
             }
         }
         if prompt {
-            match Confirm::new()
-                .with_prompt(format!(
-                    "Are you sure you want to override output file at {}",
-                    p.display()
-                ))
-                .default(false)
-                .interact()
-            {
-                Ok(true) => {}
-                Ok(false) => bail!("Cancelled"),
-                Err(_e) => bail!("Failed to display confirmation prompt"),
-            }
+            confirm(format!(
+                "Are you sure you want to override output file at {}",
+                p.display()
+            ))?;
         }
         Ok(())
     }
@@ -816,6 +817,20 @@ fn main() -> Result<()> {
     }
 }
 
+/// Asks the user `prompt`, and fails unless they agree.
+fn confirm(prompt: String) -> Result<()> {
+    match Confirm::new().with_prompt(prompt).default(false).interact() {
+        Ok(true) => Ok(()),
+        Ok(false) => bail!("Cancelled"),
+        Err(_e) => bail!("Failed to display confirmation prompt"),
+    }
+}
+
+/// Whether `a` and `b` are one file, under any of its names (a link, another spelling).
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    same_file::is_same_file(a, b).unwrap_or(false)
+}
+
 /// The name of the report that `--rebuild` writes next to the logs.
 const REBUILD_REPORT: &str = "rebuild-report.json";
 
@@ -831,7 +846,7 @@ impl LogSink for RebuildSink {
     fn create(&mut self, file_name: &str) -> io::Result<File> {
         let path = self.inner.dir().join(file_name);
         if let Some(input) = &self.input
-            && same_file::is_same_file(input, &path).unwrap_or(false)
+            && is_same_file(input, &path)
         {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -969,8 +984,8 @@ fn run_cli() -> Result<()> {
                 .conflicts_with_all(["output-target", "event-ranges"])
                 .help(indoc!("Writes the records as EVTX files into DIR, one for each log, instead of printing them.
                 A log is a Channel on a Computer, as each record's System element names them: Security_PC1.evtx,
-                Microsoft-Windows-Sysmon%4Operational_PC1.evtx. Records whose System element can't be read go to
-                unknown-log.evtx. A log whose record IDs repeat with other records (it was cleared and started again)
+                Microsoft-Windows-Sysmon%4Operational_PC1.evtx. Records whose System element does not name both
+                go to unknown-log.evtx. Each record renders as it does when printed. A log whose record IDs repeat with other records (it was cleared and started again)
                 comes out in one file for each generation (_gen1, _gen2, ...). A record found more than once is
                 written once. Also writes rebuild-report.json: for each file, its records, first and last record
                 ID and time, where they were found, and each range of record IDs that is missing, with the times

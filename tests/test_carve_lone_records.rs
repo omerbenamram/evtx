@@ -8,30 +8,9 @@ use evtx::{EvtxParser, ParserSettings};
 
 mod fixtures;
 use fixtures::{
-    BadSectors, EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE, EVTX_RECORD_MAGIC, crafted_definition,
-    crafted_instance, crafted_record, samples_dir,
+    BadSectors, CLUSTER, EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE, EVTX_RECORD_MAGIC,
+    crafted_definition, crafted_instance, crafted_record, noise, sample,
 };
-
-const CLUSTER: usize = 4096;
-
-fn sample(name: &str) -> Vec<u8> {
-    std::fs::read(samples_dir().join(name)).unwrap()
-}
-
-/// Bytes that are not EVTX: a simple generator, so that the images are the same each run.
-fn noise(len: usize, seed: u64) -> Vec<u8> {
-    let mut state = seed
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407);
-    (0..len)
-        .map(|_| {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (state >> 33) as u8
-        })
-        .collect()
-}
 
 /// Each record's JSON, by record ID, from a parser over `data`.
 fn json_by_id<T: std::io::Read + std::io::Seek>(parser: EvtxParser<T>) -> BTreeMap<u64, String> {

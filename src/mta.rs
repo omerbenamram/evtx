@@ -776,7 +776,7 @@ struct Sources {
 
 /// A field's value, read from literal nodes, or the substitution that holds it.
 #[derive(Debug, Clone)]
-enum Source<T> {
+pub(crate) enum Source<T> {
     Literal(T),
     Substitution(u16),
 }
@@ -914,7 +914,10 @@ impl SystemFields {
 
 /// A field held by `nodes`: one substitution, or literal nodes that `literal` reads. `None`
 /// when substitutions are mixed with other nodes.
-fn source<T>(nodes: &[Node<'_>], literal: impl FnOnce(&[Node<'_>]) -> T) -> Option<Source<T>> {
+pub(crate) fn source<T>(
+    nodes: &[Node<'_>],
+    literal: impl FnOnce(&[Node<'_>]) -> T,
+) -> Option<Source<T>> {
     match nodes {
         [Node::Placeholder(placeholder)] => Some(Source::Substitution(placeholder.id)),
         _ if has_substitution(nodes) => None,

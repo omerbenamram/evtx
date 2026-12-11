@@ -163,7 +163,7 @@ impl<'a> EvtxRecord<'a> {
     /// same materialized walker otherwise. With an `.MTA` file or a message
     /// catalog set, the record's tree gets its `RenderingInfo` and is rendered
     /// instead. The chunk's render budget pays for it (see `ChunkBudget`).
-    fn render_into(&self, json: bool, data: &mut Vec<u8>) -> Result<()> {
+    pub(crate) fn render_into(&self, json: bool, data: &mut Vec<u8>) -> Result<()> {
         let settings = &self.chunk.settings;
         let needs_tree = settings.get_mta().is_some() || settings.needs_tree_for_strings();
         let chunk_budget = &self.chunk.render_budget;
@@ -192,6 +192,27 @@ impl<'a> EvtxRecord<'a> {
             }
             render_tree(&tree, settings, json, budget, data)
         })
+    }
+
+    /// What `f` gives for the record's tree, built as rendering builds it, within the chunk's
+    /// budget.
+    pub(crate) fn with_tree<T>(
+        &self,
+        f: impl FnOnce(&crate::model::ir::IrTree<'_>) -> T,
+    ) -> Result<T> {
+        let mut out = None;
+        self.chunk
+            .render_budget
+            .render(self.nodes, &mut Vec::new(), |budget, _| {
+                out = Some(match &self.content {
+                    RecordContent::Tree(tree) => f(tree),
+                    RecordContent::Template(content) => {
+                        f(&content.materialize(&self.chunk.arena, budget)?)
+                    }
+                });
+                Ok(())
+            })?;
+        Ok(out.expect("rendered"))
     }
 
     fn render_bytes(self, json: bool) -> Result<SerializedEvtxRecord<Vec<u8>>> {

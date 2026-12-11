@@ -760,11 +760,18 @@ fn it_rebuilds_the_logs_of_a_carve_into_a_directory() {
         std::fs::read(out.join("Security_John-PC.evtx")).unwrap(),
         b"changed"
     );
+    // A log of another run, which the report does not list, is named on stderr.
+    std::fs::write(out.join("Security_Old-PC.evtx"), b"old").unwrap();
     let output = rebuild(&["--no-confirm-overwrite"]);
-    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
     assert_eq!(
         std::fs::read(out.join("Security_John-PC.evtx")).unwrap(),
         before
+    );
+    assert!(
+        stderr.contains("holds 1 other .evtx file that this run did not write"),
+        "{stderr}"
     );
 
     // It refuses `-f`, which it has no records for.

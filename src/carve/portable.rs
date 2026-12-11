@@ -9,7 +9,8 @@
 //! name in the first place that uses it.
 
 use std::borrow::Borrow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use bumpalo::Bump;
 
@@ -25,17 +26,67 @@ use crate::checksum_ieee;
 use crate::evtx_chunk::EVTX_CHUNK_HEADER_SIZE;
 use crate::evtx_parser::EVTX_CHUNK_SIZE;
 use crate::evtx_record::EVTX_RECORD_MAGIC;
-use crate::utils::bytes;
+use crate::utils::{bytes, utf16le_units};
 
 /// Why BinXML could not be read. Only logged: the caller tries the next source.
-pub(super) type Fail = &'static str;
+pub(crate) type Fail = &'static str;
 
-/// A name as UTF-16 code units.
-pub(super) type Name = Box<[u16]>;
+/// A name as UTF-16 code units, shared by every token that names it (see [`Names`]).
+pub(crate) type Name = Arc<[u16]>;
+
+/// How names are read, and each name read so far, kept once: a chunk can refer to one long
+/// name from many places, and each token that does holds only a pointer to it.
+#[derive(Debug, Default)]
+pub(crate) struct Names {
+    /// Whether a name is checked against its hash and for the NUL after it.
+    strict: bool,
+    seen: HashSet<Name>,
+    /// The code units of the names kept.
+    units: usize,
+    /// The code units of the name being read.
+    scratch: Vec<u16>,
+}
+
+impl Names {
+    /// Names read where nothing says that a chunk holds them: each must be an XML name with
+    /// the hash that its entry gives and a NUL after it.
+    pub(crate) fn checked() -> Self {
+        Names {
+            strict: true,
+            ..Names::default()
+        }
+    }
+
+    /// Names of a chunk that the parser read, read as it reads them: each must be an XML
+    /// name, and nothing else is checked.
+    pub(crate) fn as_parser_reads() -> Self {
+        Names::default()
+    }
+
+    /// How many code units the names kept hold.
+    pub(crate) fn units(&self) -> usize {
+        self.units
+    }
+
+    /// The name of the code units in `scratch`, if it is an XML name.
+    fn intern(&mut self) -> Result<Name, Fail> {
+        if let Some(name) = self.seen.get(&self.scratch[..]) {
+            return Ok(name.clone());
+        }
+        let valid = String::from_utf16(&self.scratch).is_ok_and(|name| is_xml_name(&name));
+        if !valid {
+            return Err("not an XML name");
+        }
+        let name: Name = self.scratch.as_slice().into();
+        self.units += name.len();
+        self.seen.insert(name.clone());
+        Ok(name)
+    }
+}
 
 /// One BinXML token, with its names read.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) enum Tok {
+pub(crate) enum Tok {
     /// Bytes written as they are: a value, a fragment header, CDATA, a character reference,
     /// processing instruction data, the end of the stream.
     Raw(Vec<u8>),
@@ -66,26 +117,26 @@ pub(super) enum Tok {
 
 /// A template instance whose template has been found.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct Instance {
+pub(crate) struct Instance {
     /// The byte after the token, which nothing reads.
-    pub(super) unknown: u8,
-    pub(super) template_id: u32,
+    pub(crate) unknown: u8,
+    pub(crate) template_id: u32,
     /// The template's index in the caller's list.
-    pub(super) template: usize,
-    pub(super) values: Vec<Value>,
+    pub(crate) template: usize,
+    pub(crate) values: Vec<Value>,
 }
 
 /// A substitution value of a template instance.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct Value {
-    pub(super) value_type: u8,
+pub(crate) struct Value {
+    pub(crate) value_type: u8,
     /// The descriptor's last byte.
-    pub(super) padding: u8,
-    pub(super) data: ValueData,
+    pub(crate) padding: u8,
+    pub(crate) data: ValueData,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) enum ValueData {
+pub(crate) enum ValueData {
     Bytes(Vec<u8>),
     /// A BinXML value, which can hold names and template instances of its own.
     BinXml(Vec<Tok>),
@@ -93,9 +144,9 @@ pub(super) enum ValueData {
 
 /// A template definition with its names read.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct Template {
-    pub(super) guid: [u8; 16],
-    pub(super) body: Vec<Tok>,
+pub(crate) struct Template {
+    pub(crate) guid: [u8; 16],
+    pub(crate) body: Vec<Tok>,
 }
 
 impl Template {
@@ -103,7 +154,7 @@ impl Template {
     /// substitution has a value, of its type or empty (`NullType`). A `SizeT` substitution
     /// takes the pointer-sized `HexInt32` or `HexInt64` values that Windows writes for it: the
     /// sample logs hold 26,316 such values, and no other pair of types that differ.
-    pub(super) fn fits(&self, value_types: &[u8]) -> bool {
+    pub(crate) fn fits(&self, value_types: &[u8]) -> bool {
         let takes = |wanted: u8, found: u8| {
             let array = wanted & 0x80;
             found == wanted
@@ -124,15 +175,11 @@ impl Template {
 
 /// Where BinXML is read from, which says how its names and template definitions are found.
 #[derive(Clone, Copy)]
-pub(super) enum Space<'a> {
+pub(crate) enum Space<'a> {
     /// A chunk, or 64 KiB of the source where a chunk was: offsets are into these bytes. A
     /// name or template definition that follows its reference is where the reference says it
     /// is; any other is read where the offset points.
     Chunk(&'a [u8]),
-    /// A chunk that the parser reads, read as the parser reads it: as [`Space::Chunk`], but a
-    /// name is not checked against its hash, nor for the NUL after it. It must still be an XML
-    /// name, as the parser requires.
-    Parsed(&'a [u8]),
     /// The bytes of a record whose chunk is gone, and its position in it with it. A name or
     /// template definition that follows its reference is still read, when it checks out; one
     /// elsewhere in the chunk can't be.
@@ -146,16 +193,13 @@ pub(super) enum Space<'a> {
 impl<'a> Space<'a> {
     fn bytes(self) -> &'a [u8] {
         match self {
-            Space::Chunk(bytes)
-            | Space::Parsed(bytes)
-            | Space::Loose(bytes)
-            | Space::Wevt(bytes) => bytes,
+            Space::Chunk(bytes) | Space::Loose(bytes) | Space::Wevt(bytes) => bytes,
         }
     }
 }
 
 /// Finds the templates that template instances name.
-pub(super) trait Templates {
+pub(crate) trait Templates {
     /// The index of the template for the instance that `request` describes.
     fn find(&mut self, request: &Request<'_>) -> usize;
 
@@ -167,16 +211,27 @@ pub(super) trait Templates {
     /// Forgets the templates found since `mark`: the instances they were for are not read
     /// after all (a BinXML value that could not be read is kept as its bytes).
     fn rewind(&mut self, _mark: usize) {}
+
+    /// The names read so far, which say how names are read.
+    fn names(&mut self) -> &mut Names;
+
+    /// Whether a BinXML value whose tokens can't be read is kept as its bytes (see
+    /// [`ValueData::Bytes`]), for the parser to fail on that value alone; else the stream it
+    /// is in can't be read. Such bytes name things by their offsets in the chunk that they were
+    /// read from, so they render as they did only in a chunk laid out as that one.
+    fn keeps_unreadable_values(&self) -> bool {
+        true
+    }
 }
 
 /// What is known of the template of one template instance.
-pub(super) struct Request<'a> {
-    pub(super) space: Space<'a>,
-    pub(super) template_id: u32,
-    pub(super) def_offset: u32,
+pub(crate) struct Request<'a> {
+    pub(crate) space: Space<'a>,
+    pub(crate) template_id: u32,
+    pub(crate) def_offset: u32,
     /// The instance's own definition: its GUID and its body, when it has one.
-    pub(super) inline: Option<([u8; 16], std::ops::Range<usize>)>,
-    pub(super) value_types: &'a [u8],
+    pub(crate) inline: Option<([u8; 16], std::ops::Range<usize>)>,
+    pub(crate) value_types: &'a [u8],
 }
 
 /// A little-endian reader that fails instead of reading past its end.
@@ -218,9 +273,8 @@ impl<'a> Reader<'a> {
 }
 
 /// The name in the string table entry at `at` (its link, hash, count, characters and NUL),
-/// and where the entry ends, if it checks out: the name is an XML name, and (when `check`) its
-/// hash is that of its name and it ends in a NUL. The parser checks only the first.
-fn chunk_name_entry(bytes: &[u8], at: usize, check: bool) -> Result<(Name, usize), Fail> {
+/// and where the entry ends, if it checks out as `names` check names.
+fn chunk_name_entry(bytes: &[u8], at: usize, names: &mut Names) -> Result<(Name, usize), Fail> {
     let mut reader = Reader {
         bytes,
         pos: at,
@@ -228,54 +282,55 @@ fn chunk_name_entry(bytes: &[u8], at: usize, check: bool) -> Result<(Name, usize
     };
     let _next = reader.u32()?;
     let hash = reader.u16()?;
-    finish_name(&mut reader, hash, check)
+    finish_name(&mut reader, hash, names)
 }
 
 /// The count, characters and NUL of a name whose hash has been read: see [`chunk_name_entry`].
-fn finish_name(reader: &mut Reader<'_>, hash: u16, check: bool) -> Result<(Name, usize), Fail> {
+fn finish_name(
+    reader: &mut Reader<'_>,
+    hash: u16,
+    names: &mut Names,
+) -> Result<(Name, usize), Fail> {
     let count = reader.u16()?;
-    let units: Name = reader
-        .take(usize::from(count) * 2)?
-        .chunks_exact(2)
-        .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
-        .collect();
+    let units = reader.take(usize::from(count) * 2)?;
+    names.scratch.clear();
+    names.scratch.extend(utf16le_units(units));
     let nul = reader.u16()?;
-    if check && nul != 0 {
+    if names.strict && nul != 0 {
         return Err("name without its NUL");
     }
-    if check && name_hash(units.iter().copied()) != hash {
+    if names.strict && name_hash(names.scratch.iter().copied()) != hash {
         return Err("name hash mismatch");
     }
-    let valid = String::from_utf16(&units).is_ok_and(|name| is_xml_name(&name));
-    if !valid {
-        return Err("not an XML name");
-    }
-    Ok((units, reader.pos))
+    Ok((names.intern()?, reader.pos))
 }
 
 /// Reads a name reference and the name it refers to.
-fn read_name(space: Space<'_>, reader: &mut Reader<'_>) -> Result<Name, Fail> {
+fn read_name(space: Space<'_>, reader: &mut Reader<'_>, names: &mut Names) -> Result<Name, Fail> {
     if let Space::Wevt(_) = space {
+        // Its names are all checked.
         let hash = reader.u16()?;
-        return finish_name(reader, hash, true).map(|(name, _)| name);
+        let strict = std::mem::replace(&mut names.strict, true);
+        let name = finish_name(reader, hash, names);
+        names.strict = strict;
+        return name.map(|(name, _)| name);
     }
     let offset = reader.u32()? as usize;
     let here = reader.pos;
     let inline = match space {
-        Space::Chunk(_) | Space::Parsed(_) => offset == here,
+        Space::Chunk(_) => offset == here,
         // Without the chunk, a name that follows its reference is all there is to read.
         _ => true,
     };
-    let check = !matches!(space, Space::Parsed(_));
     if inline {
-        let (name, end) = chunk_name_entry(reader.bytes, here, check)?;
+        let (name, end) = chunk_name_entry(reader.bytes, here, names)?;
         if end > reader.end {
             return Err("name past the end of its stream");
         }
         reader.pos = end;
         return Ok(name);
     }
-    chunk_name_entry(reader.bytes, offset, check).map(|(name, _)| name)
+    chunk_name_entry(reader.bytes, offset, names).map(|(name, _)| name)
 }
 
 /// Whether a template instance's definition follows it: where `def_offset` says, in a chunk;
@@ -283,14 +338,14 @@ fn read_name(space: Space<'_>, reader: &mut Reader<'_>) -> Result<Name, Fail> {
 /// starts.
 fn has_inline_definition(space: Space<'_>, at: usize, template_id: u32, def_offset: u32) -> bool {
     match space {
-        Space::Chunk(_) | Space::Parsed(_) => def_offset as usize == at,
+        Space::Chunk(_) => def_offset as usize == at,
         _ => bytes::read_u32_le(space.bytes(), at + 4) == Some(template_id),
     }
 }
 
 /// Reads the tokens of the BinXML at `start..end` of `space`. A template definition
 /// (`definition`) has dependency IDs on its element starts and can't hold an instance.
-pub(super) fn read_stream(
+pub(crate) fn read_stream(
     space: Space<'_>,
     start: usize,
     end: usize,
@@ -331,7 +386,7 @@ pub(super) fn read_stream(
                         None
                     };
                     let _data_size = reader.u32()?;
-                    let name = read_name(space, &mut reader)?;
+                    let name = read_name(space, &mut reader, templates.names())?;
                     if token == OPEN_START_ELEMENT_WITH_ATTRIBUTES {
                         let _attribute_list_size = reader.u32()?;
                     }
@@ -367,7 +422,7 @@ pub(super) fn read_stream(
                 ATTRIBUTE | ENTITY_REF | PI_TARGET if !more || token & !MORE != PI_TARGET => {
                     Tok::Named {
                         token,
-                        name: read_name(space, &mut reader)?,
+                        name: read_name(space, &mut reader, templates.names())?,
                     }
                 }
                 // Tokens without names, written as they are.
@@ -406,25 +461,25 @@ pub(super) fn read_stream(
 }
 
 /// The parts of a template instance (after its token) that say how long it is.
-pub(super) struct InstanceLayout {
-    pub(super) unknown: u8,
-    pub(super) template_id: u32,
-    pub(super) def_offset: u32,
+pub(crate) struct InstanceLayout {
+    pub(crate) unknown: u8,
+    pub(crate) template_id: u32,
+    pub(crate) def_offset: u32,
     /// Where the definition offset field ends.
-    pub(super) at: usize,
+    pub(crate) at: usize,
     /// The instance's own definition, which starts at `at`: its GUID and its body.
-    pub(super) inline: Option<([u8; 16], std::ops::Range<usize>)>,
+    pub(crate) inline: Option<([u8; 16], std::ops::Range<usize>)>,
     /// Each value's descriptor: size, type and last byte.
-    pub(super) descriptors: Vec<(u16, u8, u8)>,
+    pub(crate) descriptors: Vec<(u16, u8, u8)>,
     /// Where the values start.
-    pub(super) values_at: usize,
+    pub(crate) values_at: usize,
     /// Where they end.
-    pub(super) end: usize,
+    pub(crate) end: usize,
 }
 
 /// Reads the layout of the template instance whose token is just before `pos`, ending by
 /// `end`.
-pub(super) fn instance_layout(
+pub(crate) fn instance_layout(
     space: Space<'_>,
     pos: usize,
     end: usize,
@@ -492,11 +547,13 @@ fn read_instance(
         let range = at..at + usize::from(size);
         at = range.end;
         let data = if value_type == BIN_XML && size > 0 {
-            // A BinXML value whose names can't be read is kept as its bytes: the parser then
-            // reads it as it would have, and fails on that value alone.
+            // A BinXML value whose names can't be read is kept as its bytes, if the caller
+            // takes that: the parser then reads it as it would have, and fails on that value
+            // alone.
             let mark = templates.mark();
             match read_stream(space, range.start, range.end, false, templates, depth + 1) {
                 Ok(toks) => ValueData::BinXml(toks),
+                Err(err) if !templates.keeps_unreadable_values() => return Err(err),
                 Err(err) => {
                     log::debug!("carving: a BinXML value kept as it is: {err}");
                     templates.rewind(mark);
@@ -521,13 +578,11 @@ fn read_instance(
 }
 
 /// Reads the template definition at `def_offset` of a chunk (or of the bytes where one was).
-pub(super) fn read_chunk_template(chunk: &[u8], def_offset: u32) -> Result<Template, Fail> {
-    read_template_at(Space::Chunk(chunk), def_offset)
-}
-
-/// Reads the template definition at `def_offset` of `space`, a chunk.
-pub(super) fn read_template_at(space: Space<'_>, def_offset: u32) -> Result<Template, Fail> {
-    let chunk = space.bytes();
+pub(crate) fn read_chunk_template(
+    chunk: &[u8],
+    def_offset: u32,
+    names: &mut Names,
+) -> Result<Template, Fail> {
     let at = def_offset as usize;
     if at < EVTX_CHUNK_HEADER_SIZE {
         return Err("definition inside the chunk header");
@@ -538,23 +593,27 @@ pub(super) fn read_template_at(space: Space<'_>, def_offset: u32) -> Result<Temp
         end: chunk.len(),
     };
     let (guid, body) = reader.template_definition()?;
-    let body = read_definition_body(space, body.start, body.end)?;
+    let body = read_definition_body(Space::Chunk(chunk), body.start, body.end, names)?;
     Ok(Template { guid, body })
 }
 
 /// Reads a template definition's body, which holds no instances.
-pub(super) fn read_definition_body(
+pub(crate) fn read_definition_body(
     space: Space<'_>,
     start: usize,
     end: usize,
+    names: &mut Names,
 ) -> Result<Vec<Tok>, Fail> {
-    struct NoInstances;
-    impl Templates for NoInstances {
+    struct NoInstances<'n>(&'n mut Names);
+    impl Templates for NoInstances<'_> {
         fn find(&mut self, _: &Request<'_>) -> usize {
             unreachable!("a template definition is read without instances")
         }
+        fn names(&mut self) -> &mut Names {
+            self.0
+        }
     }
-    let body = read_stream(space, start, end, true, &mut NoInstances, 0)?;
+    let body = read_stream(space, start, end, true, &mut NoInstances(names), 0)?;
     if !body.iter().any(|tok| matches!(tok, Tok::Open { .. })) {
         return Err("a template without an element");
     }
@@ -609,7 +668,7 @@ const MADE_UP_VALUE_PREFIX: &str = "Value";
 /// out: `<Event><UnknownTemplate TemplateId="0x…"><Value0 Type="UInt16">…</Value0>…`, one
 /// element for each value, in order, with its type. Its GUID starts with the template ID, as
 /// the lost template's does, and is zeros after that.
-pub(super) fn made_up_template(template_id: u32, value_types: &[u8]) -> Template {
+pub(crate) fn made_up_template(template_id: u32, value_types: &[u8]) -> Template {
     fn name(text: &str) -> Name {
         text.encode_utf16().collect()
     }
@@ -667,10 +726,10 @@ pub(super) fn made_up_template(template_id: u32, value_types: &[u8]) -> Template
 }
 
 /// A record to write: its header fields and its BinXML.
-pub(super) struct RecordToWrite<'t> {
-    pub(super) event_record_id: u64,
-    pub(super) filetime: u64,
-    pub(super) body: &'t [Tok],
+pub(crate) struct RecordToWrite<'t> {
+    pub(crate) event_record_id: u64,
+    pub(crate) filetime: u64,
+    pub(crate) body: &'t [Tok],
 }
 
 /// Where the records of a chunk that [`ChunkWriter`] writes end at the latest: Windows ends
@@ -679,7 +738,7 @@ pub(super) struct RecordToWrite<'t> {
 const MAX_FREE_SPACE_OFFSET: usize = EVTX_CHUNK_SIZE - 8;
 
 /// Writes records into chunks of their own.
-pub(super) struct ChunkWriter {
+pub(crate) struct ChunkWriter {
     data: Vec<u8>,
     /// Where the next record goes.
     pos: usize,
@@ -699,6 +758,17 @@ pub(super) struct ChunkWriter {
     last_id: u64,
 }
 
+/// What [`ChunkWriter::pack`] did with a record.
+pub(crate) enum Packed {
+    /// It is in the chunk, where the footprint says.
+    In(Footprint),
+    /// The chunk had no room for it: here is the chunk. The writer is a new, empty one, and
+    /// the record is not in it yet.
+    Full(ChunkWriter),
+    /// It does not fit even in an empty chunk.
+    TooLarge,
+}
+
 /// What a record added to a chunk, to take back if it doesn't fit.
 #[derive(Default)]
 struct Added {
@@ -709,14 +779,14 @@ struct Added {
 /// Where a record was written in its chunk, and what later records may use of it: its size,
 /// and the names and template definitions it holds, with their offsets.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Footprint {
+pub(crate) struct Footprint {
     size: u32,
     names: Box<[(Name, u32)]>,
     templates: Box<[(usize, u32)]>,
 }
 
 impl ChunkWriter {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         ChunkWriter {
             data: vec![0; EVTX_CHUNK_SIZE],
             pos: EVTX_CHUNK_HEADER_SIZE,
@@ -731,12 +801,12 @@ impl ChunkWriter {
         }
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.records == 0
     }
 
     /// Writes `record`, if it fits, and says where it went.
-    pub(super) fn add<T: Borrow<Template>>(
+    pub(crate) fn add<T: Borrow<Template>>(
         &mut self,
         record: &RecordToWrite<'_>,
         templates: &[T],
@@ -744,8 +814,25 @@ impl ChunkWriter {
         self.add_where(record, templates, |_| true)
     }
 
+    /// Writes `record` into this chunk if it fits; else, if the chunk holds records, gives
+    /// the chunk back and starts a new one, into which the caller writes the record next (its
+    /// templates may have to be found again for it).
+    pub(crate) fn pack<T: Borrow<Template>>(
+        &mut self,
+        record: &RecordToWrite<'_>,
+        templates: &[T],
+    ) -> Packed {
+        if let Some(footprint) = self.add(record, templates) {
+            return Packed::In(footprint);
+        }
+        if self.is_empty() {
+            return Packed::TooLarge;
+        }
+        Packed::Full(std::mem::replace(self, ChunkWriter::new()))
+    }
+
     /// Writes `record` if it fits as `footprint` says, as it did when the chunk was planned.
-    pub(super) fn add_as<T: Borrow<Template>>(
+    pub(crate) fn add_as<T: Borrow<Template>>(
         &mut self,
         record: &RecordToWrite<'_>,
         templates: &[T],
@@ -795,7 +882,7 @@ impl ChunkWriter {
     /// Writes a stand-in for a record that was planned with `footprint` and can't be written
     /// now: its bytes are zeros, so that it is no record, but for the names and template
     /// definitions that later records use, which are where they were planned.
-    pub(super) fn stand_in<T: Borrow<Template>>(&mut self, footprint: &Footprint, templates: &[T]) {
+    pub(crate) fn stand_in<T: Borrow<Template>>(&mut self, footprint: &Footprint, templates: &[T]) {
         let start = self.pos;
         let end = start + footprint.size as usize;
         self.data[start..end].fill(0);
@@ -854,10 +941,7 @@ impl ChunkWriter {
             // Link the definition into its bucket of the template table, as Windows does: by
             // the hash of its GUID's 8 UTF-16 code units, which a name's hash is too.
             let guid = templates[index].borrow().guid;
-            let units = guid
-                .chunks_exact(2)
-                .map(|unit| u16::from_le_bytes([unit[0], unit[1]]));
-            let bucket = usize::from(name_hash(units)) % 32;
+            let bucket = usize::from(name_hash(utf16le_units(&guid))) % 32;
             let entry = offset as usize;
             self.data[entry..entry + 4]
                 .copy_from_slice(&self.template_buckets[bucket].to_le_bytes());
@@ -873,7 +957,7 @@ impl ChunkWriter {
     /// (first 1, last 0), which says nothing about its records' IDs
     /// (`EvtxChunkHeader::record_id_range`): so the parser neither starts a log at it nor stops
     /// at a record before its free space.
-    pub(super) fn finish(self) -> Vec<u8> {
+    pub(crate) fn finish(self) -> Vec<u8> {
         let records = self.records;
         self.finish_with(1, records, 1, 0)
     }
@@ -881,14 +965,14 @@ impl ChunkWriter {
     /// The chunk of a log, with a header as Windows writes it: its records are numbered from
     /// `first_number` on, in the order written, and its ID range is that of the first and the
     /// last record written, which must be in the order of their IDs.
-    pub(super) fn finish_numbered(self, first_number: u64) -> Vec<u8> {
+    pub(crate) fn finish_numbered(self, first_number: u64) -> Vec<u8> {
         let last_number = first_number + self.records.saturating_sub(1);
         let (first_id, last_id) = (self.first_id.unwrap_or(1), self.last_id);
         self.finish_with(first_number, last_number, first_id, last_id)
     }
 
     /// The number of records written.
-    pub(super) fn records(&self) -> u64 {
+    pub(crate) fn records(&self) -> u64 {
         self.records
     }
 
@@ -1149,12 +1233,55 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_a_template_names_many_times_is_kept_once() {
+        // A crafted chunk: one name of 10,000 characters, and a template of 2,000 elements
+        // that all name it. Each element holds a pointer to the one name, not a copy: 20 KB,
+        // not 40 MB.
+        let mut chunk = vec![0u8; EVTX_CHUNK_SIZE];
+        let name: Vec<u16> = "N".repeat(10_000).encode_utf16().collect();
+        let name_at = 600;
+        let mut entry = vec![0; 4];
+        entry.extend(name_hash(name.iter().copied()).to_le_bytes());
+        entry.extend((name.len() as u16).to_le_bytes());
+        entry.extend(name.iter().flat_map(|unit| unit.to_le_bytes()));
+        entry.extend([0, 0]);
+        chunk[name_at..name_at + entry.len()].copy_from_slice(&entry);
+        let mut body = vec![FRAGMENT_HEADER, 1, 1, 0];
+        for _ in 0..2000 {
+            body.extend([OPEN_START_ELEMENT, 0xff, 0xff, 0, 0, 0, 0]);
+            body.extend((name_at as u32).to_le_bytes());
+            body.push(CLOSE_EMPTY_ELEMENT);
+        }
+        body.push(EOF);
+        let def_at = 30_000;
+        let mut definition = vec![0; 4];
+        definition.extend([0x42; 16]);
+        definition.extend((body.len() as u32).to_le_bytes());
+        definition.extend(body);
+        chunk[def_at..def_at + definition.len()].copy_from_slice(&definition);
+
+        let mut names = Names::checked();
+        let template = read_chunk_template(&chunk, def_at as u32, &mut names).unwrap();
+        assert_eq!(names.units(), 10_000);
+        let opened: Vec<&Name> = template
+            .body
+            .iter()
+            .filter_map(|tok| match tok {
+                Tok::Open { name, .. } => Some(name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(opened.len(), 2000);
+        assert!(opened.iter().all(|name| Arc::ptr_eq(name, opened[0])));
+    }
+
+    #[test]
     fn a_template_written_where_it_was_is_the_same_bytes() {
         // A definition whose names are all its own, written at its own offset, comes out as
         // Windows wrote it: element and attribute list sizes, name entries and all.
         let (mut same, mut read) = (0, 0);
         sample_templates(|chunk, offset| {
-            let Ok(template) = read_chunk_template(chunk, offset) else {
+            let Ok(template) = read_chunk_template(chunk, offset, &mut Names::checked()) else {
                 return;
             };
             read += 1;

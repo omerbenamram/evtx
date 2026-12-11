@@ -223,13 +223,14 @@ Things to know:
 - Each file is a complete log: file header, chunk headers, string and template tables, and CRC32s, as Windows writes them. `evtx_dump info -i` and libevtx read the files of this page and of the sample logs with every check passing. We have not opened them in Event Viewer: test that before you rely on it.
 - A record keeps its record ID, its time and its contents, byte for byte apart from where its strings and templates are in the chunk. The chunks are new, so a chunk of the file does not match a chunk of the image, and the record numbers in the chunk headers count from 1 in each file. Keep the image and the report for the record of where each record was found.
 - The file header says the log was closed cleanly, and has none of the log's settings, such as its maximum size: Windows keeps those in the registry.
-- A record whose `System` can't be read goes to `unknown-log.evtx`. So does a record whose template was not found, which comes out as `UnknownTemplate`.
+- A record whose `System` does not name a computer and a channel as text goes to `unknown-log.evtx`. So does a record whose template was not found, which comes out as `UnknownTemplate`.
+- The records written are the ones that `evtx_dump` prints with the same options, and each one renders as it did where it was found. A record that can't be written that way, such as one whose template only `--wevt-cache` gives, is left out, counted in the report, and the run exits with status 3.
 - A missing range is a gap in the IDs between records found. It does not say that the records were deleted: the chunk may simply not be in the image. IDs before the first record and after the last one are not counted.
 - `--rebuild` also takes a damaged `.evtx` without `--carve`. The records it can read are written into new files, with the same report.
-- If `logs` already holds files, it asks before it writes there, as `-f` asks before it replaces a file. `--no-confirm-overwrite` skips the question. It writes over files with the same name and leaves the others.
-- It reads the input twice and keeps a 48-byte entry for each record, not the records: rebuilding the 100,107 records carved from a 2 GiB test image took 1.3 seconds and 23 MiB of memory.
+- If `logs` already holds files, it asks before it writes there, as `-f` asks before it replaces a file. `--no-confirm-overwrite` skips the question. It writes over files with the same name and leaves the others, and then warns about each `.evtx` file there that the report does not list.
+- It reads the input twice and keeps a 48-byte entry for each record and up to 512 chunks of the input (32 MiB), not the records: rebuilding the 100,107 records carved from a 2 GiB test image took 1.2 seconds and 63 MiB of memory on 4 cores.
 
-In Rust it is `CarvedEvtx::rebuild`, or `evtx::carve::rebuild::rebuild` for a file, which write to a `DirectorySink` or any other `LogSink`.
+In Rust it is `CarvedEvtx::rebuild`, or `evtx::rebuild::rebuild` for a file, which write to a `DirectorySink` or any other `LogSink`.
 
 ## What is wrong with this log: `info`
 
