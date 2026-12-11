@@ -176,6 +176,7 @@ mod compressed;
 mod lone;
 mod lznt1;
 mod portable;
+pub mod rebuild;
 
 /// Calls `f` with each chunk of each sample log that starts with the chunk magic.
 #[cfg(test)]
@@ -418,7 +419,7 @@ impl<R: Read + Seek> CarvedEvtx<R> {
             .iter()
             .map(|record| record.event_record_id.saturating_add(1))
             .fold(found.next_record_id, u64::max);
-        let header = file_header(found.offsets.len() + lone.len(), next_record_id);
+        let header = file_header(found.offsets.len() + lone.len(), next_record_id, true);
         let unreadable = found.unreadable();
         Ok(CarvedEvtx {
             source,
@@ -1154,9 +1155,9 @@ fn chunk_identity(chunk: &[u8], header: &EvtxChunkHeader, crc32_matches: bool) -
     (crc32, range)
 }
 
-/// A file header for `chunk_count` carved chunks: the oldest chunk is the first, and the log is
-/// marked dirty, since it wasn't closed.
-fn file_header(chunk_count: usize, next_record_id: u64) -> Vec<u8> {
+/// A file header for `chunk_count` chunks: the oldest chunk is the first. A log of carved chunks
+/// is marked `dirty`, since it wasn't closed.
+fn file_header(chunk_count: usize, next_record_id: u64, dirty: bool) -> Vec<u8> {
     let mut file_header = vec![0u8; EVTX_FILE_HEADER_SIZE];
     file_header[..8].copy_from_slice(b"ElfFile\0");
     let last_chunk = chunk_count.saturating_sub(1) as u64;
@@ -1170,7 +1171,7 @@ fn file_header(chunk_count: usize, next_record_id: u64) -> Vec<u8> {
     let chunk_count = u16::try_from(chunk_count).unwrap_or(u16::MAX);
     file_header[42..44].copy_from_slice(&chunk_count.to_le_bytes());
     // DIRTY.
-    file_header[120..124].copy_from_slice(&1u32.to_le_bytes());
+    file_header[120..124].copy_from_slice(&u32::from(dirty).to_le_bytes());
     let checksum = checksum_ieee(&file_header[..120]);
     file_header[124..128].copy_from_slice(&checksum.to_le_bytes());
     file_header

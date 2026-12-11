@@ -129,6 +129,10 @@ pub(super) enum Space<'a> {
     /// name or template definition that follows its reference is where the reference says it
     /// is; any other is read where the offset points.
     Chunk(&'a [u8]),
+    /// A chunk that the parser reads, read as the parser reads it: as [`Space::Chunk`], but a
+    /// name is not checked against its hash, nor for the NUL after it. It must still be an XML
+    /// name, as the parser requires.
+    Parsed(&'a [u8]),
     /// The bytes of a record whose chunk is gone, and its position in it with it. A name or
     /// template definition that follows its reference is still read, when it checks out; one
     /// elsewhere in the chunk can't be.
@@ -142,7 +146,10 @@ pub(super) enum Space<'a> {
 impl<'a> Space<'a> {
     fn bytes(self) -> &'a [u8] {
         match self {
-            Space::Chunk(bytes) | Space::Loose(bytes) | Space::Wevt(bytes) => bytes,
+            Space::Chunk(bytes)
+            | Space::Parsed(bytes)
+            | Space::Loose(bytes)
+            | Space::Wevt(bytes) => bytes,
         }
     }
 }
@@ -211,9 +218,9 @@ impl<'a> Reader<'a> {
 }
 
 /// The name in the string table entry at `at` (its link, hash, count, characters and NUL),
-/// and where the entry ends, if it checks out: its hash is that of its name, it ends in a NUL,
-/// and the name is an XML name.
-fn chunk_name_entry(bytes: &[u8], at: usize) -> Result<(Name, usize), Fail> {
+/// and where the entry ends, if it checks out: the name is an XML name, and (when `check`) its
+/// hash is that of its name and it ends in a NUL. The parser checks only the first.
+fn chunk_name_entry(bytes: &[u8], at: usize, check: bool) -> Result<(Name, usize), Fail> {
     let mut reader = Reader {
         bytes,
         pos: at,
@@ -221,21 +228,22 @@ fn chunk_name_entry(bytes: &[u8], at: usize) -> Result<(Name, usize), Fail> {
     };
     let _next = reader.u32()?;
     let hash = reader.u16()?;
-    finish_name(&mut reader, hash)
+    finish_name(&mut reader, hash, check)
 }
 
-/// The count, characters and NUL of a name whose hash has been read.
-fn finish_name(reader: &mut Reader<'_>, hash: u16) -> Result<(Name, usize), Fail> {
+/// The count, characters and NUL of a name whose hash has been read: see [`chunk_name_entry`].
+fn finish_name(reader: &mut Reader<'_>, hash: u16, check: bool) -> Result<(Name, usize), Fail> {
     let count = reader.u16()?;
     let units: Name = reader
         .take(usize::from(count) * 2)?
         .chunks_exact(2)
         .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
         .collect();
-    if reader.u16()? != 0 {
+    let nul = reader.u16()?;
+    if check && nul != 0 {
         return Err("name without its NUL");
     }
-    if name_hash(units.iter().copied()) != hash {
+    if check && name_hash(units.iter().copied()) != hash {
         return Err("name hash mismatch");
     }
     let valid = String::from_utf16(&units).is_ok_and(|name| is_xml_name(&name));
@@ -249,24 +257,25 @@ fn finish_name(reader: &mut Reader<'_>, hash: u16) -> Result<(Name, usize), Fail
 fn read_name(space: Space<'_>, reader: &mut Reader<'_>) -> Result<Name, Fail> {
     if let Space::Wevt(_) = space {
         let hash = reader.u16()?;
-        return finish_name(reader, hash).map(|(name, _)| name);
+        return finish_name(reader, hash, true).map(|(name, _)| name);
     }
     let offset = reader.u32()? as usize;
     let here = reader.pos;
     let inline = match space {
-        Space::Chunk(_) => offset == here,
+        Space::Chunk(_) | Space::Parsed(_) => offset == here,
         // Without the chunk, a name that follows its reference is all there is to read.
         _ => true,
     };
+    let check = !matches!(space, Space::Parsed(_));
     if inline {
-        let (name, end) = chunk_name_entry(reader.bytes, here)?;
+        let (name, end) = chunk_name_entry(reader.bytes, here, check)?;
         if end > reader.end {
             return Err("name past the end of its stream");
         }
         reader.pos = end;
         return Ok(name);
     }
-    chunk_name_entry(reader.bytes, offset).map(|(name, _)| name)
+    chunk_name_entry(reader.bytes, offset, check).map(|(name, _)| name)
 }
 
 /// Whether a template instance's definition follows it: where `def_offset` says, in a chunk;
@@ -274,7 +283,7 @@ fn read_name(space: Space<'_>, reader: &mut Reader<'_>) -> Result<Name, Fail> {
 /// starts.
 fn has_inline_definition(space: Space<'_>, at: usize, template_id: u32, def_offset: u32) -> bool {
     match space {
-        Space::Chunk(_) => def_offset as usize == at,
+        Space::Chunk(_) | Space::Parsed(_) => def_offset as usize == at,
         _ => bytes::read_u32_le(space.bytes(), at + 4) == Some(template_id),
     }
 }
@@ -513,6 +522,12 @@ fn read_instance(
 
 /// Reads the template definition at `def_offset` of a chunk (or of the bytes where one was).
 pub(super) fn read_chunk_template(chunk: &[u8], def_offset: u32) -> Result<Template, Fail> {
+    read_template_at(Space::Chunk(chunk), def_offset)
+}
+
+/// Reads the template definition at `def_offset` of `space`, a chunk.
+pub(super) fn read_template_at(space: Space<'_>, def_offset: u32) -> Result<Template, Fail> {
+    let chunk = space.bytes();
     let at = def_offset as usize;
     if at < EVTX_CHUNK_HEADER_SIZE {
         return Err("definition inside the chunk header");
@@ -523,7 +538,7 @@ pub(super) fn read_chunk_template(chunk: &[u8], def_offset: u32) -> Result<Templ
         end: chunk.len(),
     };
     let (guid, body) = reader.template_definition()?;
-    let body = read_definition_body(Space::Chunk(chunk), body.start, body.end)?;
+    let body = read_definition_body(space, body.start, body.end)?;
     Ok(Template { guid, body })
 }
 
@@ -658,6 +673,11 @@ pub(super) struct RecordToWrite<'t> {
     pub(super) body: &'t [Tok],
 }
 
+/// Where the records of a chunk that [`ChunkWriter`] writes end at the latest: Windows ends
+/// them 8 bytes before the end of the chunk at the latest (the sample logs' chunks end them
+/// there, and in no byte after).
+const MAX_FREE_SPACE_OFFSET: usize = EVTX_CHUNK_SIZE - 8;
+
 /// Writes records into chunks of their own.
 pub(super) struct ChunkWriter {
     data: Vec<u8>,
@@ -670,8 +690,13 @@ pub(super) struct ChunkWriter {
     names: HashMap<Name, u32>,
     /// The first name entry of each of the string table's 64 buckets.
     buckets: [u32; 64],
+    /// The first template definition of each of the template table's 32 buckets.
+    template_buckets: [u32; 32],
     /// The templates defined, by index, and where.
     templates: HashMap<usize, u32>,
+    /// The IDs of the first and the last record written with [`add`](Self::add).
+    first_id: Option<u64>,
+    last_id: u64,
 }
 
 /// What a record added to a chunk, to take back if it doesn't fit.
@@ -699,7 +724,10 @@ impl ChunkWriter {
             records: 0,
             names: HashMap::new(),
             buckets: [0; 64],
+            template_buckets: [0; 32],
             templates: HashMap::new(),
+            first_id: None,
+            last_id: 0,
         }
     }
 
@@ -750,12 +778,17 @@ impl ChunkWriter {
             names: added.names.into(),
             templates: added.templates.into(),
         });
-        let Some(footprint) = footprint.filter(|footprint| keep(footprint)) else {
+        // Windows leaves the last 8 bytes of a chunk free, and other readers (libevtx) miss a
+        // record that ends in them.
+        let fits = end <= MAX_FREE_SPACE_OFFSET;
+        let Some(footprint) = footprint.filter(|footprint| fits && keep(footprint)) else {
             // What it wrote is past the free space: the parser doesn't read it.
             self.data[start..].fill(0);
             return None;
         };
-        self.keep(start, &footprint);
+        self.keep(start, &footprint, templates);
+        self.first_id.get_or_insert(record.event_record_id);
+        self.last_id = record.event_record_id;
         Some(footprint)
     }
 
@@ -790,7 +823,7 @@ impl ChunkWriter {
             let written = out.definition(templates[index].borrow(), templates);
             debug_assert!(written.is_ok(), "a definition planned in the chunk");
         }
-        self.keep(start, footprint);
+        self.keep(start, footprint, templates);
     }
 
     /// A record being written at `pos`, after `names` of its own.
@@ -808,7 +841,7 @@ impl ChunkWriter {
     }
 
     /// Takes the record written at `start` as `footprint` says.
-    fn keep(&mut self, start: usize, footprint: &Footprint) {
+    fn keep<T: Borrow<Template>>(&mut self, start: usize, footprint: &Footprint, templates: &[T]) {
         for (name, offset) in footprint.names.iter().cloned() {
             // Link the entry into its bucket of the string table.
             let bucket = usize::from(name_hash(name.iter().copied())) % 64;
@@ -816,6 +849,19 @@ impl ChunkWriter {
             self.data[entry..entry + 4].copy_from_slice(&self.buckets[bucket].to_le_bytes());
             self.buckets[bucket] = offset;
             self.names.insert(name, offset);
+        }
+        for &(index, offset) in footprint.templates.iter() {
+            // Link the definition into its bucket of the template table, as Windows does: by
+            // the hash of its GUID's 8 UTF-16 code units, which a name's hash is too.
+            let guid = templates[index].borrow().guid;
+            let units = guid
+                .chunks_exact(2)
+                .map(|unit| u16::from_le_bytes([unit[0], unit[1]]));
+            let bucket = usize::from(name_hash(units)) % 32;
+            let entry = offset as usize;
+            self.data[entry..entry + 4]
+                .copy_from_slice(&self.template_buckets[bucket].to_le_bytes());
+            self.template_buckets[bucket] = offset;
         }
         self.templates.extend(footprint.templates.iter().copied());
         self.last_record = start;
@@ -827,13 +873,38 @@ impl ChunkWriter {
     /// (first 1, last 0), which says nothing about its records' IDs
     /// (`EvtxChunkHeader::record_id_range`): so the parser neither starts a log at it nor stops
     /// at a record before its free space.
-    pub(super) fn finish(mut self) -> Vec<u8> {
+    pub(super) fn finish(self) -> Vec<u8> {
+        let records = self.records;
+        self.finish_with(1, records, 1, 0)
+    }
+
+    /// The chunk of a log, with a header as Windows writes it: its records are numbered from
+    /// `first_number` on, in the order written, and its ID range is that of the first and the
+    /// last record written, which must be in the order of their IDs.
+    pub(super) fn finish_numbered(self, first_number: u64) -> Vec<u8> {
+        let last_number = first_number + self.records.saturating_sub(1);
+        let (first_id, last_id) = (self.first_id.unwrap_or(1), self.last_id);
+        self.finish_with(first_number, last_number, first_id, last_id)
+    }
+
+    /// The number of records written.
+    pub(super) fn records(&self) -> u64 {
+        self.records
+    }
+
+    fn finish_with(
+        mut self,
+        first_number: u64,
+        last_number: u64,
+        first_id: u64,
+        last_id: u64,
+    ) -> Vec<u8> {
         let data = &mut self.data;
         data[..8].copy_from_slice(b"ElfChnk\0");
-        data[8..16].copy_from_slice(&1u64.to_le_bytes());
-        data[16..24].copy_from_slice(&self.records.to_le_bytes());
-        data[24..32].copy_from_slice(&1u64.to_le_bytes());
-        data[32..40].copy_from_slice(&0u64.to_le_bytes());
+        data[8..16].copy_from_slice(&first_number.to_le_bytes());
+        data[16..24].copy_from_slice(&last_number.to_le_bytes());
+        data[24..32].copy_from_slice(&first_id.to_le_bytes());
+        data[32..40].copy_from_slice(&last_id.to_le_bytes());
         data[40..44].copy_from_slice(&128u32.to_le_bytes());
         data[44..48].copy_from_slice(&(self.last_record as u32).to_le_bytes());
         data[48..52].copy_from_slice(&(self.pos as u32).to_le_bytes());
@@ -841,6 +912,9 @@ impl ChunkWriter {
         data[52..56].copy_from_slice(&events.to_le_bytes());
         for (i, offset) in self.buckets.iter().enumerate() {
             data[128 + i * 4..132 + i * 4].copy_from_slice(&offset.to_le_bytes());
+        }
+        for (i, offset) in self.template_buckets.iter().enumerate() {
+            data[384 + i * 4..388 + i * 4].copy_from_slice(&offset.to_le_bytes());
         }
         let header = crate::evtx_chunk::chunk_header_crc(data);
         data[124..128].copy_from_slice(&header.to_le_bytes());
@@ -886,6 +960,9 @@ impl Out<'_> {
         self.put(&record.event_record_id.to_le_bytes())?;
         self.put(&record.filetime.to_le_bytes())?;
         self.stream(record.body, templates)?;
+        // Windows pads each record to a multiple of 8 bytes with zeros after its BinXML.
+        let padding = (8 - (self.pos + 4 - start) % 8) % 8;
+        self.put(&[0; 8][..padding])?;
         let size = (self.pos + 4 - start) as u32;
         self.put(&size.to_le_bytes())?;
         self.patch_u32(start + 4, size);

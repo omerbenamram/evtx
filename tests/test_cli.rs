@@ -683,3 +683,109 @@ fn it_carves_and_names_the_chunks_of_a_log_that_ntfs_compressed() {
     assert_eq!(status, Some(0));
     assert_eq!(carved, intact);
 }
+
+#[test]
+fn it_rebuilds_the_logs_of_a_carve_into_a_directory() {
+    // Two copies of the Security log of the same computer, one of them NTFS compressed, with
+    // record IDs that start again at 1: they come out as two generations.
+    let d = tempdir().unwrap();
+    let mut image = vec![0x5a; 1000];
+    image.extend_from_slice(&std::fs::read(regular_sample()).unwrap()[4096..]);
+    image.resize(image.len().next_multiple_of(512), 0);
+    image.extend(
+        std::fs::read(samples_dir().join("ntfs_compressed/post-Security_c512.bin")).unwrap(),
+    );
+    let image_path = d.path().join("image.bin");
+    std::fs::write(&image_path, &image).unwrap();
+    let out = d.path().join("logs");
+    let rebuild = |extra: &[&str]| {
+        Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+            .args(["--carve", "--rebuild"])
+            .arg(&out)
+            .args(extra)
+            .arg(&image_path)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let output = rebuild(&[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    // The records are in the files, not on stdout.
+    assert!(output.stdout.is_empty());
+    assert!(stderr.contains("Rebuilt 4 logs in "), "{stderr}");
+    assert!(
+        stderr.contains("Security_WIN-03DLIIOFRRA.evtx: 2219 records, IDs 43 to 2261"),
+        "{stderr}"
+    );
+    let mut names: Vec<String> = std::fs::read_dir(&out)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "Security_37L4247F27-25_gen1.evtx",
+            "Security_37L4247F27-25_gen2.evtx",
+            "Security_John-PC.evtx",
+            "Security_WIN-03DLIIOFRRA.evtx",
+            "rebuild-report.json"
+        ]
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join("rebuild-report.json")).unwrap()).unwrap();
+    let logs = report["logs"].as_array().unwrap();
+    assert_eq!(logs.len(), 4);
+    let john = logs
+        .iter()
+        .find(|log| log["file"] == "Security_John-PC.evtx")
+        .unwrap();
+    assert_eq!(john["records"], 88, "{john}");
+    assert_eq!(john["sources"]["compressed_chunk"], 88, "{john}");
+    // Each log reads with its CRC32s checked.
+    let (status, records, stderr) = dump_jsonl(&[
+        "--validate-checksums".as_ref(),
+        out.join("Security_WIN-03DLIIOFRRA.evtx").as_os_str(),
+    ]);
+    assert_eq!(status, Some(0), "{stderr}");
+    assert_eq!(records.lines().count(), 2219);
+
+    // Again: the directory holds files now, and without a terminal to ask, nothing is replaced.
+    let before = std::fs::read(out.join("Security_John-PC.evtx")).unwrap();
+    std::fs::write(out.join("Security_John-PC.evtx"), b"changed").unwrap();
+    let output = rebuild(&[]);
+    assert!(!output.status.success());
+    assert_eq!(
+        std::fs::read(out.join("Security_John-PC.evtx")).unwrap(),
+        b"changed"
+    );
+    let output = rebuild(&["--no-confirm-overwrite"]);
+    assert!(output.status.success());
+    assert_eq!(
+        std::fs::read(out.join("Security_John-PC.evtx")).unwrap(),
+        before
+    );
+
+    // It refuses `-f`, which it has no records for.
+    let output = rebuild(&["-f", d.path().join("x.xml").to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn it_rebuilds_a_log_file() {
+    let d = tempdir().unwrap();
+    let out = d.path().join("logs");
+    let output = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+        .arg("--rebuild")
+        .arg(&out)
+        .arg(samples_dir().join("post-Security.evtx"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let (_, rebuilt_a, _) = dump_jsonl(&[out.join("Security_37L4247F27-25.evtx").as_os_str()]);
+    let (_, rebuilt_b, _) = dump_jsonl(&[out.join("Security_John-PC.evtx").as_os_str()]);
+    let (_, intact, _) = dump_jsonl(&[samples_dir().join("post-Security.evtx").as_os_str()]);
+    assert_eq!(rebuilt_a + &rebuilt_b, intact);
+}

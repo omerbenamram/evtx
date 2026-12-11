@@ -5,6 +5,7 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 use dialoguer::Confirm;
 use indoc::indoc;
 
+use evtx::carve::rebuild::{DirectorySink, LogSink, RebuildReport};
 use evtx::carve::{CarveOptions, CarvedEvtx};
 use evtx::err::EvtxError;
 use evtx::{AnsiCodec, EvtxParser, ParserSettings, RenderedChunk, RenderedChunkItem};
@@ -68,6 +69,9 @@ struct EvtxDump {
     carve: bool,
     /// The `--wevt-cache`, which carving also finds lone records' templates in.
     wevt_cache: Option<std::sync::Arc<evtx::wevt_templates::WevtCache>>,
+    /// `--rebuild`: where to write the logs instead of printing the records, and whether files
+    /// there may be replaced.
+    rebuild: Option<(PathBuf, bool)>,
 }
 
 impl EvtxDump {
@@ -182,6 +186,11 @@ impl EvtxDump {
             })
             .transpose()?;
 
+        let rebuild = matches
+            .get_one::<PathBuf>("rebuild")
+            .map(|dir| Self::check_rebuild_dir(dir, !matches.get_flag("no-confirm-overwrite")))
+            .transpose()?;
+
         let carve = matches.get_flag("carve");
         let recover_records = matches.get_flag("recover-records");
         if mta.is_some() && (carve || recover_records) {
@@ -215,6 +224,7 @@ impl EvtxDump {
             missing: Incomplete::default(),
             carve,
             wevt_cache,
+            rebuild,
         })
     }
 
@@ -308,13 +318,18 @@ impl EvtxDump {
                     record.template
                 );
             }
-            let parser = EvtxParser::from_read_seek(&mut carved).with_context(|| {
-                format!(
-                    "Failed to read the chunks carved from {}",
-                    self.input.display()
-                )
-            })?;
-            self.dump(parser)?;
+            if self.rebuild.is_some() {
+                let report = self.rebuild(|settings, sink| carved.rebuild(settings, sink))?;
+                self.report_rebuild(&report)?;
+            } else {
+                let parser = EvtxParser::from_read_seek(&mut carved).with_context(|| {
+                    format!(
+                        "Failed to read the chunks carved from {}",
+                        self.input.display()
+                    )
+                })?;
+                self.dump(parser)?;
+            }
             // Known once their chunks have been read.
             let left_out = carved.lone_records_left_out();
             if left_out > 0 {
@@ -327,6 +342,12 @@ impl EvtxDump {
             }
             return self.finish();
         }
+        if self.rebuild.is_some() {
+            let report = self
+                .rebuild(|settings, sink| evtx::carve::rebuild::rebuild(input, settings, sink))?;
+            self.report_rebuild(&report)?;
+            return self.finish();
+        }
         let parser = if Self::is_stdin_input(&self.input) {
             EvtxParser::from_read_seek(input).context("Failed to parse EVTX data from stdin")
         } else {
@@ -335,6 +356,141 @@ impl EvtxDump {
         }?;
         self.dump(parser)?;
         self.finish()
+    }
+
+    /// Refuse a `--rebuild` directory that this run can't or mustn't write into, without
+    /// touching it. A directory that holds files already is written into only when the user
+    /// agrees (or passed `--no-confirm-overwrite`): files there with the names of the logs are
+    /// replaced. Gives the directory and whether files there may be replaced.
+    fn check_rebuild_dir(dir: &Path, prompt: bool) -> Result<(PathBuf, bool)> {
+        if dir.exists() && !dir.is_dir() {
+            bail!(
+                "--rebuild needs a directory, and {} is not one",
+                dir.display()
+            );
+        }
+        let has_files = dir.is_dir()
+            && fs::read_dir(dir)
+                .with_context(|| format!("Failed to read the directory {}", dir.display()))?
+                .next()
+                .is_some();
+        if !has_files {
+            return Ok((dir.to_path_buf(), false));
+        }
+        if prompt {
+            match Confirm::new()
+                .with_prompt(format!(
+                    "{} is not empty: replace the files there that have the names of the rebuilt logs?",
+                    dir.display()
+                ))
+                .default(false)
+                .interact()
+            {
+                Ok(true) => {}
+                Ok(false) => bail!("Cancelled"),
+                Err(_e) => bail!("Failed to display confirmation prompt"),
+            }
+        }
+        Ok((dir.to_path_buf(), true))
+    }
+
+    /// Runs `rebuild` into the `--rebuild` directory, then writes its report there.
+    fn rebuild(
+        &self,
+        rebuild: impl FnOnce(
+            &ParserSettings,
+            &mut RebuildSink,
+        ) -> Result<RebuildReport, evtx::carve::rebuild::RebuildError>,
+    ) -> Result<RebuildReport> {
+        let (dir, overwrite) = self.rebuild.clone().expect("--rebuild");
+        let sink = DirectorySink::new(&dir)
+            .with_context(|| format!("Failed to create the directory {}", dir.display()))?
+            .overwrite(overwrite);
+        let mut sink = RebuildSink {
+            inner: sink,
+            input: (!Self::is_stdin_input(&self.input)).then(|| self.input.clone()),
+        };
+        let report = rebuild(&self.parser_settings, &mut sink)
+            .with_context(|| format!("Failed to rebuild the logs of {}", self.input.display()))?;
+        let path = dir.join(REBUILD_REPORT);
+        let mut options = File::options();
+        options.write(true);
+        if overwrite {
+            options.create(true).truncate(true);
+        } else {
+            options.create_new(true);
+        }
+        let mut file = options
+            .open(&path)
+            .with_context(|| format!("Failed to create {}", path.display()))?;
+        serde_json::to_writer_pretty(&mut file, &report.to_json())?;
+        writeln!(file)?;
+        Ok(report)
+    }
+
+    /// The summary of a rebuild, on stderr, and what it left out.
+    fn report_rebuild(&mut self, report: &RebuildReport) -> Result<()> {
+        let (dir, _) = self.rebuild.clone().expect("--rebuild");
+        eprintln!(
+            "Rebuilt {} logs in {} (report: {})",
+            report.logs.len(),
+            dir.display(),
+            dir.join(REBUILD_REPORT).display()
+        );
+        let time = |t: evtx::Timestamp| t.strftime("%Y-%m-%d %H:%M:%S").to_string();
+        for log in &report.logs {
+            let missing = match log.missing.len() {
+                0 => "no IDs missing".to_string(),
+                gaps => format!(
+                    "{} IDs missing in {gaps} gap{}",
+                    log.missing_records(),
+                    if gaps == 1 { "" } else { "s" }
+                ),
+            };
+            let sources = &log.sources;
+            let found = [
+                (sources.chunk, "in chunks"),
+                (sources.compressed_chunk, "in compressed chunks"),
+                (sources.slack, "in chunk slack"),
+                (sources.lone_record, "lone"),
+            ]
+            .iter()
+            .filter(|(count, _)| *count > 0)
+            .map(|(count, place)| format!("{count} {place}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+            eprintln!(
+                "  {}: {} record{}, IDs {} to {} ({} to {} UTC), {missing}; {found}",
+                log.file_name,
+                log.records,
+                if log.records == 1 { "" } else { "s" },
+                log.first.event_record_id,
+                log.last.event_record_id,
+                time(log.first.timestamp),
+                time(log.last.timestamp),
+            );
+        }
+        if report.duplicates > 0 {
+            eprintln!(
+                "Dropped {} copies of records found more than once",
+                report.duplicates
+            );
+        }
+        let left_out = report.records_left_out();
+        if left_out > 0 {
+            eprintln!(
+                "Left out {left_out} records that could not be read or written again \
+                 ({} unreadable, {} with names or templates that can't be read, {} too large \
+                 for a chunk, {} past the limit of files; see the warnings with -v)",
+                report.unreadable_records,
+                report.not_rewritten,
+                report.too_large,
+                report.over_limit
+            );
+        }
+        self.missing.records += left_out;
+        self.missing.chunks += report.unreadable_chunks;
+        Ok(())
     }
 
     /// Fails when something is missing from the output: a script must be able to tell.
@@ -660,6 +816,39 @@ fn main() -> Result<()> {
     }
 }
 
+/// The name of the report that `--rebuild` writes next to the logs.
+const REBUILD_REPORT: &str = "rebuild-report.json";
+
+/// The `--rebuild` directory, which never replaces the input with a log.
+struct RebuildSink {
+    inner: DirectorySink,
+    input: Option<PathBuf>,
+}
+
+impl LogSink for RebuildSink {
+    type File = File;
+
+    fn create(&mut self, file_name: &str) -> io::Result<File> {
+        let path = self.inner.dir().join(file_name);
+        if let Some(input) = &self.input
+            && same_file::is_same_file(input, &path).unwrap_or(false)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "{} is the input of this run: refusing to replace it",
+                    path.display()
+                ),
+            ));
+        }
+        self.inner.create(file_name)
+    }
+
+    fn finish(&mut self, file_name: &str, file: File) -> io::Result<()> {
+        self.inner.finish(file_name, file)
+    }
+}
+
 /// The exit status of a run that wrote everything it could read, but could not read it all.
 /// A failure that stops the run exits with 1, and clap exits with 2 for arguments it refuses.
 const INCOMPLETE_EXIT_CODE: i32 = 3;
@@ -771,6 +960,24 @@ fn run_cli() -> Result<()> {
                 --wevt-cache. A record whose template is found nowhere comes out with its values under
                 <UnknownTemplate>, one <ValueN Type=\"...\"> element each. With -v, it lists each such
                 record and where its template came from.")),
+        )
+        .arg(
+            Arg::new("rebuild")
+                .long("rebuild")
+                .value_name("DIR")
+                .value_parser(clap::value_parser!(PathBuf))
+                .conflicts_with_all(["output-target", "event-ranges"])
+                .help(indoc!("Writes the records as EVTX files into DIR, one for each log, instead of printing them.
+                A log is a Channel on a Computer, as each record's System element names them: Security_PC1.evtx,
+                Microsoft-Windows-Sysmon%4Operational_PC1.evtx. Records whose System element can't be read go to
+                unknown-log.evtx. A log whose record IDs repeat with other records (it was cleared and started again)
+                comes out in one file for each generation (_gen1, _gen2, ...). A record found more than once is
+                written once. Also writes rebuild-report.json: for each file, its records, first and last record
+                ID and time, where they were found, and each range of record IDs that is missing, with the times
+                of the records on either side; and prints a summary. Works with --carve, and on an EVTX file
+                (the records of a damaged log come out in new, undamaged files). Takes --recover-records and
+                --validate-checksums. DIR is created if needed; if it holds files, asks before replacing those
+                with the same names, unless --no-confirm-overwrite.")),
         )
         .arg(
             Arg::new("no-indent")
