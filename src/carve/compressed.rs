@@ -156,9 +156,13 @@ pub(super) fn unit_start(bytes: &[u8]) -> bool {
     let (Some(&low), Some(&high)) = (bytes.first(), bytes.get(1)) else {
         return false;
     };
-    let Some((compressed, len)) = lznt1::parse_header(u16::from_le_bytes([low, high])) else {
+    let Some(header) = lznt1::parse_header(u16::from_le_bytes([low, high])) else {
         return false;
     };
+    let (compressed, len) = (
+        header.encoding == lznt1::Encoding::Compressed,
+        header.payload_len,
+    );
     if compressed && bytes.get(2).is_none_or(|flags| flags & 1 != 0) {
         return false;
     }
@@ -434,8 +438,34 @@ mod tests {
     use super::super::tests::Counting;
     use super::super::{CHUNK_MAGIC, CarvedEvtx};
     use super::*;
+    use crate::carve::ChunkOrigin;
     use crate::evtx_parser::EVTX_FILE_HEADER_SIZE;
     use crate::{EvtxParser, ParserSettings};
+
+    /// What [`CarvedEvtx::chunk_origin`] says of a chunk decoded from LZNT1 data.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Lznt1Chunk {
+        offset: u64,
+        compressed_len: u64,
+        cluster_size: Option<u32>,
+    }
+
+    /// Chunk `n` of `carved`, if it was decoded from LZNT1 data.
+    fn compressed_chunk<R: Read + Seek>(carved: &CarvedEvtx<R>, n: u64) -> Option<Lznt1Chunk> {
+        match carved.chunk_origin(n)? {
+            ChunkOrigin::Lznt1 {
+                offset,
+                compressed_len,
+                cluster_size,
+                ..
+            } => Some(Lznt1Chunk {
+                offset,
+                compressed_len,
+                cluster_size,
+            }),
+            _ => None,
+        }
+    }
 
     /// `samples/post-Security.evtx` (two chunks, 126 records) on NTFS volumes with each cluster
     /// size, compressed: the clusters of the volume that hold it, as
@@ -506,7 +536,7 @@ mod tests {
             let carved = carve(image.to_vec());
             assert_eq!(carved.chunk_offsets().len(), 2, "{cluster_size}");
             for (n, &offset) in carved.chunk_offsets().iter().enumerate() {
-                let compressed = carved.compressed_chunk(n).unwrap();
+                let compressed = compressed_chunk(&carved, n as u64).unwrap();
                 assert_eq!(compressed.offset, offset);
                 // The records of the second chunk end 25080 bytes into it, in the first
                 // compression unit with 2 and 4 KiB clusters: they do not tell those apart.
@@ -527,7 +557,7 @@ mod tests {
                 assert!(compressed.compressed_len < 24 * 1024, "{compressed:?}");
                 assert!(image[offset as usize + 3..].starts_with(CHUNK_MAGIC));
             }
-            assert_eq!(carved.compressed_chunk(2), None);
+            assert_eq!(compressed_chunk(&carved, 2), None);
             let parser = EvtxParser::from_read_seek(carved).unwrap();
             assert_eq!(records(parser), expected, "{cluster_size}");
         }
@@ -656,12 +686,12 @@ mod tests {
         source.extend_from_slice(&noise(1000));
         let carved = carve(source);
         let chunk_offset = carved.chunk_offsets()[0];
-        assert!(carved.compressed_chunk(0).is_some());
+        assert!(compressed_chunk(&carved, 0).is_some());
         let found = carved.lone_records();
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].offset, at);
         assert_eq!(
-            found[0].template,
+            found[0].template.origin,
             crate::carve::TemplateOrigin::CarvedChunk { chunk_offset }
         );
 
@@ -713,9 +743,9 @@ mod tests {
         let carved = carve(image);
         let offsets = carved.chunk_offsets();
         assert_eq!(offsets.len(), 26 + 2);
-        assert!((0..26).all(|n| carved.compressed_chunk(n).is_none()));
+        assert!((0..26).all(|n| compressed_chunk(&carved, n).is_none()));
         assert_eq!(
-            carved.compressed_chunk(26).unwrap().offset,
+            compressed_chunk(&carved, 26).unwrap().offset,
             compressed_at as u64 + 364
         );
         let parser = EvtxParser::from_read_seek(carved).unwrap();
@@ -758,7 +788,7 @@ mod tests {
             damaged[magic + 15_000] ^= 0x55;
             let carved = carve(damaged);
             assert_eq!(
-                carved.compressed_chunk(0).unwrap().cluster_size,
+                compressed_chunk(&carved, 0).unwrap().cluster_size,
                 Some(cluster_size)
             );
             let found = records_of(EvtxParser::from_read_seek(carved).unwrap());
@@ -839,7 +869,7 @@ mod tests {
         let (image, _, _) = COMPRESSED[3];
         let carved = carve(image[364..].to_vec());
         assert_eq!(carved.chunk_offsets().first(), Some(&0));
-        assert!(carved.compressed_chunk(0).is_some());
+        assert!(compressed_chunk(&carved, 0).is_some());
     }
 
     #[test]
@@ -1022,7 +1052,7 @@ mod tests {
                 [1024, 1024 + EVTX_CHUNK_SIZE as u64],
                 "{before:?}"
             );
-            assert_eq!(carved.compressed_chunk(0), None);
+            assert_eq!(compressed_chunk(&carved, 0), None);
             assert_eq!(
                 records(EvtxParser::from_read_seek(carved).unwrap()),
                 expected,
@@ -1044,7 +1074,7 @@ mod tests {
         image.extend_from_slice(&noise(2 * EVTX_CHUNK_SIZE));
         let mut carved = carve(image);
         assert_eq!(carved.chunk_offsets(), [start as u64]);
-        assert!(carved.compressed_chunk(0).is_some());
+        assert!(compressed_chunk(&carved, 0).is_some());
         let mut read = vec![0u8; EVTX_CHUNK_SIZE];
         carved
             .seek(SeekFrom::Start(EVTX_FILE_HEADER_SIZE as u64))
@@ -1098,7 +1128,7 @@ mod tests {
         // `samples/issue_201.evtx` has one record, which ends 3288 bytes into its chunk.
         let image = include_bytes!("../../samples/ntfs_compressed/issue_201_c4096.bin").to_vec();
         let carved = carve(image.clone());
-        assert_eq!(carved.compressed_chunk(0).unwrap().cluster_size, None);
+        assert_eq!(compressed_chunk(&carved, 0).unwrap().cluster_size, None);
 
         // The sub-blocks after its first one are another log's: they are not this chunk's.
         let (other, _, _) = COMPRESSED[3];
@@ -1134,7 +1164,7 @@ mod tests {
             let image = ntfs_compress(&log_file(&LOG[..EVTX_FILE_HEADER_SIZE], &[chunk]), &volume);
             let mut carved = carve(image);
             assert_eq!(carved.chunk_offsets().len(), 1, "{cluster}");
-            let compressed = carved.compressed_chunk(0).unwrap();
+            let compressed = compressed_chunk(&carved, 0).unwrap();
             assert_eq!(compressed.cluster_size, expected, "{cluster}");
             let mut read = vec![0u8; EVTX_CHUNK_SIZE];
             carved
@@ -1180,7 +1210,10 @@ mod tests {
         let image = ntfs_compress(&log_file(&header, &[chunk]), &volume);
         let carved = carve(image);
         assert_eq!(carved.chunk_offsets().len(), 1);
-        assert_eq!(carved.compressed_chunk(0).unwrap().cluster_size, Some(512));
+        assert_eq!(
+            compressed_chunk(&carved, 0).unwrap().cluster_size,
+            Some(512)
+        );
         assert_eq!(
             records(EvtxParser::from_read_seek(carved).unwrap()),
             log_chunk_records(0)
@@ -1201,9 +1234,9 @@ mod tests {
         let carved = carve(image);
         // Chunk 0 compressed, and chunk 1 from its raw copy, which holds more.
         assert_eq!(carved.chunk_offsets().len(), 2);
-        assert!(carved.compressed_chunk(0).is_some());
+        assert!(compressed_chunk(&carved, 0).is_some());
         assert_eq!(carved.chunk_offsets()[1], raw_at);
-        assert_eq!(carved.compressed_chunk(1), None);
+        assert_eq!(compressed_chunk(&carved, 1), None);
     }
 
     #[test]

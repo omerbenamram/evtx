@@ -713,7 +713,7 @@ fn it_rebuilds_the_logs_of_a_carve_into_a_directory() {
     assert!(output.status.success(), "{stderr}");
     // The records are in the files, not on stdout.
     assert!(output.stdout.is_empty());
-    assert!(stderr.contains("Rebuilt 4 logs in "), "{stderr}");
+    assert!(stderr.contains("Rebuilt 3 logs as 4 files in "), "{stderr}");
     assert!(
         stderr.contains("Security_WIN-03DLIIOFRRA.evtx: 2219 records, IDs 43 to 2261"),
         "{stderr}"
@@ -726,7 +726,7 @@ fn it_rebuilds_the_logs_of_a_carve_into_a_directory() {
     assert_eq!(
         names,
         [
-            "Security_37L4247F27-25_gen1.evtx",
+            "Security_37L4247F27-25.evtx",
             "Security_37L4247F27-25_gen2.evtx",
             "Security_John-PC.evtx",
             "Security_WIN-03DLIIOFRRA.evtx",
@@ -735,11 +735,13 @@ fn it_rebuilds_the_logs_of_a_carve_into_a_directory() {
     );
     let report: serde_json::Value =
         serde_json::from_slice(&std::fs::read(out.join("rebuild-report.json")).unwrap()).unwrap();
-    let logs = report["logs"].as_array().unwrap();
-    assert_eq!(logs.len(), 4);
-    let john = logs
+    let files = report["files"].as_array().unwrap();
+    assert_eq!(files.len(), 4);
+    assert_eq!(report["incomplete"], false, "{report}");
+    assert_eq!(report["records_left_out"], 0, "{report}");
+    let john = files
         .iter()
-        .find(|log| log["file"] == "Security_John-PC.evtx")
+        .find(|file| file["file_name"] == "Security_John-PC.evtx")
         .unwrap();
     assert_eq!(john["records"], 88, "{john}");
     assert_eq!(john["sources"]["compressed_chunk"], 88, "{john}");
@@ -774,9 +776,69 @@ fn it_rebuilds_the_logs_of_a_carve_into_a_directory() {
         "{stderr}"
     );
 
-    // It refuses `-f`, which it has no records for.
-    let output = rebuild(&["-f", d.path().join("x.xml").to_str().unwrap()]);
-    assert_eq!(output.status.code(), Some(2));
+    // It refuses the options that it would not honour: `-f`, which it has no records for,
+    // the options that only shape the records printed, and stopping at the first error.
+    for extra in [
+        &["-f", d.path().join("x.xml").to_str().unwrap()][..],
+        &["-o", "xml"],
+        &["--no-indent"],
+        &["--separate-json-attributes"],
+        &["--stop-after-one-error"],
+        &["--events", "1-5"],
+    ] {
+        let output = rebuild(extra);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{extra:?}: {stderr}");
+        assert!(
+            stderr.contains("cannot be used with"),
+            "{extra:?}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn a_rebuild_that_leaves_records_out_says_so_in_its_report_and_exit_status() {
+    // The `--carve` of an image with a damaged chunk: the records it could not read are left
+    // out, the report says so, and the exit status matches it.
+    let d = tempdir().unwrap();
+    let mut log = std::fs::read(samples_dir().join("security.evtx")).unwrap();
+    // Damage a record header in the first chunk past its CRC32s: the parser cannot read it.
+    let record = 4096 + 512;
+    log[record + 4..record + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+    let mut image = vec![0x5a; 1000];
+    image.extend_from_slice(&log[4096..]);
+    let image_path = d.path().join("image.bin");
+    std::fs::write(&image_path, &image).unwrap();
+    let out = d.path().join("logs");
+    let output = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+        .args(["--carve", "--rebuild"])
+        .arg(&out)
+        .arg(&image_path)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join("rebuild-report.json")).unwrap()).unwrap();
+    assert_eq!(report["incomplete"], true, "{report}");
+    assert!(report["records_left_out"].as_u64().unwrap() > 0, "{report}");
+    assert_eq!(output.status.code(), Some(3), "{stderr}");
+}
+
+#[test]
+fn a_wevt_cache_needs_a_carve_to_rebuild() {
+    let d = tempdir().unwrap();
+    let output = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+        .arg("--rebuild")
+        .arg(d.path().join("logs"))
+        .arg("--wevt-cache")
+        .arg(d.path().join("cache"))
+        .arg(samples_dir().join("post-Security.evtx"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(!d.path().join("logs").exists());
 }
 
 #[test]

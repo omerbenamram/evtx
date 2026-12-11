@@ -57,20 +57,22 @@ const MAX_MANIFESTS: usize = 1 << 16;
 const MAX_TEMPLATES: usize = 1 << 20;
 
 /// A template manifest that [`CarvedEvtx`](super::CarvedEvtx) found in the source: the
-/// `WEVT_TEMPLATE` resource of an event provider's DLL or EXE (see the [module
-/// docs](super#template-manifests)).
+/// `WEVT_TEMPLATE` resource of an event provider's DLL or EXE (see
+/// [Template manifests](super#template-manifests)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CarvedManifest {
-    /// Where in the source it starts: its `CRIM` magic.
+    /// The source offset of the manifest's `CRIM` magic.
     pub offset: u64,
-    /// Its size, as its header says. The source can hold less of it: it ends there, or the
-    /// DLL is fragmented. At most 16 MiB of it is read.
-    pub size: u32,
-    /// How many template definitions (`TEMP`) of it the source holds whole. A template is read
-    /// from it only when a lone record needs it, so some of these may not parse. Never 0: a
-    /// manifest without any is not listed.
-    pub templates: usize,
+    /// The manifest's size as its header declares it. The source can hold less: it ends
+    /// first, or the DLL is fragmented. At most 16 MiB of a manifest is read.
+    pub declared_size: u32,
+    /// How many template definitions (`TEMP`) of the manifest the source holds whole. Never
+    /// 0: a manifest without any is not listed. Not all of them are used for lone records:
+    /// each is read during the scan, and one that does not read as a whole template is
+    /// dropped, as is one past the first 4 kept with its GUID or past the 2^20 kept from all
+    /// manifests.
+    pub listed_template_count: usize,
 }
 
 /// A template of a manifest found in the source, read from there when a lone record needs it.
@@ -417,8 +419,8 @@ impl ManifestScan {
         );
         self.manifests.push(CarvedManifest {
             offset,
-            size,
-            templates: temps.len(),
+            declared_size: size,
+            listed_template_count: temps.len(),
         });
     }
 
@@ -684,7 +686,10 @@ pub(super) mod tests {
         let mut temps = vec![(guid, cut); CANDIDATES_KEPT];
         temps.push((guid, binxml));
         let found = scanned(&crafted_manifest(&temps));
-        assert_eq!(found.manifests[0].templates, CANDIDATES_KEPT + 1);
+        assert_eq!(
+            found.manifests[0].listed_template_count,
+            CANDIDATES_KEPT + 1
+        );
         let template = &found.templates[..];
         assert_eq!(template.len(), 1);
         let fifth = crafted_manifest(&temps).len() - TEMP_HEADER_SIZE - temps[4].1.len();

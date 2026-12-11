@@ -5,9 +5,9 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 use dialoguer::Confirm;
 use indoc::indoc;
 
-use evtx::carve::{CarveOptions, CarvedEvtx};
+use evtx::carve::{CarveOptions, CarvedEvtx, ChunkOrigin};
 use evtx::err::EvtxError;
-use evtx::rebuild::{DirectorySink, LogSink, RebuildError, RebuildReport};
+use evtx::rebuild::{ExistingFiles, OutputDir, Rebuild, RebuildOptions};
 use evtx::{AnsiCodec, EvtxParser, ParserSettings, RenderedChunk, RenderedChunkItem};
 use log::Level;
 use std::fs::{self, File};
@@ -69,9 +69,14 @@ struct EvtxDump {
     carve: bool,
     /// The `--wevt-cache`, which carving also finds lone records' templates in.
     wevt_cache: Option<std::sync::Arc<evtx::wevt_templates::WevtCache>>,
-    /// `--rebuild`: where to write the logs instead of printing the records, and whether files
-    /// there may be replaced.
-    rebuild: Option<(PathBuf, bool)>,
+    /// `--rebuild`: where to write the logs instead of printing the records, and how.
+    rebuild: Option<RebuildTarget>,
+}
+
+/// What `--rebuild` writes into, and which records it takes.
+struct RebuildTarget {
+    dir: OutputDir,
+    options: RebuildOptions,
 }
 
 impl EvtxDump {
@@ -186,16 +191,29 @@ impl EvtxDump {
             })
             .transpose()?;
 
+        let carve = matches.get_flag("carve");
+        let recover_records = matches.get_flag("recover-records");
         let rebuild = matches
             .get_one::<PathBuf>("rebuild")
             .map(|dir| -> Result<_> {
                 let prompt = !matches.get_flag("no-confirm-overwrite");
-                Ok((dir.clone(), Self::check_rebuild_dir(dir, prompt)?))
+                let existing = Self::check_rebuild_dir(dir, prompt)?;
+                // Neither the input nor the template cache is replaced by a file written.
+                let read = (!Self::is_stdin_input(&input)).then_some(input.as_path());
+                let dir = read
+                    .into_iter()
+                    .chain(wevt_cache_path)
+                    .fold(OutputDir::new(dir).existing_files(existing), |dir, path| {
+                        dir.protect(path)
+                    });
+                let options = RebuildOptions::new()
+                    .threads(num_threads.try_into().expect("u32 -> usize"))
+                    .validate_checksums(validate_checksums)
+                    .recover_records(recover_records)
+                    .ansi_codec(ansi_codec);
+                Ok(RebuildTarget { dir, options })
             })
             .transpose()?;
-
-        let carve = matches.get_flag("carve");
-        let recover_records = matches.get_flag("recover-records");
         if mta.is_some() && (carve || recover_records) {
             eprintln!(
                 "warning: a carved or recovered record may get another event's message unless \
@@ -239,159 +257,44 @@ impl EvtxDump {
 
         let input = self.open_input()?;
         if self.carve {
-            let options = CarveOptions::new().wevt_cache(self.wevt_cache.clone());
+            let options = match &self.wevt_cache {
+                Some(cache) => CarveOptions::new().wevt_cache(cache),
+                None => CarveOptions::new(),
+            };
             let mut carved = CarvedEvtx::with_options(input, options)
                 .with_context(|| format!("Failed to carve chunks from {}", self.input.display()))?;
-            eprintln!(
-                "Carved {} chunks from {}",
-                carved.chunk_offsets().len(),
-                self.input.display()
-            );
-            let reassembled = carved.chunks().filter(|chunk| chunk.reassembled).count();
-            if reassembled > 0 {
-                eprintln!(
-                    "Put together {reassembled} chunks from pieces of the input: their file is \
-                     fragmented where they are (see -v for where the pieces are)"
-                );
+            self.describe_carve(&carved)?;
+            if let Some(target) = self.rebuild.take() {
+                self.rebuild(&target, Rebuild::from_carve(&mut carved))?;
+                return self.finish();
             }
-            let manifests = carved.template_manifests();
-            if !manifests.is_empty() {
-                let templates: usize = manifests.iter().map(|manifest| manifest.templates).sum();
-                eprintln!(
-                    "Found {} template manifests ({templates} templates) of event providers in {}",
-                    manifests.len(),
+            let parser = EvtxParser::from_read_seek(&mut carved).with_context(|| {
+                format!(
+                    "Failed to read the chunks carved from {}",
                     self.input.display()
-                );
-            }
-            let lone = carved.lone_records();
-            let rendered = lone.iter().filter(|record| record.is_rendered()).count();
-            let left_out = lone.len() - rendered;
-            if rendered > 0 {
-                let made_up = lone
-                    .iter()
-                    .filter(|record| record.is_rendered() && record.has_made_up_template())
-                    .count();
-                eprintln!(
-                    "Found {rendered} records outside the carved chunks{}",
-                    match made_up {
-                        0 => String::new(),
-                        n => format!(
-                            "; {n} of them have a template that was not found, and come out \
-                             with their values without names"
-                        ),
-                    }
-                );
-            }
-            if left_out > 0 {
-                eprintln!(
-                    "Left out {left_out} records outside the carved chunks: they are too large \
-                     to write with their templates (see -v for where they are)"
-                );
-                self.missing.records += left_out as u64;
-            }
-            self.missing.unread_bytes = carved.unreadable_bytes();
-            if carved.unreadable_bytes() > 0 {
-                eprintln!(
-                    "{} bytes of {} could not be read and were skipped",
-                    carved.unreadable_bytes(),
-                    self.input.display()
-                );
-            }
-            // Not an empty log: nothing here to dump, which a script should hear about.
-            if carved.chunk_offsets().is_empty() && lone.is_empty() {
-                bail!(
-                    "No EVTX chunks or records were found in {}",
-                    self.input.display()
-                );
-            }
-            for (number, chunk) in carved.chunks().enumerate() {
-                let offset = chunk.offset;
-                match chunk.compressed {
-                    Some(compressed) => log::info!(
-                        "chunk {number}: offset {offset} ({offset:#x}), NTFS-compressed: \
-                         {} bytes of LZNT1 data, {}",
-                        compressed.compressed_len,
-                        compressed.cluster_size.map_or_else(
-                            || "cluster size unknown, only what decodes the same with each"
-                                .to_string(),
-                            |size| format!("{size}-byte clusters")
-                        )
-                    ),
-                    None => log::info!("chunk {number}: offset {offset} ({offset:#x})"),
-                }
-                if chunk.reassembled {
-                    let pieces = carved.chunk_extents(number).unwrap_or_default();
-                    let pieces: Vec<String> = pieces
-                        .iter()
-                        .map(|piece| {
-                            format!(
-                                "{}..{} ({:#x}..{:#x})",
-                                piece.start, piece.end, piece.start, piece.end
-                            )
-                        })
-                        .collect();
-                    log::info!(
-                        "chunk {number}: put together from {} pieces of the input: {}",
-                        pieces.len(),
-                        pieces.join(", ")
-                    );
-                }
-            }
-            for manifest in manifests {
-                let offset = manifest.offset;
-                log::info!(
-                    "template manifest: offset {offset} ({offset:#x}), {} bytes, {} templates",
-                    manifest.size,
-                    manifest.templates
-                );
-            }
-            for record in lone {
-                let offset = record.offset;
-                let chunk = match record.chunk {
-                    Some(chunk) => format!("chunk {chunk}"),
-                    None => "left out: too large with its template".to_string(),
-                };
-                let nested = record
-                    .nested_templates
-                    .iter()
-                    .map(|origin| format!("; nested template {origin}"))
-                    .collect::<String>();
-                log::info!(
-                    "lone record {}: offset {offset} ({offset:#x}), {chunk}, template {}{nested}",
-                    record.event_record_id,
-                    record.template
-                );
-            }
-            if let Some((dir, overwrite)) = self.rebuild.clone() {
-                self.rebuild(&dir, overwrite, |settings, sink| {
-                    carved.rebuild(settings, sink)
-                })?;
-            } else {
-                let parser = EvtxParser::from_read_seek(&mut carved).with_context(|| {
-                    format!(
-                        "Failed to read the chunks carved from {}",
-                        self.input.display()
-                    )
-                })?;
-                self.dump(parser)?;
-            }
+                )
+            })?;
+            self.dump(parser)?;
             // Known once their chunks have been read.
-            let left_out = carved.lone_records_left_out();
+            let losses = carved.lone_record_losses();
+            let left_out = losses.total() - losses.too_large;
             if left_out > 0 {
                 eprintln!(
-                    "Left out {left_out} records outside the carved chunks: they could not be \
-                     read again from {}, or their BinXML could not be read to be written into a \
-                     chunk (see the warnings above)",
-                    self.input.display()
+                    "Left out {left_out} records outside the carved chunks: {} could not be read \
+                     again from {}, {} changed there since the scan, and {} have BinXML that \
+                     could not be read to be written into a chunk (see the warnings above)",
+                    losses.unreadable,
+                    self.input.display(),
+                    losses.changed,
+                    losses.unparsable,
                 );
-                self.missing.records += left_out;
             }
+            self.missing.records += losses.total();
+            self.missing.unread_bytes = carved.unreadable_bytes();
             return self.finish();
         }
-        if let Some((dir, overwrite)) = self.rebuild.clone() {
-            self.rebuild(&dir, overwrite, |settings, sink| {
-                evtx::rebuild::rebuild(input, settings, sink)
-            })?;
+        if let Some(target) = self.rebuild.take() {
+            self.rebuild(&target, Rebuild::from_evtx(input))?;
             return self.finish();
         }
         let parser = if Self::is_stdin_input(&self.input) {
@@ -404,11 +307,161 @@ impl EvtxDump {
         self.finish()
     }
 
+    /// Prints what a carve found on stderr, and with `-v` where each chunk, manifest and lone
+    /// record is. Fails when it found nothing.
+    fn describe_carve<R: Read + Seek>(&self, carved: &CarvedEvtx<R>) -> Result<()> {
+        let input = self.input.display();
+        eprintln!(
+            "Carved {} chunks from {input}",
+            carved.chunk_offsets().len()
+        );
+        let origins =
+            || (0..carved.chunk_count()).filter_map(|n| Some((n, carved.chunk_origin(n)?)));
+        let reassembled = origins()
+            .filter(|(_, origin)| match origin {
+                ChunkOrigin::Raw { extents, .. } | ChunkOrigin::Lznt1 { extents, .. } => {
+                    extents.len() > 1
+                }
+                _ => false,
+            })
+            .count();
+        if reassembled > 0 {
+            eprintln!(
+                "Put together {reassembled} chunks from pieces of the input: their file is \
+                 fragmented where they are (see -v for where the pieces are)"
+            );
+        }
+        let manifests = carved.template_manifests();
+        if !manifests.is_empty() {
+            let templates: usize = manifests
+                .iter()
+                .map(|manifest| manifest.listed_template_count)
+                .sum();
+            eprintln!(
+                "Found {} template manifests of event providers in {input}, which list \
+                 {templates} templates",
+                manifests.len(),
+            );
+        }
+        let lone = carved.lone_records();
+        let planned: Vec<_> = lone
+            .iter()
+            .filter(|record| record.planned_chunk.is_some())
+            .collect();
+        if !planned.is_empty() {
+            let synthetic = planned
+                .iter()
+                .filter(|record| record.has_synthetic_template())
+                .count();
+            eprintln!(
+                "Found {} records outside the carved chunks{}",
+                planned.len(),
+                match synthetic {
+                    0 => String::new(),
+                    n => format!(
+                        "; {n} of them have a template that was not found, and come out \
+                         with their values without names"
+                    ),
+                }
+            );
+        }
+        let too_large = carved.lone_record_losses().too_large;
+        if too_large > 0 {
+            eprintln!(
+                "Left out {too_large} records outside the carved chunks: they are too large \
+                 to write with their templates (see -v for where they are)"
+            );
+        }
+        if carved.unreadable_bytes() > 0 {
+            eprintln!(
+                "{} bytes of {input} could not be read and were skipped",
+                carved.unreadable_bytes(),
+            );
+        }
+        // Not an empty log: nothing here to dump, which a script should hear about.
+        if carved.chunk_offsets().is_empty() && lone.is_empty() {
+            bail!("No EVTX chunks or records were found in {input}");
+        }
+        let pieces = |extents: &[std::ops::Range<u64>]| {
+            if extents.len() > 1 {
+                let pieces: Vec<String> = extents
+                    .iter()
+                    .map(|piece| {
+                        format!(
+                            "{}..{} ({:#x}..{:#x})",
+                            piece.start, piece.end, piece.start, piece.end
+                        )
+                    })
+                    .collect();
+                format!(
+                    "; put together from {} pieces of the input: {}",
+                    pieces.len(),
+                    pieces.join(", ")
+                )
+            } else {
+                String::new()
+            }
+        };
+        for (number, origin) in origins() {
+            match origin {
+                ChunkOrigin::Raw {
+                    offset, extents, ..
+                } => log::info!(
+                    "chunk {number}: offset {offset} ({offset:#x}){}",
+                    pieces(extents)
+                ),
+                ChunkOrigin::Lznt1 {
+                    offset,
+                    extents,
+                    compressed_len,
+                    cluster_size,
+                    ..
+                } => log::info!(
+                    "chunk {number}: offset {offset} ({offset:#x}), NTFS-compressed: \
+                     {compressed_len} bytes of LZNT1 data, {}{}",
+                    cluster_size.map_or_else(
+                        || "cluster size unknown, only what decodes the same with each".to_string(),
+                        |size| format!("{size}-byte clusters")
+                    ),
+                    pieces(extents)
+                ),
+                _ => {}
+            }
+        }
+        for manifest in manifests {
+            let offset = manifest.offset;
+            log::info!(
+                "template manifest: offset {offset} ({offset:#x}), {} bytes declared, {} \
+                 templates listed",
+                manifest.declared_size,
+                manifest.listed_template_count
+            );
+        }
+        for record in lone {
+            let offset = record.offset;
+            let chunk = match record.planned_chunk {
+                Some(chunk) => format!("chunk {chunk}"),
+                None => "left out: too large with its template".to_string(),
+            };
+            let nested = record
+                .nested_templates
+                .iter()
+                .map(|found| format!("; nested template {found}"))
+                .collect::<String>();
+            log::info!(
+                "lone record {}: offset {offset} ({offset:#x}), {chunk}, template {}{nested}",
+                record.event_record_id,
+                record.template
+            );
+        }
+        Ok(())
+    }
+
     /// Refuse a `--rebuild` directory that this run can't or mustn't write into, without
     /// touching it. A directory that holds files already is written into only when the user
-    /// agrees (or passed `--no-confirm-overwrite`): files there with the names of the logs are
-    /// replaced. Gives whether files there may be replaced.
-    fn check_rebuild_dir(dir: &Path, prompt: bool) -> Result<bool> {
+    /// agrees (or passed `--no-confirm-overwrite`): files there with the names of the files
+    /// written are replaced.
+    fn check_rebuild_dir(dir: &Path, prompt: bool) -> Result<ExistingFiles> {
         if dir.exists() && !dir.is_dir() {
             bail!(
                 "--rebuild needs a directory, and {} is not one",
@@ -421,7 +474,7 @@ impl EvtxDump {
                 .next()
                 .is_some();
         if !has_files {
-            return Ok(false);
+            return Ok(ExistingFiles::Refuse);
         }
         if prompt {
             confirm(format!(
@@ -429,80 +482,76 @@ impl EvtxDump {
                 dir.display()
             ))?;
         }
-        Ok(true)
+        Ok(ExistingFiles::Replace)
     }
 
-    /// Runs `rebuild` into `dir` (replacing files there when `overwrite`), writes its report
-    /// there, and prints a summary of it.
-    fn rebuild(
-        &mut self,
-        dir: &Path,
-        overwrite: bool,
-        rebuild: impl FnOnce(&ParserSettings, &mut RebuildSink) -> Result<RebuildReport, RebuildError>,
-    ) -> Result<()> {
-        let sink = DirectorySink::new(dir)
-            .with_context(|| format!("Failed to create the directory {}", dir.display()))?
-            .overwrite(overwrite);
-        let mut sink = RebuildSink {
-            inner: sink,
-            input: (!Self::is_stdin_input(&self.input)).then(|| self.input.clone()),
-        };
-        let report = rebuild(&self.parser_settings, &mut sink)
-            .with_context(|| format!("Failed to rebuild the logs of {}", self.input.display()))?;
-        let report_path = dir.join(REBUILD_REPORT);
-        (|| -> io::Result<()> {
-            let mut file = sink.create(REBUILD_REPORT)?;
-            let written = serde_json::to_writer_pretty(&mut file, &report.to_json())
-                .map_err(io::Error::from)
-                .and_then(|_| writeln!(file));
-            match written {
-                Ok(()) => sink.finish(REBUILD_REPORT, file),
-                Err(err) => {
-                    let _ = sink.abort(REBUILD_REPORT, file);
-                    Err(err)
+    /// Runs `rebuild` into the directory of `target`, writes its report there, and prints a
+    /// summary of it.
+    fn rebuild(&mut self, target: &RebuildTarget, rebuild: Rebuild<'_>) -> Result<()> {
+        let dir = &target.dir;
+        let report = match rebuild.options(target.options.clone()).write_to(dir) {
+            Ok(report) => report,
+            Err(failure) => {
+                if !failure.completed.is_empty() {
+                    eprintln!(
+                        "Wrote {} whole files into {} before the rebuild stopped:",
+                        failure.completed.len(),
+                        dir.path().display()
+                    );
+                    for file in &failure.completed {
+                        eprintln!("  {}", file.file_name);
+                    }
                 }
+                return Err(anyhow::Error::new(failure).context(format!(
+                    "Failed to rebuild the logs of {}",
+                    self.input.display()
+                )));
             }
-        })()
-        .with_context(|| format!("Failed to write {}", report_path.display()))?;
-
+        };
+        let report_path = dir.write_report(&report).with_context(|| {
+            format!(
+                "Failed to write {}",
+                dir.path().join(evtx::rebuild::REPORT_FILE_NAME).display()
+            )
+        })?;
+        let logs: std::collections::HashSet<_> =
+            report.files.iter().map(|file| &file.log).collect();
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
         eprintln!(
-            "Rebuilt {} log{} in {} (report: {})",
-            report.logs.len(),
-            if report.logs.len() == 1 { "" } else { "s" },
-            dir.display(),
+            "Rebuilt {} log{} as {} file{} in {} (report: {})",
+            logs.len(),
+            plural(logs.len()),
+            report.files.len(),
+            plural(report.files.len()),
+            dir.path().display(),
             report_path.display()
         );
         let time = |t: evtx::Timestamp| t.strftime("%Y-%m-%d %H:%M:%S").to_string();
-        for log in &report.logs {
-            let missing = match log.missing.len() {
+        for file in &report.files {
+            let missing = match file.missing.len() {
                 0 => "no IDs missing".to_string(),
                 gaps => format!(
                     "{} IDs missing in {gaps} gap{}",
-                    log.missing_records(),
-                    if gaps == 1 { "" } else { "s" }
+                    file.missing_records(),
+                    plural(gaps)
                 ),
             };
-            let sources = &log.sources;
-            let found = [
-                (sources.chunk, "in chunks"),
-                (sources.compressed_chunk, "in compressed chunks"),
-                (sources.slack, "in chunk slack"),
-                (sources.lone_record, "lone"),
-            ]
-            .iter()
-            .filter(|(count, _)| *count > 0)
-            .map(|(count, place)| format!("{count} {place}"))
-            .collect::<Vec<_>>()
-            .join(", ");
+            let found = file
+                .sources
+                .iter()
+                .filter(|(_, count)| *count > 0)
+                .map(|(source, count)| format!("{count} {source}"))
+                .collect::<Vec<_>>()
+                .join(", ");
             eprintln!(
                 "  {}: {} record{}, IDs {} to {} ({} to {} UTC), {missing}; {found}",
-                log.file_name,
-                log.records,
-                if log.records == 1 { "" } else { "s" },
-                log.first.event_record_id,
-                log.last.event_record_id,
-                time(log.first.timestamp),
-                time(log.last.timestamp),
+                file.file_name,
+                file.records,
+                plural(file.records as usize),
+                file.first.event_record_id,
+                file.last.event_record_id,
+                time(file.first.timestamp),
+                time(file.last.timestamp),
             );
         }
         if report.duplicates > 0 {
@@ -511,37 +560,49 @@ impl EvtxDump {
                 report.duplicates
             );
         }
+        if report.past_log_limit > 0 {
+            eprintln!(
+                "{} records name a log first seen after 4096 others, and are in the unknown \
+                 log's file",
+                report.past_log_limit
+            );
+        }
         if report.generations_not_written > 0 {
             eprintln!(
                 "{} generation{} of a log had no record that could be written, and no file",
                 report.generations_not_written,
-                if report.generations_not_written == 1 {
-                    ""
-                } else {
-                    "s"
-                }
+                plural(report.generations_not_written as usize)
             );
         }
+        let unreadable: u64 = report
+            .inputs
+            .iter()
+            .map(|input| input.unreadable_records)
+            .sum();
+        let lone: u64 = report
+            .inputs
+            .iter()
+            .filter_map(|input| input.carve)
+            .map(|carve| carve.lone_records.total())
+            .sum();
         let left_out = report.records_left_out();
         if left_out > 0 {
             eprintln!(
-                "Left out {left_out} records that could not be read or written again \
-                 ({} unreadable, {} that can't be written to render the same, {} too large \
-                 for a chunk, {} past the limit of files; see the warnings with -v)",
-                report.unreadable_records,
-                report.not_rewritten,
-                report.too_large,
-                report.over_limit
+                "Left out {left_out} records: {unreadable} unreadable, {} that can't be \
+                 written to render the same, {} too large for a chunk, {} past the limit of \
+                 files, {lone} found outside the carved chunks that the carve could not write \
+                 (see the warnings with -v)",
+                report.not_rewritten, report.too_large, report.over_file_limit,
             );
         }
         // Files of another run, which the report does not name, would pass for this run's.
         let written: std::collections::HashSet<&str> = report
-            .logs
+            .files
             .iter()
-            .map(|log| log.file_name.as_str())
+            .map(|file| file.file_name.as_str())
             .collect();
-        let others = fs::read_dir(dir)
-            .with_context(|| format!("Failed to read the directory {}", dir.display()))?
+        let others = fs::read_dir(dir.path())
+            .with_context(|| format!("Failed to read the directory {}", dir.path().display()))?
             .filter_map(|entry| entry.ok())
             .filter(|entry| {
                 let name = entry.file_name();
@@ -553,12 +614,27 @@ impl EvtxDump {
             eprintln!(
                 "warning: {} holds {others} other .evtx file{} that this run did not write and \
                  its report does not list",
-                dir.display(),
-                if others == 1 { "" } else { "s" }
+                dir.path().display(),
+                plural(others)
             );
         }
-        self.missing.records += left_out;
-        self.missing.chunks += report.unreadable_chunks;
+        // The exit status says what the report says.
+        if report.is_incomplete() {
+            self.missing = Incomplete {
+                records: left_out,
+                chunks: report
+                    .inputs
+                    .iter()
+                    .map(|input| input.unreadable_chunks)
+                    .sum(),
+                unread_bytes: report
+                    .inputs
+                    .iter()
+                    .filter_map(|input| input.carve)
+                    .map(|carve| carve.unreadable_bytes)
+                    .sum(),
+            };
+        }
         Ok(())
     }
 
@@ -891,43 +967,6 @@ fn is_same_file(a: &Path, b: &Path) -> bool {
     same_file::is_same_file(a, b).unwrap_or(false)
 }
 
-/// The name of the report that `--rebuild` writes next to the logs.
-const REBUILD_REPORT: &str = "rebuild-report.json";
-
-/// The `--rebuild` directory, which never replaces the input with a log.
-struct RebuildSink {
-    inner: DirectorySink,
-    input: Option<PathBuf>,
-}
-
-impl LogSink for RebuildSink {
-    type File = File;
-
-    fn create(&mut self, file_name: &str) -> io::Result<File> {
-        let path = self.inner.dir().join(file_name);
-        if let Some(input) = &self.input
-            && is_same_file(input, &path)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!(
-                    "{} is the input of this run: refusing to replace it",
-                    path.display()
-                ),
-            ));
-        }
-        self.inner.create(file_name)
-    }
-
-    fn finish(&mut self, file_name: &str, file: File) -> io::Result<()> {
-        self.inner.finish(file_name, file)
-    }
-
-    fn abort(&mut self, file_name: &str, file: File) -> io::Result<()> {
-        self.inner.abort(file_name, file)
-    }
-}
-
 /// The exit status of a run that wrote everything it could read, but could not read it all.
 /// A failure that stops the run exits with 1, and clap exits with 2 for arguments it refuses.
 const INCOMPLETE_EXIT_CODE: i32 = 3;
@@ -1051,18 +1090,32 @@ fn run_cli() -> Result<()> {
                 .long("rebuild")
                 .value_name("DIR")
                 .value_parser(clap::value_parser!(PathBuf))
-                .conflicts_with_all(["output-target", "event-ranges"])
-                .help(indoc!("Writes the records as EVTX files into DIR, one for each log, instead of printing them.
+                // What it can't do: print records, or present them otherwise.
+                .conflicts_with_all([
+                    "output-target",
+                    "event-ranges",
+                    "output-format",
+                    "no-indent",
+                    "separate-json-attributes",
+                    "no-show-record-number",
+                    "mta",
+                    "messages",
+                    "messages-locale",
+                    "stop-after-one-error",
+                ])
+                .help(indoc!("Writes the records as EVTX files into DIR instead of printing them, a set of files for each log.
                 A log is a Channel on a Computer, as each record's System element names them: Security_PC1.evtx,
                 Microsoft-Windows-Sysmon%4Operational_PC1.evtx. Records whose System element does not name both
-                go to unknown-log.evtx. Each record renders as it does when printed. A log whose record IDs repeat with other records (it was cleared and started again)
-                comes out in one file for each generation (_gen1, _gen2, ...). A record found more than once is
-                written once. Also writes rebuild-report.json: for each file, its records, first and last record
-                ID and time, where they were found, and each range of record IDs that is missing, with the times
-                of the records on either side; and prints a summary. Works with --carve, and on an EVTX file
-                (the records of a damaged log come out in new, undamaged files). Takes --recover-records and
-                --validate-checksums. DIR is created if needed; if it holds files, asks before replacing those
-                with the same names, unless --no-confirm-overwrite.")),
+                go to unknown-log.evtx. Each record renders as it does when printed. A log whose record IDs repeat
+                (it was cleared and started again) comes out in a file for each generation: the oldest has the
+                log's name, later ones _gen2, _gen3, ... A record found more than once is written once. Also writes
+                rebuild-report.json: for each file, its records, first and last record ID and time, where they were
+                found, and each range of record IDs that is missing, with the records on either side; and what
+                could not be read or written. Prints a summary, and exits with 3 when anything was lost. Works with
+                --carve, and on an EVTX file (the records of a damaged log come out in new, undamaged files). Takes
+                --recover-records, --validate-checksums, --ansi-codec, --threads, and --wevt-cache with --carve.
+                DIR is created if needed; if it holds files, asks before replacing those with the same names, unless
+                --no-confirm-overwrite. It never replaces INPUT.")),
         )
         .arg(
             Arg::new("no-indent")
@@ -1142,6 +1195,20 @@ fn run_cli() -> Result<()> {
         .subcommand(apply_wevt_cache::command())
         .subcommand(info::command())
         .get_matches();
+
+    // The cache serves only the carve's records found outside every chunk: a rebuild writes
+    // the templates that the chunks hold.
+    if matches.get_one::<PathBuf>("rebuild").is_some()
+        && matches.get_one::<String>("wevt-cache").is_some()
+        && !matches.get_flag("carve")
+    {
+        clap::Error::raw(
+            clap::error::ErrorKind::ArgumentConflict,
+            "--wevt-cache can't be used with --rebuild without --carve: the rebuild writes the \
+             templates that the chunks hold\n",
+        )
+        .exit();
+    }
 
     match matches.subcommand() {
         Some(("extract-wevt-templates", m)) => return extract_wevt_templates::run(m),

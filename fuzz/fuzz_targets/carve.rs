@@ -1,7 +1,7 @@
 #![no_main]
 
 use evtx::EvtxParser;
-use evtx::carve::CarvedEvtx;
+use evtx::carve::{CarvedEvtx, ChunkOrigin};
 use libfuzzer_sys::fuzz_target;
 use std::io::Cursor;
 
@@ -13,14 +13,28 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let _ = carved.template_manifests().len();
-    for (n, chunk) in carved.chunks().enumerate() {
-        let extents = carved.chunk_extents(n).unwrap();
-        assert_eq!(chunk.reassembled, extents.len() > 1);
-        if let Some(compressed) = chunk.compressed {
-            let len: u64 = extents.iter().map(|extent| extent.end - extent.start).sum();
-            assert!(compressed.compressed_len <= len);
+    let _ = carved.lone_record_losses().total();
+    let carved_chunks = carved.chunk_offsets().len() as u64;
+    for n in 0..carved.chunk_count() {
+        match carved.chunk_origin(n).unwrap() {
+            ChunkOrigin::Raw { offset, extents, .. } => {
+                assert!(n < carved_chunks);
+                assert_eq!(extents[0].start, offset);
+            }
+            ChunkOrigin::Lznt1 {
+                extents,
+                compressed_len,
+                ..
+            } => {
+                assert!(n < carved_chunks);
+                let len: u64 = extents.iter().map(|extent| extent.end - extent.start).sum();
+                assert!(compressed_len <= len);
+            }
+            ChunkOrigin::LoneRecords => assert!(n >= carved_chunks),
+            _ => {}
         }
     }
+    assert!(carved.chunk_origin(carved.chunk_count()).is_none());
     let Ok(mut parser) = EvtxParser::from_read_seek(carved) else {
         return;
     };

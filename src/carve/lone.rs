@@ -15,8 +15,8 @@ use super::manifests::{
 };
 use super::portable::{
     ChunkWriter, Fail, Footprint, Names, Packed, RecordToWrite, Request, Space, Template,
-    Templates, Tok, instance_layout, made_up_template, read_chunk_template, read_definition_body,
-    read_stream, read_wevt_template,
+    TemplateIndex, Templates, Tok, instance_layout, made_up_template, read_chunk_template,
+    read_definition_body, read_stream, read_wevt_template,
 };
 use crate::Guid;
 use crate::binxml::tokens::{ends_stream, single_instance_offset, token};
@@ -36,47 +36,46 @@ const WINDOWS_KEPT: usize = 8;
 /// How many templates with one template ID and different GUIDs are tried for an instance.
 const MAX_GUIDS_TRIED: usize = 16;
 
-/// Where the template of a lone record (or of a template instance in one of its values) was
-/// found. See the [module docs](super) for the order in which the sources are tried.
+/// Where the template of a template instance in a lone record was found.
+///
+/// See the [carve module docs](super#lone-records) for the order in which the places are
+/// tried, and [`MatchedBy`] for how the template was matched to the instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TemplateOrigin {
-    /// The record defines it itself.
+    /// The record holds the template's definition.
     Inline,
-    /// Another record of the same lost chunk defines it: its definition is at this offset of
-    /// the source.
+    /// Another lone record of the same lost chunk holds the definition.
     LostChunk {
-        /// Where in the source the definition is.
+        /// The source offset of the definition.
         definition_offset: u64,
     },
-    /// A carved chunk holds a template with the same GUID, or the same template ID and
-    /// substitution types.
+    /// A carved chunk holds the template.
     CarvedChunk {
-        /// Where in the source the chunk is.
+        /// The source offset of the chunk.
         chunk_offset: u64,
     },
-    /// Another lone record defines a template with the same GUID, or the same template ID and
-    /// substitution types.
+    /// Another lone record, of another lost chunk, holds the template's definition.
     LoneRecord {
-        /// Where in the source the definition is.
+        /// The source offset of the definition.
         definition_offset: u64,
     },
-    /// The WEVT cache holds a template with the same GUID, or the same template ID and
-    /// substitution types.
+    /// The WEVT cache given in [`CarveOptions::wevt_cache`](super::CarveOptions::wevt_cache)
+    /// holds the template.
     WevtCache {
         /// The template's GUID.
         guid: Guid,
     },
-    /// A template manifest that the source holds (the `WEVT_TEMPLATE` resource of an event
-    /// provider's DLL or EXE, see [`CarvedManifest`](super::CarvedManifest)) has a template
-    /// with the same GUID, or the same template ID and substitution types.
+    /// A template manifest in the source holds the template (see
+    /// [`CarvedManifest`](super::CarvedManifest)).
     Manifest {
-        /// Where in the source the manifest starts.
+        /// The source offset of the manifest.
         manifest_offset: u64,
         /// The template's GUID.
         guid: Guid,
     },
-    /// Found nowhere. The record is rendered with a template that names nothing that was lost:
+    /// No template was found. The carve made one up from the instance's values, which names
+    /// nothing that was lost:
     ///
     /// ```xml
     /// <Event>
@@ -87,12 +86,12 @@ pub enum TemplateOrigin {
     /// </Event>
     /// ```
     ///
-    /// One element `Value<n>` for each value of the template instance, in order, with its value
-    /// type (as the manifest names it: `UnicodeString`, `UInt32`, `HexInt64`, `Sid`,
-    /// `BinXml`, and `…Array` for arrays). An array's element repeats for each of its items, as
-    /// any element whose value is an array does. `TemplateId` is the template ID that the
-    /// instance names, the first 4 bytes of the lost template's GUID.
-    MadeUp,
+    /// Each value of the instance becomes one `Value<n>` element, in order, with its value type
+    /// as a manifest names it (`UnicodeString`, `UInt32`, `HexInt64`, `Sid`, `BinXml`, and
+    /// `...Array` for arrays). An array value repeats its element once for each item.
+    /// `TemplateId` is the template ID that the instance names: the first 4 bytes of the lost
+    /// template's GUID.
+    Synthetic,
 }
 
 impl fmt::Display for TemplateOrigin {
@@ -119,50 +118,129 @@ impl fmt::Display for TemplateOrigin {
                 f,
                 "from the template manifest at offset {manifest_offset} ({guid})"
             ),
-            TemplateOrigin::MadeUp => write!(f, "not found, values only"),
+            TemplateOrigin::Synthetic => write!(f, "not found, values only"),
         }
     }
 }
 
-/// A record found outside every carved chunk, and how it was put into the virtual file.
+/// How a template was matched to a template instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MatchedBy {
+    /// The definition that the instance points to was read: in the record itself, or where
+    /// the record's lost chunk held it.
+    Definition,
+    /// A template with the GUID that the instance's definition names. The definition was found
+    /// but could not be used, or only its GUID was readable.
+    Guid,
+    /// A template whose template ID (the first 4 bytes of its GUID) is the one that the
+    /// instance names, and whose substitutions take the instance's value types. The instance
+    /// does not say the full GUID, so another provider's template with the same ID and value
+    /// types would match as well.
+    IdAndValueTypes,
+    /// No template matched: see [`TemplateOrigin::Synthetic`].
+    Synthetic,
+}
+
+/// The template found for a template instance in a lone record: where it came from, and how
+/// it was matched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TemplateResolution {
+    /// Where the template came from.
+    pub origin: TemplateOrigin,
+    /// How it was matched to the instance.
+    pub matched_by: MatchedBy,
+}
+
+impl TemplateResolution {
+    fn new(origin: TemplateOrigin, matched_by: MatchedBy) -> Self {
+        TemplateResolution { origin, matched_by }
+    }
+
+    fn synthetic() -> Self {
+        Self::new(TemplateOrigin::Synthetic, MatchedBy::Synthetic)
+    }
+
+    /// Whether no template was found and one was made up from the values.
+    pub fn is_synthetic(&self) -> bool {
+        self.matched_by == MatchedBy::Synthetic
+    }
+}
+
+impl fmt::Display for TemplateResolution {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let how = match self.matched_by {
+            MatchedBy::Definition => "",
+            MatchedBy::Guid => ", matched by GUID",
+            MatchedBy::IdAndValueTypes => ", matched by template ID and value types",
+            MatchedBy::Synthetic => return write!(f, "{}", self.origin),
+        };
+        write!(f, "{}{how}", self.origin)
+    }
+}
+
+/// A record that the carve found outside every carved chunk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LoneRecord {
-    /// Where in the source the record starts.
+    /// The source offset of the record.
     pub offset: u64,
-    /// Its size, from its header.
+    /// The record's size, from its header.
     pub size: u32,
-    /// Its event record ID, from its record header: the `event_record_id` that the parser
-    /// gives it.
+    /// The record's event record ID, from its header.
     pub event_record_id: u64,
-    /// When it was written, from its record header: the `timestamp` that the parser gives it.
+    /// The record's timestamp, from its header.
     pub timestamp: Timestamp,
-    /// The virtual file's chunk that holds it. `None` for a record that, with its template
-    /// and names written out, no longer fits in a chunk (it is logged, not rendered).
-    pub chunk: Option<u64>,
-    /// Where the template of its template instance was found.
-    pub template: TemplateOrigin,
-    /// Where the templates of the template instances in its BinXML values were found, in
-    /// order. Most records have none.
-    pub nested_templates: Vec<TemplateOrigin>,
+    /// The chunk of the virtual file that the carve planned to write the record into, or
+    /// `None` when the record does not fit in a chunk with its templates and names. A planned
+    /// record can still be missing from its chunk: see [`LoneRecordLosses`].
+    pub planned_chunk: Option<u64>,
+    /// The template of the record's template instance.
+    pub template: TemplateResolution,
+    /// The templates of the template instances in the record's BinXML values, in order. Most
+    /// records have none.
+    pub nested_templates: Vec<TemplateResolution>,
 }
 
 impl LoneRecord {
-    /// Whether the virtual file holds it, so that the parser gives it: `false` for a record
-    /// that does not fit in a chunk with its templates (see [`chunk`](Self::chunk)). A record
-    /// that is left out when its chunk is written, because the source changed or can no longer
-    /// be read, is counted by `CarvedEvtx::lone_records_left_out` instead.
-    pub fn is_rendered(&self) -> bool {
-        self.chunk.is_some()
-    }
-
-    /// Whether the template of its template instance, or of one in its values, was found
-    /// nowhere and made up ([`TemplateOrigin::MadeUp`]): its values come out without their
-    /// names.
-    pub fn has_made_up_template(&self) -> bool {
+    /// Whether no template was found for the record's instance, or for one in its values, so
+    /// that its values come out without their names ([`TemplateOrigin::Synthetic`]).
+    pub fn has_synthetic_template(&self) -> bool {
         std::iter::once(&self.template)
             .chain(&self.nested_templates)
-            .any(|origin| *origin == TemplateOrigin::MadeUp)
+            .any(TemplateResolution::is_synthetic)
+    }
+}
+
+/// The lone records that the carve found but that the virtual file does not give, by reason.
+/// Each record is counted once.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
+pub struct LoneRecordLosses {
+    /// Records that do not fit in a chunk with their templates and names. They are listed in
+    /// [`CarvedEvtx::lone_records`](super::CarvedEvtx::lone_records) without a planned chunk.
+    pub too_large: u64,
+    /// Records that could not be read from the source again.
+    pub unreadable: u64,
+    /// Records whose bytes in the source changed after the scan.
+    pub changed: u64,
+    /// Records whose BinXML could not be read token by token.
+    pub unparsable: u64,
+}
+
+impl LoneRecordLosses {
+    /// How many records were lost in all.
+    pub fn total(&self) -> u64 {
+        self.too_large + self.unreadable + self.changed + self.unparsable
+    }
+
+    fn add(&mut self, loss: Loss) {
+        *match loss {
+            Loss::Unreadable => &mut self.unreadable,
+            Loss::Changed => &mut self.changed,
+            Loss::Unparsable => &mut self.unparsable,
+        } += 1;
     }
 }
 
@@ -713,7 +791,23 @@ enum LeftOut {
     Unparsable,
 }
 
+/// Why a lone record is left out, without the error that says more.
+#[derive(Debug, Clone, Copy)]
+enum Loss {
+    Unreadable,
+    Changed,
+    Unparsable,
+}
+
 impl LeftOut {
+    fn loss(&self) -> Loss {
+        match self {
+            LeftOut::Unreadable(_) => Loss::Unreadable,
+            LeftOut::Changed => Loss::Changed,
+            LeftOut::Unparsable => Loss::Unparsable,
+        }
+    }
+
     fn warn(&self, offset: u64) {
         match self {
             LeftOut::Unreadable(err) => log::warn!(
@@ -788,10 +882,11 @@ pub(super) struct LoneChunks {
     headers: Vec<Box<[u8]>>,
     /// The templates that the records use.
     templates: Vec<Template>,
-    /// How many records were found but left out when the chunks were planned.
-    left_out_planning: u64,
-    /// Where the records start that were left out of a chunk when it was written.
-    left_out_writing: HashSet<u64>,
+    /// The records found but left out when the chunks were planned.
+    planning_losses: LoneRecordLosses,
+    /// The records left out of a chunk when it was written, by their source offset: a chunk
+    /// can be written more than once.
+    writing_losses: HashMap<u64, Loss>,
 }
 
 /// A lone record as its chunk is written: where it is, and the templates found for it.
@@ -814,12 +909,11 @@ struct Replay<'p> {
 }
 
 impl Templates for Replay<'_> {
-    fn find(&mut self, _: &Request<'_>) -> usize {
-        // More instances than before only if the bytes changed, which the key rules out: the
-        // count is checked after.
-        let index = self.templates.get(self.next).copied().unwrap_or(usize::MAX);
+    fn find(&mut self, _: &Request<'_>) -> Result<TemplateIndex, Fail> {
+        // Fewer instances than before are caught after the read.
+        let index = self.templates.get(self.next).copied();
         self.next += 1;
-        index
+        index.ok_or("more template instances than when the record was found")
     }
 
     fn names(&mut self) -> &mut Names {
@@ -838,10 +932,14 @@ impl LoneChunks {
         &self.headers[index]
     }
 
-    /// How many lone records were found but are left out of the chunks: when they were
-    /// planned, and when the chunks written so far were written.
-    pub(super) fn left_out(&self) -> u64 {
-        self.left_out_planning + self.left_out_writing.len() as u64
+    /// The lone records found but left out of the chunks: when they were planned, and when
+    /// the chunks written so far were written.
+    pub(super) fn losses(&self) -> LoneRecordLosses {
+        let mut losses = self.planning_losses;
+        for &loss in self.writing_losses.values() {
+            losses.add(loss);
+        }
+        losses
     }
 
     /// Writes chunk `index` from the records in `source`. A record that can no longer be read
@@ -892,10 +990,12 @@ impl LoneChunks {
             if let Err(cause) = written {
                 cause.warn(record.offset);
                 writer.stand_in(&planned.footprint, templates);
-                left_out.push(record.offset);
+                left_out.push((record.offset, cause.loss()));
             }
         }
-        self.left_out_writing.extend(left_out);
+        for (offset, loss) in left_out {
+            self.writing_losses.entry(offset).or_insert(loss);
+        }
         let mut chunk = writer.finish();
         // The same but for the events CRC32, when a record was left out: so the chunk no
         // longer checks out, as it no longer holds what it did.
@@ -963,7 +1063,7 @@ pub(super) fn build<R: Read + Seek>(
             Ok(read) => read,
             Err(left_out) => {
                 left_out.warn(offset);
-                out.left_out_planning += 1;
+                out.planning_losses.add(left_out.loss());
                 continue;
             }
         };
@@ -981,10 +1081,11 @@ pub(super) fn build<R: Read + Seek>(
                 Packed::Full(full) => end_chunk(&mut out, full, std::mem::take(&mut planned)),
             }
         };
-        let chunk = footprint
+        let planned_chunk = footprint
             .is_some()
             .then(|| first_chunk + out.chunks.len() as u64);
         if footprint.is_none() {
+            out.planning_losses.too_large += 1;
             log::warn!(
                 "carving: the lone record at offset {offset} does not fit in a chunk with its \
                  template"
@@ -996,8 +1097,8 @@ pub(super) fn build<R: Read + Seek>(
             size: header.size,
             event_record_id: header.event_record_id,
             timestamp: filetime_to_timestamp(header.filetime).unwrap_or_default(),
-            chunk,
-            template: origins.next().unwrap_or(TemplateOrigin::MadeUp),
+            planned_chunk,
+            template: origins.next().unwrap_or_else(TemplateResolution::synthetic),
             nested_templates: origins.collect(),
         });
         if let Some(footprint) = footprint {
@@ -1025,8 +1126,8 @@ pub(super) fn build<R: Read + Seek>(
 /// A lone record's BinXML with its templates found.
 struct ReadRecord {
     tokens: Vec<Tok>,
-    /// Where each template was found, in order.
-    origins: Vec<TemplateOrigin>,
+    /// Where each template was found, and how it was matched, in order.
+    origins: Vec<TemplateResolution>,
     /// Each template, in order.
     templates: Vec<usize>,
     /// Where its lost chunk started, when it was read there.
@@ -1057,7 +1158,7 @@ struct Resolver<'s, R> {
     wevt_cache: Option<&'s crate::wevt_templates::WevtCache>,
     manifests: &'s [ManifestTemplate],
     /// Where the templates of the record being read came from, in order.
-    origins: Vec<TemplateOrigin>,
+    origins: Vec<TemplateResolution>,
     /// The templates of the record being read, in order.
     found: Vec<usize>,
     /// Where the lost chunk of the record being read started, when that is known.
@@ -1432,8 +1533,8 @@ impl<R: Read + Seek> Resolver<'_, R> {
         index
     }
 
-    /// The template for `request`, and where it came from.
-    fn find_template(&mut self, request: &Request<'_>) -> (usize, TemplateOrigin) {
+    /// The template for `request`, where it came from and how it was matched.
+    fn find_template(&mut self, request: &Request<'_>) -> (TemplateIndex, TemplateResolution) {
         let id = request.template_id;
         let mut guid = None;
         // The instance's own definition.
@@ -1447,7 +1548,9 @@ impl<R: Read + Seek> Resolver<'_, R> {
                         guid: own_guid,
                         body,
                     });
-                    return (index, TemplateOrigin::Inline);
+                    let found =
+                        TemplateResolution::new(TemplateOrigin::Inline, MatchedBy::Definition);
+                    return (index, found);
                 }
                 Err(err) => log::debug!("carving: a record's own template: {err}"),
             }
@@ -1472,10 +1575,17 @@ impl<R: Read + Seek> Resolver<'_, R> {
                     let definition_offset = base + u64::from(request.def_offset);
                     TemplateOrigin::LostChunk { definition_offset }
                 };
-                return (index, origin);
+                return (
+                    index,
+                    TemplateResolution::new(origin, MatchedBy::Definition),
+                );
             }
         }
         // The same GUID, or else the same ID, with substitutions that take the values.
+        let matched_by = match guid {
+            Some(_) => MatchedBy::Guid,
+            None => MatchedBy::IdAndValueTypes,
+        };
         let groups: Vec<usize> = match guid {
             Some(guid) => self.by_guid.get(&guid).copied().into_iter().collect(),
             // Crafted input can give one template ID many GUIDs; real logs give it one.
@@ -1487,20 +1597,20 @@ impl<R: Read + Seek> Resolver<'_, R> {
             if let Some((index, origin)) = self.group_template(group)
                 && self.templates[index].fits(request.value_types)
             {
-                return (index, origin);
+                return (index, TemplateResolution::new(origin, matched_by));
             }
         }
         let template = made_up_template(id, request.value_types);
-        (self.add_template(template), TemplateOrigin::MadeUp)
+        (self.add_template(template), TemplateResolution::synthetic())
     }
 }
 
 impl<R: Read + Seek> Templates for Resolver<'_, R> {
-    fn find(&mut self, request: &Request<'_>) -> usize {
-        let (index, origin) = self.find_template(request);
-        self.origins.push(origin);
+    fn find(&mut self, request: &Request<'_>) -> Result<TemplateIndex, Fail> {
+        let (index, found) = self.find_template(request);
+        self.origins.push(found);
         self.found.push(index);
-        index
+        Ok(index)
     }
 
     fn names(&mut self) -> &mut Names {

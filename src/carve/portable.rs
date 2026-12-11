@@ -233,10 +233,14 @@ impl<'a> Space<'a> {
     }
 }
 
+/// A template, by its index in the list of templates that a chunk is written with.
+pub(crate) type TemplateIndex = usize;
+
 /// Finds the templates that template instances name.
 pub(crate) trait Templates {
-    /// The index of the template for the instance that `request` describes.
-    fn find(&mut self, request: &Request<'_>) -> usize;
+    /// The template for the instance that `request` describes, or why there is none: then the
+    /// stream that holds the instance can't be read.
+    fn find(&mut self, request: &Request<'_>) -> Result<TemplateIndex, Fail>;
 
     /// The names read so far, which say how names are read.
     fn names(&mut self) -> &mut Names;
@@ -558,7 +562,7 @@ fn read_instance(
         def_offset: layout.def_offset,
         inline: layout.inline.clone(),
         value_types: &value_types,
-    });
+    })?;
     let mut values = Vec::with_capacity(layout.descriptors.len());
     let mut at = layout.values_at;
     for &(size, value_type, padding) in &layout.descriptors {
@@ -653,8 +657,8 @@ pub(crate) fn read_definition_body(
 ) -> Result<Vec<Tok>, Fail> {
     struct NoInstances<'n>(&'n mut Names);
     impl Templates for NoInstances<'_> {
-        fn find(&mut self, _: &Request<'_>) -> usize {
-            unreachable!("a template definition is read without instances")
+        fn find(&mut self, _: &Request<'_>) -> Result<TemplateIndex, Fail> {
+            Err("a template instance in a template definition")
         }
         fn names(&mut self) -> &mut Names {
             self.0

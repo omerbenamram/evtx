@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 
-use evtx::carve::{CarveOptions, CarvedEvtx, TemplateOrigin};
+use evtx::carve::{CarveOptions, CarvedEvtx, LoneRecordLosses, MatchedBy, Scan, TemplateOrigin};
 use evtx::{EvtxParser, ParserSettings};
 
 mod fixtures;
@@ -120,8 +120,12 @@ fn lone_records_render_as_in_the_intact_log() {
     assert_eq!(lone_ids, expected_lone);
     assert_eq!(lone.len(), expected_lone.len(), "no lone record twice");
     for record in &lone {
-        assert!(record.chunk.is_some());
-        assert_ne!(record.template, TemplateOrigin::MadeUp, "{record:?}");
+        assert!(record.planned_chunk.is_some());
+        assert_ne!(
+            record.template.origin,
+            TemplateOrigin::Synthetic,
+            "{record:?}"
+        );
         assert_eq!(
             carved[&record.event_record_id], intact[&record.event_record_id],
             "{record:?}"
@@ -136,7 +140,7 @@ fn lone_records_render_as_in_the_intact_log() {
 #[test]
 fn lone_records_can_be_left_out() {
     let (_, image, _) = damaged_security_log();
-    let (lone, carved) = carve(image.clone(), CarveOptions::new().lone_records(false));
+    let (lone, carved) = carve(image.clone(), CarveOptions::new().scan(Scan::ChunksOnly));
     assert!(lone.is_empty());
     let (_, with_lone) = carve(image, CarveOptions::new());
     assert!(carved.len() < with_lone.len());
@@ -172,18 +176,23 @@ fn a_lost_chunk_lends_its_templates_to_its_records() {
         assert_eq!(ids, expected, "{name}");
         let mut origins = BTreeMap::new();
         for record in &lone {
-            let kind = match record.template {
+            let kind = match record.template.origin {
                 TemplateOrigin::Inline => "inline",
                 TemplateOrigin::LostChunk { .. } => "lost chunk",
                 TemplateOrigin::LoneRecord { .. } => "lone record",
-                TemplateOrigin::MadeUp => "made up",
+                TemplateOrigin::Synthetic => "synthetic",
                 _ => "other",
             };
             *origins.entry(kind).or_insert(0) += 1;
+            // A template read from a definition, in the record or its lost chunk, says so.
+            let matched_by = record.template.matched_by;
+            match record.template.origin {
+                TemplateOrigin::Inline => assert_eq!(matched_by, MatchedBy::Definition),
+                TemplateOrigin::Synthetic => assert_eq!(matched_by, MatchedBy::Synthetic),
+                _ => assert_ne!(matched_by, MatchedBy::Synthetic),
+            }
             let json = &carved[&record.event_record_id];
-            let made_up = record.template == TemplateOrigin::MadeUp
-                || record.nested_templates.contains(&TemplateOrigin::MadeUp);
-            if made_up {
+            if record.has_synthetic_template() {
                 assert!(json.contains("UnknownTemplate"), "{json}");
             } else {
                 assert_eq!(json, &intact[&record.event_record_id], "{name} {record:?}");
@@ -236,7 +245,7 @@ fn a_record_whose_template_is_lost_still_comes_out() {
     }
     assert_eq!(seen, expected);
     for record in &lone {
-        assert_eq!(record.template, TemplateOrigin::MadeUp);
+        assert_eq!(record.template.origin, TemplateOrigin::Synthetic);
         assert_eq!(record.timestamp, intact[&record.event_record_id].1);
     }
 }
@@ -256,15 +265,15 @@ fn a_wevt_cache_gives_lost_templates() {
     let log = sample("2-system-Security-dirty.evtx");
     let intact = intact(&log);
     let (image, expected) = headless_chunk(&log, 1, CLUSTER);
-    let options = CarveOptions::new().wevt_cache(Some(std::sync::Arc::new(cache)));
+    let options = CarveOptions::new().wevt_cache(&cache);
     let (lone, carved) = carve(image, options);
     assert_eq!(lone.len(), expected.len());
     let mut from_cache = 0;
     for record in &lone {
-        if !matches!(
-            record.nested_templates[..],
-            [TemplateOrigin::WevtCache { .. }]
-        ) {
+        let [nested] = &record.nested_templates[..] else {
+            continue;
+        };
+        if !matches!(nested.origin, TemplateOrigin::WevtCache { .. }) {
             continue;
         }
         from_cache += 1;
@@ -290,9 +299,11 @@ fn a_wevt_cache_gives_lost_templates() {
     assert!(from_cache > 50, "{from_cache}");
 }
 
-/// The lone records carved from `records` among noise, what the parser gives of them, and how
-/// many are left out.
-fn carve_crafted(records: &[Vec<u8>]) -> (Vec<evtx::carve::LoneRecord>, Vec<String>, u64) {
+/// The lone records carved from `records` among noise, what the parser gives of them, and the
+/// records that the carve left out.
+fn carve_crafted(
+    records: &[Vec<u8>],
+) -> (Vec<evtx::carve::LoneRecord>, Vec<String>, LoneRecordLosses) {
     let mut image = noise(1000, 3);
     for record in records {
         image.extend_from_slice(record);
@@ -310,7 +321,7 @@ fn carve_crafted(records: &[Vec<u8>]) -> (Vec<evtx::carve::LoneRecord>, Vec<Stri
         })
         .collect();
     drop(parser);
-    (lone, xml, carved.lone_records_left_out())
+    (lone, xml, carved.lone_record_losses())
 }
 
 #[test]
@@ -356,12 +367,19 @@ fn crafted_lone_records_do_not_break_carving() {
     let (lone, xml, left_out) = carve_crafted(&records);
     let ids: Vec<u64> = lone.iter().map(|record| record.event_record_id).collect();
     assert_eq!(ids, [3, 4, 5, 6, 8]);
-    assert_eq!(left_out, 1);
+    // The record nested too deep to write, and the one too large for a chunk.
+    assert_eq!(left_out.unparsable, 1, "{left_out:?}");
+    assert_eq!(left_out.too_large, 1, "{left_out:?}");
+    assert_eq!(left_out.total(), 2, "{left_out:?}");
     for record in &lone[..4] {
-        assert_eq!(record.template, TemplateOrigin::MadeUp, "{record:?}");
-        assert!(record.chunk.is_some());
+        assert_eq!(
+            record.template.origin,
+            TemplateOrigin::Synthetic,
+            "{record:?}"
+        );
+        assert!(record.planned_chunk.is_some());
     }
-    assert_eq!(lone[4].chunk, None, "too big for a chunk");
+    assert_eq!(lone[4].planned_chunk, None, "too big for a chunk");
     // The records that fit come out, each with its value.
     assert_eq!(xml.len(), 4, "{xml:?}");
     for (record, text) in xml.iter().take(3).zip(["text", "text", "text"]) {
@@ -419,7 +437,10 @@ fn a_template_table_that_loops_does_not_hang_the_search() {
     let carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
     assert_eq!(carved.chunk_offsets(), [0]);
     assert_eq!(carved.lone_records().len(), 1);
-    assert_eq!(carved.lone_records()[0].template, TemplateOrigin::MadeUp);
+    assert_eq!(
+        carved.lone_records()[0].template.origin,
+        TemplateOrigin::Synthetic
+    );
 }
 
 #[test]
@@ -521,9 +542,9 @@ fn many_lone_definitions_and_guids_of_one_template_id_carve_in_linear_time() {
     let elapsed = started.elapsed();
     assert_eq!(lone.len() as u64, 2 * PAIRS);
     for pair in lone.chunks(2) {
-        assert_eq!(pair[0].template, TemplateOrigin::Inline, "{pair:?}");
+        assert_eq!(pair[0].template.origin, TemplateOrigin::Inline, "{pair:?}");
         assert!(
-            matches!(pair[1].template, TemplateOrigin::LostChunk { .. }),
+            matches!(pair[1].template.origin, TemplateOrigin::LostChunk { .. }),
             "{pair:?}"
         );
     }
@@ -610,7 +631,7 @@ fn records_past_a_bad_sector_in_a_carved_chunk_are_lone_records() {
                     TemplateOrigin::Inline,
                     TemplateOrigin::CarvedChunk { chunk_offset }
                 ]
-                .contains(origin),
+                .contains(&origin.origin),
                 "{record:?}"
             );
         }
@@ -619,7 +640,7 @@ fn records_past_a_bad_sector_in_a_carved_chunk_are_lone_records() {
         carved
             .lone_records()
             .iter()
-            .any(|record| record.template == TemplateOrigin::CarvedChunk { chunk_offset })
+            .any(|record| record.template.origin == TemplateOrigin::CarvedChunk { chunk_offset })
     );
     let carved = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
     let mut expected = intact(&log);
@@ -644,7 +665,7 @@ fn a_bad_record_in_a_lone_records_chunk_costs_only_itself() {
         carved
             .lone_records()
             .iter()
-            .all(|record| record.chunk == Some(0))
+            .all(|record| record.planned_chunk == Some(0))
     );
     let mut file = Vec::new();
     carved.read_to_end(&mut file).unwrap();
@@ -676,7 +697,7 @@ fn the_chunks_of_lone_records_read_the_same_each_time() {
     let lone_chunks: BTreeSet<u64> = carved
         .lone_records()
         .iter()
-        .filter_map(|record| record.chunk)
+        .filter_map(|record| record.planned_chunk)
         .collect();
     assert!(lone_chunks.len() > 1, "{lone_chunks:?}");
     let mut first = Vec::new();
@@ -762,7 +783,7 @@ fn change_a_lone_record_after_carving(changed: usize) {
     let mut header = [0u8; 512];
     carved.seek(SeekFrom::Start(chunk)).unwrap();
     carved.read_exact(&mut header).unwrap();
-    assert_eq!(carved.lone_records_left_out(), 0);
+    assert_eq!(carved.lone_record_losses().total(), 0);
     // The record's value changes in the source before its chunk is read: its last byte is
     // before the end of the stream and the copy of the record's size.
     data.borrow_mut()[ends[changed] - 4 - 1 - 1] ^= 0xff;
@@ -771,7 +792,7 @@ fn change_a_lone_record_after_carving(changed: usize) {
     carved.seek(SeekFrom::Start(chunk)).unwrap();
     carved.read_exact(&mut written).unwrap();
     assert!(written[..512] == header[..]);
-    assert_eq!(carved.lone_records_left_out(), 1);
+    assert_eq!(carved.lone_record_losses().total(), 1);
     carved.seek(SeekFrom::Start(0)).unwrap();
     let mut parser = EvtxParser::from_read_seek(&mut carved).unwrap();
     let mut ids = Vec::new();
@@ -787,7 +808,7 @@ fn change_a_lone_record_after_carving(changed: usize) {
     assert_eq!(ids, expected);
     assert_eq!(errors, 1);
     // Counted once, though its chunk was written twice.
-    assert_eq!(carved.lone_records_left_out(), 1);
+    assert_eq!(carved.lone_record_losses().total(), 1);
 }
 
 #[test]
@@ -833,7 +854,7 @@ fn a_lone_record_that_cannot_be_read_again_is_counted() {
         .collect();
     drop(parser);
     assert_eq!(ids, [1, 2, 3, 4, 5, 7, 8, 9, 10]);
-    assert_eq!(carved.lone_records_left_out(), 1);
+    assert_eq!(carved.lone_record_losses().total(), 1);
 }
 
 #[test]
@@ -873,7 +894,7 @@ fn a_record_with_a_bad_sector_in_it_is_not_a_lone_record() {
     let carved = CarvedEvtx::new(source).unwrap();
     assert_eq!(carved.unreadable_bytes(), 4096);
     assert!(carved.lone_records().is_empty());
-    assert_eq!(carved.lone_records_left_out(), 0);
+    assert_eq!(carved.lone_record_losses().total(), 0);
 }
 
 #[test]
@@ -929,7 +950,8 @@ fn a_record_with_a_nested_value_that_cannot_be_read_is_left_out() {
     let (lone, xml, left_out) = carve_crafted(&[record]);
     assert!(lone.is_empty(), "{lone:?}");
     assert!(xml.is_empty(), "{xml:?}");
-    assert_eq!(left_out, 1);
+    assert_eq!(left_out.unparsable, 1, "{left_out:?}");
+    assert_eq!(left_out.total(), 1, "{left_out:?}");
 }
 
 /// The provider binaries of `samples/dlls`, whose template manifests define the event data of
@@ -998,11 +1020,12 @@ fn carve_with_manifests(image: Vec<u8>) -> (Vec<evtx::carve::CarvedManifest>, us
     assert_eq!(carved.len(), lone.len());
     let mut named = 0;
     for record in &lone {
-        let [
-            TemplateOrigin::Manifest {
-                manifest_offset, ..
-            },
-        ] = record.nested_templates[..]
+        let [nested] = &record.nested_templates[..] else {
+            continue;
+        };
+        let TemplateOrigin::Manifest {
+            manifest_offset, ..
+        } = nested.origin
         else {
             continue;
         };
@@ -1036,8 +1059,8 @@ fn from_manifests(lone: &[evtx::carve::LoneRecord]) -> usize {
     lone.iter()
         .filter(|record| {
             matches!(
-                record.nested_templates[..],
-                [TemplateOrigin::Manifest { .. }]
+                &record.nested_templates[..],
+                [nested] if matches!(nested.origin, TemplateOrigin::Manifest { .. })
             )
         })
         .count()
@@ -1050,18 +1073,22 @@ fn template_manifests_in_the_source_give_lost_templates() {
     let (manifests, named) = carve_with_manifests(image.clone());
     // `scesrv.dll` has none.
     assert_eq!(manifests.len(), 4, "{manifests:?}");
-    assert!(manifests.iter().all(|manifest| manifest.templates > 0));
+    assert!(
+        manifests
+            .iter()
+            .all(|manifest| manifest.listed_template_count > 0)
+    );
     assert!(named > 50, "{named}");
 
     // Without them, those templates are made up.
-    let options = CarveOptions::new().template_manifests(false);
+    let options = CarveOptions::new().scan(Scan::LoneRecords);
     let carved = CarvedEvtx::with_options(Cursor::new(image), options).unwrap();
     assert!(carved.template_manifests().is_empty());
     assert_eq!(from_manifests(carved.lone_records()), 0);
     let made_up = carved
         .lone_records()
         .iter()
-        .filter(|record| record.nested_templates == [TemplateOrigin::MadeUp])
+        .filter(|record| matches!(&record.nested_templates[..], [nested] if nested.is_synthetic()))
         .count();
     assert!(made_up >= named, "{made_up} {named}");
 }
@@ -1100,7 +1127,7 @@ fn crafted_template_manifests_do_not_break_carving() {
     let mut huge = manifest.clone();
     huge[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
     let (manifests, named) = with_manifest(huge);
-    assert_eq!(manifests[0].size, u32::MAX);
+    assert_eq!(manifests[0].declared_size, u32::MAX);
     assert_eq!(named, whole);
 
     // Cut short, in the middle of a template, and followed by noise: the templates before it
@@ -1110,7 +1137,7 @@ fn crafted_template_manifests_do_not_break_carving() {
     let (cut_at, cut_size) = temps[temps.len() / 2];
     let cut = manifest[..cut_at + cut_size / 2].to_vec();
     let (manifests, named) = with_manifest(cut);
-    assert_eq!(manifests[0].templates, temps.len() / 2 + 1);
+    assert_eq!(manifests[0].listed_template_count, temps.len() / 2 + 1);
     assert!(0 < named && named <= whole, "{named} {whole}");
 
     // Cut short at the end of the source.
@@ -1129,7 +1156,7 @@ fn crafted_template_manifests_do_not_break_carving() {
         zeroed[half..binxml.end].fill(0);
     }
     let (manifests, named) = with_manifest(zeroed);
-    assert_eq!(manifests[0].templates, temps.len());
+    assert_eq!(manifests[0].listed_template_count, temps.len());
     assert_eq!(named, 0);
 
     // Its provider's element count, its template table's count and a template's size are
@@ -1141,7 +1168,7 @@ fn crafted_template_manifests_do_not_break_carving() {
     corrupt[ttbl + 8..ttbl + 12].copy_from_slice(&u32::MAX.to_le_bytes());
     corrupt[cut_at + 4..cut_at + 8].copy_from_slice(&0xffff_0000u32.to_le_bytes());
     let (manifests, named) = with_manifest(corrupt);
-    assert_eq!(manifests[0].templates, temps.len() / 2);
+    assert_eq!(manifests[0].listed_template_count, temps.len() / 2);
     assert!(named <= whole, "{named} {whole}");
 
     // Its template table is gone: it lists no templates, and is not listed.
@@ -1188,7 +1215,7 @@ fn crafted_template_manifests_do_not_break_carving() {
     looping[4..8].copy_from_slice(&len.to_le_bytes());
     let (manifests, named) = with_manifest(looping);
     assert_eq!(manifests.len(), 1);
-    assert_eq!(manifests[0].templates, 1000);
+    assert_eq!(manifests[0].listed_template_count, 1000);
     assert_eq!(named, 0);
 }
 
@@ -1204,7 +1231,7 @@ fn a_manifest_cut_short_does_not_hide_the_next_one() {
     let offsets: Vec<u64> = manifests.iter().map(|m| m.offset).collect();
     assert_eq!(offsets.len(), 2, "{offsets:?}");
     assert_eq!(offsets[1] - offsets[0], 200 + 4096);
-    assert_eq!(manifests[0].templates, 1);
+    assert_eq!(manifests[0].listed_template_count, 1);
     assert!(named > 50, "{named}");
 }
 
@@ -1279,7 +1306,7 @@ fn a_manifest_template_is_tried_after_templates_that_cannot_be_read() {
     assert_eq!(lone.len(), 6);
     for record in &lone {
         assert!(
-            matches!(record.template, TemplateOrigin::Manifest { .. }),
+            matches!(record.template.origin, TemplateOrigin::Manifest { .. }),
             "{record:?}"
         );
     }
@@ -1328,6 +1355,11 @@ fn many_fake_template_manifests_carve_in_linear_time() {
     let carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
     // Only the first 2^16 are kept.
     assert_eq!(carved.template_manifests().len(), 1 << 16);
-    assert!(carved.template_manifests().iter().all(|m| m.templates == 1));
+    assert!(
+        carved
+            .template_manifests()
+            .iter()
+            .all(|m| m.listed_template_count == 1)
+    );
     assert!(started.elapsed() < std::time::Duration::from_secs(60));
 }
