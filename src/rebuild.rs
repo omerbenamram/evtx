@@ -108,7 +108,8 @@ use crate::binxml::compiled::ChunkBudget;
 use crate::binxml::ir::{RecordContent, ValidatedValue};
 use crate::binxml::value_variant::BinXmlValue;
 use crate::carve::{
-    CarveOptions, CarvedEvtx, ChunkOrigin, ChunkRead, LeftOutRecords, LoneLoss, LoneRecordLosses,
+    CarveOptions, CarvedEvtx, ChunkOrigin, ChunkRead, JoinedBy, LeftOutRecords, LoneLoss,
+    LoneRecordLosses, NtfsCompression,
 };
 use crate::err::{ChunkError, EvtxError, Result as EvtxResult};
 use crate::evtx_chunk::EvtxChunkData;
@@ -476,18 +477,49 @@ enum Fate {
     Lost(Loss),
 }
 
-/// The number of records found in one chunk of a carve's virtual file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// The number of records found in one chunk of a carve's virtual file, and where the chunk
+/// came from in the carve's source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct CarvedChunkRecords {
     /// The chunk's number in the virtual file: see
     /// [`CarvedEvtx::chunk_origin`](crate::carve::CarvedEvtx::chunk_origin).
     pub chunk: u64,
+    /// Where the chunk came from in the source.
+    pub source: ChunkSource,
     /// The number of records that the parser found in the chunk. This includes the records
     /// dropped as copies and the records lost when the files were written.
     pub records: u64,
     /// The number of those records of which no EVTX input held a copy.
     pub carve_only: u64,
+}
+
+/// Where a chunk of a carve's virtual file came from in the carve's source: what
+/// [`CarvedEvtx::chunk_origin`](crate::carve::CarvedEvtx::chunk_origin) says, kept after the
+/// carve is gone. In the JSON, `kind` names the variant: `"carved"` or `"lone_records"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ChunkSource {
+    /// A chunk carved from the source (see [`CarvedChunk`](crate::carve::CarvedChunk)).
+    #[non_exhaustive]
+    Carved {
+        /// The source offset of the chunk's magic, or of the LZNT1 sub-block that contains it
+        /// for a compressed chunk.
+        offset: u64,
+        /// The source ranges that contain the chunk's bytes, in order.
+        extents: Vec<std::ops::Range<u64>>,
+        /// How the chunk was compressed, or `None` for a chunk stored uncompressed.
+        compression: Option<NtfsCompression>,
+        /// For a chunk reassembled from more than one piece, what proves the join.
+        joined_by: Option<JoinedBy>,
+    },
+    /// A chunk that the carve wrote to hold lone records.
+    #[non_exhaustive]
+    LoneRecords {
+        /// The source offset of each lone record that the carve put in the chunk, in order.
+        record_offsets: Vec<u64>,
+    },
 }
 
 /// What a rebuild read from one input, and what it lost there.
@@ -1123,6 +1155,8 @@ trait Carve {
     fn read_chunk(&mut self, index: usize) -> EvtxResult<ChunkRead>;
     /// Where the records of each chunk were found, unless they are in its slack.
     fn chunk_sources(&self) -> Vec<RecordSource>;
+    /// Where each chunk came from in the source.
+    fn chunk_locations(&self) -> Vec<ChunkSource>;
     fn unreadable_bytes(&self) -> u64;
     /// The lone records left out before any chunk was read.
     fn planning_losses(&self) -> LoneRecordLosses;
@@ -1145,6 +1179,37 @@ impl<R: Read + Seek> Carve for CarvedEvtx<R> {
             .collect()
     }
 
+    fn chunk_locations(&self) -> Vec<ChunkSource> {
+        // The chunks of lone records come after the carved ones.
+        let carved = self.chunk_offsets().len();
+        let mut lone: Vec<Vec<u64>> = Vec::new();
+        for record in self.lone_records() {
+            let at = record
+                .chunk
+                .and_then(|chunk| usize::try_from(chunk).ok()?.checked_sub(carved));
+            if let Some(at) = at {
+                if lone.len() <= at {
+                    lone.resize_with(at + 1, Vec::new);
+                }
+                lone[at].push(record.offset);
+            }
+        }
+        let mut lone = lone.into_iter();
+        self.chunk_origins()
+            .map(|origin| match origin {
+                ChunkOrigin::Carved(chunk) => ChunkSource::Carved {
+                    offset: chunk.offset,
+                    extents: chunk.extents.to_vec(),
+                    compression: chunk.compression,
+                    joined_by: chunk.joined_by,
+                },
+                ChunkOrigin::LoneRecords => ChunkSource::LoneRecords {
+                    record_offsets: lone.next().unwrap_or_default(),
+                },
+            })
+            .collect()
+    }
+
     fn unreadable_bytes(&self) -> u64 {
         CarvedEvtx::unreadable_bytes(self)
     }
@@ -1161,6 +1226,10 @@ impl<C: Carve + ?Sized> Carve for &mut C {
 
     fn chunk_sources(&self) -> Vec<RecordSource> {
         (**self).chunk_sources()
+    }
+
+    fn chunk_locations(&self) -> Vec<ChunkSource> {
+        (**self).chunk_locations()
     }
 
     fn unreadable_bytes(&self) -> u64 {
@@ -1437,7 +1506,13 @@ impl<'a> Rebuild<'a> {
         let written = if inputs.len() > MAX_INPUTS {
             Err(RebuildErrorKind::TooManyInputs)
         } else {
-            let seeds = index_inputs(&mut inputs, settings, limits.seeds, &mut index);
+            let seeds = index_inputs(
+                &mut inputs,
+                settings,
+                limits.seeds,
+                chunk_provenance,
+                &mut index,
+            );
             dedup_copies(&mut index, chunk_provenance);
             assign_generations(&mut index);
             write_logs(&mut inputs, &mut index, seeds, sink, limits)
@@ -1967,6 +2042,8 @@ struct Index {
     by_name: HashMap<LogName, u32>,
     unknown: Option<u32>,
     report: RebuildReport,
+    /// Where each chunk of each carve came from, by input, for [`Rebuild::chunk_provenance`].
+    chunk_locations: HashMap<usize, Vec<ChunkSource>>,
 }
 
 impl Index {
@@ -2054,6 +2131,8 @@ enum InputNote {
     Carved {
         input: usize,
         unreadable_bytes: u64,
+        /// Where each of its chunks came from, if the report lists it.
+        locations: Vec<ChunkSource>,
         /// The lone records that it left out before any chunk was read.
         lost: LoneRecordLosses,
     },
@@ -2084,6 +2163,8 @@ struct FirstRead<'i, 'a> {
     next_input: usize,
     reading: Option<Reading>,
     validate_checksums: bool,
+    /// Whether the report lists where each chunk of each carve came from.
+    chunk_provenance: bool,
 }
 
 /// The input being read.
@@ -2128,6 +2209,11 @@ impl FirstRead<'_, '_> {
                 self.notes.push(InputNote::Carved {
                     input: number,
                     unreadable_bytes: carved.unreadable_bytes(),
+                    locations: if self.chunk_provenance {
+                        carved.chunk_locations()
+                    } else {
+                        Vec::new()
+                    },
                     lost: carved.planning_losses(),
                 });
                 Reading::Carve(CarveReading {
@@ -2341,11 +2427,13 @@ fn index_inputs(
     inputs: &mut [Input<'_>],
     settings: ParserSettings,
     max_seeds: usize,
+    chunk_provenance: bool,
     index: &mut Index,
 ) -> Vec<Seed> {
     let kinds: Vec<Flags> = inputs.iter().map(Input::flags).collect();
     let mut read = FirstRead {
         validate_checksums: settings.validate_checksums,
+        chunk_provenance,
         inputs,
         notes: Vec::new(),
         seeds: Vec::new(),
@@ -2401,8 +2489,10 @@ fn index_inputs(
             InputNote::Carved {
                 input,
                 unreadable_bytes,
+                locations,
                 lost,
             } => {
+                index.chunk_locations.insert(input, locations);
                 let report = &mut index.report.inputs[input];
                 if let InputKind::Carve {
                     unreadable_bytes: unreadable,
@@ -2765,17 +2855,35 @@ fn dedup_copies(index: &mut Index, chunk_provenance: bool) {
     let mut carved: Vec<_> = carved.into_iter().collect();
     carved.sort_unstable_by_key(|&(place, _)| place);
     for ((input, chunk), (records, carve_only)) in carved {
-        if let InputKind::Carve {
-            chunk_provenance, ..
-        } = &mut reports[usize::from(input)].kind
+        let input = usize::from(input);
+        let source = index
+            .chunk_locations
+            .get_mut(&input)
+            .and_then(|locations| locations.get_mut(usize::try_from(chunk).ok()?))
+            .map(|source| {
+                std::mem::replace(
+                    source,
+                    ChunkSource::LoneRecords {
+                        record_offsets: Vec::new(),
+                    },
+                )
+            });
+        if let (
+            InputKind::Carve {
+                chunk_provenance, ..
+            },
+            Some(source),
+        ) = (&mut index.report.inputs[input].kind, source)
         {
             chunk_provenance.push(CarvedChunkRecords {
                 chunk,
+                source,
                 records,
                 carve_only,
             });
         }
     }
+    index.chunk_locations.clear();
 }
 
 /// Gives each record its generation (see the [module docs](self)), and sorts the records by

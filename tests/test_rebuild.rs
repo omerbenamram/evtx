@@ -1550,6 +1550,22 @@ fn a_rebuild_says_which_kinds_of_input_contained_each_record() {
         })
         .collect();
     assert_eq!(provenance, expected);
+    // And where each came from in the image.
+    for (n, chunk) in chunk_provenance.iter().enumerate() {
+        let offset = 1000 + (n * EVTX_CHUNK_SIZE) as u64;
+        let evtx::rebuild::ChunkSource::Carved {
+            offset: at,
+            extents,
+            compression: None,
+            joined_by: None,
+            ..
+        } = &chunk.source
+        else {
+            panic!("{chunk:?}");
+        };
+        assert_eq!(*at, offset);
+        assert_eq!(*extents, [offset..offset + EVTX_CHUNK_SIZE as u64]);
+    }
 
     // The same as JSON.
     let json = serde_json::to_value(report).unwrap();
@@ -1568,7 +1584,57 @@ fn a_rebuild_says_which_kinds_of_input_contained_each_record() {
         json["inputs"][1]["chunk_provenance"][0]["carve_only"], 0,
         "{json}"
     );
+    let source = &json["inputs"][1]["chunk_provenance"][0]["source"];
+    assert_eq!(source["kind"], "carved", "{json}");
+    assert_eq!(source["offset"], 1000, "{json}");
+    assert_eq!(source["extents"][0]["start"], 1000, "{json}");
+    assert!(source["compression"].is_null(), "{json}");
+    assert!(source["joined_by"].is_null(), "{json}");
     assert!(json["logs"][0]["files"][0]["found_in"]["evtx_only"].is_u64());
+}
+
+#[test]
+fn the_provenance_of_a_chunk_of_lone_records_lists_where_they_were() {
+    let mut image = noise(1000, 31);
+    for id in 1..=3u64 {
+        image.extend(crafted_record(
+            id,
+            &crafted_instance(0x1234, 600, &[], &[(0x0a, id.to_le_bytes().to_vec())]),
+        ));
+        image.extend(noise(50, id));
+    }
+    let mut carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let offsets: Vec<u64> = carved.lone_records().iter().map(|r| r.offset).collect();
+    assert_eq!(offsets.len(), 3);
+    let report = rebuild_carve(&mut carved)
+        .chunk_provenance(true)
+        .write_to_memory()
+        .unwrap()
+        .report;
+    let InputKind::Carve {
+        chunk_provenance, ..
+    } = &report.inputs[0].kind
+    else {
+        panic!("{report:?}");
+    };
+    assert_eq!(chunk_provenance.len(), 1, "{chunk_provenance:?}");
+    assert_eq!(chunk_provenance[0].records, 3);
+    assert!(
+        matches!(
+            &chunk_provenance[0].source,
+            evtx::rebuild::ChunkSource::LoneRecords { record_offsets, .. }
+                if *record_offsets == offsets
+        ),
+        "{chunk_provenance:?}"
+    );
+    let json = serde_json::to_value(&report).unwrap();
+    let source = &json["inputs"][0]["chunk_provenance"][0]["source"];
+    assert_eq!(source["kind"], "lone_records", "{json}");
+    assert_eq!(
+        source["record_offsets"],
+        serde_json::json!(offsets),
+        "{json}"
+    );
 }
 
 #[test]

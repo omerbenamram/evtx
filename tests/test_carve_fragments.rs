@@ -33,6 +33,14 @@ fn extents(carved: &CarvedEvtx<Cursor<Vec<u8>>>, n: usize) -> Vec<Range<u64>> {
     }
 }
 
+/// What proves the join of chunk `n` of `carved`.
+fn joined_by(carved: &CarvedEvtx<Cursor<Vec<u8>>>, n: usize) -> Option<evtx::carve::JoinedBy> {
+    match carved.chunk_origin(n) {
+        Some(ChunkOrigin::Carved(chunk)) => chunk.joined_by,
+        other => panic!("chunk {n} is not a carved chunk: {other:?}"),
+    }
+}
+
 /// Whether chunk `n` of `carved` was put together from more than one piece of the source.
 fn reassembled(carved: &CarvedEvtx<Cursor<Vec<u8>>>, n: usize) -> bool {
     extents(carved, n).len() > 1
@@ -90,6 +98,11 @@ fn a_raw_chunk_split_in_two_is_put_together() {
                         .position(|&offset| offset == head_at)
                         .unwrap_or_else(|| panic!("{what}: the head was not carved"));
                     assert!(reassembled(&carved, n), "{what}");
+                    assert_eq!(
+                        joined_by(&carved, n),
+                        Some(evtx::carve::JoinedBy::Crc32),
+                        "{what}"
+                    );
                     assert_eq!(
                         extents(&carved, n),
                         [
@@ -227,6 +240,16 @@ fn a_chunk_without_crc32s_is_put_together_when_all_of_its_records_follow_each_ot
         .position(|&offset| offset == at[1])
         .unwrap();
     assert!(reassembled(&carved, n));
+    assert_eq!(
+        joined_by(&carved, n),
+        Some(evtx::carve::JoinedBy::RecordChain)
+    );
+    // A chunk in one piece needs no join.
+    assert!(
+        (0..carved.chunk_offsets().len())
+            .filter(|&other| !reassembled(&carved, other))
+            .all(|other| joined_by(&carved, other).is_none())
+    );
     // Its records alone prove it, which another piece could do as well: the piece is not
     // known to be its own, and the lone records in it are kept.
     let lone: Vec<u64> = carved

@@ -231,6 +231,8 @@ struct Carved {
     /// The rest reads as zeros.
     held: usize,
     stored: Stored,
+    /// For a chunk put together from more than one piece, what proves the join.
+    joined_by: Option<JoinedBy>,
 }
 
 /// Where a chunk of the virtual file came from: see [`CarvedEvtx::chunk_origins`].
@@ -257,6 +259,24 @@ pub struct CarvedChunk<'a> {
     pub extents: &'a [Range<u64>],
     /// How the chunk was compressed, or `None` for a chunk stored uncompressed in the source.
     pub compression: Option<NtfsCompression>,
+    /// For a chunk reassembled from more than one piece, what proves that the pieces belong
+    /// together. `None` for a chunk in one piece.
+    pub joined_by: Option<JoinedBy>,
+}
+
+/// What proves that the pieces of a reassembled chunk belong together (see [Chunks split
+/// across fragments](crate::carve#chunks-split-across-fragments)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum JoinedBy {
+    /// The chunk's events CRC32 matches its records.
+    Crc32,
+    /// The chunk is flagged as having no CRC32, and its records follow each other to its free
+    /// space with record IDs one apart. This is weaker: two pieces can fit the records' IDs
+    /// and sizes with other values. Such a join is made only when no piece with other bytes
+    /// fits as well.
+    RecordChain,
 }
 
 impl CarvedChunk<'_> {
@@ -268,7 +288,7 @@ impl CarvedChunk<'_> {
 
 /// How a carved chunk was compressed (see
 /// [Logs that NTFS compressed](crate::carve#logs-that-ntfs-compressed)).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct NtfsCompression {
     /// The number of bytes of LZNT1 data that the decoded part of the chunk takes, counted along
@@ -615,7 +635,9 @@ impl<R: Read + Seek> CarvedEvtx<R> {
 
     /// Where carved chunk `n` came from.
     fn carved_origin(&self, n: usize) -> ChunkOrigin<'_> {
-        let stored = &self.chunks[n].stored;
+        let Carved {
+            stored, joined_by, ..
+        } = &self.chunks[n];
         ChunkOrigin::Carved(CarvedChunk {
             offset: self.offsets[n],
             extents: stored.extents(),
@@ -623,6 +645,7 @@ impl<R: Read + Seek> CarvedEvtx<R> {
                 compressed_len: layout.input_len as u64,
                 cluster_size: layout.units.map(|units| units.clusters.size),
             }),
+            joined_by: *joined_by,
         })
     }
 
@@ -721,7 +744,7 @@ impl<R: Read + Seek> CarvedEvtx<R> {
         } else {
             (&mut self.decoded, EVTX_CHUNK_SIZE)
         };
-        let Carved { held, stored } = &self.chunks[index];
+        let Carved { held, stored, .. } = &self.chunks[index];
         decoded.index = None;
         decoded.bytes.resize(len, 0);
         stored.materialize(
@@ -741,7 +764,7 @@ impl<R: Read + Seek> CarvedEvtx<R> {
         let held = self.chunks[index].held;
         let available = held.saturating_sub(within).min(buf.len());
         if available > 0 {
-            let Carved { held, stored } = &self.chunks[index];
+            let Carved { held, stored, .. } = &self.chunks[index];
             if stored.layout().is_none() {
                 let range = within..within + available;
                 stored.read_raw(&mut self.source, *held, range, &mut buf[..available])?;
@@ -919,8 +942,17 @@ impl Found {
         header: &EvtxChunkHeader,
         verdict: &Verdict,
     ) -> Entry {
+        let joined_by = (stored.extents().len() > 1).then_some(if verdict.crc32_matches {
+            JoinedBy::Crc32
+        } else {
+            JoinedBy::RecordChain
+        });
         Entry {
-            carved: Carved { held, stored },
+            carved: Carved {
+                held,
+                stored,
+                joined_by,
+            },
             identity: chunk_identity(chunk, header, verdict),
             head_crc: checksum_ieee(&chunk[..EVTX_CHUNK_HEADER_SIZE]),
             header: header.clone(),
