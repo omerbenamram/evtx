@@ -396,45 +396,6 @@ fn lone_records_after_the_break_of_a_cut_copy_of_a_chunk_are_kept() {
     }
 }
 
-#[test]
-fn many_cut_chunks_take_linear_time() {
-    // Chunk headers each followed by the start of a record and nothing more: each a cut chunk
-    // of its own, with nothing to go on with and no copy. Looking for copies of each among all
-    // the chunks found takes time that grows with the square of their number, and reading each
-    // one before the budget is charged reads 64 KiB for each 520 bytes of the source.
-    let log = sample("security.evtx");
-    let chunk = chunk_of(&log, 0);
-    let mut image = Vec::new();
-    let count = 40_000u64;
-    for n in 0..count {
-        let mut head = chunk[..520].to_vec();
-        let first = 1_000 * n + 1;
-        head[24..32].copy_from_slice(&first.to_le_bytes());
-        head[32..40].copy_from_slice(&(first + 90).to_le_bytes());
-        image.extend_from_slice(&head);
-    }
-    let len = image.len() as u64;
-    let bytes = Rc::new(Cell::new(0));
-    let source = Counting {
-        inner: Cursor::new(image),
-        bytes: Rc::clone(&bytes),
-    };
-    let started = Instant::now();
-    let carved = CarvedEvtx::new(source).unwrap();
-    let elapsed = started.elapsed();
-    assert_eq!(carved.chunk_offsets().len(), count as usize);
-    // Each cut chunk is read up to its free space, 64 KiB, only while the budget lasts: 64 MiB,
-    // and 40 bytes for each byte of the source.
-    let read = bytes.get();
-    assert!(
-        read <= 2 * len + (64 << 20) + 40 * len,
-        "{read} bytes read of {len}"
-    );
-    // About 13 s in a debug build, where looking for copies among all chunks took 77 s and read
-    // 2.6 GB of this 21 MB source.
-    assert!(elapsed.as_secs() < 60, "{elapsed:?}");
-}
-
 /// The places where the compression units of a log stored compressed as `image` start, from
 /// its first cluster at offset 0, as ntfs-3g writes them: each unit's sub-blocks, its end
 /// marker (in a cluster of its own when its data ends on a cluster boundary), the rest of that

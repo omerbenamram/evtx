@@ -2067,4 +2067,111 @@ mod tests {
         let mut parser = EvtxParser::from_read_seek(carved).unwrap();
         assert!(record_ids(&mut parser).is_empty());
     }
+
+    /// What putting the cut chunks of a source together did.
+    struct Searched {
+        /// How many records and chunks found elsewhere it looked at.
+        looked: u64,
+        /// How many bytes of the source it read.
+        read: u64,
+        /// The cut chunks that the scan found, and the record IDs that would come next in them.
+        cut: usize,
+        next_ids: BTreeSet<u64>,
+    }
+
+    /// Scans `image` and puts its cut chunks together, with a decoding budget of `budget` when
+    /// it is given.
+    fn search_in(image: Vec<u8>, budget: Option<u64>) -> Searched {
+        let len = image.len() as u64;
+        let mut source = Counting::new(Cursor::new(image));
+        let (mut found, mut after) = find_chunks(&mut source, len, None).unwrap();
+        after.budget = budget.unwrap_or(after.budget);
+        let cut: Vec<&Entry> = found
+            .entries
+            .iter()
+            .filter(|entry| entry.verdict.is_cut(&entry.header))
+            .collect();
+        let next_ids = cut
+            .iter()
+            .map(|entry| entry.verdict.chain.next_id)
+            .collect();
+        let cut = cut.len();
+        let scanned = source.bytes;
+        let outcome = fragments::reassemble(&mut source, len, &mut found, after, &[]);
+        Searched {
+            looked: outcome.looked,
+            read: source.bytes - scanned,
+            cut,
+            next_ids,
+        }
+    }
+
+    #[test]
+    fn cut_chunks_past_the_budget_are_not_read_nor_compared_with_each_other() {
+        // Headers of chunks, each with other record IDs, and none of their records.
+        let log = include_bytes!("../samples/security.evtx");
+        let chunk = &log[EVTX_FILE_HEADER_SIZE..][..EVTX_CHUNK_SIZE];
+        let count = 2000u64;
+        let mut image = Vec::new();
+        for n in 0..count {
+            let mut head = chunk[..520].to_vec();
+            let first = 1_000 * n + 1;
+            head[24..32].copy_from_slice(&first.to_le_bytes());
+            head[32..40].copy_from_slice(&(first + 90).to_le_bytes());
+            image.extend_from_slice(&head);
+        }
+        let searched = search_in(image, Some(0));
+        assert_eq!(searched.cut, count as usize);
+        // Reading 64 KiB of each before charging it to the budget read 131 MB here, and looking
+        // for a copy among all the chunks found looked at 8,000,000.
+        assert!(searched.read <= 1 << 16, "{} bytes read", searched.read);
+        assert!(
+            searched.looked <= 16 * count,
+            "{} looked at for {count} cut chunks",
+            searched.looked
+        );
+    }
+
+    #[test]
+    fn many_cut_compressed_chunks_and_units_holding_their_next_record_stay_linear() {
+        let log = include_bytes!("../samples/ntfs_compressed/post-Security_c512.bin");
+        // The first compressed chunk cut in its third unit, 50 times, each a little different.
+        let magic = memchr::memmem::find(log, CHUNK_MAGIC).unwrap();
+        let data = if log[magic - 2..magic] == [0xFF, 0x3F] {
+            magic - 2
+        } else {
+            magic - 3
+        };
+        let mut image = Vec::new();
+        for n in 0..50u8 {
+            let mut piece = log[..11264].to_vec();
+            piece[data + 600] ^= n + 1;
+            image.extend_from_slice(&piece);
+            image.resize(image.len().next_multiple_of(512), 0);
+        }
+        let Searched { cut, next_ids, .. } = search_in(image.clone(), None);
+        assert!(cut >= 40, "{cut} cut compressed chunks");
+        // Units stored as they are, each holding the records that would come after the breaks,
+        // but at odd places in what they decode to: no unit of a chunk starts there.
+        for _ in 0..500 {
+            let mut unit = vec![0xFF, 0x3F];
+            let mut data = vec![0u8; SUB_BLOCK_SIZE];
+            for (n, id) in next_ids.iter().enumerate() {
+                let at = 101 + 16 * n;
+                data[at..at + 4].copy_from_slice(EVTX_RECORD_MAGIC);
+                data[at + 8..at + 16].copy_from_slice(&id.to_le_bytes());
+            }
+            unit.extend_from_slice(&data);
+            unit.extend_from_slice(&[0, 0]);
+            image.extend_from_slice(&unit);
+            image.resize(image.len().next_multiple_of(512), 0);
+        }
+        let looked = search_in(image, None).looked;
+        // Looking at every unit that holds the next record, for each cut chunk, looked at
+        // 22,636 here, and grows with the units; now 90.
+        assert!(
+            looked <= 16 * cut as u64,
+            "{looked} looked at for {cut} cut chunks"
+        );
+    }
 }

@@ -57,6 +57,7 @@
 //! The search has a budget: the decoding that a source is allowed (see the
 //! [module docs](super)), and a few dozen joins for each cut chunk.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 use std::ops::{Range, RangeInclusive};
@@ -78,6 +79,13 @@ const MAX_TRIES: usize = 64;
 /// How many places that may go on with a cut chunk are tried for each record that shows where,
 /// of those at a cluster boundary of the chunk: a crafted source can hold a record ID anywhere.
 const MAX_PLACES: usize = 16;
+/// How many records found in units are looked at, at most, for one way that a cut chunk could
+/// go on: copies of a log can hold the same records many times, and a crafted source can hold
+/// them without end.
+const MAX_LOOKED: usize = 1024;
+/// The size of the smallest compression unit: 16 clusters of 512 bytes. Every unit size is a
+/// multiple of it.
+const SMALLEST_UNIT: usize = CLUSTERS_PER_UNIT * 512;
 /// How many records in the units that may go on with a cut chunk are kept, at most.
 const MAX_INDEXED: usize = 1 << 20;
 /// How many places where a compression unit could start are kept, at most.
@@ -113,6 +121,10 @@ pub(super) struct Outcome {
     pub(super) joined: usize,
     /// How many cut chunks were dropped: copies of a chunk found whole or put together.
     pub(super) copies: usize,
+    /// How many records and chunks found elsewhere in the source were looked at as ways of
+    /// going on with a cut chunk: the work of the search, which a crafted source must not make
+    /// grow faster than the source.
+    pub(super) looked: u64,
 }
 
 /// Stores the chunk of entry `index` of `found` as `stored`, of which its free space is held,
@@ -185,6 +197,7 @@ pub(super) fn reassemble<R: Read + Seek>(
         source_len,
         budget: after.budget,
         tries: 0,
+        copies_looked: 0,
         units: Index::default(),
         lone: Index::new(
             lone.iter()
@@ -234,7 +247,13 @@ pub(super) fn reassemble<R: Read + Seek>(
         }
         // A copy of a chunk found whole adds nothing: its records up to the cut are that
         // chunk's.
-        if copy_of_proven(found, &proven, search.source, index) {
+        if copy_of_proven(
+            found,
+            &proven,
+            search.source,
+            &mut search.copies_looked,
+            index,
+        ) {
             found.remove(index);
             outcome.copies += 1;
             continue;
@@ -264,11 +283,23 @@ pub(super) fn reassemble<R: Read + Seek>(
     }
     // The cut chunks before a copy of theirs that was put together.
     for &index in &cut {
-        if is_cut(found, index) && copy_of_proven(found, &proven, search.source, index) {
+        if is_cut(found, index)
+            && copy_of_proven(
+                found,
+                &proven,
+                search.source,
+                &mut search.copies_looked,
+                index,
+            )
+        {
             found.remove(index);
             outcome.copies += 1;
         }
     }
+    outcome.looked = search.units.looked.get()
+        + search.lone.looked.get()
+        + search.next_chunks.looked.get()
+        + search.copies_looked;
     outcome
 }
 
@@ -286,6 +317,7 @@ fn copy_of_proven<R: Read + Seek>(
     found: &Found,
     proven: &HashMap<u32, Vec<usize>>,
     source: &mut R,
+    looked: &mut u64,
     index: usize,
 ) -> bool {
     let entry = &found.entries[index];
@@ -294,6 +326,7 @@ fn copy_of_proven<R: Read + Seek>(
     let mut twins = candidates
         .iter()
         .map(|&n| (n, &found.entries[n]))
+        .inspect(|_| *looked += 1)
         .filter(|&(n, twin)| n != index && !twin.dropped && twin.verdict.proven)
         .take(MAX_PLACES);
     let Some(first) = twins.next() else {
@@ -339,25 +372,40 @@ fn in_ranges(ranges: &[RangeInclusive<u64>], id: u64) -> bool {
 
 /// Things found in the source, by a key that starts with a record ID, each key in the order
 /// found.
-struct Index<K, T>(Vec<(K, T)>);
+struct Index<K, T> {
+    entries: Vec<(K, T)>,
+    /// How many of them were looked at.
+    looked: Cell<u64>,
+}
 
 impl<K, T> Default for Index<K, T> {
     fn default() -> Self {
-        Index(Vec::new())
+        Index {
+            entries: Vec::new(),
+            looked: Cell::new(0),
+        }
     }
 }
 
 impl<K: Ord + Copy, T> Index<K, T> {
     fn new(mut entries: Vec<(K, T)>) -> Self {
         entries.sort_by_key(|&(key, _)| key);
-        Index(entries)
+        Index {
+            entries,
+            looked: Cell::new(0),
+        }
     }
 
     /// Those with a key in `keys`, by key.
     fn range(&self, keys: RangeInclusive<K>) -> impl Iterator<Item = &T> {
-        let from = self.0.partition_point(|&(key, _)| key < *keys.start());
-        let to = self.0.partition_point(|&(key, _)| key <= *keys.end());
-        self.0[from..to.max(from)].iter().map(|(_, found)| found)
+        let from = self
+            .entries
+            .partition_point(|&(key, _)| key < *keys.start());
+        let to = self.entries.partition_point(|&(key, _)| key <= *keys.end());
+        self.entries[from..to.max(from)].iter().map(|(_, found)| {
+            self.looked.set(self.looked.get() + 1);
+            found
+        })
     }
 
     fn get(&self, key: K) -> impl Iterator<Item = &T> {
@@ -370,16 +418,6 @@ fn sector_phase(offset: u64) -> u16 {
     (offset % SECTOR as u64) as u16
 }
 
-/// A record found in what a compression unit decodes to: in the first of its sub-blocks that
-/// holds a record's magic.
-#[derive(Debug, Clone, Copy)]
-struct UnitRecord {
-    /// Where the unit starts in the source.
-    unit: u64,
-    /// Where the record starts in what the unit decodes to.
-    offset: usize,
-}
-
 /// What putting cut chunks together uses.
 struct Search<'s, R> {
     source: &'s mut R,
@@ -388,8 +426,11 @@ struct Search<'s, R> {
     budget: u64,
     /// How many joins are left for the chunk being put together.
     tries: usize,
-    /// The records of the cut compressed chunks in units that may go on with them.
-    units: Index<u64, UnitRecord>,
+    /// The records of the cut compressed chunks in units that may go on with them, in the first
+    /// sub-block of each unit that holds a record's magic: where the unit starts in the source,
+    /// by record ID and where the record starts in what the unit decodes to, so that those at
+    /// the place of a unit of a chunk are found without looking at the others.
+    units: Index<(u64, u32), u64>,
     /// The lone records of the cut raw chunks: where they are in the source, by record ID and
     /// where they are in their sector, so that those at a sector of a chunk are found without
     /// looking at the others.
@@ -398,6 +439,8 @@ struct Search<'s, R> {
     /// source, by first record ID, whether they are compressed, and, for a raw one, where it
     /// starts in its sector.
     next_chunks: Index<(u64, bool, u16), u64>,
+    /// How many chunks kept were looked at as ones that a cut chunk could be a copy of.
+    copies_looked: u64,
     /// The buffers of the chunk being put together, kept for the next.
     scratch: Scratch,
 }
@@ -489,7 +532,7 @@ fn index_units<R: Read + Seek>(
     search: &mut Search<'_, R>,
     starts: &[u64],
     wanted: &[RangeInclusive<u64>],
-) -> Index<u64, UnitRecord> {
+) -> Index<(u64, u32), u64> {
     /// How much of the source is read at once, at most.
     const WINDOW: usize = 1 << 20;
     /// How many bytes a unit takes, at most: 16 clusters of 4 KiB.
@@ -541,13 +584,7 @@ fn index_units<R: Read + Seek>(
                 any = true;
                 if in_ranges(wanted, id) && index.len() < MAX_INDEXED {
                     let offset = sub_block * SUB_BLOCK_SIZE + at;
-                    index.push((
-                        id,
-                        UnitRecord {
-                            unit: start,
-                            offset,
-                        },
-                    ));
+                    index.push(((id, offset as u32), start));
                 }
             }
             if any {
@@ -1015,17 +1052,31 @@ impl Break<'_> {
         for (id, record_at) in keys(&self.chain, self.header) {
             // Where the unit would start in the chunk, and the ways its units can be.
             let min_at = self.chain.end.max(SUB_BLOCK_SIZE);
-            let places: Vec<(u64, usize)> = search
-                .units
-                .get(id)
-                .filter_map(|place| {
-                    let unit_at = record_at.checked_sub(place.offset)?;
-                    let fits = (min_at..EVTX_CHUNK_SIZE).contains(&unit_at)
-                        && ways(self.units, place.unit).any(|way| starts_unit(way, unit_at));
-                    fits.then_some((place.unit, unit_at))
-                })
-                .take(MAX_PLACES)
-                .collect();
+            // Each unit size is a multiple of the smallest, so a unit of any of them starts at
+            // one of these places.
+            let unit_ats = (1..=EVTX_CHUNK_SIZE / SMALLEST_UNIT)
+                .map(|n| n * SMALLEST_UNIT - CHUNK_IN_UNIT)
+                .filter(|&unit_at| unit_at >= min_at && unit_at <= record_at);
+            let mut places: Vec<(u64, usize)> = Vec::new();
+            for unit_at in unit_ats {
+                let Ok(offset) = u32::try_from(record_at - unit_at) else {
+                    continue;
+                };
+                places.extend(
+                    search
+                        .units
+                        .get((id, offset))
+                        .take(MAX_LOOKED)
+                        .filter(|&&unit| {
+                            ways(self.units, unit).any(|way| starts_unit(way, unit_at))
+                        })
+                        .map(|&unit| (unit, unit_at))
+                        .take(MAX_PLACES - places.len()),
+                );
+                if places.len() == MAX_PLACES {
+                    break;
+                }
+            }
             for (unit, unit_at) in places {
                 for way in ways(self.units, unit).filter(|&way| starts_unit(way, unit_at)) {
                     // Where that unit starts in the data as it is, which goes on elsewhere
@@ -1052,14 +1103,22 @@ impl Break<'_> {
     /// The units that hold a record past the record that the break cut, in order of where they
     /// are.
     fn units_after_break<R: Read + Seek>(&self, search: &Search<'_, R>) -> Vec<u64> {
-        let ids = self.chain.next_id.saturating_add(1)..=self.header.last_event_record_id;
+        let first = self.chain.next_id.saturating_add(1);
+        let last = self.header.last_event_record_id;
+        if first > last {
+            return Vec::new();
+        }
         let mut places = Vec::new();
-        for place in search.units.range(ids) {
+        for &unit in search
+            .units
+            .range((first, 0)..=(last, u32::MAX))
+            .take(MAX_LOOKED)
+        {
             if places.len() == MAX_PLACES {
                 break;
             }
-            if !places.contains(&place.unit) && ways(self.units, place.unit).next().is_some() {
-                places.push(place.unit);
+            if !places.contains(&unit) && ways(self.units, unit).next().is_some() {
+                places.push(unit);
             }
         }
         places.sort_unstable();
