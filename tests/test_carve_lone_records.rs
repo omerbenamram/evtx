@@ -1208,8 +1208,7 @@ fn crafted_template_manifests_do_not_break_carving() {
 #[test]
 fn a_manifest_cut_short_does_not_hide_the_next_one() {
     // The first 200 bytes of a manifest that says it has 2 MiB, then 4 KiB of noise, then a
-    // whole manifest: that one is found too. The first reaches only as far as its parts that
-    // were read: its first template, which the noise overwrote.
+    // whole manifest: that one is found too, though the first says that it holds it.
     let mut cut = adtschema_manifest()[..200].to_vec();
     cut[4..8].copy_from_slice(&(2u32 << 20).to_le_bytes());
     cut.extend(noise(4096, 40));

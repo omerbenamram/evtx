@@ -359,7 +359,7 @@ impl LoneScan {
     /// source at `start`), which are in `gaps` and searched up to `until`.
     fn take(&mut self, block: &[u8], start: u64, until: u64, hits: Hits) {
         if let Some(scan) = &mut self.manifests {
-            scan.take(hits.manifests);
+            scan.take(block, start, hits.manifests);
         }
         let hits = hits.records;
         let mut at = self.from;
@@ -501,8 +501,8 @@ impl<'scope, 'env> LoneSearch<'scope, 'env> {
         block_len: usize,
         carried: usize,
     ) -> Vec<u8> {
-        let gaps = self.scan.gaps(start, len, at_end);
         let Some(scope) = self.scope else {
+            let gaps = self.scan.gaps(start, len, at_end);
             let manifests = self.scan.wants_manifests();
             let hits = find_magic(&block[..block_len], len, start, &gaps, manifests, at_end);
             self.take(&block[..block_len], start, &gaps, hits);
@@ -510,7 +510,10 @@ impl<'scope, 'env> LoneSearch<'scope, 'env> {
             block.copy_within(block_len - carried..block_len, 0);
             return block;
         };
+        // The block before is taken first: a lone record found in it can reach into this one,
+        // and its bytes are not searched again, as they are not without threads.
         let mut next = self.wait().unwrap_or_else(|| vec![0; block.len()]);
+        let gaps = self.scan.gaps(start, len, at_end);
         next[..carried].copy_from_slice(&block[block_len - carried..block_len]);
         let block = Arc::new(block);
         let thread = {
@@ -925,8 +928,9 @@ pub(super) fn build<R: Read + Seek>(
         found: Vec::new(),
         base: None,
     };
-    let records = resolver.index_lone_records(found);
+    let (records, lost) = resolver.index_lone_records(found);
     let records = resolver.index_carved_chunks(records);
+    resolver.index_lost_candidates(lost);
     #[cfg(feature = "wevt_templates")]
     resolver.index_wevt_cache();
     resolver.index_manifests();
@@ -1089,8 +1093,12 @@ impl<R: Read + Seek> Resolver<'_, R> {
     }
 
     /// Leaves out the exact copies among `records`, and lists the template definitions that
-    /// the others hold.
-    fn index_lone_records(&mut self, mut records: Vec<FoundRecord>) -> Vec<FoundRecord> {
+    /// the others hold. Gives the records, and those definitions as candidates, to be added
+    /// after the carved chunks' (see [`Resolver::index_lost_candidates`]).
+    fn index_lone_records(
+        &mut self,
+        mut records: Vec<FoundRecord>,
+    ) -> (Vec<FoundRecord>, Vec<([u8; 16], Candidate)>) {
         let mut seen = HashSet::new();
         records.retain(|record| {
             let new = seen.insert(record.key);
@@ -1102,6 +1110,7 @@ impl<R: Read + Seek> Resolver<'_, R> {
             }
             new
         });
+        let mut lost = Vec::new();
         for record in &records {
             for definition in &record.definitions {
                 let id = template_id(&definition.guid);
@@ -1110,14 +1119,23 @@ impl<R: Read + Seek> Resolver<'_, R> {
                     .entry((id, def_offset))
                     .or_default()
                     .push(base);
-                self.add_candidate(definition.guid, Candidate::Lost { base, def_offset });
+                lost.push((definition.guid, Candidate::Lost { base, def_offset }));
             }
         }
         for bases in self.lone_definitions.values_mut() {
             bases.sort_unstable();
             bases.dedup();
         }
-        records
+        (records, lost)
+    }
+
+    /// Adds the template definitions that lone records hold as candidates, after those of the
+    /// carved chunks: a carved chunk holds its definition whole and checked, while a lost
+    /// chunk's is read from where a lone record says its chunk started.
+    fn index_lost_candidates(&mut self, lost: Vec<([u8; 16], Candidate)>) {
+        for (guid, candidate) in lost {
+            self.add_candidate(guid, candidate);
+        }
     }
 
     /// Lists the templates of each carved chunk, and leaves out the lone records that are a
@@ -1559,12 +1577,18 @@ mod tests {
 
     /// A lone record: one template instance, one value.
     fn crafted_lone_record() -> Vec<u8> {
+        lone_record_with(0x08, &7u32.to_le_bytes())
+    }
+
+    /// A lone record: one template instance, whose one value has type `value_type`.
+    fn lone_record_with(value_type: u8, value: &[u8]) -> Vec<u8> {
         let mut body = vec![0x0f, 0x01, 0x01, 0x00, token::TEMPLATE_INSTANCE, 0x01];
         body.extend_from_slice(&0x1234u32.to_le_bytes());
         body.extend_from_slice(&600u32.to_le_bytes());
         body.extend_from_slice(&1u32.to_le_bytes());
-        body.extend_from_slice(&[4, 0, 0x08, 0]);
-        body.extend_from_slice(&7u32.to_le_bytes());
+        body.extend_from_slice(&(value.len() as u16).to_le_bytes());
+        body.extend_from_slice(&[value_type, 0]);
+        body.extend_from_slice(value);
         body.push(token::EOF);
         let size = (EVTX_RECORD_HEADER_SIZE + body.len() + 4) as u32;
         let mut record = EVTX_RECORD_MAGIC.to_vec();
@@ -1598,6 +1622,56 @@ mod tests {
             lone.finish().records.len()
         };
         assert_eq!(found(LoneSearch::new(None, true)), 1);
+    }
+
+    #[test]
+    fn a_search_with_threads_finds_the_manifests_that_one_without_finds() {
+        use super::super::manifests::tests::{crafted_manifest, sample_template};
+        // A lone record that the first block's search ends in, with a template manifest in a
+        // binary value past where that search ends. The second block's search starts after
+        // the record, with threads too.
+        let manifest = crafted_manifest(&[sample_template()]);
+        let record = lone_record_with(0x0e, &manifest);
+        let len = 200_000;
+        let searched_to = len - (EVTX_CHUNK_SIZE - 1);
+        let mut source = vec![0u8; 300_000];
+        // The value starts 46 bytes into the record.
+        let at = searched_to - 40;
+        source[at..at + record.len()].copy_from_slice(&record);
+        let second = 100_000;
+        let search = |source: &[u8], mut lone: LoneSearch<'_, '_>| {
+            let block_len = len + 70_000;
+            lone.hand_off(source[..block_len].to_vec(), 0, len, false, block_len, 0);
+            let rest = source.len() - second;
+            lone.hand_off(
+                source[second..].to_vec(),
+                second as u64,
+                rest,
+                true,
+                rest,
+                0,
+            );
+            let found = lone.finish();
+            let mut reader = std::io::Cursor::new(source);
+            let manifests = found.manifests.finish(&mut reader, source.len() as u64);
+            (found.records.len(), manifests.manifests.len())
+        };
+        assert_eq!(search(&source, LoneSearch::new(None, true)), (1, 0));
+        std::thread::scope(|threads| {
+            assert_eq!(
+                search(&source, LoneSearch::new(Some(threads), true)),
+                (1, 0)
+            )
+        });
+        // Without the record's magic, the manifest is found.
+        source[at..at + 4].fill(0);
+        assert_eq!(search(&source, LoneSearch::new(None, true)), (0, 1));
+        std::thread::scope(|threads| {
+            assert_eq!(
+                search(&source, LoneSearch::new(Some(threads), true)),
+                (0, 1)
+            )
+        });
     }
 
     #[test]

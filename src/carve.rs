@@ -103,13 +103,17 @@
 //!   block, while it is listed.
 //! - A manifest is read leniently: a part of it that does not hold up (the DLL is fragmented,
 //!   or overwritten in part) is passed over, and the rest is still read. A `TEMP` is listed
-//!   only when the source holds all of it, as its size says; and it is used only when its
-//!   BinXML ends as a template does, with its root element closed and the end-of-stream token.
-//!   So a template cut short, or with zeros over its end, is not taken for one with fewer
-//!   elements. That check applies to the templates of the WEVT cache too.
-//! - A `CRIM` magic inside the parts of a manifest already found (its header, descriptors,
-//!   template tables and templates) is not looked at. A manifest whose header holds up but
-//!   whose parts do not reach far does not hide the manifests after it.
+//!   only when the source holds all of it, as its size says, and its BinXML ends as a
+//!   template does, with its root element closed and the end-of-stream token. So a template
+//!   cut short, or with zeros over its end, is not taken for one with fewer elements, and
+//!   copies of it that do not read do not take the place of one that does. That check
+//!   applies to the templates of the WEVT cache too.
+//! - Each `CRIM` magic whose header holds up is read, also one inside a manifest found before
+//!   it: what a crafted or damaged manifest says about its size does not hide the manifests
+//!   after it. Reading a manifest takes a step for each descriptor and template (of each
+//!   provider, the first 64 element descriptors), and at most a step for each 4 of its bytes;
+//!   the manifests of a block of the scan take at most a step for each 4 bytes of the block.
+//!   When the steps run out, a warning says which manifests were not read whole.
 //! - A manifest that lists no template is left out of [`CarvedEvtx::template_manifests`].
 //! - Each kind of source keeps its own 4 templates with each GUID to try, so templates of
 //!   lone records or carved chunks that can't be read do not keep out those of the manifests.
