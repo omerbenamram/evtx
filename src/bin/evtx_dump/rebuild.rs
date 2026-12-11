@@ -98,7 +98,7 @@ pub fn command() -> Command {
                 .long("threads")
                 .default_value("0")
                 .value_parser(clap::value_parser!(u32).range(0..))
-                .help("The number of worker threads; 0 (the default) for one for each CPU."),
+                .help("Chunk parsing parallelism. Use 0 for the Rayon pool size or 1 for serial parsing. Higher values control the number of chunks queued on the shared pool."),
         )
         .arg(
             Arg::new("ansi-codec")
