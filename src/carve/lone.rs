@@ -9,9 +9,7 @@ use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::compressed::Layout;
-use super::fragments::Fragmented;
-use super::lznt1::Prefix;
+use super::Carved;
 use super::portable::{
     ChunkWriter, Fail, Footprint, RecordToWrite, Request, Space, Template, Templates, Tok,
     instance_layout, made_up_template, read_chunk_template, read_definition_body, read_stream,
@@ -545,16 +543,9 @@ fn template_id(guid: &[u8; 16]) -> u32 {
 /// A carved chunk, as finding lone records' templates needs it.
 #[derive(Debug)]
 pub(super) struct CarvedChunk {
-    /// Where in the source it starts.
-    pub(super) offset: u64,
-    /// Where the bytes read for it end.
-    pub(super) end: u64,
-    /// For a chunk decoded from NTFS-compressed data, how it decodes and how many bytes of it
-    /// are kept. Its templates are read from it decoded.
-    pub(super) decoded: Option<(Layout, usize)>,
-    /// For a chunk put together from pieces of the source, the pieces and how many bytes of it
-    /// are kept. Its templates are read from it put together.
-    pub(super) fragmented: Option<(Fragmented, usize)>,
+    /// Where its bytes are, and how many of them it holds. Its templates are read from it as
+    /// the virtual file holds it: decoded, or put together.
+    pub(super) carved: Carved,
     /// The record IDs its header names.
     pub(super) ids: Option<RangeInclusive<u64>>,
     /// The offset and GUID of each template definition of its template table.
@@ -589,22 +580,20 @@ enum Window {
     Carved(usize),
 }
 
-/// The 64 KiB of carved chunk `chunk`, as the virtual file holds them: zeros after its bytes.
+/// The 64 KiB of carved chunk `chunk`, as the virtual file holds them: zeros after its bytes,
+/// and all zeros if they can't be read.
 fn read_carved<R: Read + Seek>(source: &mut R, chunk: &CarvedChunk) -> Vec<u8> {
-    if let Some((fragmented, held)) = &chunk.fragmented {
-        let mut window = Vec::new();
-        fragmented.chunk(source, *held, &mut Vec::new(), &mut window);
-        return window;
-    }
-    let Some((mut layout, held)) = chunk.decoded else {
-        return read_window(source, chunk.offset, chunk.end);
-    };
-    let mut input = vec![0u8; layout.read_len];
-    // What can't be read stays zeros.
-    let _ = super::read_or_zero(source, chunk.offset, &mut input);
+    let Carved { held, stored } = &chunk.carved;
     let mut window = vec![0u8; EVTX_CHUNK_SIZE];
-    layout.decode(&input, chunk.offset, &mut Prefix::default(), &mut window);
-    window[held.min(EVTX_CHUNK_SIZE)..].fill(0);
+    if let Err(error) =
+        stored.materialize(source, *held, EVTX_CHUNK_SIZE, &mut Vec::new(), &mut window)
+    {
+        log::warn!(
+            "carving: the chunk at offset {} could not be read again: {error}",
+            stored.offset()
+        );
+        window.fill(0);
+    }
     window
 }
 
@@ -1202,7 +1191,7 @@ impl<R: Read + Seek> Resolver<'_, R> {
     fn origin(&self, candidate: &Candidate) -> TemplateOrigin {
         match *candidate {
             Candidate::Carved { chunk, .. } => TemplateOrigin::CarvedChunk {
-                chunk_offset: self.carved[chunk].offset,
+                chunk_offset: self.carved[chunk].carved.stored.offset(),
             },
             Candidate::Lost { base, def_offset } => TemplateOrigin::LoneRecord {
                 definition_offset: base + u64::from(def_offset),
@@ -1263,14 +1252,14 @@ impl<R: Read + Seek> Resolver<'_, R> {
         }
         let after = self
             .carved
-            .partition_point(|chunk| chunk.offset <= record.offset);
-        // A compressed chunk's bytes in the source are not its records.
+            .partition_point(|chunk| chunk.carved.stored.offset() <= record.offset);
+        // Only a chunk that the source holds as it is, in one piece, has its records where they
+        // are in the source.
         if let Some(chunk) = after.checked_sub(1).map(|i| &self.carved[i])
-            && chunk.decoded.is_none()
-            && chunk.fragmented.is_none()
-            && fits(chunk.offset)
+            && chunk.carved.stored.is_plain()
+            && fits(chunk.carved.stored.offset())
         {
-            return Some(chunk.offset);
+            return Some(chunk.carved.stored.offset());
         }
         // The last chunk that starts before the definition, which is before the record.
         let bases = self
@@ -1330,7 +1319,7 @@ impl<R: Read + Seek> Resolver<'_, R> {
                 // The chunk can be a carved one, cut short before this record.
                 let carved = self
                     .carved
-                    .binary_search_by_key(&base, |chunk| chunk.offset)
+                    .binary_search_by_key(&base, |chunk| chunk.carved.stored.offset())
                     .is_ok();
                 let origin = if carved {
                     TemplateOrigin::CarvedChunk { chunk_offset: base }

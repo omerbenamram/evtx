@@ -21,15 +21,17 @@ and this project adheres to
   its records follow each other to its free space with record IDs one apart; a chunk whose
   CRC32 is stale is not put together. It is kept up to its free space, without its slack, and
   its cut copies and the lone records that it holds are dropped, so its records come out once.
-  `CarvedChunk::reassembled` says which chunks were put together and
-  `CarvedEvtx::chunk_fragments(n)` where their pieces are; `evtx_dump --carve` prints how many
-  on stderr, and `-v` where. On test NTFS volumes that hold 28 sample logs compressed and
+  `CarvedChunk::reassembled` says which chunks were put together, and
+  `CarvedEvtx::chunk_extents(n)` where the bytes of each chunk are in the source: one range for
+  a chunk in one place, more for one put together. `evtx_dump --carve` prints how many on
+  stderr, and `-v` where. On test NTFS volumes that hold 28 sample logs compressed and
   fragmented, a carve with 512-byte clusters missed 1,660 of 100,025 records before and 1
   after (35 chunks put together), and one with 1 KiB clusters 327 before and 1 after; the
   record still missed was missed before as well.
   The search uses what the decoding budget leaves and a few dozen joins for each cut chunk, so
-  a carve still takes time linear in the source. A raw chunk is put together only with lone
-  records on.
+  a carve still takes time linear in the source. A raw chunk is put together from the lone
+  record after each break, so only with lone records on, or, when the break cuts its last
+  record, from the next chunk of the log, which needs no lone records.
 - `evtx_dump --carve` (and `evtx::carve::CarvedEvtx`) also finds the chunks of logs that NTFS
   compressed, as Windows often keeps `winevt\Logs`. Such a log is on disk as LZNT1 data, in
   which a raw scan finds no chunks. Each chunk is decoded with the cluster size of its volume
@@ -83,6 +85,8 @@ and this project adheres to
   when it writes any, and how many of them have a template that was not found. With `-v` it
   prints one line for each, with its offset and the origin of its templates.
   `--wevt-cache` is used to find their templates too.
+- `EvtxChunkHeader` derives `Clone`, and `ChunkFlags` derives `Clone`, `Copy`, `PartialEq` and
+  `Eq`.
 
 ### Changed
 

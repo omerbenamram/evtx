@@ -188,7 +188,7 @@ fn decode_compressed(
 
 /// Where the clusters of a volume are in the source: their size, and the offset of the first
 /// one, modulo that size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Clusters {
     pub(crate) size: u32,
     pub(crate) phase: u32,
@@ -227,10 +227,155 @@ impl Clusters {
 /// fills its last cluster, ntfs-3g writes that header in a cluster of its own, and Windows may
 /// write none: `marker_on_boundary` says whether two zeros on the cluster boundary after such a
 /// unit are taken for its end marker or for the start of the next unit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Units {
     pub(crate) clusters: Clusters,
     pub(crate) marker_on_boundary: bool,
+}
+
+impl Units {
+    /// The units to decode with when only a chunk's first compression unit is wanted, and the
+    /// cluster size is not known: with 4 KiB clusters, whose first unit holds as much as the
+    /// first unit of any other cluster size.
+    pub(crate) const FIRST_UNIT: Units = Units {
+        clusters: Clusters {
+            size: 4096,
+            phase: 0,
+        },
+        marker_on_boundary: true,
+    };
+
+    /// The ways that units can follow each other when one of them starts at `unit` in the
+    /// source: each cluster size with the clusters at a boundary there, and each way of
+    /// reading an end marker on a boundary.
+    pub(crate) fn all_at(unit: u64) -> impl Iterator<Item = Units> {
+        Clusters::all()
+            .filter(move |clusters| clusters.next_boundary(unit) == unit)
+            .flat_map(|clusters| {
+                [true, false].map(|marker_on_boundary| Units {
+                    clusters,
+                    marker_on_boundary,
+                })
+            })
+    }
+
+    /// Where the next compression unit starts in data that starts at `start` in the source,
+    /// after a unit whose data ends at `at`: at the next cluster boundary, past the header of
+    /// zero that ends the unit when it was compressed and has one. `header` gives the 2 bytes
+    /// of the data at a place, as a little-endian number. Also gives whether those zeros were
+    /// on a cluster boundary, where they could be the start of the next unit instead.
+    pub(crate) fn next_unit(
+        self,
+        start: u64,
+        at: usize,
+        compressed: bool,
+        header: impl Fn(usize) -> Option<u16>,
+    ) -> (usize, bool) {
+        let mut at = at;
+        let mut ambiguous = false;
+        if compressed && header(at) == Some(0) {
+            let offset = start + at as u64;
+            let on_boundary = self.clusters.next_boundary(offset) == offset;
+            ambiguous = on_boundary;
+            if !on_boundary || self.marker_on_boundary {
+                at += 2;
+            }
+        }
+        let next = (self.clusters.next_boundary(start + at as u64) - start) as usize;
+        (next, ambiguous)
+    }
+}
+
+/// How a compression unit lies in the data, from its sub-block headers alone: how
+/// [`decode_units`] decodes it, and how a chunk put together from pieces walks it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnitShape {
+    pub(crate) kind: UnitKind,
+    /// Where its sub-blocks that hold up end, and how many there are.
+    pub(crate) end: usize,
+    pub(crate) sub_blocks: usize,
+    /// How far into the data telling this looked.
+    pub(crate) looked: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnitKind {
+    /// LZNT1 sub-blocks, as many as wanted.
+    Compressed,
+    /// LZNT1 sub-blocks, then a header of zero at `end`: the rest of the unit is zeros.
+    Ended,
+    /// Not LZNT1: a unit after the first is then stored as it is, in 16 clusters.
+    Stored,
+    /// The data ends in a sub-block, or before a header.
+    InputEnds,
+}
+
+/// The shape of the compression unit whose first sub-block is at `at` in data of `data_len`
+/// bytes, of which `wanted` bytes are decoded: up to `wanted / 4096` sub-blocks. `header`
+/// gives the 2 bytes at a place in the data, as a little-endian number. The first unit of a
+/// chunk (`first`) started before the data, and may take as much of it as it needs; a unit
+/// after it takes at most 15 clusters when it is compressed.
+pub(crate) fn unit_shape(
+    header: impl Fn(usize) -> Option<u16>,
+    data_len: usize,
+    at: usize,
+    clusters: Clusters,
+    wanted: usize,
+    first: bool,
+) -> UnitShape {
+    let limit = if first {
+        data_len
+    } else {
+        data_len.min(at + clusters.unit_size() - clusters.size as usize)
+    };
+    let mut end = at;
+    let mut sub_blocks = 0;
+    let shape = |kind, end, sub_blocks, looked: usize| UnitShape {
+        kind,
+        end,
+        sub_blocks,
+        looked: looked.min(data_len),
+    };
+    // A sub-block that does not fit in the data, or in 15 clusters, when the data goes on.
+    let truncated = |end: usize, len: usize, sub_blocks| {
+        let kind = if end + len > data_len {
+            UnitKind::InputEnds
+        } else {
+            UnitKind::Stored
+        };
+        shape(kind, end, sub_blocks, end + len)
+    };
+    while sub_blocks * SUB_BLOCK_SIZE < wanted {
+        let value = match header(end) {
+            Some(value) if end + 2 <= limit => value,
+            _ => return truncated(end, 2, sub_blocks),
+        };
+        if value == 0 {
+            return if sub_blocks > 0 {
+                shape(UnitKind::Ended, end, sub_blocks, end + 2)
+            } else {
+                shape(UnitKind::Stored, end, sub_blocks, end + 2)
+            };
+        }
+        let Some((compressed, len)) = parse_header(value) else {
+            return shape(UnitKind::Stored, end, sub_blocks, end + 2);
+        };
+        if end + 2 + len > limit {
+            return truncated(end, 2 + len, sub_blocks);
+        }
+        if !compressed && len != SUB_BLOCK_SIZE {
+            return shape(UnitKind::Stored, end, sub_blocks, end + 2);
+        }
+        end += 2 + len;
+        sub_blocks += 1;
+    }
+    shape(UnitKind::Compressed, end, sub_blocks, end)
+}
+
+/// The 2 bytes of `input` at `at`, as a little-endian number.
+pub(crate) fn header_at(input: &[u8], at: usize) -> Option<u16> {
+    let bytes = input.get(at..at.checked_add(2)?)?;
+    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
 }
 
 /// What [`decode_units`] decoded.
@@ -360,10 +505,7 @@ pub(crate) fn decode_units(
     prefix: &mut Prefix,
     out: &mut [u8],
 ) -> Decoded {
-    let Units {
-        clusters,
-        marker_on_boundary,
-    } = units;
+    let clusters = units.clusters;
     let unit_size = clusters.unit_size();
     let mut decoded = Decoded {
         len: 0,
@@ -397,18 +539,11 @@ pub(crate) fn decode_units(
     let mut compressed = true;
     while decoded.len < out.len() {
         if compressed {
-            let marker = input.get(at..at + 2);
             decoded.read_len = decoded.read_len.max((at + 2).min(input.len()));
-            if marker == Some(&[0, 0]) {
-                let offset = start + at as u64;
-                let on_boundary = clusters.next_boundary(offset) == offset;
-                decoded.ambiguous |= on_boundary;
-                if !on_boundary || marker_on_boundary {
-                    at += 2;
-                }
-            }
         }
-        at = (clusters.next_boundary(start + at as u64) - start) as usize;
+        let (next, ambiguous) = units.next_unit(start, at, compressed, |at| header_at(input, at));
+        decoded.ambiguous |= ambiguous;
+        at = next;
         if at >= input.len() {
             break;
         }
@@ -472,8 +607,8 @@ struct UnitError {
 }
 
 /// Decodes the sub-blocks of a compression unit after the first, from the start of `input`,
-/// into `out`, which is the part of the unit wanted. Gives how many bytes of `input` they take,
-/// and sets `looked` to how many it looked at.
+/// into `out`, which is the part of the unit wanted, as [`unit_shape`] lays them out. Gives how
+/// many bytes of `input` they take, and sets `looked` to how many it looked at.
 fn decode_unit(
     input: &[u8],
     clusters: Clusters,
@@ -481,45 +616,46 @@ fn decode_unit(
     work: &mut usize,
     looked: &mut usize,
 ) -> Result<usize, UnitError> {
-    // A compressed unit saves at least a cluster.
-    let limit = input
-        .len()
-        .min(clusters.unit_size() - clusters.size as usize);
+    let shape = unit_shape(
+        |at| header_at(input, at),
+        input.len(),
+        0,
+        clusters,
+        out.len(),
+        false,
+    );
+    *looked = shape.looked;
+    if shape.kind == UnitKind::Stored {
+        return Err(UnitError {
+            decoded: 0,
+            taken: 0,
+            input_ends: false,
+        });
+    }
+    // The headers of these hold up, and their tokens decode, damaged or not.
     let mut at = 0usize;
     let mut len = 0usize;
-    while len < out.len() {
-        match decode_sub_block_into(&input[at..limit], &mut out[len..]) {
-            // A damaged sub-block keeps what it decoded to.
-            Ok(taken) => {
-                let n = SUB_BLOCK_SIZE.min(out.len() - len);
-                *work += n;
-                at += taken;
-                len += n;
-                *looked = at;
-            }
+    for _ in 0..shape.sub_blocks {
+        let Ok(taken) = decode_sub_block_into(&input[at..], &mut out[len..]) else {
+            break;
+        };
+        let n = SUB_BLOCK_SIZE.min(out.len() - len);
+        *work += n;
+        at += taken;
+        len += n;
+    }
+    match shape.kind {
+        UnitKind::InputEnds => Err(UnitError {
+            decoded: len,
+            taken: at,
+            input_ends: true,
+        }),
+        _ => {
             // The rest of the unit is zeros.
-            Err(Error::End) if len > 0 => {
-                *looked = at + 2;
-                out[len..].fill(0);
-                return Ok(at);
-            }
-            Err(error) => {
-                *looked = looked_at(input, at, error);
-                // A sub-block that goes on past the 15 clusters that a compressed unit takes at
-                // most, and not past the input, shows that the unit is not compressed. So does a
-                // header there that is not one: only the input itself can end in a header.
-                let input_ends = error == Error::Truncated
-                    && (at + 2 > input.len()
-                        || sub_block_len(&input[at..]).is_some_and(|n| at + n > input.len()));
-                return Err(UnitError {
-                    decoded: len,
-                    taken: at,
-                    input_ends,
-                });
-            }
+            out[len..].fill(0);
+            Ok(at)
         }
     }
-    Ok(at)
 }
 
 #[cfg(test)]

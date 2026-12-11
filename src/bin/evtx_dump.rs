@@ -297,7 +297,8 @@ impl EvtxDump {
                     ),
                     None => log::info!("chunk {number}: offset {offset} ({offset:#x})"),
                 }
-                if let Some(pieces) = carved.chunk_fragments(number) {
+                if chunk.reassembled {
+                    let pieces = carved.chunk_extents(number).unwrap_or_default();
                     let pieces: Vec<String> = pieces
                         .iter()
                         .map(|piece| {

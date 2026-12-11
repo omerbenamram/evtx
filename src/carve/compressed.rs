@@ -106,13 +106,7 @@ impl Layout {
     ) -> lznt1::Decoded {
         // Without units, only the first sub-block is wanted, which is all of the first unit
         // with any clusters.
-        let units = self.units.unwrap_or(Units {
-            clusters: Clusters {
-                size: 4096,
-                phase: 0,
-            },
-            marker_on_boundary: true,
-        });
+        let units = self.units.unwrap_or(Units::FIRST_UNIT);
         let decoded = lznt1::decode_units(
             input,
             start,
@@ -525,9 +519,7 @@ mod tests {
                     known.then_some(cluster_size),
                     "{cluster_size} {n}"
                 );
-                let super::super::Source::Lznt1(layout) = carved.chunks[n].source else {
-                    panic!("chunk {n} is not compressed");
-                };
+                let layout = carved.chunks[n].stored.layout().unwrap();
                 if let Some(units) = layout.units {
                     assert_eq!(units.clusters.phase, phase);
                 }

@@ -20,7 +20,7 @@ use std::sync::Arc;
 pub const EVTX_CHUNK_HEADER_SIZE: usize = 512;
 
 bitflags! {
-    #[derive(Debug)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct ChunkFlags: u32 {
         const EMPTY = 0x0;
         const DIRTY = 0x1;
@@ -28,7 +28,7 @@ bitflags! {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct EvtxChunkHeader {
     pub first_event_record_number: u64,
     pub last_event_record_number: u64,
@@ -609,6 +609,97 @@ pub(crate) fn events_crc_matches(chunk: &[u8], header: &EvtxChunkHeader) -> bool
     chunk
         .get(EVTX_CHUNK_HEADER_SIZE..header.free_space_offset as usize)
         .is_some_and(|records| checksum_ieee(records) == header.events_checksum)
+}
+
+/// How far a chunk's records follow each other from the end of its header (see [`verdict`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Chain {
+    /// Where they end.
+    pub(crate) end: usize,
+    /// The record ID that the record there must have.
+    pub(crate) next_id: u64,
+    /// The size of the record there, when its magic is there and its size fits before the
+    /// free space.
+    pub(crate) cut_size: Option<usize>,
+}
+
+/// What a chunk's bytes show about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Verdict {
+    /// The bytes are the chunk that its header describes: its events CRC32 matches, or, when
+    /// its flags say that it has no CRC32, its records follow each other from its header to
+    /// its free space, from the first record ID to the last that the header names.
+    pub(crate) proven: bool,
+    /// Its events CRC32 matches: the header's `events_checksum` is the CRC32 of its records.
+    pub(crate) crc32_matches: bool,
+    /// How far its records follow each other: to the free space when its CRC32 matches.
+    pub(crate) chain: Chain,
+}
+
+impl Verdict {
+    /// Whether the chunk is cut short: not proven, and its records stop before its free space,
+    /// as where its file goes on elsewhere.
+    pub(crate) fn is_cut(&self, header: &EvtxChunkHeader) -> bool {
+        !self.proven && self.chain.end < header.free_space_offset as usize
+    }
+}
+
+/// What `chunk`'s bytes show about it (see [`Verdict`]). Its records are walked only when its
+/// events CRC32 does not match: each whole record (see [`whole_record_end`]) right after the one
+/// before, with the next record ID, up to the free space.
+pub(crate) fn verdict(chunk: &[u8], header: &EvtxChunkHeader) -> Verdict {
+    verdict_after_crc(chunk, header, events_crc_matches(chunk, header))
+}
+
+/// [`verdict`], when whether the events CRC32 of `chunk` matches is known already.
+pub(crate) fn verdict_after_crc(
+    chunk: &[u8],
+    header: &EvtxChunkHeader,
+    crc32_matches: bool,
+) -> Verdict {
+    let live_end = header.free_space_offset as usize;
+    let last_id = header.last_event_record_id;
+    if crc32_matches {
+        return Verdict {
+            proven: true,
+            crc32_matches: true,
+            chain: Chain {
+                end: live_end,
+                next_id: last_id.wrapping_add(1),
+                cut_size: None,
+            },
+        };
+    }
+    let walk_end = live_end.min(chunk.len());
+    let mut at = EVTX_CHUNK_HEADER_SIZE;
+    let mut id = header.first_event_record_id;
+    while at < walk_end && id <= last_id {
+        match whole_record_end(chunk, at, walk_end, &(id..=id)) {
+            Some(end) => {
+                at = end;
+                id += 1;
+            }
+            None => break,
+        }
+    }
+    let cut_size = chunk
+        .get(at..)
+        .filter(|rest| rest.starts_with(EVTX_RECORD_MAGIC))
+        .and_then(|_| bytes::read_u32_le(chunk, at + 4))
+        .map(|size| size as usize)
+        .filter(|&size| size >= EVTX_RECORD_HEADER_SIZE + 4 && at + size <= live_end);
+    let chain = Chain {
+        end: at,
+        next_id: id,
+        cut_size,
+    };
+    Verdict {
+        proven: header.flags.contains(ChunkFlags::NO_CRC32)
+            && at == live_end
+            && id == last_id.wrapping_add(1),
+        crc32_matches: false,
+        chain,
+    }
 }
 
 /// The CRC32 of a chunk's header, the one its `header_chunk_checksum` holds: bytes 0..120 and

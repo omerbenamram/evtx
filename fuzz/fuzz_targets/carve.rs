@@ -12,7 +12,12 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     for (n, chunk) in carved.chunks().enumerate() {
-        assert_eq!(chunk.reassembled, carved.chunk_fragments(n).is_some());
+        let extents = carved.chunk_extents(n).unwrap();
+        assert_eq!(chunk.reassembled, extents.len() > 1);
+        if let Some(compressed) = chunk.compressed {
+            let len: u64 = extents.iter().map(|extent| extent.end - extent.start).sum();
+            assert_eq!(compressed.compressed_len, len);
+        }
     }
     let Ok(mut parser) = EvtxParser::from_read_seek(carved) else {
         return;

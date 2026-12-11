@@ -33,6 +33,29 @@ pub fn samples_dir() -> PathBuf {
         .unwrap()
 }
 
+/// The bytes of the sample `name`.
+pub fn sample(name: &str) -> Vec<u8> {
+    std::fs::read(samples_dir().join(name)).unwrap()
+}
+
+/// The cluster size of the test images: a damaged cluster is this long.
+pub const CLUSTER: usize = 4096;
+
+/// Bytes that are not EVTX: a simple generator, so that the images are the same each run.
+pub fn noise(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    (0..len)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u8
+        })
+        .collect()
+}
+
 pub fn regular_sample() -> PathBuf {
     samples_dir().join("security.evtx")
 }
@@ -632,6 +655,63 @@ impl std::io::Read for BadSectors {
 }
 
 impl std::io::Seek for BadSectors {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+/// Each record's JSON, by record ID, without those that fail to parse. No record may come out
+/// twice.
+pub fn json_by_id<T: std::io::Read + std::io::Seek>(
+    parser: EvtxParser<T>,
+) -> std::collections::BTreeMap<u64, String> {
+    let settings = ParserSettings::new().num_threads(1);
+    let mut parser = parser.with_configuration(settings);
+    let mut out = std::collections::BTreeMap::new();
+    for record in parser.records_json() {
+        let Ok(record) = record else { continue };
+        assert!(
+            out.insert(record.event_record_id, record.data).is_none(),
+            "record {} came out twice",
+            record.event_record_id
+        );
+    }
+    out
+}
+
+/// Chunk `n` of the log `log`.
+pub fn chunk_of(log: &[u8], n: usize) -> &[u8] {
+    &log[EVTX_FILE_HEADER_SIZE + n * EVTX_CHUNK_SIZE..][..EVTX_CHUNK_SIZE]
+}
+
+/// Where each record of `chunk` starts and ends, up to its free space.
+pub fn records_in(chunk: &[u8]) -> Vec<std::ops::Range<usize>> {
+    let free = u32::from_le_bytes(chunk[48..52].try_into().unwrap()) as usize;
+    let mut at = 512;
+    let mut out = Vec::new();
+    while at < free {
+        let size = u32::from_le_bytes(chunk[at + 4..at + 8].try_into().unwrap()) as usize;
+        out.push(at..at + size);
+        at += size;
+    }
+    out
+}
+
+/// A source that counts the bytes read from it.
+pub struct Counting<R> {
+    pub inner: R,
+    pub bytes: std::rc::Rc<std::cell::Cell<u64>>,
+}
+
+impl<R: std::io::Read> std::io::Read for Counting<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.bytes.set(self.bytes.get() + n as u64);
+        Ok(n)
+    }
+}
+
+impl<R: std::io::Seek> std::io::Seek for Counting<R> {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
         self.inner.seek(pos)
     }
