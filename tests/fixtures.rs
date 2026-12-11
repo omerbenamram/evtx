@@ -716,3 +716,51 @@ impl<R: std::io::Seek> std::io::Seek for Counting<R> {
         self.inner.seek(pos)
     }
 }
+
+/// Reads `inner`, and fails once more than `limit` bytes were read.
+pub struct FailsAfter<R> {
+    pub inner: R,
+    pub read: usize,
+    pub limit: usize,
+}
+
+impl<R: std::io::Read> std::io::Read for FailsAfter<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.read > self.limit {
+            return Err(std::io::Error::other("the disk is gone"));
+        }
+        let n = self.inner.read(buf)?;
+        self.read += n;
+        Ok(n)
+    }
+}
+
+impl<R: std::io::Seek> std::io::Seek for FailsAfter<R> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+/// A reader that counts how many readers of its kind are open.
+pub struct Counted {
+    pub inner: std::io::Cursor<std::sync::Arc<[u8]>>,
+    pub open: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.open.set(self.open.get() - 1);
+    }
+}
+
+impl std::io::Read for Counted {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl std::io::Seek for Counted {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}

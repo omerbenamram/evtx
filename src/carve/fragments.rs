@@ -45,9 +45,9 @@
 //! (its pieces, put together or not) is that chunk's, and is dropped (see
 //! [`Found::without_owned`]); the others stay lone records.
 //!
-//! Limits: a chunk stored as it is is put together from a lone record after each break, so only
-//! with [`super::CarveOptions::lone_records`] on and when that record holds up alone, or from
-//! the next chunk of the log when the break cuts its last record. A compressed chunk is put
+//! Limits: a chunk stored as it is is put together from a lone record after each break, so
+//! only with lone records on ([`super::Scan::LoneRecords`] or more) and when that record holds
+//! up alone, or from the next chunk of the log when the break cuts its last record. A compressed chunk is put
 //! together only when the units after the break hold LZNT1 data: a unit stored as it is holds
 //! no index entry. A chunk is not put together when each break needs a piece of the source that
 //! holds none of its records' starts and no next chunk follows it. The pieces must start at a
@@ -55,7 +55,8 @@
 //! of a compressed one.
 //!
 //! The search has a budget: the decoding that a source is allowed (see the
-//! [module docs](super)), and a few dozen joins for each cut chunk.
+//! [module docs](super)), and a few dozen joins for each cut chunk, so its time grows with the
+//! source. Each chunk is in at most 8 pieces.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};

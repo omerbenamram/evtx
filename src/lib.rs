@@ -14,7 +14,7 @@ pub use evtx_parser::{
     EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE, EvtxParser, IntoIterChunks, IterChunks, ParserSettings,
 };
 #[doc(hidden)]
-pub use evtx_parser::{RenderedChunk, RenderedChunkItem};
+pub use evtx_parser::{RenderFormat, RenderOptions, RenderedChunk, RenderedChunkItem};
 pub use evtx_record::{
     EvtxRecord, EvtxRecordHeader, Offset, RecordId, SerializedEvtxRecord, Timestamp,
 };
@@ -37,6 +37,7 @@ mod evtx_file_header;
 mod evtx_parser;
 mod evtx_record;
 mod guid;
+mod rewrite;
 mod string_cache;
 mod utils;
 

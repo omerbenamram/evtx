@@ -4,11 +4,12 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::Cursor;
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::Instant;
 
 use evtx::EvtxParser;
-use evtx::carve::{CarveOptions, CarvedEvtx};
+use evtx::carve::{CarveOptions, CarvedChunk, CarvedEvtx, ChunkOrigin};
 
 mod fixtures;
 use fixtures::{Counting, chunk_of, json_by_id, noise, records_in, sample, samples_dir};
@@ -22,6 +23,19 @@ fn chunk_records(log: &[u8], n: usize) -> BTreeMap<u64, String> {
         .into_iter()
         .filter(|(id, _)| (first..=last).contains(id))
         .collect()
+}
+
+/// The places in the source that chunk `n` of `carved` was read from, in order.
+fn extents(carved: &CarvedEvtx<Cursor<Vec<u8>>>, n: usize) -> Vec<Range<u64>> {
+    match carved.chunk_origin(n) {
+        Some(ChunkOrigin::Carved(chunk)) => chunk.extents.to_vec(),
+        other => panic!("chunk {n} is not a carved chunk: {other:?}"),
+    }
+}
+
+/// Whether chunk `n` of `carved` was put together from more than one piece of the source.
+fn reassembled(carved: &CarvedEvtx<Cursor<Vec<u8>>>, n: usize) -> bool {
+    extents(carved, n).len() > 1
 }
 
 /// Carves `image`, and gives the carver, which has not been read yet.
@@ -75,9 +89,9 @@ fn a_raw_chunk_split_in_two_is_put_together() {
                         .iter()
                         .position(|&offset| offset == head_at)
                         .unwrap_or_else(|| panic!("{what}: the head was not carved"));
-                    assert!(carved.chunks().nth(n).unwrap().reassembled, "{what}");
+                    assert!(reassembled(&carved, n), "{what}");
                     assert_eq!(
-                        carved.chunk_extents(n).unwrap(),
+                        extents(&carved, n),
                         [
                             head_at..head_at + at_break as u64,
                             tail_at..tail_at + (free - at_break) as u64
@@ -121,7 +135,7 @@ fn a_raw_chunk_in_three_pieces_is_put_together() {
         .position(|&offset| offset == at[1])
         .unwrap();
     assert_eq!(
-        carved.chunk_extents(n).unwrap(),
+        extents(&carved, n),
         [
             at[1]..at[1] + a as u64,
             at[2]..at[2] + (b - a) as u64,
@@ -148,7 +162,7 @@ fn a_raw_chunk_cut_in_its_last_record_goes_on_up_to_the_next_chunk() {
     let (image, at) = lay_out(&[(&chunk[..at_break], 1024), (&tail, 64 * 1024)]);
     let carved = carve(image);
     assert_eq!(carved.chunk_offsets()[0], at[0]);
-    assert!(carved.chunks().next().unwrap().reassembled);
+    assert!(reassembled(&carved, 0));
     let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
     for n in 0..2 {
         for (id, json) in chunk_records(&log, n) {
@@ -186,15 +200,15 @@ fn a_piece_that_fits_the_records_but_not_the_crc32_is_refused() {
             .unwrap();
         if real {
             assert_eq!(
-                carved.chunk_extents(n).unwrap(),
+                extents(&carved, n),
                 [
                     at[0]..at[0] + at_break as u64,
                     at[2]..at[2] + (free - at_break) as u64
                 ]
             );
         } else {
-            assert!(!carved.chunks().nth(n).unwrap().reassembled);
-            assert_eq!(carved.chunk_extents(n).unwrap().len(), 1);
+            assert!(!reassembled(&carved, n));
+            assert_eq!(extents(&carved, n).len(), 1);
         }
     }
 }
@@ -212,7 +226,7 @@ fn a_chunk_without_crc32s_is_put_together_when_all_of_its_records_follow_each_ot
         .iter()
         .position(|&offset| offset == at[1])
         .unwrap();
-    assert!(carved.chunks().nth(n).unwrap().reassembled);
+    assert!(reassembled(&carved, n));
     let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
     for (id, json) in chunk_records(&log, 0) {
         assert_eq!(got.get(&id), Some(&json), "record {id}");
@@ -227,7 +241,7 @@ fn a_chunk_cut_short_with_nothing_to_go_on_with_is_carved_as_before() {
     let (image, _) = lay_out(&[(&chunk[..8192], 4096)]);
     let carved = CarvedEvtx::with_options(Cursor::new(image), options()).unwrap();
     assert_eq!(carved.chunk_offsets().len(), 1);
-    assert!(!carved.chunks().next().unwrap().reassembled);
+    assert!(!reassembled(&carved, 0));
 }
 
 #[test]
@@ -253,7 +267,7 @@ fn reassembled_at(carved: &CarvedEvtx<Cursor<Vec<u8>>>, offset: u64) -> bool {
         .iter()
         .position(|&at| at == offset)
         .unwrap_or_else(|| panic!("no chunk was carved at {offset}"));
-    carved.chunks().nth(n).unwrap().reassembled
+    reassembled(&carved, n)
 }
 
 #[test]
@@ -303,7 +317,7 @@ fn places_off_the_chunk_s_sectors_do_not_hide_the_one_that_goes_on_with_it() {
         .iter()
         .position(|&at| at == head_at)
         .unwrap();
-    assert_eq!(carved.chunk_extents(n).unwrap()[1].start, tail_at);
+    assert_eq!(extents(&carved, n)[1].start, tail_at);
 }
 
 #[test]
@@ -330,7 +344,10 @@ fn copies_of_a_chunk_split_at_other_places_come_out_once() {
                 };
                 let (image, _) = lay_out(&pieces);
                 let carved = carve(image);
-                assert!(carved.chunks().any(|chunk| chunk.reassembled), "{what}");
+                assert!(
+                    (0..carved.chunk_offsets().len()).any(|n| reassembled(&carved, n)),
+                    "{what}"
+                );
                 // No record comes out twice.
                 let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
                 for (id, json) in chunk_records(&log, 0) {
@@ -483,14 +500,16 @@ fn check_compressed_split(cluster: usize, at_break: usize, gap: usize, second_fi
         .iter()
         .position(|&offset| offset == data.0)
         .unwrap_or_else(|| panic!("{what}: the first chunk was not carved"));
-    let chunk = carved.chunks().nth(n).unwrap();
-    assert!(chunk.reassembled, "{what}");
-    assert_eq!(
-        chunk.compressed.unwrap().cluster_size,
-        Some(cluster as u32),
-        "{what}"
-    );
-    let pieces = carved.chunk_extents(n).unwrap();
+    assert!(reassembled(&carved, n), "{what}");
+    let Some(ChunkOrigin::Carved(CarvedChunk {
+        compression: Some(compression),
+        ..
+    })) = carved.chunk_origin(n)
+    else {
+        panic!("{what}: the chunk is not compressed");
+    };
+    assert_eq!(compression.cluster_size, Some(cluster as u32), "{what}");
+    let pieces = extents(&carved, n);
     assert_eq!(pieces.len(), 2, "{what}");
     assert_eq!(pieces[0], data.0..first_at + at_break as u64, "{what}");
     assert_eq!(pieces[1].start, second_at, "{what}");
@@ -597,8 +616,8 @@ fn a_unit_before_a_raw_chunk_before_the_first_compressed_chunk_goes_on_with_it()
         .iter()
         .position(|&offset| offset == start)
         .unwrap();
-    assert!(carved.chunks().nth(n).unwrap().reassembled);
-    assert_eq!(carved.chunk_extents(n).unwrap()[1].start, 1 << 20);
+    assert!(reassembled(&carved, n));
+    assert_eq!(extents(&carved, n)[1].start, 1 << 20);
 }
 
 #[test]

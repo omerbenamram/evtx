@@ -3,15 +3,54 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 
-use evtx::carve::{CarveOptions, CarvedEvtx};
-use evtx::rebuild::{DirectorySink, LogSink, MemorySink, RebuildReport, rebuild};
+use evtx::carve::{CarveOptions, CarvedEvtx, ChunkOrigin, Scan};
+use evtx::rebuild::{
+    CarveInput, EvtxInput, InputKind, MemoryRebuild, OnExisting, OutputDir, Rebuild,
+    RebuildErrorKind, RebuildReport, RebuiltFile, RebuiltLog,
+};
 use evtx::{EvtxParser, ParserSettings};
 
 mod fixtures;
 use fixtures::{
-    BinXml, CLUSTER, EVTX_CHUNK_HEADER_SIZE, EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE,
-    EVTX_RECORD_MAGIC, noise, sample, samples_dir, synthetic_evtx, synthetic_evtx_records, value,
+    BinXml, CLUSTER, Counted, EVTX_CHUNK_HEADER_SIZE, EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE,
+    EVTX_RECORD_MAGIC, FailsAfter, crafted_instance, crafted_record, json_by_id, noise, records_in,
+    sample, samples_dir, synthetic_evtx, synthetic_evtx_records, value,
 };
+
+/// A rebuild of the EVTX file `log`, held in memory.
+fn rebuild_evtx(log: Vec<u8>) -> Rebuild<'static> {
+    Rebuild::new().evtx(EvtxInput::from_reader("log", Cursor::new(log)))
+}
+
+/// A rebuild of `carved`.
+fn rebuild_carve<R: std::io::Read + std::io::Seek>(carved: &mut CarvedEvtx<R>) -> Rebuild<'_> {
+    Rebuild::new().carve(CarveInput::new("carve", carved))
+}
+
+/// The file of `report` called `name`, and its log.
+fn file_named<'r>(report: &'r RebuildReport, name: &str) -> (&'r RebuiltLog, &'r RebuiltFile) {
+    report
+        .logs
+        .iter()
+        .flat_map(|log| log.files.iter().map(move |file| (log, file)))
+        .find(|(_, file)| file.file_name == name)
+        .unwrap_or_else(|| panic!("no file {name}: {report:?}"))
+}
+
+/// Checks that each input's counts balance: each record it held is written, dropped as a
+/// copy, or lost.
+fn check_balance(report: &RebuildReport) {
+    for input in &report.inputs {
+        assert_eq!(
+            input.records,
+            input.written + input.duplicates + input.losses.total(),
+            "{input:?}"
+        );
+    }
+    let written: u64 = report.files().map(|file| file.records).sum();
+    let from_inputs: u64 = report.inputs.iter().map(|input| input.written).sum();
+    assert_eq!(written, from_inputs, "{report:?}");
+}
 
 fn chunks_of(log: &[u8]) -> Vec<&[u8]> {
     log[EVTX_FILE_HEADER_SIZE..]
@@ -202,27 +241,32 @@ struct Rebuilt {
     report: RebuildReport,
 }
 
-fn carve_and_rebuild(image: Vec<u8>, options: CarveOptions, settings: ParserSettings) -> Rebuilt {
+fn carve_and_rebuild(image: Vec<u8>, options: CarveOptions, recover: bool) -> Rebuilt {
     let mut carved = CarvedEvtx::with_options(Cursor::new(image), options).unwrap();
+    let settings = ParserSettings::new().recover_records(recover);
     let printed = records_json(EvtxParser::from_read_seek(&mut carved).unwrap(), &settings);
-    let mut sink = MemorySink::default();
-    let report = carved.rebuild(&settings, &mut sink).unwrap();
+    let rebuilt = rebuild_carve(&mut carved)
+        .recover_records(recover)
+        .write_to_memory()
+        .unwrap();
+    check_balance(&rebuilt.report);
     Rebuilt {
         printed,
-        files: parse_files(&sink, &report, encoding_rs::WINDOWS_1252),
-        report,
+        files: parse_files(&rebuilt, encoding_rs::WINDOWS_1252),
+        report: rebuilt.report,
     }
 }
 
-/// The files of `sink`, read with ANSI strings in `ansi`.
+/// The files of a rebuild into memory, read with ANSI strings in `ansi`.
 fn parse_files(
-    sink: &MemorySink,
-    report: &RebuildReport,
+    rebuilt: &MemoryRebuild,
     ansi: evtx::AnsiCodec,
 ) -> BTreeMap<String, Vec<(u64, String)>> {
-    assert_eq!(sink.files.len(), report.logs.len());
+    assert_eq!(rebuilt.files.len(), rebuilt.report.files().count());
     let mut files = BTreeMap::new();
-    for (name, bytes) in &sink.files {
+    for file in &rebuilt.files {
+        let (_, log) = file_named(&rebuilt.report, &file.file_name);
+        let (name, bytes) = (&file.file_name, &file.bytes);
         let ids = check_evtx_file(name, bytes);
         let settings = ParserSettings::new()
             .ansi_codec(ansi)
@@ -235,15 +279,10 @@ fn parse_files(
             ids,
             "{name}"
         );
-        let log = report
-            .logs
-            .iter()
-            .find(|log| &log.file_name == name)
-            .unwrap();
         assert_eq!(log.records, ids.len() as u64, "{name}");
         assert_eq!(log.first.event_record_id, ids[0], "{name}");
         assert_eq!(log.last.event_record_id, *ids.last().unwrap(), "{name}");
-        let missing: u64 = log.missing.iter().map(|gap| gap.count()).sum();
+        let missing: u64 = log.missing.iter().map(|gap| gap.count).sum();
         assert_eq!(
             missing,
             ids.last().unwrap() - ids[0] + 1 - ids.len() as u64,
@@ -305,11 +344,10 @@ fn image_of_several_logs() -> Vec<u8> {
 #[test]
 fn a_carve_rebuilds_as_logs_with_the_records_it_prints() {
     for recover in [false, true] {
-        let settings = ParserSettings::new().recover_records(recover);
-        let rebuilt = carve_and_rebuild(image_of_several_logs(), CarveOptions::new(), settings);
+        let rebuilt = carve_and_rebuild(image_of_several_logs(), CarveOptions::new(), recover);
         let report = &rebuilt.report;
-        assert_eq!(report.records_left_out(), 0, "{report:?}");
-        assert_eq!(report.unreadable_chunks, 0);
+        assert_eq!(report.records_lost(), 0, "{report:?}");
+        assert!(!report.is_incomplete(), "{report:?}");
 
         // The same records, each rendered as carving printed it.
         let all: Vec<(u64, String)> = rebuilt.files.values().flatten().cloned().collect();
@@ -331,12 +369,8 @@ fn a_carve_rebuilds_as_logs_with_the_records_it_prints() {
         // Each file holds one log: one computer and one channel. The records whose template
         // was not found, and so have no `System` element, are in a file of their own.
         for (name, records) in &rebuilt.files {
-            let log = report
-                .logs
-                .iter()
-                .find(|log| &log.file_name == name)
-                .unwrap();
-            let Some(named) = log.log.as_ref() else {
+            let (log, _) = file_named(report, name);
+            let Some(named) = log.name.as_ref() else {
                 assert!(name.starts_with("unknown-log"), "{name}");
                 assert!(
                     records
@@ -366,20 +400,23 @@ fn a_carve_rebuilds_as_logs_with_the_records_it_prints() {
         // Where they came from.
         let sources = |name: &str| {
             report
-                .logs
-                .iter()
-                .find(|log| log.file_name.starts_with(name))
+                .files()
+                .find(|file| file.file_name.starts_with(name))
                 .unwrap_or_else(|| panic!("{name}: {names:?}"))
                 .sources
         };
         let system_log = sources("System_WIN-P4SIAA0SQCO");
         assert!(system_log.lone_record > 0, "{system_log:?}");
         assert!(system_log.chunk > 0, "{system_log:?}");
-        let compressed: u64 = report.logs.iter().map(|l| l.sources.compressed_chunk).sum();
-        assert!(compressed > 0, "{:?}", report.logs);
+        let compressed: u64 = report.files().map(|f| f.sources.compressed_chunk).sum();
+        assert!(compressed > 0, "{report:?}");
         if recover {
-            let slack: u64 = report.logs.iter().map(|l| l.sources.slack).sum();
-            assert!(slack > 0, "{:?}", report.logs);
+            let slack: u64 = report.files().map(|f| f.sources.slack).sum();
+            assert!(slack > 0, "{report:?}");
+        }
+        // Each record was found in the carve alone.
+        for file in report.files() {
+            assert_eq!(file.found_in.carve_only, file.records, "{file:?}");
         }
     }
 }
@@ -416,22 +453,30 @@ fn every_sample_log_rebuilds_record_by_record() {
         for recover in [false, true] {
             let settings = ParserSettings::new().recover_records(recover);
             let (expected, errors) = printed(&log, &settings);
-            let mut sink = MemorySink::default();
-            let report = match rebuild(Cursor::new(log.clone()), &settings, &mut sink) {
-                Ok(report) => report,
-                Err(err) => {
-                    // The parser can't read the file at all.
-                    assert!(expected.is_empty(), "{name}: {err}");
-                    continue;
-                }
-            };
+            let rebuilt = rebuild_evtx(log.clone())
+                .recover_records(recover)
+                .write_to_memory()
+                .unwrap();
+            let report = &rebuilt.report;
+            check_balance(report);
             checked += expected.len();
+            let input = &report.inputs[0];
+            assert!(
+                matches!(
+                    input.kind,
+                    InputKind::Evtx {
+                        damaged_file_header: false,
+                        ..
+                    }
+                ),
+                "{name}"
+            );
             assert_eq!(
                 errors,
-                report.unreadable_records + report.unreadable_chunks,
+                input.losses.unreadable + input.unreadable_chunks,
                 "{name}, recover {recover}: {report:?}"
             );
-            let files = parse_files(&sink, &report, encoding_rs::WINDOWS_1252);
+            let files = parse_files(&rebuilt, encoding_rs::WINDOWS_1252);
             let got: Vec<(u64, String)> = files.into_values().flatten().collect();
             let got_set: BTreeSet<&(u64, String)> = got.iter().collect();
             assert_eq!(got_set.len(), got.len(), "{name}: a record written twice");
@@ -443,8 +488,8 @@ fn every_sample_log_rebuilds_record_by_record() {
             }
             // Every record that the parser prints can be written again.
             assert_eq!(
-                report.records_left_out(),
-                report.unreadable_records,
+                report.records_lost(),
+                input.losses.unreadable,
                 "{name}: {report:?}"
             );
             for record in expected_set.difference(&got_set) {
@@ -474,11 +519,7 @@ fn the_report_names_the_records_of_the_chunks_lost() {
             image.extend_from_slice(chunk);
         }
     }
-    let rebuilt = carve_and_rebuild(
-        image,
-        CarveOptions::new().lone_records(false),
-        ParserSettings::new(),
-    );
+    let rebuilt = carve_and_rebuild(image, CarveOptions::new().scan(Scan::ChunksOnly), false);
     // The log's computer was renamed after its first 42 records: those are a log of their own.
     let names: Vec<&str> = rebuilt.files.keys().map(String::as_str).collect();
     assert_eq!(
@@ -488,7 +529,7 @@ fn the_report_names_the_records_of_the_chunks_lost() {
             "Security_WIN-03DLIIOFRRA.evtx"
         ]
     );
-    let log_report = &rebuilt.report.logs[1];
+    let (_, log_report) = file_named(&rebuilt.report, "Security_WIN-03DLIIOFRRA.evtx");
     let expected = [
         (chunk_ids(chunks[2]).0, chunk_ids(chunks[2]).1),
         (chunk_ids(chunks[5]).0, chunk_ids(chunks[6]).1),
@@ -496,7 +537,7 @@ fn the_report_names_the_records_of_the_chunks_lost() {
     let got: Vec<(u64, u64)> = log_report
         .missing
         .iter()
-        .map(|gap| (gap.first_id, gap.last_id))
+        .map(|gap| (*gap.ids().start(), *gap.ids().end()))
         .collect();
     assert_eq!(got, expected);
     // The records on either side of each gap give its timestamps.
@@ -507,16 +548,28 @@ fn the_report_names_the_records_of_the_chunks_lost() {
         .map(|(id, json)| (*id, json))
         .collect();
     for gap in &log_report.missing {
-        assert!(records.contains_key(&gap.previous.event_record_id));
-        assert!(records.contains_key(&gap.next.event_record_id));
-        assert_eq!(gap.previous.event_record_id, gap.first_id - 1);
-        assert_eq!(gap.next.event_record_id, gap.last_id + 1);
-        assert!(gap.previous.timestamp <= gap.next.timestamp);
+        let (previous, next) = (gap.previous, gap.next);
+        assert!(records.contains_key(&previous.event_record_id));
+        assert!(records.contains_key(&next.event_record_id));
+        assert_eq!(previous.event_record_id, gap.ids().start() - 1);
+        assert_eq!(next.event_record_id, gap.ids().end() + 1);
+        assert!(previous.timestamp <= next.timestamp);
     }
-    let json = rebuilt.report.to_json();
-    assert_eq!(json["logs"][1]["missing"][0]["first_id"], expected[0].0);
+    let json = serde_json::to_value(&rebuilt.report).unwrap();
+    let file = &json["logs"][1]["files"][0];
+    assert_eq!(file["missing"][0]["first_id"], expected[0].0);
+    assert_eq!(file["missing"][0]["last_id"], expected[0].1);
     assert_eq!(
-        json["logs"][1]["missing_records"],
+        file["missing"][0]["count"],
+        expected[0].1 - expected[0].0 + 1
+    );
+    assert_eq!(
+        file["missing"][0]["previous"]["event_record_id"],
+        expected[0].0 - 1
+    );
+    let missing: u64 = log_report.missing.iter().map(|gap| gap.count).sum();
+    assert_eq!(
+        missing,
         expected.iter().map(|(a, b)| b - a + 1).sum::<u64>()
     );
 }
@@ -538,8 +591,15 @@ fn a_chunk_put_together_from_pieces_is_rebuilt_whole() {
     image.extend_from_slice(&split[at_break..free]);
     image.extend(noise(CLUSTER, 7));
     let carved = CarvedEvtx::new(Cursor::new(image.clone())).unwrap();
-    assert_eq!(carved.chunks().filter(|chunk| chunk.reassembled).count(), 1);
-    let rebuilt = carve_and_rebuild(image, CarveOptions::new(), ParserSettings::new());
+    let reassembled = carved
+        .chunk_origins()
+        .filter(|origin| match origin {
+            ChunkOrigin::Carved(chunk) => chunk.is_reassembled(),
+            _ => false,
+        })
+        .count();
+    assert_eq!(reassembled, 1);
+    let rebuilt = carve_and_rebuild(image, CarveOptions::new(), false);
     let (first, last) = chunk_ids(split);
     let ids: BTreeSet<u64> = rebuilt
         .files
@@ -548,9 +608,9 @@ fn a_chunk_put_together_from_pieces_is_rebuilt_whole() {
         .map(|(id, _)| *id)
         .collect();
     assert!((first..=last).all(|id| ids.contains(&id)));
-    for log in &rebuilt.report.logs {
-        assert!(log.missing.is_empty(), "{}", log.file_name);
-        assert_eq!(log.sources.lone_record, 0, "{}", log.file_name);
+    for file in rebuilt.report.files() {
+        assert!(file.missing.is_empty(), "{}", file.file_name);
+        assert_eq!(file.sources.lone_record, 0, "{}", file.file_name);
     }
     assert_eq!(
         rendered_set(&rebuilt.printed),
@@ -627,38 +687,36 @@ fn generations_of_a_log_come_out_as_files_of_their_own() {
         image.extend_from_slice(chunk);
     }
     image.extend(noise(70_000, 8));
-    let rebuilt = carve_and_rebuild(image, CarveOptions::new(), ParserSettings::new());
+    let rebuilt = carve_and_rebuild(image, CarveOptions::new(), false);
     let report = &rebuilt.report;
-    assert_eq!(report.records_left_out(), 0);
-    assert!(report.duplicates > 0, "{report:?}");
+    assert_eq!(report.records_lost(), 0);
+    assert!(report.duplicates() > 0, "{report:?}");
 
     // The log has two computers (it was renamed after record 42), each in two generations.
     let names: Vec<&str> = rebuilt.files.keys().map(String::as_str).collect();
     assert_eq!(
         names,
         [
-            "Security_37L4247F27-25_gen1.evtx",
+            "Security_37L4247F27-25.evtx",
             "Security_37L4247F27-25_gen2.evtx",
-            "Security_WIN-03DLIIOFRRA_gen1.evtx",
+            "Security_WIN-03DLIIOFRRA.evtx",
             "Security_WIN-03DLIIOFRRA_gen2.evtx",
         ]
     );
-    let generation = |n: usize| -> Vec<(u64, String)> {
+    let generation = |n: u32| -> Vec<(u64, String)> {
         let mut records: Vec<(u64, String)> = rebuilt
             .files
             .iter()
-            .filter(|(name, _)| name.ends_with(&format!("_gen{n}.evtx")))
+            .filter(|(name, _)| file_named(report, name).1.generation.get() == n)
             .flat_map(|(_, records)| records.clone())
             .collect();
         records.sort();
         records
     };
     // The log as it was, whole; and the later generation's records.
-    let mut original: Vec<(u64, String)> = records_json(
-        EvtxParser::from_buffer(log.clone()).unwrap(),
-        &ParserSettings::new(),
-    );
-    original.sort();
+    let original: Vec<(u64, String)> = json_by_id(EvtxParser::from_buffer(log.clone()).unwrap())
+        .into_iter()
+        .collect();
     assert_eq!(generation(1), original);
     let (first, _) = chunk_ids(chunks[0]);
     let (_, last) = chunk_ids(chunks[1]);
@@ -669,24 +727,12 @@ fn generations_of_a_log_come_out_as_files_of_their_own() {
     // Nothing lost: every record printed is in one of them.
     let all: Vec<(u64, String)> = rebuilt.files.values().flatten().cloned().collect();
     assert_eq!(rendered_set(&all), rendered_set(&rebuilt.printed));
-    let log_report = |name: &str| report.logs.iter().find(|l| l.file_name == name).unwrap();
-    assert_eq!(
-        log_report("Security_WIN-03DLIIOFRRA_gen1.evtx").generation,
-        1
-    );
-    assert_eq!(
-        log_report("Security_WIN-03DLIIOFRRA_gen2.evtx").generation,
-        2
-    );
-    assert_eq!(
-        log_report("Security_WIN-03DLIIOFRRA_gen2.evtx").generations,
-        2
-    );
-    assert!(
-        log_report("Security_WIN-03DLIIOFRRA_gen1.evtx")
-            .missing
-            .is_empty()
-    );
+    let (log, first) = file_named(report, "Security_WIN-03DLIIOFRRA.evtx");
+    let (_, second) = file_named(report, "Security_WIN-03DLIIOFRRA_gen2.evtx");
+    assert_eq!(log.generations, 2);
+    assert_eq!(log.files.len(), 2);
+    assert_eq!((first.generation.get(), second.generation.get()), (1, 2));
+    assert!(first.missing.is_empty());
 }
 
 /// A one-chunk log of `records`, each naming its computer and channel through a template.
@@ -747,13 +793,16 @@ fn hostile_log_names_give_safe_file_names() {
     let log = log_naming(&records);
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("out");
-    let mut sink = DirectorySink::new(&out).unwrap();
-    let report = rebuild(Cursor::new(log.clone()), &ParserSettings::new(), &mut sink).unwrap();
-    assert_eq!(report.logs.len(), records.len(), "{report:?}");
-    // Everything is in the directory, one file for each log.
+    let report = rebuild_evtx(log.clone())
+        .write_to(&OutputDir::new(&out))
+        .unwrap();
+    assert_eq!(report.files().count(), records.len(), "{report:?}");
+    // Everything is in the directory, one file for each log, and the report.
+    assert!(out.join(evtx::rebuild::REPORT_FILE_NAME).is_file());
     let written: Vec<_> = std::fs::read_dir(&out)
         .unwrap()
         .map(|e| e.unwrap())
+        .filter(|e| e.file_name() != evtx::rebuild::REPORT_FILE_NAME)
         .collect();
     assert_eq!(written.len(), records.len());
     let mut names = BTreeSet::new();
@@ -775,33 +824,18 @@ fn hostile_log_names_give_safe_file_names() {
         report
             .logs
             .iter()
-            .any(|l| l.log.as_ref().unwrap().computer == "..\\..\\x")
+            .any(|l| l.name.as_ref().unwrap().computer == "..\\..\\x")
     );
 
     // A second run refuses to write over the files, unless told to.
-    let mut sink = DirectorySink::new(&out).unwrap();
-    assert!(rebuild(Cursor::new(log.clone()), &ParserSettings::new(), &mut sink).is_err());
-    let mut sink = DirectorySink::new(&out).unwrap().overwrite(true);
-    rebuild(Cursor::new(log), &ParserSettings::new(), &mut sink).unwrap();
-}
-
-/// Counts the files written, without keeping them.
-#[derive(Default)]
-struct CountingSink {
-    files: usize,
-    bytes: u64,
-}
-
-impl LogSink for CountingSink {
-    type File = Cursor<Vec<u8>>;
-    fn create(&mut self, _: &str) -> std::io::Result<Self::File> {
-        Ok(Cursor::new(Vec::new()))
-    }
-    fn finish(&mut self, _: &str, file: Self::File) -> std::io::Result<()> {
-        self.files += 1;
-        self.bytes += file.into_inner().len() as u64;
-        Ok(())
-    }
+    let failure = rebuild_evtx(log.clone())
+        .write_to(&OutputDir::new(&out))
+        .unwrap_err();
+    assert_eq!(failure.report.files().count(), 0, "{failure:?}");
+    rebuild_evtx(log)
+        .write_to(&OutputDir::new(&out).on_existing(OnExisting::Replace))
+        .unwrap();
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), records.len() + 1);
 }
 
 #[test]
@@ -814,21 +848,19 @@ fn a_log_name_in_every_record_does_not_open_a_file_for_each() {
         let records: Vec<(&str, &str)> = part.iter().map(|n| (n.as_str(), "Security")).collect();
         image.extend_from_slice(&log_naming(&records)[EVTX_FILE_HEADER_SIZE..]);
     }
-    let carved = CarvedEvtx::with_options(Cursor::new(image), CarveOptions::new()).unwrap();
-    let mut carved = carved;
-    let mut sink = CountingSink::default();
-    let report = carved.rebuild(&ParserSettings::new(), &mut sink).unwrap();
-    assert_eq!(report.records_left_out(), 0, "{report:?}");
-    let named = report.logs.iter().filter(|l| l.log.is_some()).count();
+    let mut carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let rebuilt = rebuild_carve(&mut carved).write_to_memory().unwrap();
+    let report = &rebuilt.report;
+    check_balance(report);
+    assert_eq!(report.records_lost(), 0, "{report:?}");
+    let named = report.logs.iter().filter(|l| l.name.is_some()).count();
     assert_eq!(named, 4096);
-    let unknown: u64 = report
-        .logs
-        .iter()
-        .filter(|l| l.log.is_none())
-        .map(|l| l.records)
-        .sum();
-    assert_eq!(unknown, 6000 - 4096);
-    assert_eq!(sink.files, report.logs.len());
+    let unknown = report.logs.iter().find(|l| l.name.is_none()).unwrap();
+    let records: u64 = unknown.files.iter().map(|f| f.records).sum();
+    assert_eq!(records, 6000 - 4096);
+    // Those records named a log: the report says why they are in the unknown log's file.
+    assert_eq!(unknown.past_log_limit, 6000 - 4096);
+    assert_eq!(rebuilt.files.len(), report.files().count());
 }
 
 #[test]
@@ -845,13 +877,15 @@ fn many_copies_of_one_record_id_are_bounded() {
         log.extend(chunk);
         image.extend_from_slice(&log[EVTX_FILE_HEADER_SIZE..]);
     }
-    let mut carved = CarvedEvtx::with_options(Cursor::new(image), CarveOptions::new()).unwrap();
-    let mut sink = CountingSink::default();
-    let report = carved.rebuild(&ParserSettings::new(), &mut sink).unwrap();
-    assert_eq!(report.logs.len(), 128);
-    let written: u64 = report.logs.iter().map(|l| l.records).sum();
-    assert_eq!(written + report.over_limit, 3000);
-    assert_eq!(report.over_limit, 3000 - 1280);
+    let mut carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let report = rebuild_carve(&mut carved).write_to_memory().unwrap().report;
+    check_balance(&report);
+    assert_eq!(report.files().count(), 128);
+    let written: u64 = report.files().map(|f| f.records).sum();
+    let over = report.inputs[0].losses.over_file_limit;
+    assert_eq!(written + over, 3000);
+    assert_eq!(over, 3000 - 1280);
+    assert_eq!(report.records_lost(), over);
 }
 
 /// A one-record log whose `System` element `system` writes in the template, with `values`.
@@ -876,12 +910,8 @@ fn log_with_system(system: impl FnOnce(&mut BinXml), values: Vec<fixtures::Value
 }
 
 /// The one log that rebuilding `log` writes.
-fn rebuild_one(
-    log: Vec<u8>,
-    settings: &ParserSettings,
-    ansi: evtx::AnsiCodec,
-) -> (RebuildReport, Vec<(u64, String)>) {
-    let (printed, errors) = printed(&log, settings);
+fn rebuild_one(log: Vec<u8>, ansi: evtx::AnsiCodec) -> (RebuildReport, Vec<(u64, String)>) {
+    let (printed, errors) = printed(&log, &ParserSettings::new().ansi_codec(ansi));
     if errors > 0 {
         let mut parser = EvtxParser::from_buffer(log.clone()).unwrap();
         let errors: Vec<String> = parser
@@ -891,14 +921,17 @@ fn rebuild_one(
             .collect();
         panic!("{errors:?}");
     }
-    let mut sink = MemorySink::default();
-    let report = rebuild(Cursor::new(log), settings, &mut sink).unwrap();
-    let files = parse_files(&sink, &report, ansi);
+    let rebuilt = rebuild_evtx(log)
+        .ansi_codec(ansi)
+        .write_to_memory()
+        .unwrap();
+    check_balance(&rebuilt.report);
+    let files = parse_files(&rebuilt, ansi);
     let got: Vec<_> = files.into_values().flatten().collect();
-    if report.records_left_out() == 0 {
+    if rebuilt.report.records_lost() == 0 {
         assert_eq!(got, printed);
     }
-    (report, got)
+    (rebuilt.report, got)
 }
 
 #[test]
@@ -942,11 +975,12 @@ fn a_computer_that_holds_an_element_names_no_log() {
         })],
     );
     for log in [literal, in_value] {
-        let (report, records) = rebuild_one(log, &ParserSettings::new(), encoding_rs::WINDOWS_1252);
+        let (report, records) = rebuild_one(log, encoding_rs::WINDOWS_1252);
         assert_eq!(records.len(), 1);
-        assert_eq!(report.logs.len(), 1);
-        assert_eq!(report.logs[0].log, None);
-        assert_eq!(report.logs[0].file_name, "unknown-log.evtx");
+        assert_eq!(report.files().count(), 1);
+        assert_eq!(report.logs[0].name, None);
+        assert_eq!(report.logs[0].files[0].file_name, "unknown-log.evtx");
+        assert_eq!(report.logs[0].past_log_limit, 0);
     }
 }
 
@@ -967,11 +1001,13 @@ fn an_ansi_computer_name_is_read_with_the_ansi_codec() {
             b.raw(b"PC-\xc0");
         })],
     );
-    let settings = ParserSettings::new().ansi_codec(encoding_rs::WINDOWS_1251);
-    let (report, _) = rebuild_one(log, &settings, encoding_rs::WINDOWS_1251);
-    let name = report.logs[0].log.as_ref().unwrap();
+    let (report, _) = rebuild_one(log, encoding_rs::WINDOWS_1251);
+    let name = report.logs[0].name.as_ref().unwrap();
     assert_eq!(name.computer, "PC-\u{410}");
-    assert_eq!(report.logs[0].file_name, "Security_PC-\u{410}.evtx");
+    assert_eq!(
+        report.logs[0].files[0].file_name,
+        "Security_PC-\u{410}.evtx"
+    );
 }
 
 #[test]
@@ -1002,8 +1038,8 @@ fn a_record_that_would_render_otherwise_is_left_out() {
                 .eof();
         })],
     );
-    let (report, records) = rebuild_one(log, &ParserSettings::new(), encoding_rs::WINDOWS_1252);
-    assert_eq!(report.not_rewritten, 1, "{report:?}");
+    let (report, records) = rebuild_one(log, encoding_rs::WINDOWS_1252);
+    assert_eq!(report.inputs[0].losses.not_rewritten, 1, "{report:?}");
     assert!(records.is_empty());
 }
 
@@ -1093,12 +1129,14 @@ fn records_inside_slack_noise_are_rebuilt_as_they_are_printed() {
 
     let settings = ParserSettings::new().recover_records(true);
     assert_eq!(printed_by_chunks(&log, &settings), [1, 3]);
-    let mut sink = MemorySink::default();
-    let report = rebuild(Cursor::new(log), &settings, &mut sink).unwrap();
-    let files = parse_files(&sink, &report, encoding_rs::WINDOWS_1252);
+    let rebuilt = rebuild_evtx(log)
+        .recover_records(true)
+        .write_to_memory()
+        .unwrap();
+    let files = parse_files(&rebuilt, encoding_rs::WINDOWS_1252);
     let ids: Vec<u64> = files.values().flatten().map(|(id, _)| *id).collect();
-    assert_eq!(ids, [1, 3], "{report:?}");
-    assert_eq!(report.records_left_out(), 0);
+    assert_eq!(ids, [1, 3], "{:?}", rebuilt.report);
+    assert_eq!(rebuilt.report.records_lost(), 0);
 }
 
 #[test]
@@ -1142,11 +1180,9 @@ fn finding_log_names_does_not_take_from_what_a_chunk_may_render() {
         }
         binxml.eof();
     });
-    let settings = ParserSettings::new();
-    let printed = printed_by_chunks(&log, &settings);
-    let mut sink = MemorySink::default();
-    let report = rebuild(Cursor::new(log), &settings, &mut sink).unwrap();
-    let files = parse_files(&sink, &report, encoding_rs::WINDOWS_1252);
+    let printed = printed_by_chunks(&log, &ParserSettings::new());
+    let rebuilt = rebuild_evtx(log).write_to_memory().unwrap();
+    let files = parse_files(&rebuilt, encoding_rs::WINDOWS_1252);
     assert_eq!(files.keys().collect::<Vec<_>>(), ["Security_pc.evtx"]);
     let ids: Vec<u64> = files["Security_pc.evtx"]
         .iter()
@@ -1230,39 +1266,15 @@ fn templates_read_for_records_that_could_not_be_written_are_not_kept() {
         image.extend(chunk_of_one_record(id, &format!("e{id}"), 5000, true));
     }
     image.extend(chunk_of_one_record(61, "e", 10, false));
-    let mut carved = CarvedEvtx::with_options(Cursor::new(image), CarveOptions::new()).unwrap();
-    let settings = ParserSettings::new();
-    let mut sink = MemorySink::default();
-    let report = carved.rebuild(&settings, &mut sink).unwrap();
-    assert_eq!(report.unreadable_records, 0, "{report:?}");
-    assert_eq!(report.not_rewritten, 60, "{report:?}");
-    let files = parse_files(&sink, &report, encoding_rs::WINDOWS_1252);
+    let mut carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let rebuilt = rebuild_carve(&mut carved).write_to_memory().unwrap();
+    let report = &rebuilt.report;
+    check_balance(report);
+    assert_eq!(report.inputs[0].losses.unreadable, 0, "{report:?}");
+    assert_eq!(report.inputs[0].losses.not_rewritten, 60, "{report:?}");
+    let files = parse_files(&rebuilt, encoding_rs::WINDOWS_1252);
     let ids: Vec<u64> = files.values().flatten().map(|(id, _)| *id).collect();
     assert_eq!(ids, [61], "{report:?}");
-}
-
-/// Reads `inner`, and fails once more than `limit` bytes were read.
-struct FailsAfter<R> {
-    inner: R,
-    read: usize,
-    limit: usize,
-}
-
-impl<R: std::io::Read> std::io::Read for FailsAfter<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.read > self.limit {
-            return Err(std::io::Error::other("the disk is gone"));
-        }
-        let n = self.inner.read(buf)?;
-        self.read += n;
-        Ok(n)
-    }
-}
-
-impl<R: std::io::Seek> std::io::Seek for FailsAfter<R> {
-    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-        self.inner.seek(pos)
-    }
 }
 
 #[test]
@@ -1276,19 +1288,42 @@ fn a_rebuild_that_stops_leaves_no_file_that_looks_like_a_log() {
         read: 0,
     };
     let dir = tempfile::tempdir().unwrap();
-    let mut sink = DirectorySink::new(dir.path()).unwrap();
-    let err = rebuild(source, &ParserSettings::new(), &mut sink).unwrap_err();
+    let failure = Rebuild::new()
+        .evtx(EvtxInput::from_reader("failing disk", source))
+        .write_to(&OutputDir::new(dir.path()))
+        .unwrap_err();
     assert!(
-        matches!(err, evtx::rebuild::RebuildError::Read { .. }),
-        "{err:?}"
+        matches!(&failure.kind, RebuildErrorKind::ReadInput { input, .. } if input == "failing disk"),
+        "{failure:?}"
     );
-    // The logs written before are whole; the one being written is not there.
+    // The failure names the files that it completed.
+    let completed: Vec<&str> = failure
+        .report
+        .files()
+        .map(|file| file.file_name.as_str())
+        .collect();
+    assert_eq!(completed, ["Security_37L4247F27-25.evtx"]);
+    // The logs written before are whole; the one being written is not there. The report is,
+    // with the error.
     let mut left: Vec<String> = std::fs::read_dir(dir.path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     left.sort();
-    assert_eq!(left, ["Security_37L4247F27-25.evtx"]);
+    assert_eq!(
+        left,
+        [
+            "Security_37L4247F27-25.evtx",
+            evtx::rebuild::REPORT_FILE_NAME
+        ]
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join(&left[1])).unwrap()).unwrap();
+    assert!(
+        json["error"].as_str().unwrap().contains("failing disk"),
+        "{json}"
+    );
+    assert_eq!(json["logs"].as_array().unwrap().len(), 1, "{json}");
     let file = std::fs::read(dir.path().join(&left[0])).unwrap();
     check_evtx_file(&left[0], &file);
 }
@@ -1308,16 +1343,582 @@ fn a_generation_with_no_record_that_can_be_written_has_no_file_nor_number() {
             DAY,
         ));
     }
-    let mut carved = CarvedEvtx::with_options(Cursor::new(image), CarveOptions::new()).unwrap();
-    let mut sink = MemorySink::default();
-    let report = carved.rebuild(&ParserSettings::new(), &mut sink).unwrap();
-    assert_eq!(report.generations_not_written, 1, "{report:?}");
-    assert_eq!(report.not_rewritten, 2);
+    let mut carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let rebuilt = rebuild_carve(&mut carved).write_to_memory().unwrap();
+    let report = &rebuilt.report;
+    check_balance(report);
     assert_eq!(report.logs.len(), 1);
     let log = &report.logs[0];
-    assert_eq!(log.file_name, "Security_pc.evtx");
-    assert_eq!((log.generation, log.generations), (1, 1));
-    let files = parse_files(&sink, &report, encoding_rs::WINDOWS_1252);
+    assert_eq!(log.generations_not_written, 1, "{report:?}");
+    assert_eq!(report.inputs[0].losses.not_rewritten, 2);
+    assert_eq!(report.files().count(), 1);
+    let file = &log.files[0];
+    assert_eq!(file.file_name, "Security_pc.evtx");
+    assert_eq!((file.generation.get(), log.generations), (1, 1));
+    let files = parse_files(&rebuilt, encoding_rs::WINDOWS_1252);
     let ids: Vec<u64> = files.values().flatten().map(|(id, _)| *id).collect();
     assert_eq!(ids, [1, 2]);
+}
+
+#[test]
+fn the_report_counts_the_lone_records_that_the_carve_left_out() {
+    // A lone record with so many values that its synthetic template does not fit in a chunk:
+    // the carve leaves it out, and the rebuild's report says so (it said nothing before).
+    let many: Vec<(u8, Vec<u8>)> = (0..12_000).map(|_| (0x00, Vec::new())).collect();
+    let mut image = noise(1000, 3);
+    image.extend(crafted_record(8, &crafted_instance(0x66, 600, &[], &many)));
+    image.extend(noise(1000, 4));
+    let mut carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    assert_eq!(carved.lone_records().len(), 1);
+    assert_eq!(carved.lone_records()[0].chunk, None);
+    let report = rebuild_carve(&mut carved).write_to_memory().unwrap().report;
+    check_balance(&report);
+    assert_eq!(report.inputs[0].records, 1, "{report:?}");
+    assert_eq!(
+        report.inputs[0].losses.lone_records.too_large, 1,
+        "{report:?}"
+    );
+    assert_eq!(report.records_lost(), 1, "{report:?}");
+    assert!(report.is_incomplete());
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["records_lost"], 1, "{json}");
+    assert_eq!(json["incomplete"], true, "{json}");
+    assert_eq!(
+        json["inputs"][0]["losses"]["lone_records"]["too_large"], 1,
+        "{json}"
+    );
+}
+
+#[test]
+fn a_carve_s_rebuild_says_which_records_came_from_compressed_chunks() {
+    // Every rebuild of a carve counts the chunks that it decoded from LZNT1 data as such.
+    let image =
+        std::fs::read(samples_dir().join("ntfs_compressed/post-Security_c512.bin")).unwrap();
+    let mut carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let report = rebuild_carve(&mut carved).write_to_memory().unwrap().report;
+    assert!(report.files().count() > 0);
+    for file in report.files() {
+        assert_eq!(file.sources.chunk, 0, "{file:?}");
+        assert_eq!(file.sources.compressed_chunk, file.records, "{file:?}");
+    }
+    assert!(matches!(report.inputs[0].kind, InputKind::Carve { .. }));
+}
+
+#[test]
+fn records_found_in_several_inputs_come_out_once() {
+    // A log, and a carve of an image that holds the same log: each record comes out once, and
+    // each file says how many of its records each input gave.
+    let log = sample("post-Security.evtx");
+    let mut image = noise(1000, 1);
+    image.extend_from_slice(&log[4096..]);
+    let mut carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let alone = rebuild_evtx(log.clone()).write_to_memory().unwrap();
+    let both = Rebuild::new()
+        .evtx(EvtxInput::from_reader("log", Cursor::new(log)))
+        .carve(CarveInput::new("image", &mut carved))
+        .write_to_memory()
+        .unwrap();
+    let report = &both.report;
+    check_balance(report);
+    assert_eq!(report.inputs.len(), 2);
+    assert_eq!(report.inputs[0].records, report.inputs[1].records);
+    assert!(matches!(report.inputs[0].kind, InputKind::Evtx { .. }));
+    assert!(matches!(report.inputs[1].kind, InputKind::Carve { .. }));
+    assert_eq!(
+        (
+            report.inputs[0].label.as_str(),
+            report.inputs[1].label.as_str()
+        ),
+        ("log", "image")
+    );
+    assert_eq!(report.duplicates(), report.inputs[1].records, "{report:?}");
+    assert_eq!(
+        parse_files(&both, encoding_rs::WINDOWS_1252),
+        parse_files(&alone, encoding_rs::WINDOWS_1252)
+    );
+    for file in report.files() {
+        // Every record was found in both kinds of input.
+        assert_eq!(file.found_in.both, file.records, "{file:?}");
+        // The first input gave every record, and the second none that it did not have.
+        let counts: Vec<(usize, u64)> = file
+            .from_inputs
+            .iter()
+            .map(|input| (input.input, input.records))
+            .collect();
+        assert_eq!(counts, [(0, file.records)], "{}", file.file_name);
+    }
+}
+
+#[test]
+fn a_lone_record_that_the_parser_cannot_build_is_counted() {
+    // A lone record whose GUID value has 3 bytes: the carve writes it into a chunk, and the
+    // parser fails to build it. The rebuild counts it as lost.
+    let mut image = noise(1000, 3);
+    image.extend(crafted_record(
+        8,
+        &crafted_instance(0x1234, 600, &[], &[(0x0f, vec![1, 2, 3])]),
+    ));
+    image.extend(noise(1000, 4));
+    let mut carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    assert_eq!(carved.lone_records().len(), 1);
+    let report = rebuild_carve(&mut carved).write_to_memory().unwrap().report;
+    check_balance(&report);
+    let input = &report.inputs[0];
+    assert_eq!(input.records, 1, "{report:?}");
+    assert_eq!(input.losses.unreadable, 1, "{report:?}");
+    assert_eq!(report.records_lost(), 1);
+    assert!(report.is_incomplete());
+}
+
+#[test]
+fn a_rebuild_says_which_kinds_of_input_contained_each_record() {
+    // A copy of a log with its file header lost and only its first 3 chunks, and a carve of
+    // the log's chunks from the third on: the records of chunks 0 and 1 are in the EVTX input
+    // only, those of chunk 2 in both, the rest in the carve only.
+    let log = sample("security.evtx");
+    let chunks = chunks_of(&log);
+    let mut damaged = vec![0xee; EVTX_FILE_HEADER_SIZE];
+    for chunk in &chunks[..3] {
+        damaged.extend_from_slice(chunk);
+    }
+    let mut image = noise(1000, 9);
+    for chunk in &chunks[2..] {
+        image.extend_from_slice(chunk);
+    }
+    let mut carved = CarvedEvtx::with_options(
+        Cursor::new(image),
+        CarveOptions::new().scan(Scan::ChunksOnly),
+    )
+    .unwrap();
+    let rebuilt = Rebuild::new()
+        .evtx(EvtxInput::from_reader("damaged copy", Cursor::new(damaged)))
+        .carve(CarveInput::new("image", &mut carved))
+        .chunk_provenance(true)
+        .write_to_memory()
+        .unwrap();
+    let report = &rebuilt.report;
+    check_balance(report);
+    assert!(!report.is_incomplete(), "{report:?}");
+    let (evtx, carve) = (&report.inputs[0], &report.inputs[1]);
+    assert!(matches!(
+        evtx.kind,
+        InputKind::Evtx {
+            damaged_file_header: true,
+            ..
+        }
+    ));
+    let InputKind::Carve {
+        unreadable_bytes: 0,
+        chunk_provenance,
+        ..
+    } = &carve.kind
+    else {
+        panic!("{carve:?}");
+    };
+    let in_chunks = |range: std::ops::Range<usize>| -> u64 {
+        chunks[range]
+            .iter()
+            .map(|chunk| records_in(chunk).len() as u64)
+            .sum()
+    };
+    assert_eq!(evtx.records, in_chunks(0..3));
+    assert_eq!(carve.records, in_chunks(2..chunks.len()));
+    assert_eq!(carve.duplicates, in_chunks(2..3));
+
+    let mut found = evtx::rebuild::FoundIn::default();
+    for log in &report.logs {
+        let total = log.found_in();
+        found.evtx_only += total.evtx_only;
+        found.carve_only += total.carve_only;
+        found.both += total.both;
+    }
+    assert_eq!(found.evtx_only, in_chunks(0..2));
+    assert_eq!(found.both, in_chunks(2..3));
+    assert_eq!(found.carve_only, in_chunks(3..chunks.len()));
+
+    // The carve's chunks, by their number in its virtual file: the first is the log's chunk 2.
+    let provenance: Vec<(u64, u64, u64)> = chunk_provenance
+        .iter()
+        .map(|chunk| (chunk.chunk, chunk.records, chunk.carve_only))
+        .collect();
+    let expected: Vec<(u64, u64, u64)> = chunks[2..]
+        .iter()
+        .enumerate()
+        .map(|(n, chunk)| {
+            let records = records_in(chunk).len() as u64;
+            (n as u64, records, if n == 0 { 0 } else { records })
+        })
+        .collect();
+    assert_eq!(provenance, expected);
+
+    // The same as JSON.
+    let json = serde_json::to_value(report).unwrap();
+    assert_eq!(json["inputs"][0]["kind"], "evtx", "{json}");
+    assert_eq!(json["inputs"][0]["damaged_file_header"], true, "{json}");
+    assert!(
+        json["inputs"][0].get("unreadable_bytes").is_none(),
+        "{json}"
+    );
+    assert_eq!(json["inputs"][1]["kind"], "carve", "{json}");
+    assert!(
+        json["inputs"][1].get("damaged_file_header").is_none(),
+        "{json}"
+    );
+    assert_eq!(
+        json["inputs"][1]["chunk_provenance"][0]["carve_only"], 0,
+        "{json}"
+    );
+    assert!(json["logs"][0]["files"][0]["found_in"]["evtx_only"].is_u64());
+}
+
+#[test]
+fn an_input_that_cannot_be_opened_is_lost_alone() {
+    let log = sample("post-Security.evtx");
+    let rebuilt = Rebuild::new()
+        .evtx(EvtxInput::open_with("gone", || {
+            Err::<Cursor<Vec<u8>>, _>(std::io::Error::other("the disk is gone"))
+        }))
+        .evtx(EvtxInput::from_reader("log", Cursor::new(log.clone())))
+        .write_to_memory()
+        .unwrap();
+    let report = &rebuilt.report;
+    check_balance(report);
+    assert!(
+        report.inputs[0]
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("the disk is gone")
+    );
+    assert_eq!(report.inputs[0].records, 0);
+    assert!(report.inputs[1].error.is_none());
+    assert!(report.is_incomplete());
+    assert_eq!(report.records_lost(), 0);
+    let alone = rebuild_evtx(log).write_to_memory().unwrap();
+    assert_eq!(
+        parse_files(&rebuilt, encoding_rs::WINDOWS_1252),
+        parse_files(&alone, encoding_rs::WINDOWS_1252)
+    );
+}
+
+#[test]
+fn many_inputs_that_open_themselves_are_not_all_held_open() {
+    // 300 copies of a log, each opened when it is read: they are rebuilt as one copy is, and
+    // at most 64 are open at once.
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let log: std::sync::Arc<[u8]> = sample("security.evtx").into();
+    let (open, most, opened) = (
+        Rc::new(Cell::new(0)),
+        Rc::new(Cell::new(0)),
+        Rc::new(Cell::new(0)),
+    );
+    let mut rebuild = Rebuild::new();
+    for n in 0..300 {
+        let (log, open, most, opened) = (log.clone(), open.clone(), most.clone(), opened.clone());
+        rebuild = rebuild.evtx(EvtxInput::open_with(format!("copy {n}"), move || {
+            open.set(open.get() + 1);
+            most.set(most.get().max(open.get()));
+            opened.set(opened.get() + 1);
+            Ok(Counted {
+                inner: Cursor::new(log.clone()),
+                open: open.clone(),
+            })
+        }));
+    }
+    let rebuilt = rebuild.write_to_memory().unwrap();
+    let report = &rebuilt.report;
+    check_balance(report);
+    assert_eq!(open.get(), 0);
+    assert!(most.get() <= 64, "{}", most.get());
+    assert!(opened.get() >= 300);
+    let records = report.inputs[0].records;
+    assert_eq!(report.duplicates(), 299 * records);
+    assert_eq!(report.inputs[17].label, "copy 17");
+    let alone = rebuild_evtx(log.to_vec()).write_to_memory().unwrap();
+    assert_eq!(
+        parse_files(&rebuilt, encoding_rs::WINDOWS_1252),
+        parse_files(&alone, encoding_rs::WINDOWS_1252)
+    );
+}
+
+#[test]
+fn a_rebuild_with_no_inputs_writes_an_empty_report() {
+    let rebuilt = Rebuild::new().write_to_memory().unwrap();
+    assert!(rebuilt.files.is_empty());
+    assert_eq!(rebuilt.report, RebuildReport::default());
+    assert!(!rebuilt.report.is_incomplete());
+    let dir = tempfile::tempdir().unwrap();
+    let report = Rebuild::new()
+        .write_to(&OutputDir::new(dir.path()))
+        .unwrap();
+    assert!(report.logs.is_empty());
+    let names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, [evtx::rebuild::REPORT_FILE_NAME]);
+}
+
+#[test]
+fn a_rebuild_into_a_directory_with_a_report_fails_before_it_reads_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let report_path = dir.path().join(evtx::rebuild::REPORT_FILE_NAME);
+    std::fs::write(&report_path, b"an earlier report").unwrap();
+    let opened = std::rc::Rc::new(std::cell::Cell::new(false));
+    let was_opened = opened.clone();
+    let failure = Rebuild::new()
+        .evtx(EvtxInput::open_with("log", move || {
+            was_opened.set(true);
+            Ok(Cursor::new(sample("post-Security.evtx")))
+        }))
+        .write_to(&OutputDir::new(dir.path()))
+        .unwrap_err();
+    assert!(
+        matches!(&failure.kind, RebuildErrorKind::Write { path, .. } if *path == report_path),
+        "{failure:?}"
+    );
+    assert!(!opened.get());
+    assert_eq!(std::fs::read(&report_path).unwrap(), b"an earlier report");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn an_output_directory_writes_json_as_it_writes_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = OutputDir::new(dir.path().join("out"));
+    let path = out
+        .write_json("notes.json", &serde_json::json!({"a": 1}))
+        .unwrap();
+    assert_eq!(path, dir.path().join("out").join("notes.json"));
+    let written: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(written["a"], 1);
+    // Not over a file, unless told to; never out of the directory.
+    let err = out.write_json("notes.json", &2).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
+    let out = out.on_existing(OnExisting::Replace);
+    out.write_json("notes.json", &2).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"2\n");
+    assert!(out.write_json("../escape.json", &3).is_err());
+    assert!(!dir.path().join("escape.json").exists());
+    // No temporary file is left.
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("out")).unwrap().count(),
+        1
+    );
+}
+
+#[test]
+fn an_input_given_by_its_path_is_never_replaced() {
+    // The input is in the output directory under the name of a file that the rebuild writes.
+    let dir = tempfile::tempdir().unwrap();
+    let log = sample("post-Security.evtx");
+    let input = dir.path().join("Security_John-PC.evtx");
+    std::fs::write(&input, &log).unwrap();
+    for on_existing in [OnExisting::Fail, OnExisting::Replace] {
+        let failure = Rebuild::new()
+            .evtx(EvtxInput::from_path(&input))
+            .write_to(&OutputDir::new(dir.path()).on_existing(on_existing))
+            .unwrap_err();
+        assert!(
+            matches!(&failure.kind, RebuildErrorKind::Write { path, .. } if *path == input),
+            "{failure:?}"
+        );
+        assert_eq!(std::fs::read(&input).unwrap(), log);
+        assert_eq!(failure.report.inputs[0].label, input.display().to_string());
+        // A report says what happened, and no temporary file is left.
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            assert!(!name.ends_with(".partial"), "{name}");
+        }
+        let _ = std::fs::remove_file(dir.path().join(evtx::rebuild::REPORT_FILE_NAME));
+        let _ = std::fs::remove_file(dir.path().join("Security_37L4247F27-25.evtx"));
+    }
+}
+
+#[test]
+fn a_rebuild_writes_the_same_bytes_on_every_run() {
+    // Pairs of lone records with one ID and timestamp but different values: two records,
+    // which go on two generations. Which goes on which, and so every byte written, is the
+    // same on every run, with any number of threads.
+    let mut image = noise(1000, 21);
+    for id in 1..=40u64 {
+        for variant in 0..2u64 {
+            let value = (id * 2 + variant).to_le_bytes().to_vec();
+            image.extend(crafted_record(
+                id,
+                &crafted_instance(0x1234, 600, &[], &[(0x0a, value)]),
+            ));
+            image.extend(noise(50, id * 2 + variant));
+        }
+    }
+    let log = sample("security.evtx");
+    let run = |threads: usize| {
+        let mut carved = CarvedEvtx::new(Cursor::new(image.clone())).unwrap();
+        let rebuilt = Rebuild::new()
+            .evtx(EvtxInput::from_reader("log", Cursor::new(log.clone())))
+            .carve(CarveInput::new("image", &mut carved))
+            .threads(threads)
+            .write_to_memory()
+            .unwrap();
+        let files: Vec<(String, Vec<u8>)> = rebuilt
+            .files
+            .into_iter()
+            .map(|file| (file.file_name, file.bytes))
+            .collect();
+        (files, serde_json::to_string(&rebuilt.report).unwrap())
+    };
+    let first = run(1);
+    assert!(
+        first
+            .0
+            .iter()
+            .any(|(name, _)| name == "unknown-log_gen2.evtx"),
+        "{:?}",
+        first.0.iter().map(|(name, _)| name).collect::<Vec<_>>()
+    );
+    for threads in [1, 2, 4, 8, 4, 2] {
+        let again = run(threads);
+        assert_eq!(again.1, first.1, "{threads} threads");
+        assert!(again.0 == first.0, "{threads} threads: the files differ");
+    }
+}
+
+/// `chunk` with its events CRC32 changed, so that it no longer matches.
+fn with_bad_events_crc(chunk: &[u8]) -> Vec<u8> {
+    let mut chunk = chunk.to_vec();
+    chunk[52] ^= 0xff;
+    chunk
+}
+
+#[test]
+fn checking_crc32s_leaves_out_an_evtx_chunk_whose_crc32_does_not_match() {
+    let log = sample("security.evtx");
+    let chunks = chunks_of(&log);
+    let mut damaged = log[..EVTX_FILE_HEADER_SIZE].to_vec();
+    for (n, chunk) in chunks.iter().enumerate() {
+        if n == 1 {
+            damaged.extend(with_bad_events_crc(chunk));
+        } else {
+            damaged.extend_from_slice(chunk);
+        }
+    }
+    let all: u64 = chunks
+        .iter()
+        .map(|chunk| records_in(chunk).len() as u64)
+        .sum();
+    for (validate, unreadable_chunks, written) in [
+        (false, 0, all),
+        (true, 1, all - records_in(chunks[1]).len() as u64),
+    ] {
+        let report = rebuild_evtx(damaged.clone())
+            .validate_checksums(validate)
+            .write_to_memory()
+            .unwrap()
+            .report;
+        check_balance(&report);
+        let input = &report.inputs[0];
+        assert_eq!(
+            input.unreadable_chunks, unreadable_chunks,
+            "{validate}: {input:?}"
+        );
+        assert_eq!(input.written, written, "{validate}: {input:?}");
+        assert_eq!(report.is_incomplete(), validate);
+    }
+}
+
+#[test]
+fn a_record_that_changed_between_the_two_reads_is_not_written() {
+    // The second time the log is opened, the records of its second chunk are zeros: they are
+    // not written as empty records, but counted as not rewritten.
+    let log = sample("security.evtx");
+    let chunks = chunks_of(&log);
+    let mut changed = log.clone();
+    let second = EVTX_FILE_HEADER_SIZE + EVTX_CHUNK_SIZE;
+    changed[second + EVTX_CHUNK_HEADER_SIZE..second + EVTX_CHUNK_SIZE].fill(0);
+    let opened = std::cell::Cell::new(0);
+    let rebuilt = Rebuild::new()
+        .evtx(EvtxInput::open_with("log", || {
+            opened.set(opened.get() + 1);
+            Ok(Cursor::new(if opened.get() == 1 {
+                log.clone()
+            } else {
+                changed.clone()
+            }))
+        }))
+        .write_to_memory()
+        .unwrap();
+    assert!(opened.get() >= 2);
+    let report = &rebuilt.report;
+    check_balance(report);
+    let input = &report.inputs[0];
+    assert_eq!(
+        input.losses.not_rewritten,
+        records_in(chunks[1]).len() as u64,
+        "{input:?}"
+    );
+    assert!(report.is_incomplete());
+    let files = parse_files(&rebuilt, encoding_rs::WINDOWS_1252);
+    let written: usize = files.values().map(Vec::len).sum();
+    assert_eq!(written as u64, input.written);
+}
+
+#[test]
+fn an_input_that_is_not_an_evtx_file_is_an_error() {
+    for data in [b"some notes\n".to_vec(), Vec::new(), vec![0; 70_000]] {
+        let report = rebuild_evtx(data.clone()).write_to_memory().unwrap().report;
+        let input = &report.inputs[0];
+        assert!(input.error.is_some(), "{} bytes: {input:?}", data.len());
+        assert!(report.is_incomplete());
+    }
+}
+
+#[test]
+fn the_report_of_a_rebuild_that_stopped_says_why_in_full() {
+    let log = sample("security.evtx");
+    let source = FailsAfter {
+        limit: log.len() + 8 * EVTX_CHUNK_SIZE,
+        inner: Cursor::new(log),
+        read: 0,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    Rebuild::new()
+        .evtx(EvtxInput::from_reader("failing disk", source))
+        .write_to(&OutputDir::new(dir.path()))
+        .unwrap_err();
+    let json: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(dir.path().join(evtx::rebuild::REPORT_FILE_NAME)).unwrap(),
+    )
+    .unwrap();
+    let error = json["error"].as_str().unwrap();
+    assert!(error.contains("the disk is gone"), "{error}");
+}
+
+#[test]
+fn the_records_of_each_chunk_of_a_carve_are_listed_when_asked() {
+    let log = sample("security.evtx");
+    let mut image = noise(1000, 9);
+    image.extend_from_slice(&log[EVTX_FILE_HEADER_SIZE..]);
+    for provenance in [false, true] {
+        let mut carved = CarvedEvtx::new(Cursor::new(image.clone())).unwrap();
+        let report = rebuild_carve(&mut carved)
+            .chunk_provenance(provenance)
+            .write_to_memory()
+            .unwrap()
+            .report;
+        let json = serde_json::to_value(&report).unwrap();
+        let InputKind::Carve {
+            chunk_provenance, ..
+        } = &report.inputs[0].kind
+        else {
+            panic!("{report:?}");
+        };
+        assert_eq!(!chunk_provenance.is_empty(), provenance);
+        assert_eq!(
+            json["inputs"][0].get("chunk_provenance").is_some(),
+            provenance,
+            "{json}"
+        );
+    }
 }

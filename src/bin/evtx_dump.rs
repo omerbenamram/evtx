@@ -5,10 +5,12 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 use dialoguer::Confirm;
 use indoc::indoc;
 
-use evtx::carve::{CarveOptions, CarvedEvtx};
+use evtx::carve::{CarveOptions, CarvedEvtx, ChunkOrigin};
 use evtx::err::EvtxError;
-use evtx::rebuild::{DirectorySink, LogSink, RebuildError, RebuildReport};
-use evtx::{AnsiCodec, EvtxParser, ParserSettings, RenderedChunk, RenderedChunkItem};
+use evtx::{
+    AnsiCodec, EvtxParser, ParserSettings, RenderFormat, RenderOptions, RenderedChunk,
+    RenderedChunkItem,
+};
 use log::Level;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -25,6 +27,8 @@ mod dump_template_instances;
 mod extract_wevt_templates;
 #[path = "evtx_dump/info.rs"]
 mod info;
+#[path = "evtx_dump/rebuild.rs"]
+mod rebuild;
 
 #[cfg(all(not(target_env = "msvc"), feature = "fast-alloc"))]
 use tikv_jemallocator::Jemalloc;
@@ -69,9 +73,6 @@ struct EvtxDump {
     carve: bool,
     /// The `--wevt-cache`, which carving also finds lone records' templates in.
     wevt_cache: Option<std::sync::Arc<evtx::wevt_templates::WevtCache>>,
-    /// `--rebuild`: where to write the logs instead of printing the records, and whether files
-    /// there may be replaced.
-    rebuild: Option<(PathBuf, bool)>,
 }
 
 impl EvtxDump {
@@ -117,16 +118,7 @@ impl EvtxDump {
 
         let event_ranges = matches.get_one::<Ranges>("event-ranges").cloned();
 
-        let verbosity_level = match matches.get_count("verbose") {
-            0 => None,
-            1 => Some(Level::Info),
-            2 => Some(Level::Debug),
-            3 => Some(Level::Trace),
-            _ => {
-                eprintln!("using more than  -vvv does not affect verbosity level");
-                Some(Level::Trace)
-            }
-        };
+        let verbosity_level = verbosity(matches);
 
         let ansi_codec = *matches
             .get_one::<AnsiCodec>("ansi-codec")
@@ -160,9 +152,7 @@ impl EvtxDump {
             )?;
         }
 
-        let wevt_cache = wevt_cache_path
-            .map(|path| evtx::wevt_templates::WevtCache::load(path).map(std::sync::Arc::new))
-            .transpose()?;
+        let wevt_cache = load_wevt_cache(wevt_cache_path)?;
 
         let mta = mta_path
             .map(|path| evtx::mta::MtaFile::from_path(path).map(std::sync::Arc::new))
@@ -183,14 +173,6 @@ impl EvtxDump {
                     eprintln!("warning: found no event providers in the --messages paths");
                 }
                 Ok(std::sync::Arc::new(catalog))
-            })
-            .transpose()?;
-
-        let rebuild = matches
-            .get_one::<PathBuf>("rebuild")
-            .map(|dir| -> Result<_> {
-                let prompt = !matches.get_flag("no-confirm-overwrite");
-                Ok((dir.clone(), Self::check_rebuild_dir(dir, prompt)?))
             })
             .transpose()?;
 
@@ -227,171 +209,64 @@ impl EvtxDump {
             missing: Incomplete::default(),
             carve,
             wevt_cache,
-            rebuild,
         })
     }
 
     /// Main entry point for `EvtxDump`
     pub fn run(&mut self) -> Result<()> {
-        if let Err(err) = self.try_to_initialize_logging() {
-            eprintln!("{:?}", err);
-        }
+        init_logging(self.verbosity_level);
 
         let input = self.open_input()?;
         if self.carve {
-            let options = CarveOptions::new().wevt_cache(self.wevt_cache.clone());
+            let options = carve_options(self.wevt_cache.as_ref());
             let mut carved = CarvedEvtx::with_options(input, options)
                 .with_context(|| format!("Failed to carve chunks from {}", self.input.display()))?;
-            eprintln!(
-                "Carved {} chunks from {}",
-                carved.chunk_offsets().len(),
-                self.input.display()
-            );
-            let reassembled = carved.chunks().filter(|chunk| chunk.reassembled).count();
-            if reassembled > 0 {
-                eprintln!(
-                    "Put together {reassembled} chunks from pieces of the input: their file is \
-                     fragmented where they are (see -v for where the pieces are)"
-                );
-            }
-            let manifests = carved.template_manifests();
-            if !manifests.is_empty() {
-                let templates: usize = manifests.iter().map(|manifest| manifest.templates).sum();
-                eprintln!(
-                    "Found {} template manifests ({templates} templates) of event providers in {}",
-                    manifests.len(),
-                    self.input.display()
-                );
-            }
-            let lone = carved.lone_records();
-            let rendered = lone.iter().filter(|record| record.is_rendered()).count();
-            let left_out = lone.len() - rendered;
-            if rendered > 0 {
-                let made_up = lone
-                    .iter()
-                    .filter(|record| record.is_rendered() && record.has_made_up_template())
-                    .count();
-                eprintln!(
-                    "Found {rendered} records outside the carved chunks{}",
-                    match made_up {
-                        0 => String::new(),
-                        n => format!(
-                            "; {n} of them have a template that was not found, and come out \
-                             with their values without names"
-                        ),
-                    }
-                );
-            }
-            if left_out > 0 {
-                eprintln!(
-                    "Left out {left_out} records outside the carved chunks: they are too large \
-                     to write with their templates (see -v for where they are)"
-                );
-                self.missing.records += left_out as u64;
-            }
-            self.missing.unread_bytes = carved.unreadable_bytes();
-            if carved.unreadable_bytes() > 0 {
-                eprintln!(
-                    "{} bytes of {} could not be read and were skipped",
-                    carved.unreadable_bytes(),
-                    self.input.display()
-                );
-            }
-            // Not an empty log: nothing here to dump, which a script should hear about.
-            if carved.chunk_offsets().is_empty() && lone.is_empty() {
+            if !describe_carve(&self.input, &carved) {
                 bail!(
                     "No EVTX chunks or records were found in {}",
                     self.input.display()
                 );
             }
-            for (number, chunk) in carved.chunks().enumerate() {
-                let offset = chunk.offset;
-                match chunk.compressed {
-                    Some(compressed) => log::info!(
-                        "chunk {number}: offset {offset} ({offset:#x}), NTFS-compressed: \
-                         {} bytes of LZNT1 data, {}",
-                        compressed.compressed_len,
-                        compressed.cluster_size.map_or_else(
-                            || "cluster size unknown, only what decodes the same with each"
-                                .to_string(),
-                            |size| format!("{size}-byte clusters")
-                        )
-                    ),
-                    None => log::info!("chunk {number}: offset {offset} ({offset:#x})"),
-                }
-                if chunk.reassembled {
-                    let pieces = carved.chunk_extents(number).unwrap_or_default();
-                    let pieces: Vec<String> = pieces
-                        .iter()
-                        .map(|piece| {
-                            format!(
-                                "{}..{} ({:#x}..{:#x})",
-                                piece.start, piece.end, piece.start, piece.end
-                            )
-                        })
-                        .collect();
-                    log::info!(
-                        "chunk {number}: put together from {} pieces of the input: {}",
-                        pieces.len(),
-                        pieces.join(", ")
-                    );
-                }
-            }
-            for manifest in manifests {
-                let offset = manifest.offset;
-                log::info!(
-                    "template manifest: offset {offset} ({offset:#x}), {} bytes, {} templates",
-                    manifest.size,
-                    manifest.templates
-                );
-            }
-            for record in lone {
-                let offset = record.offset;
-                let chunk = match record.chunk {
-                    Some(chunk) => format!("chunk {chunk}"),
-                    None => "left out: too large with its template".to_string(),
-                };
-                let nested = record
-                    .nested_templates
-                    .iter()
-                    .map(|origin| format!("; nested template {origin}"))
-                    .collect::<String>();
-                log::info!(
-                    "lone record {}: offset {offset} ({offset:#x}), {chunk}, template {}{nested}",
-                    record.event_record_id,
-                    record.template
-                );
-            }
-            if let Some((dir, overwrite)) = self.rebuild.clone() {
-                self.rebuild(&dir, overwrite, |settings, sink| {
-                    carved.rebuild(settings, sink)
-                })?;
-            } else {
-                let parser = EvtxParser::from_read_seek(&mut carved).with_context(|| {
+            self.open_output()?;
+            let chunks = carved
+                .rendered_chunks(
+                    self.parser_settings.clone(),
+                    RenderOptions {
+                        format: if self.output_format == EvtxOutputFormat::JSON {
+                            RenderFormat::Json
+                        } else {
+                            RenderFormat::Xml
+                        },
+                        record_numbers: self.show_record_number,
+                    },
+                )
+                .with_context(|| {
                     format!(
                         "Failed to read the chunks carved from {}",
                         self.input.display()
                     )
                 })?;
-                self.dump(parser)?;
+            for chunk in chunks {
+                self.dump_chunk(chunk)?;
             }
-            // Known once their chunks have been read.
-            let left_out = carved.lone_records_left_out();
+            self.output.flush()?;
+            // Known once their chunks have been read. A lone record left out of its chunk
+            // yields no error of its own: it is counted here.
+            let losses = carved.lone_record_losses();
+            let left_out = losses.when_written();
             if left_out > 0 {
                 eprintln!(
-                    "Left out {left_out} records outside the carved chunks: they could not be \
-                     read again from {}, or their BinXML could not be read to be written into a \
-                     chunk (see the warnings above)",
-                    self.input.display()
+                    "Left out {left_out} records outside the carved chunks: {} could not be read \
+                     again from {}, {} changed there since the scan, and {} have BinXML that \
+                     could not be read to be written into a chunk (see the warnings above)",
+                    losses.unreadable,
+                    self.input.display(),
+                    losses.changed,
+                    losses.unparsable,
                 );
-                self.missing.records += left_out;
             }
-            return self.finish();
-        }
-        if let Some((dir, overwrite)) = self.rebuild.clone() {
-            self.rebuild(&dir, overwrite, |settings, sink| {
-                evtx::rebuild::rebuild(input, settings, sink)
-            })?;
+            self.missing.records += losses.total();
+            self.missing.unread_bytes = carved.unreadable_bytes();
             return self.finish();
         }
         let parser = if Self::is_stdin_input(&self.input) {
@@ -402,164 +277,6 @@ impl EvtxDump {
         }?;
         self.dump(parser)?;
         self.finish()
-    }
-
-    /// Refuse a `--rebuild` directory that this run can't or mustn't write into, without
-    /// touching it. A directory that holds files already is written into only when the user
-    /// agrees (or passed `--no-confirm-overwrite`): files there with the names of the logs are
-    /// replaced. Gives whether files there may be replaced.
-    fn check_rebuild_dir(dir: &Path, prompt: bool) -> Result<bool> {
-        if dir.exists() && !dir.is_dir() {
-            bail!(
-                "--rebuild needs a directory, and {} is not one",
-                dir.display()
-            );
-        }
-        let has_files = dir.is_dir()
-            && fs::read_dir(dir)
-                .with_context(|| format!("Failed to read the directory {}", dir.display()))?
-                .next()
-                .is_some();
-        if !has_files {
-            return Ok(false);
-        }
-        if prompt {
-            confirm(format!(
-                "{} is not empty: replace the files there that have the names of the rebuilt logs?",
-                dir.display()
-            ))?;
-        }
-        Ok(true)
-    }
-
-    /// Runs `rebuild` into `dir` (replacing files there when `overwrite`), writes its report
-    /// there, and prints a summary of it.
-    fn rebuild(
-        &mut self,
-        dir: &Path,
-        overwrite: bool,
-        rebuild: impl FnOnce(&ParserSettings, &mut RebuildSink) -> Result<RebuildReport, RebuildError>,
-    ) -> Result<()> {
-        let sink = DirectorySink::new(dir)
-            .with_context(|| format!("Failed to create the directory {}", dir.display()))?
-            .overwrite(overwrite);
-        let mut sink = RebuildSink {
-            inner: sink,
-            input: (!Self::is_stdin_input(&self.input)).then(|| self.input.clone()),
-        };
-        let report = rebuild(&self.parser_settings, &mut sink)
-            .with_context(|| format!("Failed to rebuild the logs of {}", self.input.display()))?;
-        let report_path = dir.join(REBUILD_REPORT);
-        (|| -> io::Result<()> {
-            let mut file = sink.create(REBUILD_REPORT)?;
-            let written = serde_json::to_writer_pretty(&mut file, &report.to_json())
-                .map_err(io::Error::from)
-                .and_then(|_| writeln!(file));
-            match written {
-                Ok(()) => sink.finish(REBUILD_REPORT, file),
-                Err(err) => {
-                    let _ = sink.abort(REBUILD_REPORT, file);
-                    Err(err)
-                }
-            }
-        })()
-        .with_context(|| format!("Failed to write {}", report_path.display()))?;
-
-        eprintln!(
-            "Rebuilt {} log{} in {} (report: {})",
-            report.logs.len(),
-            if report.logs.len() == 1 { "" } else { "s" },
-            dir.display(),
-            report_path.display()
-        );
-        let time = |t: evtx::Timestamp| t.strftime("%Y-%m-%d %H:%M:%S").to_string();
-        for log in &report.logs {
-            let missing = match log.missing.len() {
-                0 => "no IDs missing".to_string(),
-                gaps => format!(
-                    "{} IDs missing in {gaps} gap{}",
-                    log.missing_records(),
-                    if gaps == 1 { "" } else { "s" }
-                ),
-            };
-            let sources = &log.sources;
-            let found = [
-                (sources.chunk, "in chunks"),
-                (sources.compressed_chunk, "in compressed chunks"),
-                (sources.slack, "in chunk slack"),
-                (sources.lone_record, "lone"),
-            ]
-            .iter()
-            .filter(|(count, _)| *count > 0)
-            .map(|(count, place)| format!("{count} {place}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-            eprintln!(
-                "  {}: {} record{}, IDs {} to {} ({} to {} UTC), {missing}; {found}",
-                log.file_name,
-                log.records,
-                if log.records == 1 { "" } else { "s" },
-                log.first.event_record_id,
-                log.last.event_record_id,
-                time(log.first.timestamp),
-                time(log.last.timestamp),
-            );
-        }
-        if report.duplicates > 0 {
-            eprintln!(
-                "Dropped {} copies of records found more than once",
-                report.duplicates
-            );
-        }
-        if report.generations_not_written > 0 {
-            eprintln!(
-                "{} generation{} of a log had no record that could be written, and no file",
-                report.generations_not_written,
-                if report.generations_not_written == 1 {
-                    ""
-                } else {
-                    "s"
-                }
-            );
-        }
-        let left_out = report.records_left_out();
-        if left_out > 0 {
-            eprintln!(
-                "Left out {left_out} records that could not be read or written again \
-                 ({} unreadable, {} that can't be written to render the same, {} too large \
-                 for a chunk, {} past the limit of files; see the warnings with -v)",
-                report.unreadable_records,
-                report.not_rewritten,
-                report.too_large,
-                report.over_limit
-            );
-        }
-        // Files of another run, which the report does not name, would pass for this run's.
-        let written: std::collections::HashSet<&str> = report
-            .logs
-            .iter()
-            .map(|log| log.file_name.as_str())
-            .collect();
-        let others = fs::read_dir(dir)
-            .with_context(|| format!("Failed to read the directory {}", dir.display()))?
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                name.to_lowercase().ends_with(".evtx") && !written.contains(name.as_ref())
-            })
-            .count();
-        if others > 0 {
-            eprintln!(
-                "warning: {} holds {others} other .evtx file{} that this run did not write and \
-                 its report does not list",
-                dir.display(),
-                if others == 1 { "" } else { "s" }
-            );
-        }
-        self.missing.records += left_out;
-        self.missing.chunks += report.unreadable_chunks;
-        Ok(())
     }
 
     /// Fails when something is missing from the output: a script must be able to tell.
@@ -763,19 +480,202 @@ impl EvtxDump {
 
         Ok(())
     }
+}
 
-    fn try_to_initialize_logging(&self) -> Result<()> {
-        if let Some(level) = self.verbosity_level {
-            simplelog::WriteLogger::init(
-                level.to_level_filter(),
-                simplelog::Config::default(),
-                io::stderr(),
-            )
-            .with_context(|| "Failed to initialize logging")?;
+/// The log level that the `-v` flags in `matches` ask for: none, info, debug, or trace.
+fn verbosity(matches: &ArgMatches) -> Option<Level> {
+    match matches.get_count("verbose") {
+        0 => None,
+        1 => Some(Level::Info),
+        2 => Some(Level::Debug),
+        3 => Some(Level::Trace),
+        _ => {
+            eprintln!("using more than  -vvv does not affect verbosity level");
+            Some(Level::Trace)
         }
-
-        Ok(())
     }
+}
+
+/// Starts logging to stderr at `level`, if one is given. A failure is printed, and the run
+/// goes on without logs.
+fn init_logging(level: Option<Level>) {
+    let Some(level) = level else {
+        return;
+    };
+    if let Err(err) = simplelog::WriteLogger::init(
+        level.to_level_filter(),
+        simplelog::Config::default(),
+        io::stderr(),
+    )
+    .context("Failed to initialize logging")
+    {
+        eprintln!("{err:?}");
+    }
+}
+
+/// Loads the WEVT template cache at `path`, if one is given.
+fn load_wevt_cache(
+    path: Option<&Path>,
+) -> Result<Option<std::sync::Arc<evtx::wevt_templates::WevtCache>>> {
+    path.map(|path| evtx::wevt_templates::WevtCache::load(path).map(std::sync::Arc::new))
+        .transpose()
+        .map_err(Into::into)
+}
+
+/// The options of a carve that finds the templates of lone records in `wevt_cache` too.
+fn carve_options(
+    wevt_cache: Option<&std::sync::Arc<evtx::wevt_templates::WevtCache>>,
+) -> CarveOptions {
+    match wevt_cache {
+        Some(cache) => CarveOptions::new().wevt_cache(std::sync::Arc::clone(cache)),
+        None => CarveOptions::new(),
+    }
+}
+
+/// Prints what a carve of `input` found on stderr, and with `-v` where each chunk, manifest and
+/// lone record is. Returns whether it found any chunk or record.
+fn describe_carve<R: Read + Seek>(input: &Path, carved: &CarvedEvtx<R>) -> bool {
+    let input = input.display();
+    eprintln!(
+        "Carved {} chunks from {input}",
+        carved.chunk_offsets().len()
+    );
+    let carved_chunks = || {
+        carved
+            .chunk_origins()
+            .enumerate()
+            .filter_map(|(n, origin)| match origin {
+                ChunkOrigin::Carved(chunk) => Some((n, chunk)),
+                _ => None,
+            })
+    };
+    let reassembled = carved_chunks()
+        .filter(|(_, chunk)| chunk.is_reassembled())
+        .count();
+    if reassembled > 0 {
+        eprintln!(
+            "Put together {reassembled} chunks from pieces of the input: their file is \
+             fragmented where they are (see -v for where the pieces are)"
+        );
+    }
+    let manifests = carved.template_manifests();
+    if !manifests.is_empty() {
+        let templates: usize = manifests
+            .iter()
+            .map(|manifest| manifest.template_count)
+            .sum();
+        eprintln!(
+            "Found {} template manifests ({templates} templates) of event providers in {input}",
+            manifests.len(),
+        );
+    }
+    let lone = carved.lone_records();
+    let in_chunks: Vec<_> = lone
+        .iter()
+        .filter(|record| record.chunk.is_some())
+        .collect();
+    if !in_chunks.is_empty() {
+        let synthetic = in_chunks
+            .iter()
+            .filter(|record| record.has_synthetic_template())
+            .count();
+        eprintln!(
+            "Found {} records outside the carved chunks{}",
+            in_chunks.len(),
+            match synthetic {
+                0 => String::new(),
+                n => format!(
+                    "; {n} of them have a template that was not found, and come out \
+                     with their values without names"
+                ),
+            }
+        );
+    }
+    let too_large = carved.lone_record_losses().too_large;
+    if too_large > 0 {
+        eprintln!(
+            "Left out {too_large} records outside the carved chunks: they are too large \
+             to write with their templates (see -v for where they are)"
+        );
+    }
+    if carved.unreadable_bytes() > 0 {
+        eprintln!(
+            "{} bytes of {input} could not be read and were skipped",
+            carved.unreadable_bytes(),
+        );
+    }
+    let pieces = |extents: &[std::ops::Range<u64>]| {
+        if extents.len() > 1 {
+            let pieces: Vec<String> = extents
+                .iter()
+                .map(|piece| {
+                    format!(
+                        "{}..{} ({:#x}..{:#x})",
+                        piece.start, piece.end, piece.start, piece.end
+                    )
+                })
+                .collect();
+            format!(
+                "; put together from {} pieces of the input: {}",
+                pieces.len(),
+                pieces.join(", ")
+            )
+        } else {
+            String::new()
+        }
+    };
+    for (number, chunk) in carved_chunks() {
+        let offset = chunk.offset;
+        match chunk.compression {
+            None => log::info!(
+                "chunk {number}: offset {offset} ({offset:#x}){}",
+                pieces(chunk.extents)
+            ),
+            Some(compression) => log::info!(
+                "chunk {number}: offset {offset} ({offset:#x}), NTFS-compressed: \
+                 {} bytes of LZNT1 data, {}{}",
+                compression.compressed_len,
+                compression.cluster_size.map_or_else(
+                    || "cluster size unknown, only what decodes the same with each".to_string(),
+                    |size| format!("{size}-byte clusters")
+                ),
+                pieces(chunk.extents)
+            ),
+        }
+    }
+    for manifest in manifests {
+        let offset = manifest.offset;
+        log::info!(
+            "template manifest: offset {offset} ({offset:#x}), {} bytes declared, {} \
+             templates listed",
+            manifest.size,
+            manifest.template_count
+        );
+    }
+    for record in lone {
+        let offset = record.offset;
+        let chunk = match record.chunk {
+            Some(chunk) => format!("chunk {chunk}"),
+            None => "left out: too large with its template".to_string(),
+        };
+        let nested = record
+            .nested_templates
+            .iter()
+            .map(|found| format!("; nested template {found}"))
+            .collect::<String>();
+        log::info!(
+            "lone record {}: offset {offset} ({offset:#x}), {chunk}, template {}{nested}",
+            record.event_record_id,
+            record.template
+        );
+    }
+    // Not an empty log: nothing here to dump, which a script should hear about.
+    !(carved.chunk_offsets().is_empty() && lone.is_empty())
+}
+
+/// `one` for a count of 1, else `many`.
+fn plural(count: u64, one: &'static str, many: &'static str) -> &'static str {
+    if count == 1 { one } else { many }
 }
 
 /// `-o jsonl` implies `flag`; warn when both are passed.
@@ -891,43 +791,6 @@ fn is_same_file(a: &Path, b: &Path) -> bool {
     same_file::is_same_file(a, b).unwrap_or(false)
 }
 
-/// The name of the report that `--rebuild` writes next to the logs.
-const REBUILD_REPORT: &str = "rebuild-report.json";
-
-/// The `--rebuild` directory, which never replaces the input with a log.
-struct RebuildSink {
-    inner: DirectorySink,
-    input: Option<PathBuf>,
-}
-
-impl LogSink for RebuildSink {
-    type File = File;
-
-    fn create(&mut self, file_name: &str) -> io::Result<File> {
-        let path = self.inner.dir().join(file_name);
-        if let Some(input) = &self.input
-            && is_same_file(input, &path)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!(
-                    "{} is the input of this run: refusing to replace it",
-                    path.display()
-                ),
-            ));
-        }
-        self.inner.create(file_name)
-    }
-
-    fn finish(&mut self, file_name: &str, file: File) -> io::Result<()> {
-        self.inner.finish(file_name, file)
-    }
-
-    fn abort(&mut self, file_name: &str, file: File) -> io::Result<()> {
-        self.inner.abort(file_name, file)
-    }
-}
-
 /// The exit status of a run that wrote everything it could read, but could not read it all.
 /// A failure that stops the run exits with 1, and clap exits with 2 for arguments it refuses.
 const INCOMPLETE_EXIT_CODE: i32 = 3;
@@ -935,14 +798,17 @@ const INCOMPLETE_EXIT_CODE: i32 = 3;
 /// What a run could not read. Its output is complete but for these.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "could not read {records} record(s), {chunks} chunk(s) and {unread_bytes} byte(s) of the input: \
-     they are missing from the output (see the errors above)"
+    "could not read {records} record(s), {chunks} chunk(s) and {unread_bytes} byte(s) of the input{}: \
+     they are missing from the output (see the errors above)",
+    match inputs { 0 => String::new(), n => format!(", nor {n} input(s) at all") }
 )]
 struct Incomplete {
     records: u64,
     chunks: u64,
     /// Bytes of a carved source that could not be read.
     unread_bytes: u64,
+    /// Inputs of a rebuild that could not be read at all.
+    inputs: u64,
 }
 
 fn is_broken_pipe(error: &anyhow::Error) -> bool {
@@ -1047,24 +913,6 @@ fn run_cli() -> Result<()> {
                 where each template manifest is.")),
         )
         .arg(
-            Arg::new("rebuild")
-                .long("rebuild")
-                .value_name("DIR")
-                .value_parser(clap::value_parser!(PathBuf))
-                .conflicts_with_all(["output-target", "event-ranges"])
-                .help(indoc!("Writes the records as EVTX files into DIR, one for each log, instead of printing them.
-                A log is a Channel on a Computer, as each record's System element names them: Security_PC1.evtx,
-                Microsoft-Windows-Sysmon%4Operational_PC1.evtx. Records whose System element does not name both
-                go to unknown-log.evtx. Each record renders as it does when printed. A log whose record IDs repeat with other records (it was cleared and started again)
-                comes out in one file for each generation (_gen1, _gen2, ...). A record found more than once is
-                written once. Also writes rebuild-report.json: for each file, its records, first and last record
-                ID and time, where they were found, and each range of record IDs that is missing, with the times
-                of the records on either side; and prints a summary. Works with --carve, and on an EVTX file
-                (the records of a damaged log come out in new, undamaged files). Takes --recover-records and
-                --validate-checksums. DIR is created if needed; if it holds files, asks before replacing those
-                with the same names, unless --no-confirm-overwrite.")),
-        )
-        .arg(
             Arg::new("no-indent")
                 .long("no-indent")
                 .action(ArgAction::SetTrue)
@@ -1141,6 +989,7 @@ fn run_cli() -> Result<()> {
         .subcommand(dump_template_instances::command())
         .subcommand(apply_wevt_cache::command())
         .subcommand(info::command())
+        .subcommand(rebuild::command())
         .get_matches();
 
     match matches.subcommand() {
@@ -1148,6 +997,7 @@ fn run_cli() -> Result<()> {
         Some(("dump-template-instances", m)) => return dump_template_instances::run(m),
         Some(("apply-wevt-cache", m)) => return apply_wevt_cache::run(m),
         Some(("info", m)) => return info::run(m),
+        Some(("rebuild", m)) => return rebuild::run(m),
         _ => {}
     }
 

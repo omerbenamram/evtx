@@ -71,12 +71,13 @@ Clearing a log resets its chunks but leaves the old records in them. `--recover-
 
 A chunk holds the templates and strings its records need, so records are carved a chunk at a time. A record whose chunk header was overwritten can't be rendered. In the library, `evtx::carve::CarvedEvtx` turns a source into a virtual EVTX file for `EvtxParser::from_read_seek`.
 
-`--rebuild <DIR>` writes what a carve found back as `.evtx` files, one for each log, that Event Viewer and other tools can open. A log is the records of one computer and channel. When the same record IDs turn up twice with different contents (the log was cleared, or the computer was set up again), each run of IDs becomes a file of its own (`_gen1`, `_gen2`). Each record renders as it did where it was found. Next to the files, `rebuild-report.json` lists for each file its records, its first and last record, the IDs missing between them with the times on either side, and how many records came from whole chunks, NTFS-compressed chunks, chunk slack and records outside every chunk. `evtx_dump` prints a short summary of it, and no records:
+`evtx_dump rebuild` writes the records of EVTX files and carves back out as `.evtx` files, a set for each log, that Event Viewer and other tools can open. A log is the records of one computer and channel. When the same record IDs turn up twice with different contents (the log was cleared, or the computer was set up again), each run of IDs becomes a file of its own: the first keeps the log's name, and later ones get `_gen2`, `_gen3` and on. Each record renders as it did where it was found, and a record found in several inputs is written once. Next to the files, `rebuild-report.json` lists for each log and file its records, its first and last record, the IDs missing between them with the records on either side, where the records came from, and whether they were found in the EVTX files, the carves or both. For each input it counts what was written, dropped as a copy, and lost, and it says whether anything was lost (`"incomplete"`): the run exits with 3 exactly then. `evtx_dump` prints a short summary of it, and no records:
 
-- `evtx_dump --carve --rebuild logs/ disk.raw`
-- `evtx_dump --rebuild logs/ damaged.evtx` does the same for a damaged log file.
+- `evtx_dump rebuild --carve disk.raw -o logs/`
+- `evtx_dump rebuild damaged.evtx -o logs/` does the same for a damaged log file, even one whose file header is gone.
+- `evtx_dump rebuild Security.evtx System.evtx --carve unallocated.bin -o logs/` merges the logs of both.
 
-In the library, this is the `evtx::rebuild` module.
+In the library, this is the `evtx::rebuild` module: `Rebuild::new().evtx(EvtxInput::from_path("Security.evtx")).carve(CarveInput::new("disk.raw", &mut carved))`, then `.write_to(&OutputDir::new("logs"))` or `.write_to_memory()`.
 
 ### Message text from `.MTA` files
 

@@ -10,7 +10,7 @@ An event log is a file of 64 KiB chunks. Windows reuses chunks, and clearing a l
 | You have the `.evtx`, and want the old records still inside it | `--recover-records` |
 | You have no usable `.evtx`: a disk image, unallocated space, a memory dump, a log with a broken header | `--carve` |
 | A raw image, and you want the old records inside every chunk found in it | `--carve --recover-records` |
-| You want what was carved as `.evtx` files, one for each log, to open in other tools | `--carve --rebuild DIR` |
+| You want what was carved, or what is left of damaged logs, as `.evtx` files, one set for each log, to open in other tools | `evtx_dump rebuild` |
 | A log looks wrong and you want to see why before parsing it | `evtx_dump info -i` |
 
 ## Old records inside a log: `--recover-records`
@@ -95,7 +95,7 @@ A record is only its values. Their names and the shape of the event are in a tem
 4. In the cache of `--wevt-cache`, built from the provider binaries of the machine (see [Event messages](/docs/guides/event-messages)).
 5. In the provider binaries that the input itself holds (see below).
 
-The Security chunk lost only its header, so all of its records come back with their names. The Application chunk lost the first records' bytes with the header, and most of its templates with them. Three of its records are gone, and 20 come out with a template that was made up from the types of their values:
+The Security chunk lost only its header, so all of its records come back with their names. The Application chunk lost the first records' bytes with the header, and most of its templates with them. Three of its records are gone, and 20 come out with a synthetic template, built from the types of their values:
 
 ```bash
 jq -r 'if .Event.UnknownTemplate then "UnknownTemplate" else .Event.System.Channel end' carved.jsonl | sort | uniq -c
@@ -132,7 +132,7 @@ Found 4 template manifests (620 templates) of event providers in system32.raw
 Found 72 records outside the carved chunks; 72 of them have a template that was not found, and come out with their values without names
 ```
 
-The outer template of each record, which holds the System element, is written by the event log service and is in no manifest: it was in the lost 4 KiB, so it is made up. The event data is a value of its own with its own template, which the manifest of `adtschema.dll` has. So 69 of the 72 records come out with their event data (`EventData` or `UserData`) named, as in the intact log:
+The outer template of each record, which holds the System element, is written by the event log service and is in no manifest: it was in the lost 4 KiB, so it is synthetic. The event data is a value of its own with its own template, which the manifest of `adtschema.dll` has. So 69 of the 72 records come out with their event data (`EventData` or `UserData`) named, as in the intact log:
 
 ```bash
 jq -c '.Event.UnknownTemplate | to_entries[] | select(.value."#attributes".Type == "BinXml")
@@ -155,7 +155,7 @@ Things to know:
 - They are read from the input again when their output is written, and are not held in memory. A record that can't be read again then, or that changed, is left out with an error, and `evtx_dump` exits with status 3.
 - A record that is also inside a carved chunk, or that is found twice, comes out once. One exception: with `--recover-records`, a copy of an old record in a carved chunk's slack, whose ID is outside the range that chunk's header names, can come out twice.
 - A record that the overwrite cut in two is lost. So is a template whose names were in the overwritten part, unless another chunk, `--wevt-cache` or a provider binary in the input has it.
-- `--carve --recover-records` still decides on the old records in the slack of a carved chunk. Records outside every chunk are always looked for; the Rust API can turn that off with `CarveOptions::lone_records(false)`, and the search for template manifests with `CarveOptions::template_manifests(false)`.
+- `--carve --recover-records` still decides on the old records in the slack of a carved chunk. Records outside every chunk are always looked for; the Rust API can turn that off with `CarveOptions::new().scan(Scan::ChunksOnly)`, and the search for template manifests with `Scan::LoneRecords`.
 
 In Python it is `PyEvtxParser("disk.raw", carve=True)`, and `parser.carved_chunk_offsets` holds the offset of each chunk. It needs version 0.17 or later of the `evtx` package. See [evtx in Python](/docs/python/evtx).
 
@@ -222,43 +222,43 @@ jq -r '.Event.System.Channel' carved.jsonl | sort | uniq -c
    2261 Security
 ```
 
-- `-v` says where the pieces are: `chunk 1: put together from 2 pieces of the input: 69632..90112 (0x11000..0x16000), 1138688..1183600 (0x116000..0x120f70)`. In Rust, `CarvedChunk::reassembled` and `CarvedEvtx::chunk_extents(n)` say the same: `chunk_extents(n)` gives one range for a chunk in one place, and one for each piece of a chunk put together.
-- The rest of a chunk is found by its next record: the record after the break, which has the next record ID and starts where the record that the break cut ends. In a chunk stored as it is, that record is one found outside every chunk, so this needs those records (they are on unless `CarveOptions::lone_records(false)` turns them off). In a compressed chunk, it is in a compression unit that starts at a 512-byte sector; the break can be between units or inside one. When the break cuts the chunk's last record, the next chunk of the log, whose first record ID follows the chunk's last, shows where the file goes on: that needs no records found outside every chunk.
+- `-v` says where the pieces are: `chunk 1: put together from 2 pieces of the input: 69632..90112 (0x11000..0x16000), 1138688..1183600 (0x116000..0x120f70)`. In Rust, `CarvedEvtx::chunk_origins()` says the same: the `extents` of each `ChunkOrigin::Carved` chunk are one range for a chunk in one place, and one for each piece of a chunk put together.
+- The rest of a chunk is found by its next record: the record after the break, which has the next record ID and starts where the record that the break cut ends. In a chunk stored as it is, that record is one found outside every chunk, so this needs those records (they are on unless `Scan::ChunksOnly` turns them off). In a compressed chunk, it is in a compression unit that starts at a 512-byte sector; the break can be between units or inside one. When the break cuts the chunk's last record, the next chunk of the log, whose first record ID follows the chunk's last, shows where the file goes on: that needs no records found outside every chunk.
 - A chunk is put together only when that is proven: the CRC32 of its records matches, or, for a chunk whose header says it has no CRC32, its records follow each other to its free space with record IDs one apart. A chunk whose CRC32 does not match for another reason, as in a log that was not closed, is not put together, since a piece that fits its records could be another chunk's. When nothing proves a join, the chunk is carved up to the break as before.
 - A chunk put together comes out up to its free space, without its slack, so `--recover-records` finds no old records after its records. Its records come out once: its cut copies, wherever they are, and the records found outside every chunk that are in its pieces are dropped.
 - The search has a budget that grows with the input, so a carve of a crafted input still takes time in proportion to its size. On a 2 GiB test image without compressed logs, `--carve` took 0.62 s before and after, with the same output; on a 256 MB one, it ran 2% more instructions.
 
-### Logs back as files: `--rebuild`
+### Logs back as files: `evtx_dump rebuild`
 
 <Callout title="Not in a release yet" type="warn">
-`--rebuild` is merged but not released: it ships with the next release of `evtx`.
+`evtx_dump rebuild` is merged but not released: it ships with the next release of `evtx`.
 </Callout>
 
-A carve gives one stream of records from every log it found. When the records have to go into a tool that reads `.evtx` files, such as Event Viewer or a timeline tool, or to someone else, `--rebuild` writes them as logs again, one file for each:
+A carve gives one stream of records from every log it found. When the records have to go into a tool that reads `.evtx` files, such as Event Viewer or a timeline tool, or to someone else, `evtx_dump rebuild` writes them as logs again, a set of files for each:
 
 ```bash
-evtx_dump --carve --rebuild logs disk.raw
+evtx_dump rebuild --carve disk.raw -o logs
 ```
 
 ```text
 Carved 27 chunks from disk.raw
-Rebuilt 4 logs in logs (report: logs/rebuild-report.json)
-  Security_37L4247F27-25_gen1.evtx: 42 records, IDs 1 to 42 (2016-07-08 18:12:51 to 2016-07-08 18:14:59 UTC), no IDs missing; 42 in chunks
+Rebuilt 3 logs as 4 files in logs (report: logs/rebuild-report.json)
+  Security_37L4247F27-25.evtx: 42 records, IDs 1 to 42 (2016-07-08 18:12:51 to 2016-07-08 18:14:59 UTC), no IDs missing; 42 in chunks
   Security_37L4247F27-25_gen2.evtx: 38 records, IDs 1 to 38 (2017-12-13 14:48:10 to 2017-12-13 14:49:47 UTC), no IDs missing; 38 in compressed chunks
   Security_John-PC.evtx: 88 records, IDs 39 to 126 (2017-12-13 14:50:02 to 2017-12-13 15:12:27 UTC), no IDs missing; 88 in compressed chunks
   Security_WIN-03DLIIOFRRA.evtx: 2136 records, IDs 43 to 2261 (2016-07-08 18:15:19 to 2017-04-14 01:21:10 UTC), 83 IDs missing in 1 gap; 2136 in chunks
 ```
 
-`disk.raw` here is a third test image, of 2.2 MB: the chunks of `security.evtx` without its file header and without its third chunk, and, after them, the NTFS-compressed copy of `post-Security.evtx`, with random data before and between them. The records are not printed: they are in the files.
+`disk.raw` here is a third test image, of 2.1 MB: the chunks of `security.evtx` without its file header and without its third chunk, and, after them, the NTFS-compressed copy of `post-Security.evtx`, with random data before and between them. The records are not printed: they are in the files.
 
 A log is the records of one computer and one channel, as the `System` element of each record names them. A file is named after both, and a `/` in a channel name becomes `%4`, as Windows writes it: `Microsoft-Windows-CAPI2%4Operational_WIN-M5327EF98B9.evtx`. The Security log of `security.evtx` comes out as two files because the computer was renamed after record 42.
 
-When the same record IDs of one log turn up twice with other records, the log was cleared or the computer was set up again, and the two runs of IDs are two logs: one file can't hold both. Each comes out as a file of its own, numbered by time: `_gen1` and `_gen2` above are two installations that both called themselves `37L4247F27-25`. A record found twice, the same in both places, is written once. Two records with the same ID and different contents are never merged or dropped. When two logs would get the same file name, such as computers `PC` and `pc`, the second log's files all get `~2` before `_gen` and `_part`: `Security_pc~2_gen1.evtx`.
+When the same record IDs of one log turn up twice with other records, the log was cleared or the computer was set up again, and the two runs of IDs are two logs: one file can't hold both. Each comes out as a file of its own, numbered by time: the first keeps the log's name, and later ones get `_gen2`, `_gen3` and on. `Security_37L4247F27-25.evtx` and `Security_37L4247F27-25_gen2.evtx` above are two installations that both called themselves `37L4247F27-25`. A record found twice, the same in both places, is written once. Two records with the same ID and different contents are never merged or dropped. When two logs would get the same file name, such as computers `PC` and `pc`, the second log's files all get `~2` before `_gen` and `_part`: `Security_pc~2.evtx`.
 
 `rebuild-report.json` says what each file holds, and where the gaps are:
 
 ```bash
-jq '.logs[] | select(.file == "Security_WIN-03DLIIOFRRA.evtx") | .missing' logs/rebuild-report.json
+jq '.logs[].files[] | select(.file_name == "Security_WIN-03DLIIOFRRA.evtx") | .missing' logs/rebuild-report.json
 ```
 
 ```json
@@ -279,22 +279,95 @@ jq '.logs[] | select(.file == "Security_WIN-03DLIIOFRRA.evtx") | .missing' logs/
 ]
 ```
 
-Records 178 to 260 were in the chunk that is not in the image, and they were written between 22:17:01 and 22:51:36 that day. For each file the report also gives the first and last record, and how many records came from whole chunks, NTFS-compressed chunks, chunk slack (with `--recover-records`) and records outside every chunk.
+Records 178 to 260 were in the chunk that is not in the image. Records 177 and 261, on either side of the gap, say 22:17:01 and 22:51:36 that day. That is what those two records say, not proof of when the missing ones were written: a clock can be set back. For each file the report also gives the first and last record, how many records came from whole chunks, NTFS-compressed chunks, chunk slack (with `--recover-records`) and records outside every chunk (`sources`), and how many were found only in `.evtx` inputs, only in carves, or in both (`found_in`). For each log it gives the number of `generations`.
+
+The rest of the report says what each input held and what was lost, each record counted once:
+
+```bash
+jq 'del(.logs)' logs/rebuild-report.json
+```
+
+```json
+{
+  "inputs": [
+    {
+      "label": "disk.raw",
+      "kind": "carve",
+      "unreadable_bytes": 0,
+      "error": null,
+      "records": 2304,
+      "written": 2304,
+      "duplicates": 0,
+      "losses": {
+        "unreadable": 0,
+        "not_rewritten": 0,
+        "too_large": 0,
+        "over_file_limit": 0,
+        "lone_records": {
+          "too_large": 0,
+          "unreadable": 0,
+          "changed": 0,
+          "unparsable": 0
+        }
+      },
+      "unreadable_chunks": 0
+    }
+  ],
+  "records_lost": 0,
+  "incomplete": false
+}
+```
+
+For each input, `records` is `written` plus `duplicates` (copies of a record written from elsewhere) plus every loss: the records that could not be read (`unreadable`), the records outside every chunk that the carve could not write (`lone_records`), and the records that could not be written again (`not_rewritten`, `too_large`, `over_file_limit`). A carve also has `unreadable_bytes`, the bytes of the source that could not be read, and an `.evtx` input has `damaged_file_header` in its place. With `--chunk-provenance`, each carve also has `chunk_provenance`: for each of its chunks that holds records, how many it holds (`records`) and how many of them no `.evtx` input holds (`carve_only`). It is off by default, because a large image has thousands of chunks. `records_lost` adds up the losses of all inputs, and `incomplete` is `true` exactly when the run exits with status 3: an input could not be read, or some record, chunk or byte of an input is in no file. Each log's `past_log_limit` counts records that went to `unknown-log.evtx` because their log was the 4,097th or later; they are not lost.
+
+#### Logs and carves together
+
+`rebuild` takes `.evtx` files too, damaged ones included, and merges them with the carves. Here the log file fills the gap that the image has:
+
+```bash
+evtx_dump rebuild Security.evtx --carve disk.raw -o logs
+```
+
+```text
+Carved 27 chunks from disk.raw
+Rebuilt 3 logs as 4 files in logs (report: logs/rebuild-report.json)
+  Security_37L4247F27-25.evtx: 42 records, IDs 1 to 42 (2016-07-08 18:12:51 to 2016-07-08 18:14:59 UTC), no IDs missing; 42 in chunks
+  Security_37L4247F27-25_gen2.evtx: 38 records, IDs 1 to 38 (2017-12-13 14:48:10 to 2017-12-13 14:49:47 UTC), no IDs missing; 38 in compressed chunks
+  Security_John-PC.evtx: 88 records, IDs 39 to 126 (2017-12-13 14:50:02 to 2017-12-13 15:12:27 UTC), no IDs missing; 88 in compressed chunks
+  Security_WIN-03DLIIOFRRA.evtx: 2219 records, IDs 43 to 2261 (2016-07-08 18:15:19 to 2017-04-14 01:21:10 UTC), no IDs missing; 2219 in chunks
+Dropped 2178 copies of records found more than once
+```
+
+`Security.evtx` is `samples/security.evtx`. Its records are also in the image, but for the 83 of the chunk that the image lacks, so the carve's copies of them are dropped. `found_in` says which records only one kind of input held:
+
+```bash
+jq -c '.logs[].files[] | {file_name, found_in}' logs/rebuild-report.json
+```
+
+```text
+{"file_name":"Security_37L4247F27-25.evtx","found_in":{"evtx_only":0,"carve_only":0,"both":42}}
+{"file_name":"Security_37L4247F27-25_gen2.evtx","found_in":{"evtx_only":0,"carve_only":38,"both":0}}
+{"file_name":"Security_John-PC.evtx","found_in":{"evtx_only":0,"carve_only":88,"both":0}}
+{"file_name":"Security_WIN-03DLIIOFRRA.evtx","found_in":{"evtx_only":83,"carve_only":0,"both":2136}}
+```
 
 Things to know:
 
 - Each file is a complete log: file header, chunk headers, string and template tables, and CRC32s, as Windows writes them. `evtx_dump info -i` and libevtx read the files of this page and of the sample logs with every check passing. We have not opened them in Event Viewer: test that before you rely on it.
 - A record keeps its record ID, its time and its contents, byte for byte apart from where its strings and templates are in the chunk. The chunks are new, so a chunk of the file does not match a chunk of the image, and the record numbers in the chunk headers count from 1 in each file. Keep the image and the report for the record of where each record was found.
+- The same inputs and options give the same files, byte for byte, on every run and with any number of threads.
 - The file header says the log was closed cleanly, and has none of the log's settings, such as its maximum size: Windows keeps those in the registry.
 - A record whose `System` does not name a computer and a channel as text goes to `unknown-log.evtx`. So does a record whose template was not found, which comes out as `UnknownTemplate`.
-- The records written are the ones that `evtx_dump` prints with the same options, and each one renders as it did where it was found. A record that can't be written that way, such as one whose template only `--wevt-cache` gives, is left out, counted in the report, and the run exits with status 3.
+- The records written are the ones that `evtx_dump` prints of each input with the same options, and each one renders as it did where it was found. A record that can't be written that way, such as one whose template only `--wevt-cache` gives, is lost: the report counts it, and the run exits with status 3.
 - A missing range is a gap in the IDs between records found. It does not say that the records were deleted: the chunk may simply not be in the image. IDs before the first record and after the last one are not counted.
-- `--rebuild` also takes a damaged `.evtx` without `--carve`. The records it can read are written into new files, with the same report.
-- If `logs` already holds files, it asks before it writes there, as `-f` asks before it replaces a file. `--no-confirm-overwrite` skips the question. It writes over files with the same name and leaves the others, and then warns about each `.evtx` file there that the report does not list.
-- Each file is written as `<name>.partial` and gets its name when it is whole: a run that stops on an error does not leave a file that passes for a log.
-- It reads the input twice and keeps a 56-byte entry for each record and up to 512 chunks of the input (32 MiB), not the records: rebuilding the 100,107 records carved from a 2 GiB test image took 0.94 seconds and 56 MiB of memory on 4 cores.
+- A `.evtx` input whose file header is damaged or gone is still read: its chunks are at fixed places after the header. The report says `damaged_file_header`. An input that can't be read at all, or that is not an `.evtx` file (its header is not one, and no chunk follows it), is named in the report with its `error`, the others are rebuilt, and the run exits with status 3. So is a `--carve` source that can't be opened or read.
+- If `logs` already holds files, it asks before it writes there. `--no-confirm-overwrite` skips the question. It writes over files with the same name and leaves the others, and then warns about each `.evtx` file there that the report does not list. Without a terminal to ask and without `--no-confirm-overwrite`, it replaces nothing.
+- It never writes over an input, a `--carve` source or the `--wevt-cache` file, even with `--no-confirm-overwrite`.
+- Each file's name is taken first, by creating an empty file, and the file is written under a temporary name that ends in `.partial` and renamed over its name when it is whole: a run that stops on an error does not leave a file that passes for a log. It still writes the report, with the `error` and the files that it completed. When the report can't be written, because one is there and may not be replaced, the run stops before it reads anything.
+- It takes `--recover-records`, `--validate-checksums`, `--threads`, `--ansi-codec`, `--chunk-provenance`, `-v`, and `--wevt-cache` with `--carve`. `--validate-checksums` skips the chunks whose CRC32s do not match, in `.evtx` inputs and carves alike, but not the chunks that the carve writes for records outside every chunk: their CRC32s are the carve's own. The options that only change how records are printed are not options of `rebuild`: the files hold the records as they are.
+- It reads each input twice and keeps a 48-byte entry for each record and up to 512 chunks of the inputs (32 MiB), not the records: rebuilding the 100,107 records carved from a 2 GiB test image took about 1.6 seconds and 57 MiB of memory on 4 cores. All inputs go through one parsing pipeline, so thousands of small `.evtx` files rebuild about as fast as one large one: 3,000 took 85 ms.
 
-In Rust it is `CarvedEvtx::rebuild`, or `evtx::rebuild::rebuild` for a file, which write to a `DirectorySink` or any other `LogSink`.
+In Rust it is the `evtx::rebuild` module: `Rebuild::new()`, with `.evtx` inputs added by `.evtx(EvtxInput::from_path(path))` or `.evtx(EvtxInput::open_with(label, open))` (opened only while it is read), and carves by `.carve(CarveInput::new(label, &mut carved))` or `.carve(CarveInput::from_fn(label, carve))` (carved when it is read; an error is the input's), then `.write_to(&OutputDir::new("logs"))` or `.write_to_memory()`. A record found in several inputs is written once, and the report says how many records of each file came from each input.
 
 ## What is wrong with this log: `info`
 

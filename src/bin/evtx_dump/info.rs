@@ -1,3 +1,7 @@
+use std::fs::File;
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
+
 use anyhow::{Context, Result};
 use bitflags::Flags;
 use bitflags::parser::WriteHex;
@@ -7,9 +11,8 @@ use evtx::{
     EvtxFileHeader, HeaderFlags,
 };
 use indoc::indoc;
-use std::fs::File;
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+
+use crate::plural;
 
 pub fn command() -> Command {
     Command::new("info")
@@ -211,10 +214,6 @@ fn write_info(file: &mut (impl Read + Seek), out: &mut impl Write) -> Result<()>
         plural(failing, "chunk fails", "chunks fail"),
     )?;
     Ok(())
-}
-
-fn plural(count: u64, one: &'static str, many: &'static str) -> &'static str {
-    if count == 1 { one } else { many }
 }
 
 /// The names of the flags set, then any bits evtx doesn't define, in hex.

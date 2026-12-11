@@ -19,12 +19,47 @@
 //! any part that does not parse: a manifest carved from a disk image can be cut short where its
 //! DLL is fragmented, or overwritten in part, and the templates that are still whole are
 //! worth having.
+//!
+//! # How they are found and read
+//!
+//! - A `CRIM` magic is a manifest when its header holds up: a version from 1 to 15, 1 to 1024
+//!   providers, a size that holds their descriptors, and a `WEVT` provider where the first
+//!   descriptor says. Noise rarely passes; each magic costs a few reads of bytes in memory.
+//! - Its templates are listed while the block of the source that holds it is in memory, on
+//!   the thread that searches the block for lone records: its providers, their template
+//!   tables, and each `TEMP` template definition in them, with its GUID and where it is. A
+//!   manifest that runs past the end of the block (the scan reads 8 MiB at a time) is read
+//!   from the source once the scan is done, up to 16 MiB of it, one at a time and as many
+//!   bytes in all as the source has at most. A template is read from the source again when a
+//!   lone record needs it. So the memory it takes is a few dozen bytes for each template
+//!   listed: at most 4 with each GUID (a template GUID is the same in each copy of a
+//!   provider) and 2^20 in all, of at most 2^16 manifests; and one manifest that ran past its
+//!   block, while it is listed.
+//! - A manifest is read leniently: a part of it that does not hold up (the DLL is fragmented,
+//!   or overwritten in part) is passed over, and the rest is still read. A `TEMP` is listed
+//!   only when the source holds all of it, as its size says, and its BinXML ends as a
+//!   template does, with its root element closed and the end-of-stream token. So a template
+//!   cut short, or with zeros over its end, is not taken for one with fewer elements, and
+//!   copies of it that do not read do not take the place of one that does. That check
+//!   applies to the templates of the WEVT cache too.
+//! - Each `CRIM` magic whose header holds up is read, also one inside a manifest found before
+//!   it: what a crafted or damaged manifest says about its size does not hide the manifests
+//!   after it. Reading a manifest takes a step for each descriptor and template (of each
+//!   provider, the first 64 element descriptors), and at most a step for each 4 of its bytes;
+//!   the manifests of a block of the scan take at most a step for each 4 bytes of the block.
+//!   When the steps run out, a warning says which manifests were not read whole.
+//! - A manifest that lists no template is left out of `CarvedEvtx::template_manifests`.
+//! - Each kind of source keeps its own 4 templates with each GUID to try, so templates of
+//!   lone records or carved chunks that can't be read do not keep out those of the manifests.
+//! - The bytes that carved chunks hold are not searched, nor the NTFS-compressed data that
+//!   chunks are decoded from. A binary that NTFS compressed (or that Windows compressed with
+//!   WOF/XPRESS, as it does many system files) is not decoded: its manifest is not found.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 
 use super::lone::CANDIDATES_KEPT;
-use super::portable::{Names, read_wevt_template};
+use crate::rewrite::{Names, read_wevt_template};
 use crate::utils::bytes;
 
 /// The magic that a manifest starts with.
@@ -57,20 +92,22 @@ const MAX_MANIFESTS: usize = 1 << 16;
 const MAX_TEMPLATES: usize = 1 << 20;
 
 /// A template manifest that [`CarvedEvtx`](super::CarvedEvtx) found in the source: the
-/// `WEVT_TEMPLATE` resource of an event provider's DLL or EXE (see the [module
-/// docs](super#template-manifests)).
+/// `WEVT_TEMPLATE` resource of an event provider's DLL or EXE (see
+/// [Template manifests](super#template-manifests)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CarvedManifest {
-    /// Where in the source it starts: its `CRIM` magic.
+    /// The source offset of the manifest's `CRIM` magic.
     pub offset: u64,
-    /// Its size, as its header says. The source can hold less of it: it ends there, or the
-    /// DLL is fragmented. At most 16 MiB of it is read.
+    /// The manifest's size, as declared in its header. The source can contain less: it ends
+    /// first, or the DLL is fragmented. At most 16 MiB of a manifest is read.
     pub size: u32,
-    /// How many template definitions (`TEMP`) of it the source holds whole. A template is read
-    /// from it only when a lone record needs it, so some of these may not parse. Never 0: a
-    /// manifest without any is not listed.
-    pub templates: usize,
+    /// The number of template definitions (`TEMP`) of the manifest that the source contains
+    /// whole. Never 0: a manifest without any is not listed. Not all of them are used for lone
+    /// records: each is read during the scan, and one that does not read as a whole template
+    /// is dropped, as is one past the first 4 kept with its GUID or past the 2^20 kept from
+    /// all manifests.
+    pub template_count: usize,
 }
 
 /// A template of a manifest found in the source, read from there when a lone record needs it.
@@ -418,7 +455,7 @@ impl ManifestScan {
         self.manifests.push(CarvedManifest {
             offset,
             size,
-            templates: temps.len(),
+            template_count: temps.len(),
         });
     }
 
@@ -684,7 +721,7 @@ pub(super) mod tests {
         let mut temps = vec![(guid, cut); CANDIDATES_KEPT];
         temps.push((guid, binxml));
         let found = scanned(&crafted_manifest(&temps));
-        assert_eq!(found.manifests[0].templates, CANDIDATES_KEPT + 1);
+        assert_eq!(found.manifests[0].template_count, CANDIDATES_KEPT + 1);
         let template = &found.templates[..];
         assert_eq!(template.len(), 1);
         let fifth = crafted_manifest(&temps).len() - TEMP_HEADER_SIZE - temps[4].1.len();

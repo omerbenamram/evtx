@@ -6,7 +6,7 @@
 //! functions read it from a chunk, from the bytes of a chunk that is gone (see
 //! [`Space::Loose`]) or from a WEVT template, and [`ChunkWriter`] writes it into a chunk of its
 //! own, as Windows writes a chunk: each template defined in the first record that uses it, each
-//! name in the first place that uses it.
+//! name in the first place that uses it. The carve and the rebuild both write chunks with it.
 
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
@@ -24,7 +24,7 @@ use crate::binxml::value_variant::value_ty::{
 use crate::binxml::value_variant::{BinXmlValue, BinXmlValueType};
 use crate::checksum_ieee;
 use crate::evtx_chunk::EVTX_CHUNK_HEADER_SIZE;
-use crate::evtx_parser::EVTX_CHUNK_SIZE;
+use crate::evtx_parser::{EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE};
 use crate::evtx_record::EVTX_RECORD_MAGIC;
 use crate::utils::{bytes, utf16le_units};
 
@@ -208,6 +208,62 @@ impl Template {
     }
 }
 
+/// Templates, each kept once by its contents: adding a copy of a template gives the index of
+/// the first. An index stays the same as more templates are added.
+#[derive(Debug, Default)]
+pub(crate) struct TemplateSet {
+    templates: Vec<Template>,
+    /// The templates, by a hash of their contents.
+    by_hash: HashMap<u64, Vec<TemplateIndex>>,
+    /// About what the templates take in memory, in bytes.
+    template_bytes: usize,
+}
+
+impl TemplateSet {
+    /// Adds `template`, unless a copy of it is there. Returns its index.
+    pub(crate) fn add(&mut self, template: Template) -> TemplateIndex {
+        // A fixed key: the hash only finds copies, and nothing depends on its value.
+        let hash = ahash::RandomState::with_seeds(1, 2, 3, 4).hash_one(&template);
+        let same = self.by_hash.entry(hash).or_default();
+        if let Some(&index) = same
+            .iter()
+            .find(|&&index| self.templates[index] == template)
+        {
+            return index;
+        }
+        same.push(self.templates.len());
+        self.template_bytes += std::mem::size_of::<Template>()
+            + heap_size(&template.body)
+            + std::mem::size_of::<TemplateIndex>();
+        self.templates.push(template);
+        self.templates.len() - 1
+    }
+
+    /// The templates, by index.
+    pub(crate) fn as_slice(&self) -> &[Template] {
+        &self.templates
+    }
+
+    /// The templates, by index.
+    pub(crate) fn into_vec(self) -> Vec<Template> {
+        self.templates
+    }
+
+    /// About what it takes in memory, in bytes: its templates, and the hashes that find them.
+    pub(crate) fn bytes(&self) -> usize {
+        const HASH: usize = std::mem::size_of::<(u64, Vec<TemplateIndex>)>() + 8;
+        self.template_bytes + self.by_hash.len() * HASH
+    }
+}
+
+impl std::ops::Index<TemplateIndex> for TemplateSet {
+    type Output = Template;
+
+    fn index(&self, index: TemplateIndex) -> &Template {
+        &self.templates[index]
+    }
+}
+
 /// Where BinXML is read from, which says how its names and template definitions are found.
 #[derive(Clone, Copy)]
 pub(crate) enum Space<'a> {
@@ -233,10 +289,14 @@ impl<'a> Space<'a> {
     }
 }
 
+/// A template, by its index in the list of templates that a chunk is written with.
+pub(crate) type TemplateIndex = usize;
+
 /// Finds the templates that template instances name.
 pub(crate) trait Templates {
-    /// The index of the template for the instance that `request` describes.
-    fn find(&mut self, request: &Request<'_>) -> usize;
+    /// The template for the instance that `request` describes, or why there is none: then the
+    /// stream that holds the instance can't be read.
+    fn find(&mut self, request: &Request<'_>) -> Result<TemplateIndex, Fail>;
 
     /// The names read so far, which say how names are read.
     fn names(&mut self) -> &mut Names;
@@ -558,7 +618,7 @@ fn read_instance(
         def_offset: layout.def_offset,
         inline: layout.inline.clone(),
         value_types: &value_types,
-    });
+    })?;
     let mut values = Vec::with_capacity(layout.descriptors.len());
     let mut at = layout.values_at;
     for &(size, value_type, padding) in &layout.descriptors {
@@ -653,8 +713,8 @@ pub(crate) fn read_definition_body(
 ) -> Result<Vec<Tok>, Fail> {
     struct NoInstances<'n>(&'n mut Names);
     impl Templates for NoInstances<'_> {
-        fn find(&mut self, _: &Request<'_>) -> usize {
-            unreachable!("a template definition is read without instances")
+        fn find(&mut self, _: &Request<'_>) -> Result<TemplateIndex, Fail> {
+            Err("a template instance in a template definition")
         }
         fn names(&mut self) -> &mut Names {
             self.0
@@ -1018,6 +1078,11 @@ impl ChunkWriter {
         self.finish_with(first_number, last_number, first_id, last_id)
     }
 
+    /// Where the next record goes, from the start of the chunk.
+    pub(crate) fn position(&self) -> usize {
+        self.pos
+    }
+
     /// The number of records written.
     pub(crate) fn records(&self) -> u64 {
         self.records
@@ -1258,13 +1323,54 @@ impl Out<'_> {
     }
 }
 
+/// A file header for `chunk_count` chunks: the oldest chunk is the first. A log of carved chunks
+/// is marked `dirty`, since it wasn't closed.
+pub(crate) fn file_header(chunk_count: usize, next_record_id: u64, dirty: bool) -> Vec<u8> {
+    let mut file_header = vec![0u8; EVTX_FILE_HEADER_SIZE];
+    file_header[..8].copy_from_slice(b"ElfFile\0");
+    let last_chunk = chunk_count.saturating_sub(1) as u64;
+    file_header[16..24].copy_from_slice(&last_chunk.to_le_bytes());
+    file_header[24..32].copy_from_slice(&next_record_id.to_le_bytes());
+    file_header[32..36].copy_from_slice(&128u32.to_le_bytes());
+    file_header[36..38].copy_from_slice(&1u16.to_le_bytes());
+    file_header[38..40].copy_from_slice(&3u16.to_le_bytes());
+    file_header[40..42].copy_from_slice(&(EVTX_FILE_HEADER_SIZE as u16).to_le_bytes());
+    // The parser counts the chunks from the file size, past what fits here.
+    let chunk_count = u16::try_from(chunk_count).unwrap_or(u16::MAX);
+    file_header[42..44].copy_from_slice(&chunk_count.to_le_bytes());
+    // DIRTY.
+    file_header[120..124].copy_from_slice(&u32::from(dirty).to_le_bytes());
+    let checksum = checksum_ieee(&file_header[..120]);
+    file_header[124..128].copy_from_slice(&checksum.to_le_bytes());
+    file_header
+}
+
+/// Calls `f` with each chunk of each sample log that starts with the chunk magic.
+#[cfg(test)]
+pub(crate) fn sample_chunks(mut f: impl FnMut(&[u8])) {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/samples");
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|ext| ext != "evtx") {
+            continue;
+        }
+        let log = std::fs::read(&path).unwrap();
+        let chunks = log.get(EVTX_FILE_HEADER_SIZE..).unwrap_or_default();
+        for chunk in chunks.chunks_exact(EVTX_CHUNK_SIZE) {
+            if chunk.starts_with(b"ElfChnk\0") {
+                f(chunk);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// The template definitions of the sample logs' chunks: chunk and offset.
     fn sample_templates(mut f: impl FnMut(&[u8], u32)) {
-        super::super::sample_chunks(|chunk| {
+        crate::rewrite::sample_chunks(|chunk| {
             let mut seen = std::collections::HashSet::new();
             for bucket in 0..32 {
                 let mut offset = bytes::read_u32_le(chunk, 384 + bucket * 4).unwrap();

@@ -47,17 +47,40 @@ pub(crate) enum Error {
     Overflow,
 }
 
-/// The header of a sub-block, if `header` is one: whether it is compressed, and how many bytes
-/// follow it.
-pub(crate) fn parse_header(header: u16) -> Option<(bool, usize)> {
-    (header & 0x7000 == 0x3000).then_some((header & 0x8000 != 0, usize::from(header & 0x0FFF) + 1))
+/// How a sub-block's payload is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Encoding {
+    /// As LZNT1 tokens.
+    Compressed,
+    /// As it is: 4 KiB that did not compress.
+    Stored,
+}
+
+/// What the 2-byte header of a sub-block says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SubBlockHeader {
+    pub(crate) encoding: Encoding,
+    /// How many bytes of payload follow the header.
+    pub(crate) payload_len: usize,
+}
+
+/// The header of a sub-block, if `header` is one.
+pub(crate) fn parse_header(header: u16) -> Option<SubBlockHeader> {
+    (header & 0x7000 == 0x3000).then_some(SubBlockHeader {
+        encoding: if header & 0x8000 != 0 {
+            Encoding::Compressed
+        } else {
+            Encoding::Stored
+        },
+        payload_len: usize::from(header & 0x0FFF) + 1,
+    })
 }
 
 /// How many bytes the sub-block at the start of `input` takes, with its header, if its header
 /// is one.
 pub(crate) fn sub_block_len(input: &[u8]) -> Option<usize> {
     let header = u16::from_le_bytes([*input.first()?, *input.get(1)?]);
-    parse_header(header).map(|(_, len)| 2 + len)
+    parse_header(header).map(|header| 2 + header.payload_len)
 }
 
 /// The header of a compressed sub-block whose tokens take `len` bytes.
@@ -97,9 +120,12 @@ pub(crate) fn decode_sub_block_start(
     if header == 0 {
         return Err(Error::End);
     }
-    let (compressed, payload_len) = parse_header(header).ok_or(Error::BadHeader)?;
+    let SubBlockHeader {
+        encoding,
+        payload_len,
+    } = parse_header(header).ok_or(Error::BadHeader)?;
     let payload = input.get(2..2 + payload_len).ok_or(Error::Truncated)?;
-    if !compressed {
+    if encoding == Encoding::Stored {
         if payload_len != SUB_BLOCK_SIZE {
             return Err(Error::BadHeader);
         }
@@ -357,13 +383,17 @@ pub(crate) fn unit_shape(
                 shape(UnitKind::Stored, end, sub_blocks, end + 2)
             };
         }
-        let Some((compressed, len)) = parse_header(value) else {
+        let Some(SubBlockHeader {
+            encoding,
+            payload_len: len,
+        }) = parse_header(value)
+        else {
             return shape(UnitKind::Stored, end, sub_blocks, end + 2);
         };
         if end + 2 + len > limit {
             return truncated(end, 2 + len, sub_blocks);
         }
-        if !compressed && len != SUB_BLOCK_SIZE {
+        if encoding == Encoding::Stored && len != SUB_BLOCK_SIZE {
             return shape(UnitKind::Stored, end, sub_blocks, end + 2);
         }
         end += 2 + len;
@@ -667,7 +697,11 @@ mod tests {
     fn decode(input: &[u8]) -> Result<(usize, Vec<u8>), Error> {
         let mut out = [0xAAu8; SUB_BLOCK_SIZE];
         let taken = decode_sub_block(input, &mut out)?;
-        if let Some((true, len)) = parse_header(u16::from_le_bytes([input[0], input[1]])) {
+        if let Some(SubBlockHeader {
+            encoding: Encoding::Compressed,
+            payload_len: len,
+        }) = parse_header(u16::from_le_bytes([input[0], input[1]]))
+        {
             decode_compressed(&input[2..2 + len], &mut [0; SUB_BLOCK_SIZE], SUB_BLOCK_SIZE)
                 .map_err(|(damage, _)| damage)?;
         }
