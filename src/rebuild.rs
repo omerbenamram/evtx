@@ -1,116 +1,128 @@
-//! Rebuilding event logs: the records of EVTX files and of carves, written back as clean EVTX
-//! files, a set of files for each log, with a report of what was written and what was lost.
+//! Rebuilds event logs. Records read from EVTX files and carves are deduplicated, grouped by
+//! log, and written out as new, valid EVTX files, together with a report of what was written and
+//! what was lost.
 //!
-//! [`Rebuild`] takes one or more inputs: EVTX files, which can be damaged
-//! ([`Rebuild::evtx`]), and carves ([`Rebuild::carve`]). It reads each record that the parser
-//! gives from them, sorts the records into the logs that they name, drops copies, and writes
-//! each log as EVTX files that Event Viewer and other EVTX tools open: into a directory
-//! ([`Rebuild::write_to`]) or into memory ([`Rebuild::into_memory`]).
+//! [`Rebuild`] takes one or more inputs: EVTX files, which can be damaged ([`EvtxInput`]), and
+//! carves ([`CarveInput`]). It reads every record the parser yields from them, sorts the records
+//! into the logs that they name, drops copies, and writes each log as EVTX files that Event
+//! Viewer and other EVTX tools open: into a directory ([`Rebuild::write_to`]) or into memory
+//! ([`Rebuild::write_to_memory`]).
 //!
 //! # Logs, generations and files
 //!
 //! - A *log* is a channel on a computer: the `Channel` and `Computer` elements of a record's
 //!   `System` element, as the parser renders them. A record that does not name both as plain
-//!   text goes to the unknown log. So does the record of a log first seen after 4,096 others
-//!   ([`RebuildReport::past_log_limit`] counts those).
-//! - A log that was cleared, or archived and started again, uses its record IDs again. The
-//!   rebuild infers such *generations* from the records: within a log, records are taken in
-//!   the order of their IDs, and a record goes on the generation that it continues (whose last
-//!   ID is the one before its own), else on the one whose last timestamp is nearest to its own.
-//!   Records with the same ID go on different generations, and one that no generation takes
-//!   starts a new one. Generations whose IDs do not overlap are not told apart: they are one
-//!   generation, with the IDs between them missing.
+//!   text goes to the unknown log. So does a record of a log first seen after 4,096 others
+//!   ([`RebuiltLog::past_log_limit`] counts those).
+//! - A log that was cleared, or archived and started again, reuses its record IDs. The rebuild
+//!   infers such *generations* from the records: within a log, records are taken in the order
+//!   of their IDs, and a record goes on the generation that it continues (whose last ID is the
+//!   one before its own), else on the one whose last timestamp is nearest to its own. Records
+//!   with the same ID go on different generations, and one that no generation takes starts a
+//!   new one. Generations whose IDs do not overlap are not told apart: they are one generation,
+//!   with the IDs between them missing.
 //! - Each generation is a file. The first, by the timestamp of its first record, is named
-//!   `<channel>_<computer>.evtx` (`/` in the channel is `%4`, as Windows names its logs), later
-//!   ones `_gen2`, `_gen3` and on, and the unknown log `unknown-log.evtx`. A generation that
-//!   needs more than 65,535 chunks goes on in parts: `_part2` and on. When two logs would get
-//!   the same name (compared without case), the second gets `~2` after its channel and computer
-//!   in all of its file names.
+//!   `<channel>_<computer>.evtx` (`/` in the channel becomes `%4`, as Windows names its logs),
+//!   later ones `_gen2`, `_gen3` and on, and the unknown log `unknown-log.evtx`. A generation
+//!   that needs more than 65,535 chunks goes on in parts: `_part2` and on. When two logs would
+//!   get the same name (compared without case), the second gets `~2` after its channel and
+//!   computer in all of its file names.
 //! - Two records of a log with the same ID and timestamp that render the same are one record
-//!   found twice, in one input or in several. One copy is written: from a chunk if any copy is
-//!   in one, then from a compressed chunk, then from a chunk's slack, then a lone record; of
-//!   copies from the same kind of place, from the first input and chunk.
-//!   [`RebuildReport::duplicates`] counts the copies dropped.
+//!   found twice, in one input or in several. Only one copy is written. A copy from an intact
+//!   chunk is preferred, then one from a compressed chunk, then chunk slack, then a lone record;
+//!   ties go to the earliest input and chunk. [`InputReport::duplicates`] counts the copies
+//!   dropped, and [`RebuiltFile::found_in`] counts the written records by the kinds of input
+//!   that contained a copy.
 //!
-//! # What a file holds
+//! # File contents
 //!
-//! A file holds the records of its generation in the order of their IDs, renumbered from 1, in
-//! as few chunks as they fit in. Each record renders as the parser renders it in its input.
-//! The chunks and the file header are clean, and their CRC32s match. The BinXML of each record
-//! is written again, with the names and template definitions that it uses, so its bytes can
-//! differ from the input's. Each file header names format version 3.1, and a file has as many
-//! chunks as it needs, not the size that the log was set to.
+//! A file contains the records of its generation in the order of their IDs, in as few chunks
+//! as they fit in. The event record IDs are kept; the record numbers in each chunk header start
+//! at 1 in each file. Each record renders as the parser renders it in its input. The chunks and
+//! the file header are valid, and their CRC32s match. The BinXML of each record is re-encoded,
+//! with the names and template definitions that it uses, so its bytes can differ from the
+//! input's. Each file header names format version 3.1, and a file has as many chunks as it
+//! needs, not the size that the log was set to.
 //!
-//! # What is lost
+//! # Losses
 //!
-//! Every record that the parser gives from an input is either in a file or counted once in
-//! the [`RebuildReport`]: it could not be read or rendered, it can't be written so that it
-//! renders the same, it does not fit in a chunk with its templates, or it is past the limit
-//! of files. For a carve, the report also counts the source bytes that could not be read and
-//! the lone records that the carve left out (see [`CarveLosses`]).
-//! [`RebuildReport::is_incomplete`] says whether anything was lost.
+//! Every record that the parser yields from an input is either in a file, dropped as a copy,
+//! or counted once in that input's [`Losses`]: it could not be read or rendered, it could not
+//! be re-encoded without changing how it renders, it does not fit in a chunk with its
+//! templates, or it is past the limit of files. For a carve, the losses also count the lone
+//! records that the carve left out, and [`InputReport::unreadable_bytes`] counts the source
+//! bytes that could not be read. An input that cannot be opened is a loss of that input alone
+//! ([`InputReport::error`]). [`RebuildReport::is_incomplete`] returns whether anything was
+//! lost.
 //!
 //! The record IDs missing from a file are listed in [`RebuiltFile::missing`]. Each range of
 //! missing IDs comes with the records on either side of it. Their timestamps are what the
-//! surviving records say, not bounds on when the missing events were written: a clock can be
-//! set back.
+//! surviving records contain, not bounds on when the missing events were written: a clock can
+//! be set back.
 //!
-//! # When a rebuild fails
+//! # Writing to a directory
 //!
-//! Each file is written under a temporary name in its directory and gets its name only once
-//! it is whole. A rebuild that fails removes the file that it was writing, and its
-//! [`RebuildFailure`] lists the files that it completed. A process that is killed leaves the
-//! file that it was writing under its temporary name, which ends in `.partial`.
+//! [`Rebuild::write_to`] reserves the name of each file before it writes it, writes the file
+//! under a temporary name in the same directory, `<name>.<random>.partial`, and renames it over
+//! the reserved name once it is complete (see [`OutputDir`]). It writes a report,
+//! [`REPORT_FILE_NAME`], whether the rebuild succeeds or fails: after a failure the report
+//! contains the error and lists only the files that are complete.
 //!
 //! # Example
 //!
 //! ```no_run
 //! use evtx::carve::CarvedEvtx;
-//! use evtx::rebuild::{OutputDir, Rebuild};
+//! use evtx::rebuild::{CarveInput, OutputDir, Rebuild};
 //! use std::fs::File;
 //!
 //! let mut carved = CarvedEvtx::new(File::open("disk.img")?)?;
-//! let dir = OutputDir::new("rebuilt");
-//! let report = Rebuild::from_carve(&mut carved).write_to(&dir)?;
-//! for file in &report.files {
-//!     eprintln!("{}: {} records", file.file_name, file.records);
-//!     for gap in &file.missing {
-//!         eprintln!("  missing {:?}", gap.ids());
+//! let report = Rebuild::new()
+//!     .input(CarveInput::new("disk.img", &mut carved))
+//!     .write_to(&OutputDir::new("rebuilt"))?;
+//! for log in &report.logs {
+//!     for file in &log.files {
+//!         eprintln!("{}: {} records", file.file_name, file.records);
+//!         for gap in &file.missing {
+//!             eprintln!("  missing {:?}", gap.ids());
+//!         }
 //!     }
 //! }
-//! // Written as the logs are: never over an existing file unless the directory says so.
-//! dir.write_report(&report)?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::hash::{BuildHasher, Hash, Hasher};
-use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::num::NonZeroU32;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
 
-use serde::ser::{SerializeMap, SerializeStruct};
 use serde::{Serialize, Serializer};
 
 use crate::binxml::compiled::ChunkBudget;
 use crate::binxml::ir::{RecordContent, ValidatedValue};
 use crate::binxml::value_variant::BinXmlValue;
-use crate::carve::portable::{
-    ChunkWriter, Fail, Names, Packed, RecordToWrite, Request, Space, Template, TemplateIndex,
-    Templates, Tok, heap_size, read_chunk_template, read_stream,
+use crate::carve::{CarvedEvtx, ChunkOrigin, LeftOut, LoneLoss, LoneRecordLosses};
+use crate::err::{EvtxError, Result as EvtxResult};
+use crate::evtx_chunk::EvtxChunkData;
+use crate::evtx_parser::{
+    EvtxParser, ReadSeek, chunk_from_bytes, chunk_pipeline_over, read_chunk_bytes,
 };
-use crate::carve::{CarvedEvtx, ChunkOrigin, LoneRecordLosses, file_header};
-use crate::err::{ChunkError, EvtxError};
-use crate::evtx_parser::read_chunk_bytes;
 use crate::evtx_record::{EVTX_RECORD_HEADER_SIZE, EvtxRecord};
 use crate::model::ir::{Element, IrTree, Node};
 use crate::mta::{Source, source, text};
+use crate::rewrite::{
+    ChunkWriter, Fail, Names, Packed, RecordToWrite, Request, Space, Template, TemplateIndex,
+    Templates, Tok, file_header, heap_size, read_chunk_template, read_stream,
+};
 use crate::utils::bytes;
 use crate::utils::windows::filetime_to_timestamp;
-use crate::{AnsiCodec, EvtxChunk, EvtxParser, ParserSettings, Timestamp};
+use crate::{AnsiCodec, EvtxChunk, ParserSettings, Timestamp};
 
 /// The name of the files of the records whose log is not known.
 const UNKNOWN_LOG: &str = "unknown-log";
@@ -126,6 +138,9 @@ const MAX_CHUNKS: u64 = u16::MAX as u64;
 const MAX_INPUTS: usize = 1 << 16;
 /// How many chunks of the inputs are kept when the logs are written: 32 MiB.
 const CHUNK_CACHE: usize = 512;
+/// How many inputs given as paths or as functions that open them are open at once while the
+/// logs are written.
+const OPEN_INPUTS: usize = 64;
 /// What the templates and names read for one chunk being written may take, in bytes, before
 /// the chunk is written as it is. One chunk's records need far less: this bounds what records
 /// that could not be written leave behind.
@@ -137,95 +152,70 @@ const MAX_NAME_LEN: usize = 1024;
 const MAX_COMPUTER_PART: usize = 64;
 const MAX_CHANNEL_PART: usize = 128;
 
-/// The name of the report that [`OutputDir::write_report`] writes.
+/// The name of the report that [`Rebuild::write_to`] writes into its directory.
 pub const REPORT_FILE_NAME: &str = "rebuild-report.json";
 
-/// Where a record that went into a rebuilt file was found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum RecordSource {
-    /// In a chunk, as the input holds it: an EVTX file's chunk, or a chunk that a carve found
-    /// as it is.
+/// Where a record that went into a rebuilt file was found. Of copies of one record, the one
+/// found in the first kind of place is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum RecordSource {
     Chunk,
-    /// In a chunk that a carve decoded from NTFS-compressed data.
     CompressedChunk,
-    /// In the slack of a chunk, past its records ([`RebuildOptions::recover_records`]).
     Slack,
-    /// Outside every chunk that a carve found
-    /// (see [`CarvedEvtx::lone_records`](crate::carve::CarvedEvtx::lone_records)).
     LoneRecord,
 }
 
-impl RecordSource {
-    const ALL: [RecordSource; 4] = [
-        RecordSource::Chunk,
-        RecordSource::CompressedChunk,
-        RecordSource::Slack,
-        RecordSource::LoneRecord,
-    ];
-
-    /// Of copies of one record, the one with the lowest is written: the most certain place.
-    fn priority(self) -> u8 {
-        match self {
-            RecordSource::Chunk => 0,
-            RecordSource::CompressedChunk => 1,
-            RecordSource::Slack => 2,
-            RecordSource::LoneRecord => 3,
-        }
-    }
-
-    /// Its name in the report.
-    fn name(self) -> &'static str {
-        match self {
-            RecordSource::Chunk => "chunk",
-            RecordSource::CompressedChunk => "compressed_chunk",
-            RecordSource::Slack => "slack",
-            RecordSource::LoneRecord => "lone_record",
-        }
-    }
+/// The number of records of a file found in each kind of place.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct SourceCounts {
+    /// Records in a chunk: a chunk of an EVTX file, or a chunk carved uncompressed.
+    pub chunk: u64,
+    /// Records in a chunk that a carve decoded from NTFS-compressed data.
+    pub compressed_chunk: u64,
+    /// Records in the slack of a chunk, past its records ([`Rebuild::recover_records`]).
+    pub slack: u64,
+    /// Records outside every chunk that a carve found
+    /// (see [`CarvedEvtx::lone_records`](crate::carve::CarvedEvtx::lone_records)).
+    pub lone_record: u64,
 }
-
-impl fmt::Display for RecordSource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            RecordSource::Chunk => "in chunks",
-            RecordSource::CompressedChunk => "in compressed chunks",
-            RecordSource::Slack => "in chunk slack",
-            RecordSource::LoneRecord => "lone",
-        })
-    }
-}
-
-/// How many records of a file were found in each kind of place. It serializes as a map from
-/// each [`RecordSource`], in `snake_case`, to its count.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SourceCounts([u64; RecordSource::ALL.len()]);
 
 impl SourceCounts {
     fn add(&mut self, source: RecordSource) {
-        self.0[usize::from(source.priority())] += 1;
-    }
-
-    /// How many records were found in `source`.
-    pub fn get(&self, source: RecordSource) -> u64 {
-        self.0[usize::from(source.priority())]
-    }
-
-    /// Each kind of place, with how many records were found there.
-    pub fn iter(&self) -> impl Iterator<Item = (RecordSource, u64)> + '_ {
-        RecordSource::ALL
-            .into_iter()
-            .map(|source| (source, self.get(source)))
+        *match source {
+            RecordSource::Chunk => &mut self.chunk,
+            RecordSource::CompressedChunk => &mut self.compressed_chunk,
+            RecordSource::Slack => &mut self.slack,
+            RecordSource::LoneRecord => &mut self.lone_record,
+        } += 1;
     }
 }
 
-impl Serialize for SourceCounts {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(RecordSource::ALL.len()))?;
-        for (source, count) in self.iter() {
-            map.serialize_entry(source.name(), &count)?;
+/// The number of written records, by the kinds of input that contained a copy of each.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct FoundIn {
+    /// Records found only in EVTX inputs.
+    pub evtx_only: u64,
+    /// Records found only in carves.
+    pub carve_only: u64,
+    /// Records found both in an EVTX input and in a carve.
+    pub both: u64,
+}
+
+impl FoundIn {
+    fn add(&mut self, flags: u8) {
+        match flags & (FROM_EVTX | FROM_CARVE) {
+            FROM_EVTX => self.evtx_only += 1,
+            FROM_CARVE => self.carve_only += 1,
+            _ => self.both += 1,
         }
-        map.end()
+    }
+
+    fn add_all(&mut self, other: FoundIn) {
+        self.evtx_only += other.evtx_only;
+        self.carve_only += other.carve_only;
+        self.both += other.both;
     }
 }
 
@@ -239,7 +229,8 @@ pub struct RecordPoint {
     pub timestamp: Timestamp,
 }
 
-/// A range of record IDs that a rebuilt file does not have, between two records that it has.
+/// A range of record IDs that a rebuilt file does not contain, between two records that it
+/// contains. It serializes with its first and last ID and its count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MissingRange {
     previous: RecordPoint,
@@ -247,23 +238,23 @@ pub struct MissingRange {
 }
 
 impl MissingRange {
-    /// The IDs missing.
+    /// Returns the missing IDs.
     pub fn ids(&self) -> RangeInclusive<u64> {
         self.previous.event_record_id + 1..=self.next.event_record_id - 1
     }
 
-    /// How many IDs are missing.
+    /// Returns the number of missing IDs.
     pub fn count(&self) -> u64 {
         self.next.event_record_id - self.previous.event_record_id - 1
     }
 
-    /// The record with the ID before the range. In a file's part after the first, the range
-    /// before its first record follows the last record of the part before.
+    /// Returns the record with the ID before the range. In a part of a file after the first,
+    /// the range before its first record follows the last record of the previous part.
     pub fn previous(&self) -> RecordPoint {
         self.previous
     }
 
-    /// The record with the ID after the range.
+    /// Returns the record with the ID after the range.
     pub fn next(&self) -> RecordPoint {
         self.next
     }
@@ -271,14 +262,24 @@ impl MissingRange {
 
 impl Serialize for MissingRange {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let ids = self.ids();
-        let mut range = serializer.serialize_struct("MissingRange", 5)?;
-        range.serialize_field("first_id", ids.start())?;
-        range.serialize_field("last_id", ids.end())?;
-        range.serialize_field("count", &self.count())?;
-        range.serialize_field("previous", &self.previous)?;
-        range.serialize_field("next", &self.next)?;
-        range.end()
+        #[derive(Serialize)]
+        struct Json {
+            first_id: u64,
+            last_id: u64,
+            count: u64,
+            previous: RecordPoint,
+            next: RecordPoint,
+        }
+        // Destructured in full, so that a new field can't be left out.
+        let MissingRange { previous, next } = *self;
+        Json {
+            first_id: *self.ids().start(),
+            last_id: *self.ids().end(),
+            count: self.count(),
+            previous,
+            next,
+        }
+        .serialize(serializer)
     }
 }
 
@@ -292,194 +293,389 @@ pub struct LogName {
     pub channel: String,
 }
 
-/// How many records of a file came from one input.
+/// The number of records of a file that came from one input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
-pub struct InputRecords {
-    /// The input, by its position among the inputs given, from 0.
+pub struct RecordsFromInput {
+    /// The input, by its index in [`RebuildReport::inputs`].
     pub input: usize,
-    /// How many records came from it.
+    /// The number of records written from it.
     pub records: u64,
 }
 
-/// One file that a rebuild wrote.
+/// A file that a rebuild wrote.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct RebuiltFile {
     /// The file's name, which is safe on any file system.
     pub file_name: String,
-    /// The log of its records, or `None` for the unknown log.
-    pub log: Option<LogName>,
-    /// Which of its log's generations it holds, by the order of their first records'
-    /// timestamps, counting only those that have files.
+    /// The generation of its log that it contains, numbered from 1 in the order of their first
+    /// records' timestamps, counting only those that have files.
     pub generation: NonZeroU32,
-    /// How many generations of its log have files. While a rebuild runs, and in the files of
-    /// a [`RebuildFailure`], it counts those written so far.
-    pub generations: NonZeroU32,
-    /// Which part of its generation it is: a generation of more than 65,535 chunks goes on in
-    /// another file.
+    /// The part of its generation that it contains: a generation of more than 65,535 chunks
+    /// goes on in another file.
     pub part: NonZeroU32,
-    /// How many records it holds.
+    /// The number of records in the file.
     pub records: u64,
-    /// How many chunks it holds them in.
+    /// The number of chunks in the file.
     pub chunks: u64,
     /// Its first record, by ID.
     pub first: RecordPoint,
     /// Its last record, by ID.
     pub last: RecordPoint,
     /// The ranges of record IDs missing between its first record and its last, and, in a part
-    /// after the first, between the last record of the part before and its first. For the
-    /// unknown log, whose records can come from many logs, they say little.
+    /// after the first, between the last record of the previous part and its first. For the
+    /// unknown log, whose records can come from many logs, they mean little.
     pub missing: Vec<MissingRange>,
-    /// Where its records were found.
+    /// The number of its records found in each kind of place.
     pub sources: SourceCounts,
-    /// How many of its records came from each input, for the inputs that it has records of, in
-    /// the order of the inputs.
-    pub inputs: Vec<InputRecords>,
-    /// How many records of its generation were left out of it because they do not fit in a
-    /// chunk with their templates and names. Their IDs are among the missing ones.
-    pub too_large: u64,
+    /// The number of its records by the kinds of input that contained a copy of each.
+    pub found_in: FoundIn,
+    /// The number of its records written from each input, for the inputs that it has records
+    /// from, in the order of the inputs.
+    pub from_inputs: Vec<RecordsFromInput>,
 }
 
 impl RebuiltFile {
-    /// How many record IDs are missing in all.
+    /// Returns the number of record IDs missing from the file, in all ranges.
     pub fn missing_records(&self) -> u64 {
         self.missing.iter().map(MissingRange::count).sum()
     }
 }
 
-/// What a carve lost before its records reached the rebuild.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+/// A log and the files written for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct CarveLosses {
-    /// Source bytes that could not be read
-    /// ([`CarvedEvtx::unreadable_bytes`](crate::carve::CarvedEvtx::unreadable_bytes)).
-    pub unreadable_bytes: u64,
-    /// Lone records that the carve found but that its virtual file does not give, as
-    /// [`CarvedEvtx::lone_record_losses`](crate::carve::CarvedEvtx::lone_record_losses) said
-    /// once the rebuild had read the whole virtual file.
-    pub lone_records: LoneRecordLosses,
-}
-
-/// What a rebuild read from one input, and lost there.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-#[non_exhaustive]
-pub struct InputReport {
-    /// The records that the parser found in the input's readable chunks: those written, their
-    /// copies, those that could not be written, and those that it could not render. Records
-    /// that it could not read at all are not counted here, as their number is not known: see
-    /// `unreadable_records`.
-    pub records: u64,
-    /// Chunks that the parser could not read: their records are lost.
-    pub unreadable_chunks: u64,
-    /// Records that the parser could not read or render. A carve's lone records that it
-    /// left out of its chunks are not counted here, but in `carve`.
-    pub unreadable_records: u64,
-    /// What the carve lost, for an input given with [`Rebuild::carve`]; `None` for an EVTX
-    /// file.
-    pub carve: Option<CarveLosses>,
-}
-
-/// What a rebuild wrote, and what it lost.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct RebuildReport {
-    /// The files written, by name.
+pub struct RebuiltLog {
+    /// The log, or `None` for the unknown log.
+    pub log: Option<LogName>,
+    /// The files written, in the order of their generations and parts.
     pub files: Vec<RebuiltFile>,
-    /// Each input, in the order given.
-    pub inputs: Vec<InputReport>,
-    /// Copies of a record that were dropped.
-    pub duplicates: u64,
-    /// Records that can't be written so that they render the same: a name, a template
-    /// definition or a BinXML value that they use can't be read to be written again, or the
-    /// input changed between the rebuild's two reads of it.
+    /// The number of generations none of whose records could be written: they have no file,
+    /// and no number among the log's generations. Their records are counted among the losses of
+    /// their inputs.
+    pub generations_not_written: u64,
+    /// For the unknown log: the number of its records that name a log, but a log first seen
+    /// after 4,096 others. Zero for any other log.
+    pub past_log_limit: u64,
+}
+
+impl RebuiltLog {
+    /// Returns the number of generations that have files.
+    pub fn generations(&self) -> u32 {
+        self.files
+            .iter()
+            .map(|file| file.generation.get())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Returns the number of records written, by the kinds of input that contained a copy.
+    pub fn found_in(&self) -> FoundIn {
+        let mut found_in = FoundIn::default();
+        for file in &self.files {
+            found_in.add_all(file.found_in);
+        }
+        found_in
+    }
+}
+
+impl Serialize for RebuiltLog {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Json<'a> {
+            log: &'a Option<LogName>,
+            generations: u32,
+            files: &'a [RebuiltFile],
+            generations_not_written: u64,
+            past_log_limit: u64,
+        }
+        // Destructured in full, so that a new field can't be left out.
+        let RebuiltLog {
+            log,
+            files,
+            generations_not_written,
+            past_log_limit,
+        } = self;
+        Json {
+            log,
+            generations: self.generations(),
+            files,
+            generations_not_written: *generations_not_written,
+            past_log_limit: *past_log_limit,
+        }
+        .serialize(serializer)
+    }
+}
+
+/// The kind of an input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum InputKind {
+    /// An EVTX file ([`EvtxInput`]).
+    Evtx,
+    /// A carve ([`CarveInput`]).
+    Carve,
+}
+
+/// The number of records that an input contained but that no file contains, by reason. Each
+/// record is counted once.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct Losses {
+    /// Records that the parser could not read or render. A run of records that it could not
+    /// read counts once.
+    pub unreadable: u64,
+    /// Records that could not be re-encoded without changing how they render: a name, a
+    /// template definition or a BinXML value that they use could not be read to be written
+    /// again, or the input changed between the rebuild's two reads of it.
     pub not_rewritten: u64,
     /// Records too large for a chunk with their templates and names.
     pub too_large: u64,
     /// Records left out because their log had 128 generations already, or all logs had
     /// 16,384 between them.
     pub over_file_limit: u64,
-    /// Records that name a log but went to the unknown log, because they name it after 4,096
-    /// other logs. They are not lost.
-    pub past_log_limit: u64,
-    /// Generations of a log none of whose records could be written: they have no file, and
-    /// no number among the log's generations. Their records are counted in
-    /// [`not_rewritten`](Self::not_rewritten) or [`too_large`](Self::too_large).
-    pub generations_not_written: u64,
+    /// Lone records that the carve found but left out of its chunks.
+    pub lone_records: LoneRecordLosses,
+}
+
+impl Losses {
+    /// Returns the number of records lost, for all reasons.
+    pub fn total(&self) -> u64 {
+        self.unreadable
+            + self.not_rewritten
+            + self.too_large
+            + self.over_file_limit
+            + self.lone_records.total()
+    }
+}
+
+/// Why a record is lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Loss {
+    Unreadable,
+    NotRewritten,
+    TooLarge,
+    OverFileLimit,
+    LoneRecord(LoneLoss),
+}
+
+/// The number of records found in one chunk of a carve's virtual file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct CarvedChunkRecords {
+    /// The chunk's number in the virtual file: see
+    /// [`CarvedEvtx::chunk_origins`](crate::carve::CarvedEvtx::chunk_origins).
+    pub chunk: u64,
+    /// The number of records that the parser found in the chunk, including those dropped as
+    /// copies and those lost when the files were written.
+    pub records: u64,
+    /// The number of those records of which no EVTX input contained a copy.
+    pub only_in_carves: u64,
+}
+
+/// What a rebuild read from one input, and what it lost there.
+///
+/// Its counts balance: `records == written + duplicates + losses.total()`. In the report of a
+/// rebuild that stopped ([`RebuildError::report`]), `written` counts only the records in files
+/// that are complete, so the records that were not written yet are in none of the counts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct InputReport {
+    /// The label given to the input: for an input given by its path, the path.
+    pub label: String,
+    /// The kind of input.
+    pub kind: InputKind,
+    /// Why the input could not be read at all, or `None`.
+    pub error: Option<String>,
+    /// Whether the input's file header could not be read. An EVTX file's chunks are at fixed
+    /// offsets after its header, so they were read anyway; the header contains no records.
+    pub damaged_file_header: bool,
+    /// The number of records found in the input: the records that the parser yielded from
+    /// its chunks, and the lone records that a carve left out.
+    pub records: u64,
+    /// The number of its records written into a file.
+    pub written: u64,
+    /// The number of its records dropped as copies of a record of this or another input.
+    pub duplicates: u64,
+    /// Its records that no file contains, by reason.
+    pub losses: Losses,
+    /// The number of chunks that the parser could not read: their records are lost, and are
+    /// not counted in `records`.
+    pub unreadable_chunks: u64,
+    /// For a carve: the number of source bytes that could not be read
+    /// ([`CarvedEvtx::unreadable_bytes`](crate::carve::CarvedEvtx::unreadable_bytes)).
+    pub unreadable_bytes: u64,
+    /// For a carve: the number of records found in each chunk of its virtual file that
+    /// contains any, in the order of the chunks. Empty for an EVTX input.
+    pub chunks: Vec<CarvedChunkRecords>,
+}
+
+impl InputReport {
+    fn new(label: String, kind: InputKind) -> Self {
+        InputReport {
+            label,
+            kind,
+            error: None,
+            damaged_file_header: false,
+            records: 0,
+            written: 0,
+            duplicates: 0,
+            losses: Losses::default(),
+            unreadable_chunks: 0,
+            unreadable_bytes: 0,
+            chunks: Vec::new(),
+        }
+    }
+
+    /// Returns `true` if the input contained something that no file contains.
+    pub fn is_incomplete(&self) -> bool {
+        self.error.is_some()
+            || self.losses.total() > 0
+            || self.unreadable_chunks > 0
+            || self.unreadable_bytes > 0
+    }
+
+    /// Counts `count` records lost for `loss`, and logs why.
+    fn lose(&mut self, loss: Loss, count: u64, why: impl fmt::Display) {
+        if count == 0 {
+            return;
+        }
+        let losses = &mut self.losses;
+        match loss {
+            Loss::Unreadable => losses.unreadable += count,
+            Loss::NotRewritten => losses.not_rewritten += count,
+            Loss::TooLarge => losses.too_large += count,
+            Loss::OverFileLimit => losses.over_file_limit += count,
+            Loss::LoneRecord(loss) => {
+                for _ in 0..count {
+                    losses.lone_records.add(loss);
+                }
+            }
+        }
+        // A carve logs its own lone records.
+        if !matches!(loss, Loss::LoneRecord(_)) {
+            log::warn!("rebuild: {}: {why}", self.label);
+        }
+    }
+}
+
+/// What a rebuild wrote, and what it lost.
+///
+/// It serializes with two computed fields after its own: `records_left_out` and `incomplete`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RebuildReport {
+    /// The logs, in the order of their first files' names.
+    pub logs: Vec<RebuiltLog>,
+    /// Each input, in the order given.
+    pub inputs: Vec<InputReport>,
 }
 
 impl RebuildReport {
-    /// How many records the inputs held but no file holds, counting each record once: those
-    /// that the parser could not read or render, those that could not be written, and a
-    /// carve's lone records that it left out.
-    pub fn records_left_out(&self) -> u64 {
-        let inputs: u64 = self
-            .inputs
-            .iter()
-            .map(|input| {
-                input.unreadable_records + input.carve.map_or(0, |carve| carve.lone_records.total())
-            })
-            .sum();
-        inputs + self.not_rewritten + self.too_large + self.over_file_limit
+    /// Returns an iterator over the files written, log by log.
+    pub fn files(&self) -> impl Iterator<Item = &RebuiltFile> {
+        self.logs.iter().flat_map(|log| &log.files)
     }
 
-    /// Whether something that the inputs held is in no file: a record
-    /// ([`records_left_out`](Self::records_left_out)), a chunk that could not be read, or
-    /// source bytes of a carve that could not be read.
+    /// Returns the number of records that the inputs contained but no file contains, counting
+    /// each record once.
+    pub fn records_left_out(&self) -> u64 {
+        self.inputs.iter().map(|input| input.losses.total()).sum()
+    }
+
+    /// Returns the number of copies of records that were dropped.
+    pub fn duplicates(&self) -> u64 {
+        self.inputs.iter().map(|input| input.duplicates).sum()
+    }
+
+    /// Returns `true` if an input contained something that no file contains (see
+    /// [`InputReport::is_incomplete`]).
     pub fn is_incomplete(&self) -> bool {
-        self.records_left_out() > 0
-            || self.inputs.iter().any(|input| {
-                input.unreadable_chunks > 0
-                    || input.carve.is_some_and(|carve| carve.unreadable_bytes > 0)
-            })
+        self.inputs.iter().any(InputReport::is_incomplete)
+    }
+
+    /// The report as `write_to` writes it: with the error that stopped the rebuild, if one did.
+    fn to_json(&self, error: Option<&RebuildError>) -> ReportJson<'_> {
+        // Destructured in full, so that a new field can't be left out.
+        let RebuildReport { logs, inputs } = self;
+        ReportJson {
+            logs,
+            inputs,
+            records_left_out: self.records_left_out(),
+            incomplete: self.is_incomplete(),
+            error: error.map(|error| error.kind.to_string()),
+        }
     }
 }
 
+/// [`RebuildReport`] as it serializes.
+#[derive(Serialize)]
+struct ReportJson<'a> {
+    logs: &'a [RebuiltLog],
+    inputs: &'a [InputReport],
+    records_left_out: u64,
+    incomplete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
 impl Serialize for RebuildReport {
-    /// The report's fields, then `records_left_out` and `incomplete`.
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut report = serializer.serialize_struct("RebuildReport", 10)?;
-        report.serialize_field("files", &self.files)?;
-        report.serialize_field("inputs", &self.inputs)?;
-        report.serialize_field("duplicates", &self.duplicates)?;
-        report.serialize_field("not_rewritten", &self.not_rewritten)?;
-        report.serialize_field("too_large", &self.too_large)?;
-        report.serialize_field("over_file_limit", &self.over_file_limit)?;
-        report.serialize_field("past_log_limit", &self.past_log_limit)?;
-        report.serialize_field("generations_not_written", &self.generations_not_written)?;
-        report.serialize_field("records_left_out", &self.records_left_out())?;
-        report.serialize_field("incomplete", &self.is_incomplete())?;
-        report.end()
+        self.to_json(None).serialize(serializer)
     }
+}
+
+/// A rebuild that stopped, with the report of what it had done: its logs list only the files
+/// that are complete.
+#[derive(Debug, thiserror::Error)]
+#[error("the rebuild stopped after it wrote {} files", report.files().count())]
+#[non_exhaustive]
+pub struct RebuildError {
+    /// Why the rebuild stopped.
+    #[source]
+    pub kind: RebuildErrorKind,
+    /// What the rebuild had done when it stopped.
+    pub report: Box<RebuildReport>,
 }
 
 /// Why a rebuild stopped.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
-pub enum RebuildError {
-    /// An input could not be read as EVTX data at all.
-    #[error("failed to read input {input} as EVTX data")]
-    Parse {
-        /// The input, by its position among the inputs given.
-        input: usize,
+pub enum RebuildErrorKind {
+    /// An input that was read once could not be opened again to write its records.
+    #[error("failed to open the input `{input}` again")]
+    Open {
+        /// The input's label.
+        input: String,
         #[source]
-        source: EvtxError,
+        source: io::Error,
     },
-    /// A chunk that the first read of an input gave could not be read again to be written.
-    #[error("failed to read chunk {chunk} of input {input} again")]
+    /// A chunk that the first read of an input yielded could not be read again to write its
+    /// records.
+    #[error("failed to read chunk {chunk} of the input `{input}` again")]
     Read {
-        /// The input, by its position among the inputs given.
-        input: usize,
+        /// The input's label.
+        input: String,
         /// The chunk's number in the input.
         chunk: u64,
         #[source]
-        source: ChunkError,
+        source: io::Error,
+    },
+    /// The output directory could not be created.
+    #[error("failed to create the directory {}", path.display())]
+    CreateDir {
+        /// The directory.
+        path: PathBuf,
+        #[source]
+        source: io::Error,
     },
     /// A file could not be created or written.
-    #[error("failed to write the rebuilt file `{file}`")]
+    #[error("failed to write {}", path.display())]
     Write {
-        /// The file's name.
-        file: String,
+        /// The file.
+        path: PathBuf,
         #[source]
         source: io::Error,
     },
@@ -488,102 +684,382 @@ pub enum RebuildError {
     TooManyInputs,
 }
 
-/// A rebuild that stopped, and the files that it had completed: each of them is whole.
-#[derive(Debug, thiserror::Error)]
-#[error("the rebuild stopped after it wrote {} files", completed.len())]
-#[non_exhaustive]
-pub struct RebuildFailure {
-    /// Why it stopped.
-    #[source]
-    pub cause: RebuildError,
-    /// The files that it wrote whole before it stopped.
-    pub completed: Vec<RebuiltFile>,
-}
-
-/// What a rebuild does with a file that is in its directory under the name of a file that it
-/// writes.
+/// What to do when an output file already exists.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum ExistingFiles {
-    /// The rebuild fails, and the file stays as it was.
+pub enum OnExisting {
+    /// Fail, and leave the file as it was.
     #[default]
-    Refuse,
-    /// The file is replaced, unless it is one that [`OutputDir::protect`] names.
+    Fail,
+    /// Replace the file, unless it is one that [`OutputDir::protect`] names.
     Replace,
 }
 
 /// A directory to write rebuilt files into, and what may happen to the files there.
 ///
-/// Each file is written under a temporary name in the directory, `<name>.<random>.partial`,
-/// and gets its name once it is whole. With [`ExistingFiles::Refuse`], it gets the name only
-/// if no file has it, checked and named in one step (a hard link) where the file system has
-/// hard links, so that a file that appears meanwhile is not replaced. On a file system without
-/// hard links (FAT, exFAT, some network shares), the file is copied to a new file of that
-/// name, created only if no file has it; a process killed during the copy leaves that file
-/// part-written. With [`ExistingFiles::Replace`], the file is renamed over any file of that
-/// name, which replaces it in one step on Unix and Windows.
+/// Each file is written in three steps. First its name is reserved: with [`OnExisting::Fail`],
+/// an empty file is created under it, which fails if the name is taken, in one step on every
+/// file system; with [`OnExisting::Replace`], an empty file is created unless one is there.
+/// Then the file is written under a temporary name in the directory,
+/// `<name>.<random>.partial`. Last, that file is renamed over the reserved name, which
+/// replaces it in one step on Unix and Windows. A file that fails before then is removed, with
+/// its reservation. A process killed while it writes a file leaves the `.partial` file, and an
+/// empty file under the reserved name or the file that was to be replaced: never part of a
+/// log under the log's name.
 #[derive(Debug, Clone)]
 pub struct OutputDir {
     path: PathBuf,
-    existing: ExistingFiles,
+    on_existing: OnExisting,
     protected: Vec<PathBuf>,
 }
 
 impl OutputDir {
-    /// The directory at `path`, created when the first file is written if it is not there.
-    /// It refuses to replace files ([`ExistingFiles::Refuse`]).
+    /// Creates a description of the directory at `path`, which is created when the first file
+    /// is written if it does not exist. Existing files are not replaced
+    /// ([`OnExisting::Fail`]).
     pub fn new(path: impl Into<PathBuf>) -> Self {
         OutputDir {
             path: path.into(),
-            existing: ExistingFiles::Refuse,
+            on_existing: OnExisting::Fail,
             protected: Vec::new(),
         }
     }
 
-    /// What to do with a file that has the name of a file written.
-    pub fn existing_files(mut self, existing: ExistingFiles) -> Self {
-        self.existing = existing;
+    /// Sets what to do when an output file already exists.
+    pub fn on_existing(mut self, on_existing: OnExisting) -> Self {
+        self.on_existing = on_existing;
         self
     }
 
-    /// Never replace the file at `path`, under any of its names (a hard link, another
-    /// spelling), such as an input of the rebuild.
-    pub fn protect(mut self, path: impl Into<PathBuf>) -> Self {
-        self.protected.push(path.into());
+    /// Adds files that are never replaced, under any of their names (a hard link, another
+    /// spelling), such as the source of a carve. The paths of [`EvtxInput::path`] inputs are
+    /// protected without this.
+    pub fn protect<P: Into<PathBuf>>(mut self, paths: impl IntoIterator<Item = P>) -> Self {
+        self.protected.extend(paths.into_iter().map(Into::into));
         self
     }
 
-    /// The directory.
+    /// Returns the directory's path.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Writes `report` as JSON into the directory, as [`REPORT_FILE_NAME`], the way the
-    /// rebuilt files are written. Gives its path.
-    pub fn write_report(&self, report: &RebuildReport) -> io::Result<PathBuf> {
+    /// Writes `value` as JSON into the file `name` in the directory, as the rebuilt files are
+    /// written: under the same policy for existing files, never over a protected file, and
+    /// renamed into place once complete. Returns the file's path.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `name` is not a single file name, if the file exists and may not be replaced,
+    /// or if it cannot be written.
+    pub fn write_json(&self, name: &str, value: &impl Serialize) -> io::Result<PathBuf> {
         std::fs::create_dir_all(&self.path)?;
-        let mut file = StagedFile::create(self, REPORT_FILE_NAME)?;
-        serde_json::to_writer_pretty(&mut file, report)?;
-        file.write_all(b"\n")?;
-        let path = file.target.clone();
-        file.commit()?;
-        Ok(path)
+        let mut publisher = Publisher::new(self, &[])?;
+        let file = publisher.begin(name)?;
+        publisher.write_json(file, value)
     }
 }
 
-/// Which records a rebuild takes, and how it reads them.
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub struct RebuildOptions {
+/// An input of a rebuild: an [`EvtxInput`] or a [`CarveInput`]. This trait is sealed: no other
+/// type implements it.
+pub trait RebuildInput<'a>: sealed::Sealed<'a> {}
+
+mod sealed {
+    /// Turns an input into what the rebuild reads.
+    pub trait Sealed<'a> {
+        fn into_input(self) -> super::Input<'a>;
+    }
+}
+
+/// An EVTX file to rebuild the logs of: an open reader, a path, or a function that opens it.
+///
+/// A path or a function is opened when the rebuild reads the input, and closed after; at most
+/// 64 of them are open at once while the files are written. So a rebuild of thousands of
+/// inputs does not hold thousands of files open.
+///
+/// The file can be damaged. If its file header cannot be read, its chunks are read anyway at
+/// their fixed offsets after the header, and its [`InputReport::damaged_file_header`] is set.
+pub struct EvtxInput<'a> {
+    label: String,
+    open: Opener<'a>,
+    path: Option<PathBuf>,
+}
+
+impl fmt::Debug for EvtxInput<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EvtxInput")
+            .field("label", &self.label)
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How an EVTX input is read: kept open, or opened when needed.
+enum Opener<'a> {
+    Reader(Box<dyn ReadSeek + 'a>),
+    Open(Box<dyn FnMut() -> io::Result<Box<dyn ReadSeek + 'a>> + 'a>),
+}
+
+impl<'a> EvtxInput<'a> {
+    /// Creates an input that reads the file at `path`, labelled with the path. The rebuild
+    /// never replaces the file (see [`OutputDir::protect`]).
+    pub fn path(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let open = path.clone();
+        EvtxInput {
+            label: path.display().to_string(),
+            open: Opener::Open(Box::new(move || {
+                let file: Box<dyn ReadSeek> = Box::new(File::open(&open)?);
+                Ok(file)
+            })),
+            path: Some(path),
+        }
+    }
+
+    /// Creates an input that reads `reader`, which stays open until the rebuild ends.
+    pub fn reader<R: Read + Seek + 'a>(label: impl Into<String>, reader: R) -> Self {
+        EvtxInput {
+            label: label.into(),
+            open: Opener::Reader(Box::new(reader)),
+            path: None,
+        }
+    }
+
+    /// Creates an input that `open` opens each time the rebuild reads it.
+    ///
+    /// ```no_run
+    /// use evtx::rebuild::{EvtxInput, OutputDir, Rebuild};
+    /// use std::io::Cursor;
+    ///
+    /// // For example, a log read from the clusters of a disk image.
+    /// fn read_clusters(id: u32) -> std::io::Result<Cursor<Vec<u8>>> {
+    ///     # unimplemented!()
+    /// }
+    /// let mut rebuild = Rebuild::new();
+    /// for id in 0..5000 {
+    ///     rebuild = rebuild.input(EvtxInput::open_with(format!("file {id}"), move || {
+    ///         read_clusters(id)
+    ///     }));
+    /// }
+    /// let report = rebuild.write_to(&OutputDir::new("rebuilt"))?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn open_with<F, R>(label: impl Into<String>, mut open: F) -> Self
+    where
+        F: FnMut() -> io::Result<R> + 'a,
+        R: Read + Seek + 'a,
+    {
+        EvtxInput {
+            label: label.into(),
+            open: Opener::Open(Box::new(move || {
+                let reader: Box<dyn ReadSeek + 'a> = Box::new(open()?);
+                Ok(reader)
+            })),
+            path: None,
+        }
+    }
+}
+
+impl<'a> RebuildInput<'a> for EvtxInput<'a> {}
+
+impl<'a> sealed::Sealed<'a> for EvtxInput<'a> {
+    fn into_input(self) -> Input<'a> {
+        let (reader, open) = match self.open {
+            Opener::Reader(reader) => (Some(reader), None),
+            Opener::Open(open) => (None, Some(open)),
+        };
+        Input {
+            label: self.label,
+            path: self.path,
+            source: InputSource::Evtx { reader, open },
+        }
+    }
+}
+
+/// A carve to rebuild the logs of. Its records count as found where the carve found them,
+/// and its input report includes what the carve lost.
+pub struct CarveInput<'a> {
+    label: String,
+    carved: &'a mut dyn Carve,
+}
+
+impl fmt::Debug for CarveInput<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CarveInput")
+            .field("label", &self.label)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> CarveInput<'a> {
+    /// Creates an input that reads the chunks and lone records of `carved`.
+    pub fn new<R: Read + Seek + 'a>(
+        label: impl Into<String>,
+        carved: &'a mut CarvedEvtx<R>,
+    ) -> Self {
+        CarveInput {
+            label: label.into(),
+            carved,
+        }
+    }
+}
+
+impl<'a> RebuildInput<'a> for CarveInput<'a> {}
+
+impl<'a> sealed::Sealed<'a> for CarveInput<'a> {
+    fn into_input(self) -> Input<'a> {
+        Input {
+            label: self.label,
+            path: None,
+            source: InputSource::Carve(self.carved),
+        }
+    }
+}
+
+/// What the rebuild needs of a carve.
+trait Carve {
+    fn read_chunk(&mut self, index: usize) -> io::Result<crate::carve::ChunkRead>;
+    /// Where the records of each chunk were found, unless they are in its slack.
+    fn chunk_sources(&self) -> Vec<RecordSource>;
+    fn unreadable_bytes(&self) -> u64;
+    fn planning_losses(&self) -> LoneRecordLosses;
+}
+
+impl<R: Read + Seek> Carve for CarvedEvtx<R> {
+    fn read_chunk(&mut self, index: usize) -> io::Result<crate::carve::ChunkRead> {
+        CarvedEvtx::read_chunk(self, index)
+    }
+
+    fn chunk_sources(&self) -> Vec<RecordSource> {
+        self.chunk_origins()
+            .map(|origin| match origin {
+                ChunkOrigin::Carved(chunk) if chunk.compression.is_some() => {
+                    RecordSource::CompressedChunk
+                }
+                ChunkOrigin::Carved(_) => RecordSource::Chunk,
+                ChunkOrigin::LoneRecords => RecordSource::LoneRecord,
+            })
+            .collect()
+    }
+
+    fn unreadable_bytes(&self) -> u64 {
+        CarvedEvtx::unreadable_bytes(self)
+    }
+
+    fn planning_losses(&self) -> LoneRecordLosses {
+        CarvedEvtx::planning_losses(self)
+    }
+}
+
+/// An input, as the rebuild reads it.
+#[doc(hidden)]
+pub struct Input<'a> {
+    label: String,
+    /// The file to protect, for an input given by its path.
+    path: Option<PathBuf>,
+    source: InputSource<'a>,
+}
+
+enum InputSource<'a> {
+    Evtx {
+        /// The reader, while it is open.
+        reader: Option<Box<dyn ReadSeek + 'a>>,
+        /// What opens it, unless it stays open.
+        open: Option<Box<dyn FnMut() -> io::Result<Box<dyn ReadSeek + 'a>> + 'a>>,
+    },
+    Carve(&'a mut dyn Carve),
+}
+
+impl<'a> Input<'a> {
+    fn kind(&self) -> InputKind {
+        match self.source {
+            InputSource::Evtx { .. } => InputKind::Evtx,
+            InputSource::Carve(_) => InputKind::Carve,
+        }
+    }
+
+    /// Takes the reader of an EVTX input, opening it if it is not open.
+    fn take_reader(&mut self) -> io::Result<Box<dyn ReadSeek + 'a>> {
+        let InputSource::Evtx { reader, open } = &mut self.source else {
+            return Err(io::Error::other("a carve has no reader"));
+        };
+        match (reader.take(), open) {
+            (Some(reader), _) => Ok(reader),
+            (None, Some(open)) => open(),
+            (None, None) => Err(io::Error::other("the input's reader was lost")),
+        }
+    }
+
+    /// Gives back the reader that [`take_reader`](Self::take_reader) took. An input that can
+    /// open it again closes it unless `keep` is set.
+    fn put_reader(&mut self, taken: Box<dyn ReadSeek + 'a>, keep: bool) {
+        if let InputSource::Evtx { reader, open } = &mut self.source
+            && (keep || open.is_none())
+        {
+            *reader = Some(taken);
+        }
+    }
+
+    /// Closes the reader of an input that can open it again.
+    fn close(&mut self) {
+        if let InputSource::Evtx { reader, open } = &mut self.source
+            && open.is_some()
+        {
+            *reader = None;
+        }
+    }
+}
+
+/// A rebuild of the logs in one or more inputs (see the [module docs](self)).
+///
+/// With no inputs, a rebuild writes no logs, and [`write_to`](Self::write_to) writes only a
+/// report that lists none.
+///
+/// ```no_run
+/// use evtx::carve::CarvedEvtx;
+/// use evtx::rebuild::{CarveInput, EvtxInput, Rebuild};
+/// use std::fs::File;
+///
+/// // A damaged log and a carve of a disk image, with copies of each other's records.
+/// let mut carved = CarvedEvtx::new(File::open("disk.img")?)?;
+/// let rebuilt = Rebuild::new()
+///     .input(EvtxInput::path("Security.evtx"))
+///     .input(CarveInput::new("disk.img", &mut carved))
+///     .recover_records(true)
+///     .write_to_memory()?;
+/// for file in &rebuilt.files {
+///     eprintln!("{}: {} bytes", file.name, file.bytes.len());
+/// }
+/// for log in &rebuilt.report.logs {
+///     let found = log.found_in();
+///     eprintln!("{:?}: {} records found only in the carve", log.log, found.carve_only);
+/// }
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub struct Rebuild<'a> {
+    inputs: Vec<Input<'a>>,
     recover_records: bool,
     validate_checksums: bool,
     threads: usize,
     ansi_codec: AnsiCodec,
 }
 
-impl Default for RebuildOptions {
+impl fmt::Debug for Rebuild<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Rebuild")
+            .field("inputs", &self.inputs.len())
+            .field("recover_records", &self.recover_records)
+            .field("validate_checksums", &self.validate_checksums)
+            .field("threads", &self.threads)
+            .field("ansi_codec", &self.ansi_codec.name())
+            .finish()
+    }
+}
+
+impl Default for Rebuild<'_> {
     fn default() -> Self {
-        RebuildOptions {
+        Rebuild {
+            inputs: Vec::new(),
             recover_records: false,
             validate_checksums: false,
             threads: 0,
@@ -592,36 +1068,43 @@ impl Default for RebuildOptions {
     }
 }
 
-impl RebuildOptions {
-    /// The defaults: no records from chunk slack, chunks whose CRC32s do not match are read,
-    /// as many threads as CPUs, and ANSI strings in windows-1252.
+impl<'a> Rebuild<'a> {
+    /// Creates a rebuild with no inputs. By default it takes no records from chunk slack,
+    /// reads chunks whose CRC32s do not match, uses as many threads as there are CPUs, and
+    /// decodes ANSI strings as windows-1252.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Also take the records in the slack of each chunk, past its records, as the parser does
-    /// with `ParserSettings::recover_records`.
+    /// Adds an input: an [`EvtxInput`] or a [`CarveInput`].
+    pub fn input(mut self, input: impl RebuildInput<'a>) -> Self {
+        self.inputs.push(sealed::Sealed::into_input(input));
+        self
+    }
+
+    /// Sets whether to also take the records in the slack of each chunk, past its records, as
+    /// the parser does with `ParserSettings::recover_records`.
     pub fn recover_records(mut self, recover_records: bool) -> Self {
         self.recover_records = recover_records;
         self
     }
 
-    /// Take no records from a chunk whose CRC32s do not match, as the parser does with
-    /// `ParserSettings::validate_checksums`.
+    /// Sets whether to skip the records of a chunk whose CRC32s do not match, as the parser
+    /// does with `ParserSettings::validate_checksums`.
     pub fn validate_checksums(mut self, validate_checksums: bool) -> Self {
         self.validate_checksums = validate_checksums;
         self
     }
 
-    /// How many threads read the inputs the first time: 0 (the default) for as many as there
-    /// are CPUs. Without the `multithreading` feature, one.
+    /// Sets the number of threads that parse the inputs: 0 (the default) for as many as there
+    /// are CPUs. Without the `multithreading` feature, one thread is used.
     pub fn threads(mut self, threads: usize) -> Self {
         self.threads = threads;
         self
     }
 
-    /// The code page of ANSI strings, which can name a record's log and which a record is
-    /// compared with its copies in.
+    /// Sets the code page used to decode ANSI strings. It affects log names and duplicate
+    /// detection, because both use the rendered text.
     pub fn ansi_codec(mut self, ansi_codec: AnsiCodec) -> Self {
         self.ansi_codec = ansi_codec;
         self
@@ -636,114 +1119,111 @@ impl RebuildOptions {
             .validate_checksums(self.validate_checksums)
             .ansi_codec(self.ansi_codec)
     }
-}
 
-/// A rebuild of the logs in one or more inputs (see the [module docs](self)).
-///
-/// ```no_run
-/// use evtx::carve::CarvedEvtx;
-/// use evtx::rebuild::{Rebuild, RebuildOptions};
-/// use std::fs::File;
-///
-/// // A damaged log and a carve of a disk image, with copies of each other's records.
-/// let mut carved = CarvedEvtx::new(File::open("disk.img")?)?;
-/// let rebuilt = Rebuild::from_evtx(File::open("Security.evtx")?)
-///     .carve(&mut carved)
-///     .options(RebuildOptions::new().recover_records(true))
-///     .into_memory()?;
-/// for file in &rebuilt.files {
-///     eprintln!("{}: {} bytes", file.file.file_name, file.bytes.len());
-/// }
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
-pub struct Rebuild<'a> {
-    inputs: Vec<Box<dyn Input + 'a>>,
-    options: RebuildOptions,
-}
-
-impl fmt::Debug for Rebuild<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Rebuild")
-            .field("inputs", &self.inputs.len())
-            .field("options", &self.options)
-            .finish()
-    }
-}
-
-impl Default for Rebuild<'_> {
-    fn default() -> Self {
-        Rebuild {
-            inputs: Vec::new(),
-            options: RebuildOptions::default(),
-        }
-    }
-}
-
-impl<'a> Rebuild<'a> {
-    /// A rebuild of no inputs yet, with the default options.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// A rebuild of one EVTX file (see [`evtx`](Self::evtx)).
-    pub fn from_evtx<R: Read + Seek + 'a>(reader: R) -> Self {
-        Self::new().evtx(reader)
-    }
-
-    /// A rebuild of one carve (see [`carve`](Self::carve)).
-    pub fn from_carve<R: Read + Seek + 'a>(carved: &'a mut CarvedEvtx<R>) -> Self {
-        Self::new().carve(carved)
-    }
-
-    /// Adds an EVTX file, or anything that reads as one, such as a damaged log. Its records
-    /// count as found in chunks, or in slack. For a carve, use [`carve`](Self::carve), which
-    /// keeps where its records were found and what it lost.
-    pub fn evtx<R: Read + Seek + 'a>(mut self, reader: R) -> Self {
-        self.inputs.push(Box::new(EvtxInput(reader)));
-        self
-    }
-
-    /// Adds a carve. Its records count as found where the carve found them, and the report
-    /// includes what the carve lost (see [`CarveLosses`]).
-    pub fn carve<R: Read + Seek + 'a>(mut self, carved: &'a mut CarvedEvtx<R>) -> Self {
-        self.inputs.push(Box::new(carved));
-        self
-    }
-
-    /// Sets the options.
-    pub fn options(mut self, options: RebuildOptions) -> Self {
-        self.options = options;
-        self
-    }
-
-    /// Writes the files into `dir`, which is created if it is not there, as `dir` says.
-    pub fn write_to(self, dir: &OutputDir) -> Result<RebuildReport, RebuildFailure> {
+    /// Writes the files into `dir`, which is created if it does not exist, and then the
+    /// report, [`REPORT_FILE_NAME`]. Returns the report.
+    ///
+    /// The report's name is reserved before any input is read, so a rebuild into a directory
+    /// that already contains a report fails at once unless `dir` allows replacing it.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the directory or a file cannot be written, or if an input that was read once
+    /// cannot be read again. The error contains the report of the files completed, which is
+    /// also written into the directory when that is possible.
+    pub fn write_to(self, dir: &OutputDir) -> Result<RebuildReport, RebuildError> {
+        let fail = |kind| RebuildError {
+            kind,
+            report: Box::default(),
+        };
         if let Err(source) = std::fs::create_dir_all(&dir.path) {
-            return Err(RebuildFailure {
-                cause: RebuildError::Write {
-                    file: dir.path.display().to_string(),
+            return Err(fail(RebuildErrorKind::CreateDir {
+                path: dir.path.clone(),
+                source,
+            }));
+        }
+        let paths: Vec<&Path> = self
+            .inputs
+            .iter()
+            .filter_map(|i| i.path.as_deref())
+            .collect();
+        let write_err = |path: PathBuf| move |source| RebuildErrorKind::Write { path, source };
+        let mut publisher =
+            Publisher::new(dir, &paths).map_err(|err| fail(write_err(dir.path.clone())(err)))?;
+        let report_path = dir.path.join(REPORT_FILE_NAME);
+        let report_file = publisher
+            .begin(REPORT_FILE_NAME)
+            .map_err(|err| fail(write_err(report_path.clone())(err)))?;
+        let result = self.run(&mut publisher, LIMITS);
+        let (report, error) = match &result {
+            Ok(report) => (report, None),
+            Err(error) => (&*error.report, Some(error)),
+        };
+        let written = publisher.write_json(report_file, &report.to_json(error));
+        match (result, written) {
+            (Ok(report), Ok(_)) => Ok(report),
+            (Ok(report), Err(source)) => Err(RebuildError {
+                kind: RebuildErrorKind::Write {
+                    path: report_path,
                     source,
                 },
-                completed: Vec::new(),
-            });
+                report: Box::new(report),
+            }),
+            (Err(error), _) => Err(error),
         }
-        run(self.inputs, &self.options, &mut DirSink { dir }, LIMITS)
     }
 
-    /// Writes the files into memory.
-    pub fn into_memory(self) -> Result<MemoryRebuild, RebuildFailure> {
+    /// Writes the files into memory. Returns them with the report.
+    ///
+    /// # Errors
+    ///
+    /// Fails if an input that was read once cannot be read again.
+    pub fn write_to_memory(self) -> Result<MemoryRebuild, RebuildError> {
         let mut sink = MemorySink::default();
-        let report = run(self.inputs, &self.options, &mut sink, LIMITS)?;
-        let mut bytes: HashMap<String, Vec<u8>> = sink.files.into_iter().collect();
-        let files = report
-            .files
+        let report = self.run(&mut sink, LIMITS)?;
+        Ok(MemoryRebuild {
+            report,
+            files: sink.files,
+        })
+    }
+
+    /// Rebuilds the logs of the inputs into `sink`, within `limits`.
+    fn run<S: Sink>(self, sink: &mut S, limits: Limits) -> Result<RebuildReport, RebuildError> {
+        let settings = self.parser_settings();
+        let mut inputs = self.inputs;
+        let mut index = Index::default();
+        index.report.inputs = inputs
             .iter()
-            .map(|file| MemoryFile {
-                bytes: bytes.remove(&file.file_name).unwrap_or_default(),
-                file: file.clone(),
-            })
+            .map(|input| InputReport::new(input.label.clone(), input.kind()))
             .collect();
-        Ok(MemoryRebuild { files, report })
+        let written = if inputs.len() > MAX_INPUTS {
+            Err(RebuildErrorKind::TooManyInputs)
+        } else {
+            index_inputs(&mut inputs, settings, &mut index);
+            assign_generations(&mut index, &inputs);
+            write_logs(&mut inputs, &mut index, sink, limits)
+        };
+        let mut report = index.report;
+        fn first_file(log: &RebuiltLog) -> Option<&str> {
+            log.files.first().map(|file| file.file_name.as_str())
+        }
+        report
+            .logs
+            .sort_by(|a, b| first_file(a).cmp(&first_file(b)));
+        match written {
+            Ok(()) => Ok(report),
+            Err(kind) => {
+                // The log being written when the rebuild stopped is listed only if a file of
+                // it is complete.
+                report
+                    .logs
+                    .retain(|log| !log.files.is_empty() || log.generations_not_written > 0);
+                Err(RebuildError {
+                    kind,
+                    report: Box::new(report),
+                })
+            }
+        }
     }
 }
 
@@ -751,140 +1231,147 @@ impl<'a> Rebuild<'a> {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct MemoryRebuild {
-    /// Each file, in the order of [`RebuildReport::files`].
-    pub files: Vec<MemoryFile>,
     /// The report, which lists the same files.
     pub report: RebuildReport,
+    /// Each file, in the order written.
+    pub files: Vec<MemoryFile>,
 }
 
 /// A rebuilt file in memory.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct MemoryFile {
-    /// What the file holds.
-    pub file: RebuiltFile,
-    /// The file.
+    /// The file's name, as in [`RebuiltFile::file_name`].
+    pub name: String,
+    /// The file's contents.
     pub bytes: Vec<u8>,
 }
 
-/// An input of a rebuild.
-trait Input: Read + Seek {
-    /// Where the records of each chunk were found, unless they are in its slack.
-    fn chunk_sources(&self) -> ChunkSources;
-    /// What a carve lost; `None` for an EVTX file.
-    fn carve_losses(&self) -> Option<CarveLosses>;
-}
+/// Where rebuilt files go. A file is begun under its name, and is kept only once it is
+/// committed: a pending file dropped before that is removed.
+trait Sink {
+    type Pending: Write + Seek;
 
-/// An EVTX file.
-struct EvtxInput<R>(R);
+    /// Begins a new, empty file to be named `name`, which is one safe file name.
+    fn begin(&mut self, name: &str) -> io::Result<Self::Pending>;
 
-impl<R: Read> Read for EvtxInput<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.read(buf)
+    /// Completes `file`: it gets its name.
+    fn commit(&mut self, file: Self::Pending) -> io::Result<()>;
+
+    /// Where the file `name` is, for an error about it.
+    fn path(&self, name: &str) -> PathBuf {
+        PathBuf::from(name)
     }
 }
 
-impl<R: Seek> Seek for EvtxInput<R> {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.0.seek(pos)
+/// A file's identity, without holding it open: on Unix the device and inode, elsewhere an
+/// open handle.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+struct FileId(u64, u64);
+
+#[cfg(not(unix))]
+#[derive(Debug, PartialEq, Eq)]
+struct FileId(same_file::Handle);
+
+impl FileId {
+    #[cfg(unix)]
+    fn of(path: &Path) -> io::Result<FileId> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path)?;
+        Ok(FileId(meta.dev(), meta.ino()))
+    }
+
+    #[cfg(not(unix))]
+    fn of(path: &Path) -> io::Result<FileId> {
+        same_file::Handle::from_path(path).map(FileId)
     }
 }
 
-/// Where the records of each chunk of an input were found.
-enum ChunkSources {
-    /// In chunks, as the input holds them.
-    Chunks,
-    /// By chunk number; the chunks past them hold lone records.
-    ByChunk(Vec<RecordSource>),
+/// Writes files into an [`OutputDir`], never over a protected file.
+struct Publisher<'d> {
+    dir: &'d OutputDir,
+    /// The files that may not be replaced, with a path of each.
+    protected: Vec<(FileId, PathBuf)>,
+    random: std::hash::RandomState,
+    attempt: u64,
 }
 
-impl ChunkSources {
-    fn of(&self, chunk: u64) -> RecordSource {
-        match self {
-            ChunkSources::Chunks => RecordSource::Chunk,
-            ChunkSources::ByChunk(sources) => usize::try_from(chunk)
-                .ok()
-                .and_then(|chunk| sources.get(chunk).copied())
-                .unwrap_or(RecordSource::LoneRecord),
-        }
-    }
-}
-
-impl<R: Read + Seek> Input for EvtxInput<R> {
-    fn chunk_sources(&self) -> ChunkSources {
-        ChunkSources::Chunks
-    }
-
-    fn carve_losses(&self) -> Option<CarveLosses> {
-        None
-    }
-}
-
-impl<R: Read + Seek> Input for &mut CarvedEvtx<R> {
-    fn chunk_sources(&self) -> ChunkSources {
-        let sources = (0..self.chunk_count())
-            .map(|n| match self.chunk_origin(n) {
-                Some(ChunkOrigin::Lznt1 { .. }) => RecordSource::CompressedChunk,
-                Some(ChunkOrigin::LoneRecords) => RecordSource::LoneRecord,
-                _ => RecordSource::Chunk,
-            })
-            .collect();
-        ChunkSources::ByChunk(sources)
-    }
-
-    fn carve_losses(&self) -> Option<CarveLosses> {
-        Some(CarveLosses {
-            unreadable_bytes: self.unreadable_bytes(),
-            lone_records: self.lone_record_losses(),
+impl<'d> Publisher<'d> {
+    /// A publisher into `dir` that protects its files and `inputs`, which are found now: a
+    /// file that does not exist can't be replaced. With [`OnExisting::Fail`] no file is
+    /// replaced, so none needs to be found (on Windows, finding one holds it open).
+    fn new(dir: &'d OutputDir, inputs: &[&Path]) -> io::Result<Self> {
+        let protected = match dir.on_existing {
+            OnExisting::Fail => Vec::new(),
+            OnExisting::Replace => dir
+                .protected
+                .iter()
+                .map(PathBuf::as_path)
+                .chain(inputs.iter().copied())
+                .filter_map(|path| Some((FileId::of(path).ok()?, path.to_path_buf())))
+                .collect(),
+        };
+        Ok(Publisher {
+            dir,
+            protected,
+            random: std::hash::RandomState::new(),
+            attempt: 0,
         })
     }
-}
 
-/// Where rebuilt files go. A file is begun under its name, and is kept only once it is
-/// committed: a [`PendingFile`] dropped before that is removed.
-trait Sink {
-    type Pending<'s>: PendingFile
-    where
-        Self: 's;
+    /// Fails if the file at `target` is a protected file.
+    fn check_protected(&self, target: &Path) -> io::Result<()> {
+        let Ok(id) = FileId::of(target) else {
+            return Ok(());
+        };
+        match self
+            .protected
+            .iter()
+            .find(|(protected, _)| *protected == id)
+        {
+            Some((_, path)) => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "{} is {}, which may not be replaced",
+                    target.display(),
+                    path.display()
+                ),
+            )),
+            None => Ok(()),
+        }
+    }
 
-    /// A new, empty file to be named `name`, which is one safe file name.
-    fn begin(&mut self, name: &str) -> io::Result<Self::Pending<'_>>;
-}
-
-/// A file being written, which gets its name once [`commit`](Self::commit) succeeds.
-trait PendingFile: Write + Seek {
-    fn commit(self) -> io::Result<()>;
-}
-
-/// Writes into an [`OutputDir`].
-struct DirSink<'d> {
-    dir: &'d OutputDir,
-}
-
-impl Sink for DirSink<'_> {
-    type Pending<'s>
-        = StagedFile
-    where
-        Self: 's;
-
-    fn begin(&mut self, name: &str) -> io::Result<StagedFile> {
-        StagedFile::create(self.dir, name)
+    /// Writes `value` as JSON into `file` and commits it. Returns its path.
+    fn write_json(&mut self, file: StagedFile, value: &impl Serialize) -> io::Result<PathBuf> {
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut writer, value)?;
+        writer.write_all(b"\n")?;
+        let file = writer
+            .into_inner()
+            .map_err(io::IntoInnerError::into_error)?;
+        let path = file.target.clone();
+        self.commit(file)?;
+        Ok(path)
     }
 }
 
-/// A file written under a temporary name in its directory, and named when it is committed.
-/// Dropped before that, it is removed.
+/// A file being written under a temporary name in its directory, whose name is reserved (see
+/// [`OutputDir`]). Dropped before it is committed, it is removed, and so is its reservation.
 struct StagedFile {
-    file: Option<File>,
+    file: File,
     staging: PathBuf,
     target: PathBuf,
-    existing: ExistingFiles,
-    protected: Vec<PathBuf>,
+    /// The empty file that reserves the name, if this created it: the file it replaces
+    /// otherwise, or `None`.
+    reserved: Option<FileId>,
+    committed: bool,
 }
 
-impl StagedFile {
-    /// A file to be named `name` in `dir`.
-    fn create(dir: &OutputDir, name: &str) -> io::Result<StagedFile> {
+impl Sink for Publisher<'_> {
+    type Pending = StagedFile;
+
+    fn begin(&mut self, name: &str) -> io::Result<StagedFile> {
         // The names come from `FileNames`: this is a second check that one can't leave the
         // directory.
         if !is_safe_file_name(name) {
@@ -893,21 +1380,35 @@ impl StagedFile {
                 format!("`{name}` is not a safe file name"),
             ));
         }
-        let target = dir.path.join(name);
-        let mut staged = StagedFile {
-            file: None,
-            staging: PathBuf::new(),
-            target,
-            existing: dir.existing,
-            protected: dir.protected.clone(),
+        let target = self.dir.path.join(name);
+        let exists = || {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} exists already", target.display()),
+            )
         };
-        // Fail before the work of writing it, where that can be known now.
-        staged.check_target()?;
-        let random = std::hash::RandomState::new();
-        for attempt in 0u64.. {
-            let staging = dir
-                .path
-                .join(format!("{name}.{:016x}.partial", random.hash_one(attempt)));
+        // The reservation: a new, empty file, or the one to replace.
+        let reserved = match File::options().write(true).create_new(true).open(&target) {
+            Ok(file) => {
+                drop(file);
+                Some(FileId::of(&target)?)
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                if self.dir.on_existing == OnExisting::Fail {
+                    return Err(exists());
+                }
+                self.check_protected(&target)?;
+                None
+            }
+            Err(err) => return Err(err),
+        };
+        let mut staged = None;
+        for _ in 0..16 {
+            self.attempt += 1;
+            let staging = self.dir.path.join(format!(
+                "{name}.{:016x}.partial",
+                self.random.hash_one(self.attempt)
+            ));
             match File::options()
                 .write(true)
                 .read(true)
@@ -915,132 +1416,116 @@ impl StagedFile {
                 .open(&staging)
             {
                 Ok(file) => {
-                    staged.file = Some(file);
-                    staged.staging = staging;
-                    return Ok(staged);
+                    staged = Some((file, staging));
+                    break;
                 }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempt < 16 => {}
-                Err(err) => return Err(err),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => {
+                    remove_reservation(&target, reserved.as_ref());
+                    return Err(err);
+                }
             }
         }
-        unreachable!("the loop returns")
-    }
-
-    /// Fails when the file's name is taken by a file that may not be replaced.
-    fn check_target(&self) -> io::Result<()> {
-        if let Some(input) = self
-            .protected
-            .iter()
-            .find(|protected| same_file::is_same_file(protected, &self.target).unwrap_or(false))
-        {
+        let Some((file, staging)) = staged else {
+            remove_reservation(&target, reserved.as_ref());
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                format!(
-                    "{} is {}, which may not be replaced",
-                    self.target.display(),
-                    input.display()
-                ),
+                format!("no free temporary name for {}", target.display()),
             ));
+        };
+        Ok(StagedFile {
+            file,
+            staging,
+            target,
+            reserved,
+            committed: false,
+        })
+    }
+
+    fn commit(&mut self, mut file: StagedFile) -> io::Result<()> {
+        file.file.flush()?;
+        file.file.sync_all()?;
+        // On Windows a `FileId` holds its file open, and a file that is open can't be renamed
+        // over: the reservation is let go of before the rename.
+        let reserved = file.reserved.take();
+        match &reserved {
+            // Still the empty file that reserved the name. (A file put in its place can get
+            // its inode number: one that is not empty is not ours either.)
+            Some(reserved) => {
+                if !is_reservation(&file.target, reserved) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!(
+                            "{} was replaced while it was written",
+                            file.target.display()
+                        ),
+                    ));
+                }
+            }
+            None => self.check_protected(&file.target)?,
         }
-        if self.existing == ExistingFiles::Refuse && std::fs::symlink_metadata(&self.target).is_ok()
-        {
-            return Err(self.exists());
+        let had_reservation = reserved.is_some();
+        drop(reserved);
+        if let Err(err) = std::fs::rename(&file.staging, &file.target) {
+            // The reservation was there a moment ago: remove it if it is still an empty file.
+            if had_reservation
+                && std::fs::symlink_metadata(&file.target)
+                    .is_ok_and(|meta| meta.is_file() && meta.len() == 0)
+            {
+                let _ = std::fs::remove_file(&file.target);
+            }
+            return Err(err);
         }
+        file.committed = true;
         Ok(())
     }
 
-    fn exists(&self) -> io::Error {
-        io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("{} is there already", self.target.display()),
-        )
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path.join(name)
     }
+}
 
-    fn file(&mut self) -> &mut File {
-        self.file
-            .as_mut()
-            .expect("a staged file is open until it is committed")
-    }
+/// Whether `target` is still the empty file `reserved` that reserved its name.
+fn is_reservation(target: &Path, reserved: &FileId) -> bool {
+    FileId::of(target).ok().as_ref() == Some(reserved)
+        && std::fs::symlink_metadata(target).is_ok_and(|meta| meta.is_file() && meta.len() == 0)
+}
 
-    /// Gives the staged file its name, without replacing a file that has it: as a hard link
-    /// where the file system has them, else as a copy into a file created new.
-    fn publish_new(&self) -> io::Result<()> {
-        match std::fs::hard_link(&self.staging, &self.target) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(&self.staging);
-                Ok(())
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(self.exists()),
-            Err(_) => {
-                let mut target = match File::options()
-                    .write(true)
-                    .create_new(true)
-                    .open(&self.target)
-                {
-                    Ok(target) => target,
-                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                        return Err(self.exists());
-                    }
-                    Err(err) => return Err(err),
-                };
-                let copied = File::open(&self.staging)
-                    .and_then(|mut staged| io::copy(&mut staged, &mut target))
-                    .and_then(|_| target.sync_all());
-                if let Err(err) = copied {
-                    drop(target);
-                    let _ = std::fs::remove_file(&self.target);
-                    return Err(err);
-                }
-                let _ = std::fs::remove_file(&self.staging);
-                Ok(())
-            }
-        }
+/// Removes the empty file that reserved `target`, if it is still the one created.
+fn remove_reservation(target: &Path, reserved: Option<&FileId>) {
+    if let Some(reserved) = reserved
+        && is_reservation(target, reserved)
+        && let Err(err) = std::fs::remove_file(target)
+    {
+        log::warn!(
+            "rebuild: the empty file {}, which reserved its name, could not be removed: {err}",
+            target.display()
+        );
     }
 }
 
 impl Write for StagedFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.file().write(buf)
+        self.file.write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.file().flush()
+        self.file.flush()
     }
 }
 
 impl Seek for StagedFile {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.file().seek(pos)
-    }
-}
-
-impl PendingFile for StagedFile {
-    fn commit(mut self) -> io::Result<()> {
-        let mut file = self.file.take().expect("committed once");
-        let published = file
-            .flush()
-            .and_then(|()| file.sync_all())
-            .and_then(|()| {
-                drop(file);
-                self.check_target()
-            })
-            .and_then(|()| match self.existing {
-                ExistingFiles::Refuse => self.publish_new(),
-                ExistingFiles::Replace => std::fs::rename(&self.staging, &self.target),
-            });
-        // On success the staged file has its name, and `drop` finds nothing to remove.
-        if published.is_ok() {
-            self.staging = PathBuf::new();
-        }
-        published
+        self.file.seek(pos)
     }
 }
 
 impl Drop for StagedFile {
     fn drop(&mut self) {
-        drop(self.file.take());
-        if !self.staging.as_os_str().is_empty()
-            && let Err(err) = std::fs::remove_file(&self.staging)
+        if self.committed {
+            return;
+        }
+        if let Err(err) = std::fs::remove_file(&self.staging)
             && err.kind() != io::ErrorKind::NotFound
         {
             log::warn!(
@@ -1048,34 +1533,42 @@ impl Drop for StagedFile {
                 self.staging.display()
             );
         }
+        remove_reservation(&self.target, self.reserved.as_ref());
     }
 }
 
 /// Keeps the files written in memory.
 #[derive(Default)]
 struct MemorySink {
-    files: Vec<(String, Vec<u8>)>,
+    files: Vec<MemoryFile>,
 }
 
 impl Sink for MemorySink {
-    type Pending<'s> = MemoryFileWriter<'s>;
+    type Pending = MemoryPending;
 
-    fn begin(&mut self, name: &str) -> io::Result<MemoryFileWriter<'_>> {
-        Ok(MemoryFileWriter {
-            sink: self,
+    fn begin(&mut self, name: &str) -> io::Result<MemoryPending> {
+        Ok(MemoryPending {
             name: name.to_string(),
             data: Cursor::new(Vec::new()),
         })
     }
+
+    fn commit(&mut self, file: MemoryPending) -> io::Result<()> {
+        self.files.push(MemoryFile {
+            name: file.name,
+            bytes: file.data.into_inner(),
+        });
+        Ok(())
+    }
 }
 
-struct MemoryFileWriter<'s> {
-    sink: &'s mut MemorySink,
+/// A file being written into memory.
+struct MemoryPending {
     name: String,
     data: Cursor<Vec<u8>>,
 }
 
-impl Write for MemoryFileWriter<'_> {
+impl Write for MemoryPending {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.data.write(buf)
     }
@@ -1085,41 +1578,19 @@ impl Write for MemoryFileWriter<'_> {
     }
 }
 
-impl Seek for MemoryFileWriter<'_> {
+impl Seek for MemoryPending {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         self.data.seek(pos)
     }
 }
 
-impl PendingFile for MemoryFileWriter<'_> {
-    fn commit(self) -> io::Result<()> {
-        self.sink.files.push((self.name, self.data.into_inner()));
-        Ok(())
-    }
-}
-
-/// Rebuilds the logs of `inputs` into `sink`, within `limits`.
-fn run<S: Sink>(
-    mut inputs: Vec<Box<dyn Input + '_>>,
-    options: &RebuildOptions,
-    sink: &mut S,
-    limits: Limits,
-) -> Result<RebuildReport, RebuildFailure> {
-    let mut index = Index::default();
-    let written = index_inputs(&mut inputs, options, &mut index).and_then(|()| {
-        assign_generations(&mut index);
-        write_logs(&mut inputs, &mut index, sink, limits)
-    });
-    let mut report = index.report;
-    if let Err(cause) = written {
-        return Err(RebuildFailure {
-            cause,
-            completed: report.files,
-        });
-    }
-    report.files.sort_by(|a, b| a.file_name.cmp(&b.file_name));
-    Ok(report)
-}
+/// [`Entry::flags`]: the record was found in an EVTX input.
+const FROM_EVTX: u8 = 1;
+/// [`Entry::flags`]: the record was found in a carve.
+const FROM_CARVE: u8 = 2;
+/// [`Entry::flags`]: the record names a log, but is in the unknown log because it was first
+/// seen after [`MAX_LOGS`] others.
+const PAST_LOG_LIMIT: u8 = 4;
 
 /// One record found: which log, where, and what.
 #[derive(Debug, Clone, Copy)]
@@ -1138,6 +1609,9 @@ struct Entry {
     binxml_offset: u16,
     binxml_len: u16,
     source: RecordSource,
+    /// [`FROM_EVTX`], [`FROM_CARVE`] and [`PAST_LOG_LIMIT`]. Once copies are dropped, the
+    /// record kept has the kinds of input of all its copies.
+    flags: u8,
 }
 
 /// What the first read gathers.
@@ -1178,22 +1652,19 @@ impl Index {
     }
 }
 
-/// A record's rendered XML, hashed with SipHash under a key chosen for each run, twice (each
-/// time after another byte): 128 bits. Records of a log with the same ID and timestamp whose
-/// hashes are the same are taken for copies of one record, without their XML compared: two
-/// that differ hash the same with a chance of about 2^-128, and whoever wrote the source could
-/// not know the key to make two hash the same.
+/// A record's rendered XML, hashed with SipHash under a key chosen for each run. Only records
+/// of one log with the same ID and timestamp are compared, and those whose hashes are the same
+/// are taken for copies of one record, without their XML compared: two that differ hash the
+/// same with a chance of about 2^-64, and whoever wrote the source could not know the key to
+/// make two hash the same.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct RenderHash([u64; 2]);
+struct RenderHash(u64);
 
 impl RenderHash {
     fn of(key: &std::hash::RandomState, xml: &[u8]) -> Self {
-        RenderHash([0u8, 1].map(|domain| {
-            let mut hasher = key.build_hasher();
-            hasher.write_u8(domain);
-            hasher.write(xml);
-            hasher.finish()
-        }))
+        let mut hasher = key.build_hasher();
+        hasher.write(xml);
+        RenderHash(hasher.finish())
     }
 }
 
@@ -1209,132 +1680,328 @@ struct Found {
     name: Option<u32>,
 }
 
+/// What goes with a chunk of an input through the first read.
+struct ChunkTag {
+    input: u16,
+    /// Where its records were found, unless they are in its slack.
+    source: RecordSource,
+    /// The lone records that a carve left out of it.
+    left_out: Vec<LeftOut>,
+}
+
 /// What the first read found in one chunk, on the parser's threads.
 struct ChunkIndex {
+    tag: ChunkTag,
     number: u64,
     records: Vec<Found>,
     /// The logs that its records name, each once.
     names: Vec<LogName>,
-    /// Records that the parser could not read.
-    read_errors: u64,
-    /// Records that the parser could not render.
-    render_errors: u64,
-    /// Records whose BinXML is not where a chunk can hold it.
-    not_rewritten: u64,
+    /// The records lost, and why.
+    lost: Vec<(Loss, String)>,
 }
 
-/// The first read of each input: each record's log, ID, timestamp, hash and place.
-fn index_inputs(
-    inputs: &mut [Box<dyn Input + '_>],
-    options: &RebuildOptions,
-    index: &mut Index,
-) -> Result<(), RebuildError> {
-    if inputs.len() > MAX_INPUTS {
-        return Err(RebuildError::TooManyInputs);
-    }
-    let settings = options.parser_settings();
-    // One key for every thread and input, so that copies hash the same; another for each run.
-    let key = std::hash::RandomState::new();
-    for (number, input) in inputs.iter_mut().enumerate() {
-        let report = index_input(&mut **input, number as u16, &settings, &key, index)?;
-        index.report.inputs.push(report);
-    }
-    Ok(())
+/// What the first read learns about an input outside its chunks.
+enum InputNote {
+    /// It could not be opened.
+    Error(usize, String),
+    /// Its file header could not be read.
+    DamagedHeader(usize),
 }
 
-/// The first read of one input, the `number`th.
-fn index_input(
-    input: &mut (dyn Input + '_),
-    number: u16,
-    settings: &ParserSettings,
-    key: &std::hash::RandomState,
-    index: &mut Index,
-) -> Result<InputReport, RebuildError> {
-    let parse = |source| RebuildError::Parse {
-        input: usize::from(number),
-        source,
-    };
-    // The parser reads from where the input is.
-    input
-        .seek(SeekFrom::Start(0))
-        .map_err(|err| parse(err.into()))?;
-    let mut report = InputReport::default();
-    let sources = input.chunk_sources();
-    let mut parser = EvtxParser::from_read_seek(&mut *input)
-        .map_err(parse)?
-        .with_configuration(settings.clone());
-    let key = key.clone();
-    for chunk in parser.chunk_pipeline(Err, move |chunk| Ok(index_chunk(chunk, &key))) {
-        let chunk = match chunk {
-            Ok(chunk) => chunk,
-            Err(err) => {
-                log::warn!("rebuild: a chunk of input {number} is left out: {err}");
-                report.unreadable_chunks += 1;
-                continue;
-            }
-        };
-        let chunk_source = sources.of(chunk.number);
-        // A chunk of lone records holds zeros for each record that the carve left out of it
-        // when it wrote it, which the parser can't read: the carve counts those records.
-        if chunk_source != RecordSource::LoneRecord {
-            report.unreadable_records += chunk.read_errors;
-        }
-        report.unreadable_records += chunk.render_errors;
-        report.records += chunk.render_errors + chunk.not_rewritten + chunk.records.len() as u64;
-        index.report.not_rewritten += chunk.not_rewritten;
-        let logs: Vec<u32> = chunk
-            .names
-            .into_iter()
-            .map(|name| index.log(Some(name)))
-            .collect();
-        for found in chunk.records {
-            let log = match found.name {
-                Some(name) => {
-                    let log = logs[name as usize];
-                    if Some(log) == index.unknown {
-                        index.report.past_log_limit += 1;
-                    }
-                    log
-                }
-                None => index.unknown_log(),
-            };
-            index.entries.push(Entry {
-                log,
-                generation: None,
-                id: found.id,
-                filetime: found.filetime,
-                hash: found.hash,
+/// The chunks of the inputs, one input after the other, read on the caller's thread for the
+/// first read. An input given by its path or a function is opened when its turn comes and
+/// closed after.
+struct FirstRead<'i, 'a> {
+    inputs: &'i mut [Input<'a>],
+    notes: Rc<RefCell<Vec<InputNote>>>,
+    next_input: usize,
+    reading: Option<Reading<'a>>,
+    validate_checksums: bool,
+}
+
+/// The input being read.
+enum Reading<'a> {
+    Evtx {
+        input: usize,
+        parser: EvtxParser<Box<dyn ReadSeek + 'a>>,
+        next: u64,
+    },
+    Carve {
+        input: usize,
+        next: usize,
+        sources: Vec<RecordSource>,
+    },
+}
+
+impl<'a> FirstRead<'_, 'a> {
+    /// Starts reading input `number`, or notes why it can't be read.
+    fn start(&mut self, number: usize) -> Option<Reading<'a>> {
+        let input = &mut self.inputs[number];
+        if let InputSource::Carve(carved) = &input.source {
+            return Some(Reading::Carve {
                 input: number,
-                chunk: chunk.number,
-                binxml_offset: found.binxml_offset,
-                binxml_len: found.binxml_len,
-                source: if found.recovered {
-                    RecordSource::Slack
-                } else {
-                    chunk_source
-                },
+                next: 0,
+                sources: carved.chunk_sources(),
             });
         }
+        let parser = input
+            .take_reader()
+            .map_err(EvtxError::from)
+            .and_then(EvtxParser::from_read_seek_any_header);
+        match parser {
+            Ok((parser, damaged)) => {
+                if damaged {
+                    self.notes
+                        .borrow_mut()
+                        .push(InputNote::DamagedHeader(number));
+                }
+                Some(Reading::Evtx {
+                    input: number,
+                    parser,
+                    next: 0,
+                })
+            }
+            Err(err) => {
+                self.notes
+                    .borrow_mut()
+                    .push(InputNote::Error(number, error_chain(&err)));
+                None
+            }
+        }
     }
-    drop(parser);
-    // A carve's chunks of lone records have all been read: it knows what it lost.
-    report.carve = input.carve_losses();
-    Ok(report)
 }
 
-/// Indexes the records of `chunk` that the parser gives, as it prints them: a record carved
+impl Iterator for FirstRead<'_, '_> {
+    type Item = (EvtxResult<EvtxChunkData>, u64, ChunkTag);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let reading = match &mut self.reading {
+                Some(reading) => reading,
+                None => {
+                    let number = self.next_input;
+                    if number == self.inputs.len() {
+                        return None;
+                    }
+                    self.next_input += 1;
+                    self.reading = self.start(number);
+                    continue;
+                }
+            };
+            match reading {
+                Reading::Evtx {
+                    input,
+                    parser,
+                    next,
+                } => {
+                    let tag = ChunkTag {
+                        input: *input as u16,
+                        source: RecordSource::Chunk,
+                        left_out: Vec::new(),
+                    };
+                    if let Some((chunk, number)) = parser.find_next_chunk(*next, u64::MAX) {
+                        *next = number.saturating_add(1);
+                        return Some((chunk, number, tag));
+                    }
+                }
+                Reading::Carve {
+                    input,
+                    next,
+                    sources,
+                } => {
+                    if let Some(&source) = sources.get(*next) {
+                        let number = *next as u64;
+                        *next += 1;
+                        let InputSource::Carve(carved) = &mut self.inputs[*input].source else {
+                            continue;
+                        };
+                        let mut tag = ChunkTag {
+                            input: *input as u16,
+                            source,
+                            left_out: Vec::new(),
+                        };
+                        let chunk = match carved.read_chunk(number as usize) {
+                            Ok(read) => {
+                                tag.left_out = read.left_out;
+                                chunk_from_bytes(read.bytes, number, self.validate_checksums)
+                            }
+                            Err(err) => Err(EvtxError::chunk(
+                                number,
+                                crate::err::ChunkError::FailedToReadChunk(err),
+                            )),
+                        };
+                        match chunk {
+                            Ok(None) => continue,
+                            Ok(Some(chunk)) => return Some((Ok(chunk), number, tag)),
+                            Err(err) => return Some((Err(err), number, tag)),
+                        }
+                    }
+                }
+            }
+            // The input is done: an input that can be opened again is closed.
+            if let Some(Reading::Evtx { input, parser, .. }) = self.reading.take() {
+                self.inputs[input].put_reader(parser.into_inner(), false);
+            }
+        }
+    }
+}
+
+/// `err` and each error under it, joined with `: `.
+fn error_chain(err: &dyn std::error::Error) -> String {
+    let mut text = err.to_string();
+    let mut source = err.source();
+    while let Some(err) = source {
+        text.push_str(": ");
+        text.push_str(&err.to_string());
+        source = err.source();
+    }
+    text
+}
+
+/// The first read of each input: each record's log, ID, timestamp, hash and place. One
+/// pipeline reads all the inputs, so that their chunks are parsed in parallel and share the
+/// templates compiled.
+fn index_inputs(inputs: &mut [Input<'_>], settings: ParserSettings, index: &mut Index) {
+    let notes = Rc::new(RefCell::new(Vec::new()));
+    let kinds: Vec<u8> = inputs
+        .iter()
+        .map(|input| match input.kind() {
+            InputKind::Evtx => FROM_EVTX,
+            InputKind::Carve => FROM_CARVE,
+        })
+        .collect();
+    let carves: Vec<(usize, u64, LoneRecordLosses)> = inputs
+        .iter()
+        .enumerate()
+        .filter_map(|(number, input)| match &input.source {
+            InputSource::Carve(carved) => {
+                Some((number, carved.unreadable_bytes(), carved.planning_losses()))
+            }
+            InputSource::Evtx { .. } => None,
+        })
+        .collect();
+    let read = FirstRead {
+        validate_checksums: settings.validate_checksums,
+        inputs,
+        notes: Rc::clone(&notes),
+        next_input: 0,
+        reading: None,
+    };
+    // One key for every thread and input, so that copies hash the same; another for each run.
+    let key = std::hash::RandomState::new();
+    let chunks = chunk_pipeline_over(
+        Arc::new(settings),
+        read,
+        |err, tag: ChunkTag| Err((err, tag.input)),
+        move |chunk, tag| Ok(index_chunk(chunk, &key, tag)),
+    );
+    for chunk in chunks {
+        match chunk {
+            Ok(chunk) => add_chunk(index, chunk, &kinds),
+            Err((err, input)) => {
+                let report = &mut index.report.inputs[usize::from(input)];
+                log::warn!("rebuild: {}: a chunk is left out: {err}", report.label);
+                report.unreadable_chunks += 1;
+            }
+        }
+    }
+    for note in notes.take() {
+        match note {
+            InputNote::Error(input, error) => {
+                let report = &mut index.report.inputs[input];
+                log::warn!(
+                    "rebuild: {}: the input can't be read: {error}",
+                    report.label
+                );
+                report.error = Some(error);
+            }
+            InputNote::DamagedHeader(input) => {
+                let report = &mut index.report.inputs[input];
+                log::warn!(
+                    "rebuild: {}: the file header can't be read; reading the chunks after it",
+                    report.label
+                );
+                report.damaged_file_header = true;
+            }
+        }
+    }
+    // What the carves lost before their chunks were read.
+    for (input, unreadable_bytes, planned) in carves {
+        let report = &mut index.report.inputs[input];
+        report.unreadable_bytes = unreadable_bytes;
+        report.records += planned.total();
+        report.losses.lone_records.too_large += planned.too_large;
+        report.losses.lone_records.unreadable += planned.unreadable;
+        report.losses.lone_records.changed += planned.changed;
+        report.losses.lone_records.unparsable += planned.unparsable;
+    }
+}
+
+/// Adds what the first read found in `chunk` to `index`.
+fn add_chunk(index: &mut Index, chunk: ChunkIndex, kinds: &[u8]) {
+    let input = chunk.tag.input;
+    let report = &mut index.report.inputs[usize::from(input)];
+    for left_out in &chunk.tag.left_out {
+        report.records += 1;
+        report.lose(Loss::LoneRecord(left_out.loss), 1, format_args!(""));
+    }
+    for (loss, why) in &chunk.lost {
+        report.records += 1;
+        report.lose(*loss, 1, format_args!("chunk {}: {why}", chunk.number));
+    }
+    report.records += chunk.records.len() as u64;
+    let kind = kinds[usize::from(input)];
+    let logs: Vec<u32> = chunk
+        .names
+        .into_iter()
+        .map(|name| index.log(Some(name)))
+        .collect();
+    for found in chunk.records {
+        let (log, flags) = match found.name {
+            Some(name) => {
+                let log = logs[name as usize];
+                let past_limit = Some(log) == index.unknown;
+                (log, kind | if past_limit { PAST_LOG_LIMIT } else { 0 })
+            }
+            None => (index.unknown_log(), kind),
+        };
+        index.entries.push(Entry {
+            log,
+            generation: None,
+            id: found.id,
+            filetime: found.filetime,
+            hash: found.hash,
+            input,
+            chunk: chunk.number,
+            binxml_offset: found.binxml_offset,
+            binxml_len: found.binxml_len,
+            source: if found.recovered {
+                RecordSource::Slack
+            } else {
+                chunk.tag.source
+            },
+            flags,
+        });
+    }
+}
+
+/// Indexes the records of `chunk` that the parser yields, as it prints them: a record carved
 /// from the chunk's slack that does not render is noise, and is not counted, and records are
-/// looked for again inside it.
-fn index_chunk(chunk: &mut EvtxChunk<'_>, key: &std::hash::RandomState) -> ChunkIndex {
+/// looked for again inside it. An error at a lone record that the carve left out of the chunk
+/// is that record's: the carve counts it.
+fn index_chunk(
+    chunk: &mut EvtxChunk<'_>,
+    key: &std::hash::RandomState,
+    tag: ChunkTag,
+) -> ChunkIndex {
     let number = chunk.number.unwrap_or_default();
     let data = chunk.data;
     let mut index = ChunkIndex {
+        tag,
         number,
         records: Vec::new(),
         names: Vec::new(),
-        read_errors: 0,
-        render_errors: 0,
-        not_rewritten: 0,
+        lost: Vec::new(),
     };
     let mut names: HashMap<LogName, u32> = HashMap::new();
     let mut xml = Vec::new();
@@ -1345,9 +2012,19 @@ fn index_chunk(chunk: &mut EvtxChunk<'_>, key: &std::hash::RandomState) -> Chunk
     while let Some(record) = records.next() {
         let record = match record {
             Ok(record) => record,
+            Err(EvtxError::FailedToReadRecordAt { offset, .. })
+                if index
+                    .tag
+                    .left_out
+                    .iter()
+                    .any(|left_out| u64::from(left_out.offset) == offset) =>
+            {
+                continue;
+            }
             Err(err) => {
-                log::warn!("rebuild: a record of chunk {number} is left out: {err}");
-                index.read_errors += 1;
+                index
+                    .lost
+                    .push((Loss::Unreadable, format!("a record can't be read: {err}")));
                 continue;
             }
         };
@@ -1356,11 +2033,10 @@ fn index_chunk(chunk: &mut EvtxChunk<'_>, key: &std::hash::RandomState) -> Chunk
             if record.recovered {
                 records.skip_noise(&record);
             } else {
-                log::warn!(
-                    "rebuild: record {} of chunk {number} is left out: {err}",
-                    record.event_record_id
-                );
-                index.render_errors += 1;
+                index.lost.push((
+                    Loss::Unreadable,
+                    format!("record {} can't be rendered: {err}", record.event_record_id),
+                ));
             }
             continue;
         }
@@ -1374,7 +2050,13 @@ fn index_chunk(chunk: &mut EvtxChunk<'_>, key: &std::hash::RandomState) -> Chunk
             u16::try_from(record.binxml_size),
             filetime,
         ) else {
-            index.not_rewritten += 1;
+            index.lost.push((
+                Loss::NotRewritten,
+                format!(
+                    "record {} is not where a chunk can hold it",
+                    record.event_record_id
+                ),
+            ));
             continue;
         };
         let name = log_name(&record, &naming).map(|name| {
@@ -1543,8 +2225,9 @@ struct Generation {
 
 /// Drops copies, gives each record its generation (see the [module docs](self)), and sorts
 /// the records by log, generation and ID, with the records left out of each log last.
-fn assign_generations(index: &mut Index) {
+fn assign_generations(index: &mut Index, inputs: &[Input<'_>]) {
     let entries = &mut index.entries;
+    let reports = &mut index.report.inputs;
     // Of copies, the one from the most certain place is first, then the one in the first
     // input and chunk, so that the records kept of a log come from as few chunks as they can.
     entries.sort_unstable_by_key(|e| {
@@ -1553,29 +2236,64 @@ fn assign_generations(index: &mut Index) {
             e.id,
             e.filetime,
             e.hash,
-            e.source.priority(),
+            e.source,
             e.input,
             e.chunk,
             e.binxml_offset,
         )
     });
-    let before = entries.len();
-    entries.dedup_by(|later, kept| {
-        (later.log, later.id, later.filetime, later.hash)
-            == (kept.log, kept.id, kept.filetime, kept.hash)
+    let copies = |a: &Entry, b: &Entry| {
+        (a.log, a.id, a.filetime, a.hash) == (b.log, b.id, b.filetime, b.hash)
+    };
+    let any_carve = inputs.iter().any(|input| input.kind() == InputKind::Carve);
+    // The records of each chunk of each carve, and those of them that no EVTX input has.
+    let mut carved: HashMap<(u16, u64), (u64, u64)> = HashMap::new();
+    for group in entries.chunk_by_mut(copies) {
+        let kinds = group.iter().fold(0, |kinds, e| kinds | e.flags);
+        if any_carve {
+            let only_in_carves = u64::from(kinds & FROM_EVTX == 0);
+            // Each copy's own kind of input, before the one kept takes all of them.
+            for e in group.iter().filter(|e| e.flags & FROM_CARVE != 0) {
+                let counts = carved.entry((e.input, e.chunk)).or_default();
+                counts.0 += 1;
+                counts.1 += only_in_carves;
+            }
+        }
+        group[0].flags |= kinds & (FROM_EVTX | FROM_CARVE);
+        for copy in &group[1..] {
+            reports[usize::from(copy.input)].duplicates += 1;
+        }
+    }
+    entries.dedup_by(|later, kept| copies(later, kept));
+    // The hashes are keyed for each run: records that differ, with the same ID and timestamp,
+    // are put back in an order that does not depend on them, so that which of them goes on
+    // which generation is the same on every run. A record's place is unique.
+    entries.sort_unstable_by_key(|e| {
+        (
+            e.log,
+            e.id,
+            e.filetime,
+            e.source,
+            e.input,
+            e.chunk,
+            e.binxml_offset,
+        )
     });
-    index.report.duplicates += (before - entries.len()) as u64;
+    let mut carved: Vec<_> = carved.into_iter().collect();
+    carved.sort_unstable_by_key(|&(place, _)| place);
+    for ((input, chunk), (records, only_in_carves)) in carved {
+        reports[usize::from(input)].chunks.push(CarvedChunkRecords {
+            chunk,
+            records,
+            only_in_carves,
+        });
+    }
 
     let mut files = 0usize;
     for log in entries.chunk_by_mut(|a, b| a.log == b.log) {
         let mut generations: Vec<Generation> = Vec::new();
         for group in log.chunk_by_mut(|a, b| a.id == b.id) {
-            place_group(
-                group,
-                &mut generations,
-                &mut files,
-                &mut index.report.over_file_limit,
-            );
+            place_group(group, &mut generations, &mut files, reports);
         }
         // Numbered from 1 in the order of their first records' timestamps.
         let mut order: Vec<usize> = (0..generations.len()).collect();
@@ -1605,7 +2323,7 @@ fn place_group(
     group: &mut [Entry],
     generations: &mut Vec<Generation>,
     files: &mut usize,
-    over_limit: &mut u64,
+    reports: &mut [InputReport],
 ) {
     let id = group[0].id;
     // How near a generation is: its last record has the ID before this one, then the nearest
@@ -1646,7 +2364,15 @@ fn place_group(
             entry.generation = Some(generation_number(generations.len() - 1));
             *files += 1;
         } else {
-            *over_limit += 1;
+            reports[usize::from(entry.input)].lose(
+                Loss::OverFileLimit,
+                1,
+                format_args!(
+                    "record {} is left out: its log has {MAX_GENERATIONS} generations, or all \
+                     logs have {MAX_FILES}",
+                    entry.id
+                ),
+            );
         }
     }
 }
@@ -1657,6 +2383,9 @@ struct ChunkCache {
     slots: Vec<CachedChunk>,
     by_place: HashMap<ChunkPlace, usize>,
     clock: u64,
+    /// The inputs open to be read again that can be opened again when they are needed, the
+    /// least recently used first.
+    open: Vec<usize>,
 }
 
 /// A chunk of an input.
@@ -1684,20 +2413,15 @@ struct CachedChunk {
 impl ChunkCache {
     fn get(
         &mut self,
-        inputs: &mut [Box<dyn Input + '_>],
+        inputs: &mut [Input<'_>],
         place: ChunkPlace,
-    ) -> Result<&[u8], RebuildError> {
+    ) -> Result<&[u8], RebuildErrorKind> {
         self.clock += 1;
         if let Some(&at) = self.by_place.get(&place) {
             self.slots[at].used = self.clock;
             return Ok(&self.slots[at].data);
         }
-        let input = &mut inputs[usize::from(place.input)];
-        let data = read_chunk_bytes(input, place.chunk).map_err(|source| RebuildError::Read {
-            input: usize::from(place.input),
-            chunk: place.chunk,
-            source,
-        })?;
+        let data = self.read(inputs, place)?;
         let chunk = CachedChunk {
             place,
             data,
@@ -1707,18 +2431,53 @@ impl ChunkCache {
             self.slots.push(chunk);
             self.slots.len() - 1
         } else {
-            let (at, _) = self
-                .slots
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, chunk)| chunk.used)
-                .expect("a full cache");
+            let at = (0..self.slots.len())
+                .min_by_key(|&at| self.slots[at].used)
+                .unwrap_or_default();
             self.by_place.remove(&self.slots[at].place);
             self.slots[at] = chunk;
             at
         };
         self.by_place.insert(place, at);
         Ok(&self.slots[at].data)
+    }
+
+    /// Reads the chunk at `place` from its input, which is opened if it is not open.
+    fn read(
+        &mut self,
+        inputs: &mut [Input<'_>],
+        place: ChunkPlace,
+    ) -> Result<Vec<u8>, RebuildErrorKind> {
+        let number = usize::from(place.input);
+        let input = &mut inputs[number];
+        let read_err = |input: &Input<'_>, source| RebuildErrorKind::Read {
+            input: input.label.clone(),
+            chunk: place.chunk,
+            source,
+        };
+        if let InputSource::Carve(carved) = &mut input.source {
+            let chunk = usize::try_from(place.chunk).unwrap_or(usize::MAX);
+            return carved
+                .read_chunk(chunk)
+                .map(|read| read.bytes)
+                .map_err(|source| read_err(input, source));
+        }
+        let mut reader = input
+            .take_reader()
+            .map_err(|source| RebuildErrorKind::Open {
+                input: input.label.clone(),
+                source,
+            })?;
+        let data = read_chunk_bytes(&mut reader, place.chunk);
+        input.put_reader(reader, true);
+        // The least recently used input that can be opened again is closed.
+        self.open.retain(|&open| open != number);
+        self.open.push(number);
+        if self.open.len() > OPEN_INPUTS {
+            let oldest = self.open.remove(0);
+            inputs[oldest].close();
+        }
+        data.map_err(|err| read_err(&inputs[number], io::Error::other(err)))
     }
 }
 
@@ -1842,11 +2601,11 @@ const LIMITS: Limits = Limits {
 
 /// The second pass: each generation of each log written as files.
 fn write_logs<S: Sink>(
-    inputs: &mut [Box<dyn Input + '_>],
+    inputs: &mut [Input<'_>],
     index: &mut Index,
     sink: &mut S,
     limits: Limits,
-) -> Result<(), RebuildError> {
+) -> Result<(), RebuildErrorKind> {
     let mut writer = LogWriter {
         inputs,
         cache: ChunkCache::default(),
@@ -1856,10 +2615,17 @@ fn write_logs<S: Sink>(
     };
     let entries = std::mem::take(&mut index.entries);
     for log in entries.chunk_by(|a, b| a.log == b.log) {
-        let name = index.logs[log[0].log as usize].clone();
+        let past_log_limit = log
+            .iter()
+            .filter(|entry| entry.flags & PAST_LOG_LIMIT != 0)
+            .count() as u64;
+        writer.report.logs.push(RebuiltLog {
+            log: index.logs[log[0].log as usize].clone(),
+            files: Vec::new(),
+            generations_not_written: 0,
+            past_log_limit,
+        });
         let mut naming = LogNaming {
-            name,
-            first_file: writer.report.files.len(),
             base: None,
             generations: 0,
         };
@@ -1875,34 +2641,29 @@ fn write_logs<S: Sink>(
             let mut rest = generation;
             let mut previous = None;
             while !rest.is_empty() {
-                let (taken, last) =
-                    writer.write_file(sink, &mut naming, &mut part, rest, previous)?;
-                rest = &rest[taken..];
-                previous = last;
+                let written = writer.write_file(sink, &mut naming, &mut part, rest, previous)?;
+                rest = &rest[written.taken..];
+                previous = written.last;
                 part.part = part.part.saturating_add(1);
             }
-            if part.generation.is_none() {
+            if part.generation.is_none()
+                && let Some(log) = writer.report.logs.last_mut()
+            {
                 log::warn!(
                     "rebuild: none of the {} records of a generation of the log {:?} can be \
                      written: it has no file",
                     generation.len(),
-                    naming
-                        .name
-                        .as_ref()
-                        .map(|name| (&name.computer, &name.channel))
+                    log.log.as_ref().map(|name| (&name.computer, &name.channel))
                 );
-                writer.report.generations_not_written += 1;
+                log.generations_not_written += 1;
             }
         }
     }
     Ok(())
 }
 
-/// The files of one log being written: how they are named.
+/// How the files of the log being written are named.
 struct LogNaming {
-    name: Option<LogName>,
-    /// Where its files start in [`RebuildReport::files`].
-    first_file: usize,
     /// The start of the names of its files, once one is written (see [`FileNames::base`]).
     base: Option<String>,
     /// How many of its generations have files so far.
@@ -1916,9 +2677,17 @@ struct FilePart {
     part: NonZeroU32,
 }
 
+/// What [`LogWriter::write_file`] wrote.
+struct FileWritten {
+    /// How many of the records offered it took: written, or lost.
+    taken: usize,
+    /// The last record written so far in the generation.
+    last: Option<RecordPoint>,
+}
+
 /// What the second pass writes with.
 struct LogWriter<'w, 'i> {
-    inputs: &'w mut [Box<dyn Input + 'i>],
+    inputs: &'w mut [Input<'i>],
     cache: ChunkCache,
     names: FileNames,
     report: &'w mut RebuildReport,
@@ -1927,76 +2696,142 @@ struct LogWriter<'w, 'i> {
 
 /// A file being written: begun with its first chunk, so that a generation none of whose
 /// records can be written has no file.
-struct OutFile<'s, S: Sink + 's> {
-    state: OutState<'s, S>,
+struct OutFile<P> {
+    file: Option<P>,
     /// Its name, once it is begun.
     name: String,
     chunks: u64,
     records: u64,
 }
 
-enum OutState<'s, S: Sink + 's> {
-    NotBegun(&'s mut S),
-    Begun(S::Pending<'s>),
-    /// A write failed: the file was dropped, and so removed.
-    Failed,
-}
-
-impl<'s, S: Sink + 's> OutFile<'s, S> {
-    fn new(sink: &'s mut S) -> Self {
-        OutFile {
-            state: OutState::NotBegun(sink),
-            name: String::new(),
-            chunks: 0,
-            records: 0,
-        }
-    }
-
+impl<P: Write + Seek> OutFile<P> {
     /// Writes the chunk that `chunk` holds, with its records numbered on from the last one's.
-    /// `name` names the file when this is its first chunk.
-    fn write(&mut self, chunk: ChunkWriter, name: impl FnOnce() -> String) -> io::Result<()> {
+    /// `name` names the file when this is its first chunk. A file that fails is dropped, and
+    /// so removed.
+    fn write<S: Sink<Pending = P>>(
+        &mut self,
+        sink: &mut S,
+        chunk: ChunkWriter,
+        name: impl FnOnce() -> String,
+    ) -> io::Result<()> {
         let first_number = self.records + 1;
         self.records += chunk.records();
         let chunk = chunk.finish_numbered(first_number);
-        // Dropped on an error: a file that is not committed is removed.
-        let mut file = match std::mem::replace(&mut self.state, OutState::Failed) {
-            OutState::Begun(file) => file,
-            OutState::NotBegun(sink) => {
+        let mut file = match self.file.take() {
+            Some(file) => file,
+            None => {
                 self.name = name();
                 let mut file = sink.begin(&self.name)?;
                 // The file header, once the chunks are known.
                 file.write_all(&[0; crate::evtx_parser::EVTX_FILE_HEADER_SIZE])?;
                 file
             }
-            OutState::Failed => return Err(io::Error::other("a write to the file failed")),
         };
         file.write_all(&chunk)?;
-        self.state = OutState::Begun(file);
+        self.file = Some(file);
         self.chunks += 1;
         Ok(())
     }
 
-    /// Writes the file header and commits the file. Gives whether there is a file.
-    fn finish(self, next_record_id: u64) -> io::Result<bool> {
-        let OutState::Begun(mut file) = self.state else {
+    /// Writes the file header and commits the file. Returns whether there is a file.
+    fn finish<S: Sink<Pending = P>>(self, sink: &mut S, next_record_id: u64) -> io::Result<bool> {
+        let Some(mut file) = self.file else {
             return Ok(false);
         };
         let header = file_header(self.chunks as usize, next_record_id, false);
         file.seek(SeekFrom::Start(0))?;
         file.write_all(&header)?;
-        file.commit()?;
+        sink.commit(file)?;
         Ok(true)
     }
 }
 
-/// The name of the next file of the log that `naming` names, of the generation and part that
-/// `part` says. The log gets its base and the generation its number here: only a log and a
-/// generation with a file have them.
-fn next_file_name(names: &mut FileNames, naming: &mut LogNaming, part: &mut FilePart) -> String {
-    let base = naming
-        .base
-        .get_or_insert_with(|| names.base(naming.name.as_ref()))
-        .clone();
+/// What a file being written says about its records.
+struct FileStats {
+    first: Option<RecordPoint>,
+    last: Option<RecordPoint>,
+    missing: Vec<MissingRange>,
+    sources: SourceCounts,
+    found_in: FoundIn,
+    from_inputs: BTreeMap<u16, u64>,
+}
+
+impl FileStats {
+    /// The stats of a file whose generation's last record before it is `previous`.
+    fn after(previous: Option<RecordPoint>) -> Self {
+        FileStats {
+            first: None,
+            last: previous,
+            missing: Vec::new(),
+            sources: SourceCounts::default(),
+            found_in: FoundIn::default(),
+            from_inputs: BTreeMap::new(),
+        }
+    }
+
+    /// Adds `entry`, the record after the last one added, by ID.
+    fn add(&mut self, entry: &Entry) {
+        let point = RecordPoint {
+            event_record_id: entry.id,
+            timestamp: filetime_to_timestamp(entry.filetime).unwrap_or(Timestamp::UNIX_EPOCH),
+        };
+        if let Some(previous) = self.last
+            && entry.id > previous.event_record_id + 1
+        {
+            self.missing.push(MissingRange {
+                previous,
+                next: point,
+            });
+        }
+        self.first.get_or_insert(point);
+        self.last = Some(point);
+        self.sources.add(entry.source);
+        self.found_in.add(entry.flags);
+        *self.from_inputs.entry(entry.input).or_default() += 1;
+    }
+}
+
+/// The file being written by [`LogWriter::write_file`], and the chunk being filled.
+struct FileInProgress<P> {
+    out: OutFile<P>,
+    chunk: ChunkWriter,
+    context: ChunkContext,
+    stats: FileStats,
+}
+
+/// The report of the input of `entry`.
+fn input_report<'r>(report: &'r mut RebuildReport, entry: &Entry) -> &'r mut InputReport {
+    &mut report.inputs[usize::from(entry.input)]
+}
+
+/// Where a record is, for a message.
+struct RecordAt<'e>(&'e Entry);
+
+impl fmt::Display for RecordAt<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "record {} in chunk {}", self.0.id, self.0.chunk)
+    }
+}
+
+/// What became of a record offered to the file being written.
+#[derive(Debug, PartialEq, Eq)]
+enum Offered {
+    /// It is in the chunk being filled, or lost (and counted).
+    Taken,
+    /// The file is full: it goes in the next part.
+    FileFull,
+}
+
+/// The name of the next file of the log that `log` names, whose files `naming` names, of the
+/// generation and part that `part` says. The log gets its base and the generation its number
+/// here: only a log and a generation with a file have them.
+fn next_file_name(
+    names: &mut FileNames,
+    log: Option<&LogName>,
+    naming: &mut LogNaming,
+    part: &mut FilePart,
+) -> String {
+    let base = naming.base.get_or_insert_with(|| names.base(log)).clone();
     let generation = *part.generation.get_or_insert_with(|| {
         naming.generations += 1;
         generation_number(naming.generations as usize - 1)
@@ -2006,8 +2841,7 @@ fn next_file_name(names: &mut FileNames, naming: &mut LogNaming, part: &mut File
 
 impl LogWriter<'_, '_> {
     /// Writes `entries` (of one generation, in the order of their IDs) into one file, as many
-    /// as fit in it, after the part whose last record was `previous`. Gives how many it took,
-    /// and the last record written so far.
+    /// as fit in it, after the part whose last record was `previous`.
     fn write_file<S: Sink>(
         &mut self,
         sink: &mut S,
@@ -2015,162 +2849,191 @@ impl LogWriter<'_, '_> {
         part: &mut FilePart,
         entries: &[Entry],
         previous: Option<RecordPoint>,
-    ) -> Result<(usize, Option<RecordPoint>), RebuildError> {
-        let limits = self.limits;
-        let write_err = |name: &str, source| RebuildError::Write {
-            file: name.to_string(),
-            source,
+    ) -> Result<FileWritten, RebuildErrorKind> {
+        let mut file = FileInProgress {
+            out: OutFile {
+                file: None,
+                name: String::new(),
+                chunks: 0,
+                records: 0,
+            },
+            chunk: ChunkWriter::new(),
+            context: ChunkContext::new(self.limits.context),
+            stats: FileStats::after(previous),
         };
-        let mut out = OutFile::new(sink);
-        let mut writer = ChunkWriter::new();
-        let mut context = ChunkContext::new(limits.context);
-        let mut first: Option<RecordPoint> = None;
-        let mut last = previous;
-        let mut missing = Vec::new();
-        let mut sources = SourceCounts::default();
-        let mut inputs: std::collections::BTreeMap<u16, u64> = Default::default();
-        let mut too_large = 0;
         let mut taken = entries.len();
-        'records: for (at, entry) in entries.iter().enumerate() {
-            // Again when the chunk is full, or its templates take too much: into the next chunk.
-            loop {
-                let fresh = context.size() == 0;
-                let chunk = self.cache.get(self.inputs, ChunkPlace::of(entry))?;
-                let read = read_record_body(chunk, entry, &mut context);
-                if context.is_over() {
-                    // What this record and the ones before it read takes too much: the chunk
-                    // is done, and the record is read again into the next.
-                    context = ChunkContext::new(limits.context);
-                    if fresh {
-                        log::warn!(
-                            "rebuild: record {} in chunk {} of input {} takes too much to write",
-                            entry.id,
-                            entry.chunk,
-                            entry.input
-                        );
-                        self.report.not_rewritten += 1;
-                        break;
-                    }
-                    if writer.is_empty() {
-                        continue;
-                    }
-                    let full = std::mem::replace(&mut writer, ChunkWriter::new());
-                    out.write(full, || next_file_name(&mut self.names, naming, part))
-                        .map_err(|source| write_err(&out.name, source))?;
-                    if out.chunks == limits.chunks {
-                        taken = at;
-                        break 'records;
-                    }
-                    continue;
-                }
-                let body = match read {
-                    Ok(body) => body,
-                    Err(err) => {
-                        log::warn!(
-                            "rebuild: record {} in chunk {} of input {} can't be written again: \
-                             {err}",
-                            entry.id,
-                            entry.chunk,
-                            entry.input
-                        );
-                        self.report.not_rewritten += 1;
-                        break;
-                    }
-                };
-                let record = RecordToWrite {
-                    event_record_id: entry.id,
-                    filetime: entry.filetime,
-                    body: &body,
-                };
-                match writer.pack(&record, &context.templates) {
-                    Packed::In(_) => {}
-                    Packed::TooLarge => {
-                        log::warn!(
-                            "rebuild: record {} in chunk {} of input {} does not fit in a chunk \
-                             with its templates",
-                            entry.id,
-                            entry.chunk,
-                            entry.input
-                        );
-                        too_large += 1;
-                        context = ChunkContext::new(limits.context);
-                        break;
-                    }
-                    Packed::Full(full) => {
-                        out.write(full, || next_file_name(&mut self.names, naming, part))
-                            .map_err(|source| write_err(&out.name, source))?;
-                        context = ChunkContext::new(limits.context);
-                        if out.chunks == limits.chunks {
-                            // The file is full: the record goes in the next part.
-                            taken = at;
-                            break 'records;
-                        }
-                        continue;
-                    }
-                }
-                let point = RecordPoint {
-                    event_record_id: entry.id,
-                    timestamp: filetime_to_timestamp(entry.filetime)
-                        .unwrap_or(Timestamp::UNIX_EPOCH),
-                };
-                if let Some(previous) = last
-                    && entry.id > previous.event_record_id + 1
-                {
-                    missing.push(MissingRange {
-                        previous,
-                        next: point,
-                    });
-                }
-                first.get_or_insert(point);
-                last = Some(point);
-                sources.add(entry.source);
-                *inputs.entry(entry.input).or_default() += 1;
+        for (at, entry) in entries.iter().enumerate() {
+            if self.offer(sink, naming, part, &mut file, entry)? == Offered::FileFull {
+                taken = at;
                 break;
             }
         }
-        if !writer.is_empty() {
-            out.write(writer, || next_file_name(&mut self.names, naming, part))
-                .map_err(|source| write_err(&out.name, source))?;
+        if !file.chunk.is_empty() {
+            self.flush(sink, naming, part, &mut file)?;
         }
-        self.report.too_large += too_large;
+        let last = file.stats.last;
+        self.finish_file(sink, part, file)?;
+        Ok(FileWritten { taken, last })
+    }
+
+    /// Puts `entry` in the chunk being filled, writing the chunk when it is full.
+    fn offer<S: Sink>(
+        &mut self,
+        sink: &mut S,
+        naming: &mut LogNaming,
+        part: &mut FilePart,
+        file: &mut FileInProgress<S::Pending>,
+        entry: &Entry,
+    ) -> Result<Offered, RebuildErrorKind> {
+        let limits = self.limits;
+        let report = input_report;
+        let at = RecordAt(entry);
+        // Again when the chunk is full, or its templates take too much: into the next chunk.
+        loop {
+            let fresh = file.context.size() == 0;
+            let chunk = self.cache.get(self.inputs, ChunkPlace::of(entry))?;
+            let read = read_record_body(chunk, entry, &mut file.context);
+            if file.context.is_over() {
+                // What this record and the ones before it read takes too much: the chunk is
+                // done, and the record is read again into the next.
+                file.context = ChunkContext::new(limits.context);
+                if fresh {
+                    report(self.report, entry).lose(
+                        Loss::NotRewritten,
+                        1,
+                        format_args!("{at} takes too much to write"),
+                    );
+                    return Ok(Offered::Taken);
+                }
+                if !file.chunk.is_empty() && self.flush(sink, naming, part, file)? {
+                    return Ok(Offered::FileFull);
+                }
+                continue;
+            }
+            let body = match read {
+                Ok(body) => body,
+                Err(err) => {
+                    report(self.report, entry).lose(
+                        Loss::NotRewritten,
+                        1,
+                        format_args!("{at} can't be written again: {err}"),
+                    );
+                    return Ok(Offered::Taken);
+                }
+            };
+            let record = RecordToWrite {
+                event_record_id: entry.id,
+                filetime: entry.filetime,
+                body: &body,
+            };
+            match file.chunk.pack(&record, &file.context.templates) {
+                Packed::In(_) => {
+                    file.stats.add(entry);
+                    return Ok(Offered::Taken);
+                }
+                Packed::TooLarge => {
+                    report(self.report, entry).lose(
+                        Loss::TooLarge,
+                        1,
+                        format_args!("{at} does not fit in a chunk with its templates"),
+                    );
+                    file.context = ChunkContext::new(limits.context);
+                    return Ok(Offered::Taken);
+                }
+                Packed::Full(full) => {
+                    file.context = ChunkContext::new(limits.context);
+                    if self.write_chunk(sink, naming, part, file, full)? {
+                        return Ok(Offered::FileFull);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Writes the chunk being filled into the file. Returns whether the file is full.
+    fn flush<S: Sink>(
+        &mut self,
+        sink: &mut S,
+        naming: &mut LogNaming,
+        part: &mut FilePart,
+        file: &mut FileInProgress<S::Pending>,
+    ) -> Result<bool, RebuildErrorKind> {
+        let full = std::mem::replace(&mut file.chunk, ChunkWriter::new());
+        self.write_chunk(sink, naming, part, file, full)
+    }
+
+    /// Writes `chunk` into the file. Returns whether the file is full.
+    fn write_chunk<S: Sink>(
+        &mut self,
+        sink: &mut S,
+        naming: &mut LogNaming,
+        part: &mut FilePart,
+        file: &mut FileInProgress<S::Pending>,
+        chunk: ChunkWriter,
+    ) -> Result<bool, RebuildErrorKind> {
+        let names = &mut self.names;
+        let log = self.report.logs.last().and_then(|log| log.log.as_ref());
+        file.out
+            .write(sink, chunk, || next_file_name(names, log, naming, part))
+            .map_err(|source| RebuildErrorKind::Write {
+                path: sink.path(&file.out.name),
+                source,
+            })?;
+        Ok(file.out.chunks == self.limits.chunks)
+    }
+
+    /// Writes the file header, commits the file, and adds it to the report.
+    fn finish_file<S: Sink>(
+        &mut self,
+        sink: &mut S,
+        part: &FilePart,
+        file: FileInProgress<S::Pending>,
+    ) -> Result<(), RebuildErrorKind> {
+        let FileInProgress { out, stats, .. } = file;
         let (chunks, records, file_name) = (out.chunks, out.records, out.name.clone());
-        let next_record_id = last.map_or(1, |last| last.event_record_id.saturating_add(1));
-        let written = out
-            .finish(next_record_id)
-            .map_err(|source| write_err(&file_name, source))?;
+        let next_record_id = stats
+            .last
+            .map_or(1, |last| last.event_record_id.saturating_add(1));
+        let written =
+            out.finish(sink, next_record_id)
+                .map_err(|source| RebuildErrorKind::Write {
+                    path: sink.path(&file_name),
+                    source,
+                })?;
         // A file that holds nothing is a valid log, but says nothing: none is written.
-        let (true, Some(generation), Some(first), Some(last_point)) =
-            (written, part.generation, first, last)
+        let (true, Some(generation), Some(first), Some(last)) =
+            (written, part.generation, stats.first, stats.last)
         else {
-            return Ok((taken, last));
+            return Ok(());
         };
-        let generations = NonZeroU32::new(naming.generations).unwrap_or(generation);
-        self.report.files.push(RebuiltFile {
+        // Its records are written once it is.
+        for (&input, &records) in &stats.from_inputs {
+            self.report.inputs[usize::from(input)].written += records;
+        }
+        let Some(log) = self.report.logs.last_mut() else {
+            return Ok(());
+        };
+        log.files.push(RebuiltFile {
             file_name,
-            log: naming.name.clone(),
             generation,
-            generations,
             part: part.part,
             records,
             chunks,
             first,
-            last: last_point,
-            missing,
-            sources,
-            inputs: inputs
+            last,
+            missing: stats.missing,
+            sources: stats.sources,
+            found_in: stats.found_in,
+            from_inputs: stats
+                .from_inputs
                 .into_iter()
-                .map(|(input, records)| InputRecords {
+                .map(|(input, records)| RecordsFromInput {
                     input: usize::from(input),
                     records,
                 })
                 .collect(),
-            too_large,
         });
-        // The files of the log written before count this generation too.
-        for file in self.report.files[naming.first_file..].iter_mut() {
-            file.generations = generations;
-        }
-        Ok((taken, last))
+        Ok(())
     }
 }
 
@@ -2323,10 +3186,14 @@ mod tests {
         std::fs::read(path).unwrap()
     }
 
+    fn input_of(log: &[u8]) -> Input<'_> {
+        sealed::Sealed::into_input(EvtxInput::reader("log", Cursor::new(log)))
+    }
+
     #[test]
-    fn an_entry_takes_56_bytes() {
-        // The index holds one for each record found: the module docs say what it takes.
-        assert_eq!(std::mem::size_of::<Entry>(), 56);
+    fn an_entry_takes_48_bytes() {
+        // The index holds one for each record found: 1 GiB for 22 million records.
+        assert_eq!(std::mem::size_of::<Entry>(), 48);
     }
 
     #[test]
@@ -2334,11 +3201,12 @@ mod tests {
         // The log written in parts of 2 chunks, without the records `gone`.
         let log = security_log();
         let parts = |gone: std::ops::Range<u64>| {
-            let mut inputs: Vec<Box<dyn Input>> = vec![Box::new(EvtxInput(Cursor::new(&log)))];
+            let mut inputs = vec![input_of(&log)];
             let mut index = Index::default();
-            index_inputs(&mut inputs, &RebuildOptions::new(), &mut index).unwrap();
+            index.report.inputs = vec![InputReport::new("log".into(), InputKind::Evtx)];
+            index_inputs(&mut inputs, ParserSettings::new(), &mut index);
             index.entries.retain(|entry| !gone.contains(&entry.id));
-            assign_generations(&mut index);
+            assign_generations(&mut index, &inputs);
             let limits = Limits {
                 chunks: 2,
                 ..LIMITS
@@ -2346,8 +3214,9 @@ mod tests {
             write_logs(&mut inputs, &mut index, &mut MemorySink::default(), limits).unwrap();
             let mut parts: Vec<RebuiltFile> = index
                 .report
-                .files
+                .logs
                 .into_iter()
+                .flat_map(|log| log.files)
                 .filter(|file| file.file_name.starts_with("Security_WIN-03DLIIOFRRA"))
                 .collect();
             parts.sort_by_key(|file| file.part);
@@ -2377,10 +3246,10 @@ mod tests {
     #[derive(Default)]
     struct FailingSink {
         begun: u32,
-        dropped: std::rc::Rc<std::cell::Cell<u32>>,
+        dropped: Rc<std::cell::Cell<u32>>,
     }
 
-    struct FailingFile(std::rc::Rc<std::cell::Cell<u32>>);
+    struct FailingFile(Rc<std::cell::Cell<u32>>);
 
     impl Write for FailingFile {
         fn write(&mut self, _: &[u8]) -> io::Result<usize> {
@@ -2397,12 +3266,6 @@ mod tests {
         }
     }
 
-    impl PendingFile for FailingFile {
-        fn commit(self) -> io::Result<()> {
-            panic!("a file that failed is not committed")
-        }
-    }
-
     impl Drop for FailingFile {
         fn drop(&mut self) {
             self.0.set(self.0.get() + 1);
@@ -2410,56 +3273,91 @@ mod tests {
     }
 
     impl Sink for FailingSink {
-        type Pending<'s> = FailingFile;
+        type Pending = FailingFile;
 
         fn begin(&mut self, _: &str) -> io::Result<FailingFile> {
             self.begun += 1;
             Ok(FailingFile(self.dropped.clone()))
         }
+
+        fn commit(&mut self, _: FailingFile) -> io::Result<()> {
+            panic!("a file that failed is not committed")
+        }
     }
 
     #[test]
     fn a_file_whose_first_write_fails_is_dropped_without_a_commit() {
-        // The design review's first claim: the file was begun, its header placeholder failed,
-        // and the file was neither finished nor aborted, which left a `.partial` file behind.
+        let log = security_log();
         let mut sink = FailingSink::default();
-        let inputs: Vec<Box<dyn Input>> = vec![Box::new(EvtxInput(Cursor::new(security_log())))];
-        let failure = run(inputs, &RebuildOptions::new(), &mut sink, LIMITS).unwrap_err();
-        assert!(matches!(failure.cause, RebuildError::Write { .. }));
-        assert!(failure.completed.is_empty());
+        let failure = Rebuild::new()
+            .input(EvtxInput::reader("log", Cursor::new(&log)))
+            .run(&mut sink, LIMITS)
+            .unwrap_err();
+        assert!(matches!(failure.kind, RebuildErrorKind::Write { .. }));
+        assert_eq!(failure.report.files().count(), 0);
         assert_eq!(sink.begun, 1);
         assert_eq!(sink.dropped.get(), 1);
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
     }
 
     #[test]
     fn a_staged_file_that_fails_leaves_nothing_behind() {
         let dir = tempfile::tempdir().unwrap();
         let out = OutputDir::new(dir.path());
-        let mut file = StagedFile::create(&out, "a.evtx").unwrap();
+        let mut publisher = Publisher::new(&out, &[]).unwrap();
+        let mut file = publisher.begin("a.evtx").unwrap();
+        // The name is reserved while the file is written under another.
+        assert_eq!(names_in(dir.path()).len(), 2);
+        assert_eq!(std::fs::read(dir.path().join("a.evtx")).unwrap(), b"");
         file.write_all(b"half").unwrap();
         drop(file);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert!(names_in(dir.path()).is_empty());
     }
 
     #[test]
-    fn a_staged_file_does_not_replace_one_that_appears_meanwhile() {
+    fn a_staged_file_is_not_begun_over_an_existing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.evtx"), b"theirs").unwrap();
+        let out = OutputDir::new(dir.path());
+        let mut publisher = Publisher::new(&out, &[]).unwrap();
+        let err = publisher.begin("a.evtx").err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(names_in(dir.path()), ["a.evtx"]);
+
+        let out = out.on_existing(OnExisting::Replace);
+        let mut publisher = Publisher::new(&out, &[]).unwrap();
+        let mut file = publisher.begin("a.evtx").unwrap();
+        file.write_all(b"new").unwrap();
+        // The file replaced is there until the new one is complete.
+        assert_eq!(std::fs::read(dir.path().join("a.evtx")).unwrap(), b"theirs");
+        publisher.commit(file).unwrap();
+        assert_eq!(std::fs::read(dir.path().join("a.evtx")).unwrap(), b"new");
+        assert_eq!(names_in(dir.path()), ["a.evtx"]);
+    }
+
+    #[test]
+    fn a_staged_file_does_not_replace_one_that_took_its_reserved_name() {
         let dir = tempfile::tempdir().unwrap();
         let out = OutputDir::new(dir.path());
-        let mut file = StagedFile::create(&out, "a.evtx").unwrap();
+        let mut publisher = Publisher::new(&out, &[]).unwrap();
+        let mut file = publisher.begin("a.evtx").unwrap();
         file.write_all(b"new").unwrap();
+        // Another file is put in the reserved name's place.
+        std::fs::remove_file(dir.path().join("a.evtx")).unwrap();
         std::fs::write(dir.path().join("a.evtx"), b"theirs").unwrap();
-        let err = file.commit().unwrap_err();
+        let err = publisher.commit(file).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(dir.path().join("a.evtx")).unwrap(), b"theirs");
         // Its staged copy is gone.
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
-
-        let out = out.existing_files(ExistingFiles::Replace);
-        let mut file = StagedFile::create(&out, "a.evtx").unwrap();
-        file.write_all(b"new").unwrap();
-        file.commit().unwrap();
-        assert_eq!(std::fs::read(dir.path().join("a.evtx")).unwrap(), b"new");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(names_in(dir.path()), ["a.evtx"]);
     }
 
     #[test]
@@ -2469,11 +3367,18 @@ mod tests {
         std::fs::write(&input, b"evidence").unwrap();
         std::fs::hard_link(&input, dir.path().join("a.evtx")).unwrap();
         let out = OutputDir::new(dir.path())
-            .existing_files(ExistingFiles::Replace)
-            .protect(&input);
-        assert!(StagedFile::create(&out, "a.evtx").is_err());
-        assert!(StagedFile::create(&out, "b.evtx").is_ok());
+            .on_existing(OnExisting::Replace)
+            .protect([&input]);
+        let mut publisher = Publisher::new(&out, &[]).unwrap();
+        assert!(publisher.begin("a.evtx").is_err());
+        let file = publisher.begin("b.evtx").unwrap();
+        publisher.commit(file).unwrap();
+        // An input given by its path is protected as well.
+        let out = OutputDir::new(dir.path()).on_existing(OnExisting::Replace);
+        let mut publisher = Publisher::new(&out, &[&input]).unwrap();
+        assert!(publisher.begin("a.evtx").is_err());
         assert_eq!(std::fs::read(&input).unwrap(), b"evidence");
+        assert_eq!(names_in(dir.path()), ["a.evtx", "b.evtx", "input.evtx"]);
     }
 
     #[test]

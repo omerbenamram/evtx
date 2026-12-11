@@ -700,10 +700,11 @@ fn it_rebuilds_the_logs_of_a_carve_into_a_directory() {
     let out = d.path().join("logs");
     let rebuild = |extra: &[&str]| {
         Command::new(assert_cmd::cargo_bin!("evtx_dump"))
-            .args(["--carve", "--rebuild"])
+            .args(["rebuild", "--carve"])
+            .arg(&image_path)
+            .arg("-o")
             .arg(&out)
             .args(extra)
-            .arg(&image_path)
             .stdin(std::process::Stdio::null())
             .output()
             .unwrap()
@@ -735,8 +736,22 @@ fn it_rebuilds_the_logs_of_a_carve_into_a_directory() {
     );
     let report: serde_json::Value =
         serde_json::from_slice(&std::fs::read(out.join("rebuild-report.json")).unwrap()).unwrap();
-    let files = report["files"].as_array().unwrap();
+    let files: Vec<&serde_json::Value> = report["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|log| log["files"].as_array().unwrap())
+        .collect();
     assert_eq!(files.len(), 4);
+    let security = report["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|log| log["log"]["computer"] == "37L4247F27-25")
+        .unwrap();
+    assert_eq!(security["generations"], 2, "{security}");
+    assert_eq!(report["inputs"][0]["label"], image_path.to_str().unwrap());
+    assert_eq!(report["inputs"][0]["kind"], "carve");
     assert_eq!(report["incomplete"], false, "{report}");
     assert_eq!(report["records_left_out"], 0, "{report}");
     let john = files
@@ -772,15 +787,13 @@ fn it_rebuilds_the_logs_of_a_carve_into_a_directory() {
         before
     );
     assert!(
-        stderr.contains("holds 1 other .evtx file that this run did not write"),
+        stderr.contains("contains 1 other .evtx file that this run did not write"),
         "{stderr}"
     );
 
-    // It refuses the options that it would not honour: `-f`, which it has no records for,
-    // the options that only shape the records printed, and stopping at the first error.
+    // The options that only shape the records printed are not options of `rebuild`.
     for extra in [
         &["-f", d.path().join("x.xml").to_str().unwrap()][..],
-        &["-o", "xml"],
         &["--no-indent"],
         &["--separate-json-attributes"],
         &["--stop-after-one-error"],
@@ -790,7 +803,7 @@ fn it_rebuilds_the_logs_of_a_carve_into_a_directory() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(2), "{extra:?}: {stderr}");
         assert!(
-            stderr.contains("cannot be used with"),
+            stderr.contains("unexpected argument"),
             "{extra:?}: {stderr}"
         );
     }
@@ -811,9 +824,10 @@ fn a_rebuild_that_leaves_records_out_says_so_in_its_report_and_exit_status() {
     std::fs::write(&image_path, &image).unwrap();
     let out = d.path().join("logs");
     let output = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
-        .args(["--carve", "--rebuild"])
-        .arg(&out)
+        .args(["rebuild", "--carve"])
         .arg(&image_path)
+        .arg("-o")
+        .arg(&out)
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
@@ -829,7 +843,7 @@ fn a_rebuild_that_leaves_records_out_says_so_in_its_report_and_exit_status() {
 fn a_wevt_cache_needs_a_carve_to_rebuild() {
     let d = tempdir().unwrap();
     let output = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
-        .arg("--rebuild")
+        .args(["rebuild", "-o"])
         .arg(d.path().join("logs"))
         .arg("--wevt-cache")
         .arg(d.path().join("cache"))
@@ -846,7 +860,7 @@ fn it_rebuilds_a_log_file() {
     let d = tempdir().unwrap();
     let out = d.path().join("logs");
     let output = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
-        .arg("--rebuild")
+        .args(["rebuild", "-o"])
         .arg(&out)
         .arg(samples_dir().join("post-Security.evtx"))
         .output()
@@ -857,4 +871,54 @@ fn it_rebuilds_a_log_file() {
     let (_, rebuilt_b, _) = dump_jsonl(&[out.join("Security_John-PC.evtx").as_os_str()]);
     let (_, intact, _) = dump_jsonl(&[samples_dir().join("post-Security.evtx").as_os_str()]);
     assert_eq!(rebuilt_a + &rebuilt_b, intact);
+}
+
+#[test]
+fn it_rebuilds_log_files_and_a_carve_together() {
+    // A log, a file that is no log, and a carve of an image that holds the same log: each record
+    // comes out once, found in both kinds of input, and the file that can't be read is
+    // reported without stopping the others.
+    let d = tempdir().unwrap();
+    let log = samples_dir().join("post-Security.evtx");
+    let mut image = vec![0x5a; 1000];
+    image.extend_from_slice(&std::fs::read(&log).unwrap()[4096..]);
+    let image_path = d.path().join("image.bin");
+    std::fs::write(&image_path, &image).unwrap();
+    let missing = d.path().join("missing.evtx");
+    let out = d.path().join("logs");
+    let output = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+        .arg("rebuild")
+        .arg(&log)
+        .arg(&missing)
+        .arg("--carve")
+        .arg(&image_path)
+        .arg("-o")
+        .arg(&out)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // The input that could not be read makes the rebuild incomplete.
+    assert_eq!(output.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("nor 1 input(s) at all"), "{stderr}");
+    assert!(stderr.contains("Rebuilt 2 logs as 2 files in "), "{stderr}");
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join("rebuild-report.json")).unwrap()).unwrap();
+    let inputs = report["inputs"].as_array().unwrap();
+    let kinds: Vec<&str> = inputs.iter().map(|i| i["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["evtx", "evtx", "carve"]);
+    assert!(inputs[0]["error"].is_null(), "{report}");
+    assert!(inputs[1]["error"].is_string(), "{report}");
+    assert_eq!(inputs[2]["duplicates"], inputs[2]["records"], "{report}");
+    for log in report["logs"].as_array().unwrap() {
+        let records: u64 = log["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["records"].as_u64().unwrap())
+            .sum();
+        assert_eq!(log["files"][0]["found_in"]["both"], records, "{log}");
+    }
+    // The inputs are as they were.
+    assert_eq!(std::fs::read(&image_path).unwrap(), image);
 }

@@ -59,7 +59,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 
 use super::lone::CANDIDATES_KEPT;
-use super::portable::{Names, read_wevt_template};
+use crate::rewrite::{Names, read_wevt_template};
 use crate::utils::bytes;
 
 /// The magic that a manifest starts with.
@@ -99,15 +99,15 @@ const MAX_TEMPLATES: usize = 1 << 20;
 pub struct CarvedManifest {
     /// The source offset of the manifest's `CRIM` magic.
     pub offset: u64,
-    /// The manifest's size as its header declares it. The source can hold less: it ends
+    /// The manifest's size, as declared in its header. The source can contain less: it ends
     /// first, or the DLL is fragmented. At most 16 MiB of a manifest is read.
-    pub declared_size: u32,
-    /// How many template definitions (`TEMP`) of the manifest the source holds whole. Never
-    /// 0: a manifest without any is not listed. Not all of them are used for lone records:
-    /// each is read during the scan, and one that does not read as a whole template is
-    /// dropped, as is one past the first 4 kept with its GUID or past the 2^20 kept from all
-    /// manifests.
-    pub listed_template_count: usize,
+    pub size: u32,
+    /// The number of template definitions (`TEMP`) of the manifest that the source contains
+    /// whole. Never 0: a manifest without any is not listed. Not all of them are used for lone
+    /// records: each is read during the scan, and one that does not read as a whole template
+    /// is dropped, as is one past the first 4 kept with its GUID or past the 2^20 kept from
+    /// all manifests.
+    pub template_count: usize,
 }
 
 /// A template of a manifest found in the source, read from there when a lone record needs it.
@@ -454,8 +454,8 @@ impl ManifestScan {
         );
         self.manifests.push(CarvedManifest {
             offset,
-            declared_size: size,
-            listed_template_count: temps.len(),
+            size,
+            template_count: temps.len(),
         });
     }
 
@@ -721,10 +721,7 @@ pub(super) mod tests {
         let mut temps = vec![(guid, cut); CANDIDATES_KEPT];
         temps.push((guid, binxml));
         let found = scanned(&crafted_manifest(&temps));
-        assert_eq!(
-            found.manifests[0].listed_template_count,
-            CANDIDATES_KEPT + 1
-        );
+        assert_eq!(found.manifests[0].template_count, CANDIDATES_KEPT + 1);
         let template = &found.templates[..];
         assert_eq!(template.len(), 1);
         let fifth = crafted_manifest(&temps).len() - TEMP_HEADER_SIZE - temps[4].1.len();

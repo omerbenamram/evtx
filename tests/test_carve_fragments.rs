@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use evtx::EvtxParser;
-use evtx::carve::{CarveOptions, CarvedEvtx, ChunkOrigin};
+use evtx::carve::{CarveOptions, CarvedChunk, CarvedEvtx, ChunkOrigin};
 
 mod fixtures;
 use fixtures::{Counting, chunk_of, json_by_id, noise, records_in, sample, samples_dir};
@@ -27,10 +27,8 @@ fn chunk_records(log: &[u8], n: usize) -> BTreeMap<u64, String> {
 
 /// The places in the source that chunk `n` of `carved` was read from, in order.
 fn extents(carved: &CarvedEvtx<Cursor<Vec<u8>>>, n: usize) -> Vec<Range<u64>> {
-    match carved.chunk_origin(n as u64) {
-        Some(ChunkOrigin::Raw { extents, .. } | ChunkOrigin::Lznt1 { extents, .. }) => {
-            extents.to_vec()
-        }
+    match carved.chunk_origins().nth(n) {
+        Some(ChunkOrigin::Carved(chunk)) => chunk.extents.to_vec(),
         other => panic!("chunk {n} is not a carved chunk: {other:?}"),
     }
 }
@@ -503,10 +501,14 @@ fn check_compressed_split(cluster: usize, at_break: usize, gap: usize, second_fi
         .position(|&offset| offset == data.0)
         .unwrap_or_else(|| panic!("{what}: the first chunk was not carved"));
     assert!(reassembled(&carved, n), "{what}");
-    let Some(ChunkOrigin::Lznt1 { cluster_size, .. }) = carved.chunk_origin(n as u64) else {
+    let Some(ChunkOrigin::Carved(CarvedChunk {
+        compression: Some(compression),
+        ..
+    })) = carved.chunk_origins().nth(n)
+    else {
         panic!("{what}: the chunk is not compressed");
     };
-    assert_eq!(cluster_size, Some(cluster as u32), "{what}");
+    assert_eq!(compression.cluster_size, Some(cluster as u32), "{what}");
     let pieces = extents(&carved, n);
     assert_eq!(pieces.len(), 2, "{what}");
     assert_eq!(pieces[0], data.0..first_at + at_break as u64, "{what}");

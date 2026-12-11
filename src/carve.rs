@@ -1,27 +1,28 @@
-//! Carving EVTX chunks and records out of raw data: a disk image, unallocated space, a memory
+//! Carves EVTX chunks and records out of raw data: a disk image, unallocated space, a memory
 //! dump, or a damaged log whose file header is gone.
 //!
 //! [`CarvedEvtx`] scans a source once and presents what it found as a virtual EVTX file, which
-//! implements [`Read`] and [`Seek`]. Give it to [`EvtxParser`] and every parser setting and
+//! implements [`Read`] and [`Seek`]. Pass it to [`EvtxParser`] and every parser setting and
 //! output format works on carved data, including the recovery of stale records from slack
 //! (`ParserSettings::recover_records`). To write the carved records back out as EVTX files, one
-//! for each log, see [`crate::rebuild`].
+//! set for each log, see [`crate::rebuild`].
 //!
 //! # The virtual file
 //!
-//! The virtual file is a file header that the carve writes, then each carved chunk in the order
-//! of [`CarvedEvtx::chunk_offsets`], then the chunks that hold lone records. The parser starts at
-//! the chunk with the lowest record ID and wraps around, as it does for any log.
+//! The virtual file consists of a file header written by the carve, then each carved chunk in
+//! the order of [`CarvedEvtx::chunk_offsets`], then the chunks that contain lone records. The
+//! parser starts at the chunk with the lowest record ID and wraps around, as it does for any
+//! log.
 //!
-//! - A chunk is carved where the source holds `ElfChnk\0` and a chunk header that holds up. Two
-//!   chunks are copies when their header and records, up to the chunk's free space, are the
-//!   same (the same log in a volume shadow copy or a backup). Of two copies, the one of which
-//!   the source holds more bytes is kept, at the place of the first one found.
+//! - A chunk is carved where the source contains `ElfChnk\0` followed by a plausible chunk
+//!   header. Two chunks are copies when their header and records, up to the chunk's free
+//!   space, are the same (the same log in a volume shadow copy or a backup). Of two copies, the
+//!   one with more bytes in the source is kept, at the place of the first one found.
 //! - A chunk of a log that NTFS compressed is decoded from its LZNT1 data (see
 //!   [Logs that NTFS compressed](#logs-that-ntfs-compressed)).
-//! - A chunk whose file is fragmented is put together from its pieces when the bytes prove the
+//! - A chunk whose file is fragmented is reassembled from its pieces when the bytes prove the
 //!   join (see [Chunks split across fragments](#chunks-split-across-fragments)).
-//! - [`CarvedEvtx::chunk_origin`] says where each chunk of the virtual file came from.
+//! - [`CarvedEvtx::chunk_origins`] yields where each chunk of the virtual file came from.
 //! - A byte of the source that cannot be read reads as zero in the virtual file.
 //!   [`CarvedEvtx::unreadable_bytes`] counts them.
 //!
@@ -31,45 +32,45 @@
 //! is in a cluster that is lost. With [`Scan::LoneRecords`] or
 //! [`Scan::LoneRecordsAndManifests`] (the default), the scan finds them, finds the template that
 //! each one uses, and writes them into chunks of their own. [`CarvedEvtx::lone_records`] lists
-//! them, with where each of their templates came from and how it was matched
-//! ([`TemplateResolution`]).
+//! them, with where each of their templates came from ([`LoneTemplate`]).
 //!
 //! A record's template is defined in its chunk, so a lone record's template is looked for in its
 //! own bytes, in the bytes of its lost chunk, then by GUID or by template ID and value types in
 //! the carved chunks, the other lone records, the WEVT cache ([`CarveOptions::wevt_cache`]) and
 //! the template manifests in the source. When none of these has it, the record comes out with a
-//! [synthetic template](TemplateOrigin::Synthetic) built from its values, which keeps its record
+//! [synthetic template](LoneTemplate::Synthetic) built from its values, which keeps its record
 //! ID, timestamp and values but not the names of its elements.
 //!
-//! A lone record that cannot be written into a chunk to render as it was found is left out,
-//! logged as a warning, and counted in [`CarvedEvtx::lone_record_losses`]. Lone records are
-//! written from the source when the parser reads their chunk, so a source that changes after the
-//! scan can lose more of them there.
+//! A lone record that cannot be written into a chunk so that it renders as it was found is left
+//! out, logged as a warning, and counted in [`CarvedEvtx::lone_record_losses`]. Lone records are
+//! read from the source again each time the parser reads their chunk, so a source that changes
+//! after the scan can lose more of them then.
 //!
 //! # Template manifests
 //!
 //! Windows keeps the templates of each event provider in the `WEVT_TEMPLATE` resource of the
-//! provider's DLL or EXE: a template manifest, which starts with `CRIM`. A disk image that holds
-//! event logs often holds those binaries too. With [`Scan::LoneRecordsAndManifests`], the scan
-//! also finds manifests in the source, and lone records take templates from them.
-//! [`CarvedEvtx::template_manifests`] lists them, and [`TemplateOrigin::Manifest`] marks a
-//! template that came from one. A manifest that NTFS or WOF compressed is not found.
+//! provider's DLL or EXE: a template manifest, which starts with `CRIM`. A disk image that
+//! contains event logs often contains those binaries too. With
+//! [`Scan::LoneRecordsAndManifests`], the scan also finds manifests in the source, and lone
+//! records take templates from them. [`CarvedEvtx::template_manifests`] lists them, and
+//! [`TemplateOrigin::Manifest`] marks a template that came from one. A manifest that NTFS or WOF
+//! compressed is not found.
 //!
 //! # Logs that NTFS compressed
 //!
 //! Windows often keeps `winevt\Logs` compressed. Each chunk of a compressed log starts a new
-//! LZNT1 sub-block, so its magic is still in the source as it is. The carve decodes the chunk
-//! from there, trying each cluster size from 512 bytes to 4 KiB until the chunk's events CRC32
-//! matches, and then treats it as any other chunk. [`ChunkOrigin::Lznt1`] gives the cluster
-//! size, or none when the chunk does not show it.
+//! LZNT1 sub-block, so its magic is still in the source uncompressed. The carve decodes the
+//! chunk from there, trying each cluster size from 512 bytes to 4 KiB until the chunk's events
+//! CRC32 matches, and then treats it as any other chunk. [`NtfsCompression::cluster_size`]
+//! contains the cluster size, or `None` when the chunk does not show it.
 //!
-//! What is not handled:
+//! Not handled:
 //!
 //! - A chunk whose events CRC32 matches with no cluster size keeps the part up to its last
 //!   whole record, without its slack.
 //! - A log whose file header is not where an EVTX file has it.
 //! - A chunk whose first 4 KiB NTFS stored uncompressed, with the rest of its unit: it is carved
-//!   as a raw chunk, and its bytes after the first unit are not its own.
+//!   as an uncompressed chunk, and its bytes after the first unit are not its own.
 //! - Lone records inside compressed data are not found.
 //!
 //! The decoding is bounded: all chunks together decode to at most 64 MiB, and at most 32 bytes
@@ -79,15 +80,15 @@
 //!
 //! A log on a volume is often fragmented, and a chunk can start in one run of clusters and go on
 //! in another. The scan carves such a chunk up to the break, then looks for its rest by the
-//! record that follows the break: among the lone records for a raw chunk, among the starts of
-//! compression units for a compressed one, and at the next chunk of the log. A chunk put
-//! together this way is kept only when its events CRC32 matches the bytes put together, or, for
-//! a chunk whose flags say that it has no CRC32, when its records follow each other with record
-//! IDs that count up by one. Otherwise the cut chunk is carved as it is.
+//! record that follows the break: among the lone records for an uncompressed chunk, among the
+//! starts of compression units for a compressed one, and at the next chunk of the log. A chunk
+//! reassembled this way is kept only when its events CRC32 matches the reassembled bytes, or,
+//! for a chunk whose flags say that it has no CRC32, when its record IDs count up by one from
+//! record to record. Otherwise the cut chunk is carved up to the break.
 //!
-//! [`ChunkOrigin`] gives the extents of each chunk: more than one for a chunk put together. Such
-//! a chunk keeps its records up to its free space, without its slack, and its cut copies and the
-//! lone records in its pieces are dropped.
+//! [`CarvedChunk::extents`] contains more than one range for a reassembled chunk. Such a chunk
+//! keeps its records up to its free space, without its slack, and its cut copies and the lone
+//! records in its pieces are dropped.
 //!
 //! [`EvtxParser`]: crate::EvtxParser
 //!
@@ -99,13 +100,14 @@
 //! use std::fs::File;
 //!
 //! let carved = CarvedEvtx::new(File::open("unallocated.bin")?)?;
-//! for n in 0..carved.chunk_count() {
-//!     match carved.chunk_origin(n) {
-//!         Some(ChunkOrigin::Raw { offset, .. }) => eprintln!("chunk {n}: at offset {offset}"),
-//!         Some(ChunkOrigin::Lznt1 { offset, .. }) => {
-//!             eprintln!("chunk {n}: decoded from LZNT1 data at offset {offset}")
+//! for (n, origin) in carved.chunk_origins().enumerate() {
+//!     match origin {
+//!         ChunkOrigin::Carved(chunk) if chunk.compression.is_some() => {
+//!             eprintln!("chunk {n}: decoded from LZNT1 data at offset {}", chunk.offset)
 //!         }
-//!         _ => eprintln!("chunk {n}: lone records"),
+//!         ChunkOrigin::Carved(chunk) => eprintln!("chunk {n}: at offset {}", chunk.offset),
+//!         ChunkOrigin::LoneRecords => eprintln!("chunk {n}: lone records"),
+//!         _ => {}
 //!     }
 //! }
 //! for record in carved.lone_records() {
@@ -125,6 +127,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
+use std::sync::Arc;
 
 use self::compressed::Layout;
 use self::lznt1::{Clusters, SUB_BLOCK_SIZE};
@@ -136,36 +139,21 @@ use crate::evtx_chunk::{
 use crate::evtx_parser::{EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE};
 use crate::evtx_record::{EVTX_RECORD_HEADER_SIZE, EVTX_RECORD_MAGIC};
 use crate::utils::bytes;
+#[cfg(feature = "wevt_templates")]
+use crate::wevt_templates::WevtCache;
 
 mod compressed;
 mod fragments;
 mod lone;
 mod lznt1;
 pub(crate) mod manifests;
-pub(crate) mod portable;
 mod stored;
 
-/// Calls `f` with each chunk of each sample log that starts with the chunk magic.
-#[cfg(test)]
-fn sample_chunks(mut f: impl FnMut(&[u8])) {
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/samples");
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_none_or(|ext| ext != "evtx") {
-            continue;
-        }
-        let log = std::fs::read(&path).unwrap();
-        let chunks = log.get(EVTX_FILE_HEADER_SIZE..).unwrap_or_default();
-        for chunk in chunks.chunks_exact(EVTX_CHUNK_SIZE) {
-            if chunk.starts_with(b"ElfChnk\0") {
-                f(chunk);
-            }
-        }
-    }
-}
-
+pub use lone::{
+    DefinitionSite, LoneRecord, LoneRecordLosses, LoneTemplate, MatchedBy, TemplateOrigin,
+};
 use lone::{FoundRecord, LoneSearch};
-pub use lone::{LoneRecord, LoneRecordLosses, MatchedBy, TemplateOrigin, TemplateResolution};
+pub(crate) use lone::{LeftOut, LoneLoss};
 pub use manifests::CarvedManifest;
 
 const CHUNK_MAGIC: &[u8; 8] = b"ElfChnk\0";
@@ -192,18 +180,18 @@ const DECODE_BUDGET_PER_BYTE: u64 = 32;
 
 /// The chunks carved from a source, read as a virtual EVTX file (see the [module docs](self)).
 ///
-/// It reads each chunk from the source when the parser asks for it, so the source is only held
-/// open, not copied. A chunk that the source holds only part of, because the source ends or the
-/// next chunk carved starts within its 64 KiB, reads as zeros from the first of its records that
-/// the source doesn't hold whole: the rest of that record isn't there.
+/// Each chunk is read from the source when the parser asks for it, so the source is held open,
+/// not copied. A chunk of which the source contains only part, because the source ends or the
+/// next chunk carved starts within its 64 KiB, reads as zeros from the first of its records
+/// that the source does not contain whole.
 ///
-/// Where the source can't be read (a bad sector), the scan goes on past it, and
-/// [`unreadable_bytes`](Self::unreadable_bytes) says how much was given up. A chunk with such
-/// a hole in it ends there, like one that the source holds only part of.
+/// Where the source cannot be read (a bad sector), the scan goes on past it, and
+/// [`unreadable_bytes`](Self::unreadable_bytes) returns how much was skipped. A chunk with such
+/// a hole in it ends there, like a chunk of which the source contains only part.
 ///
 /// A chunk of a log that NTFS compressed is decoded from the source when the parser reads it
 /// (see the [module docs](self#logs-that-ntfs-compressed)), and the last one decoded is kept.
-/// A read of its first 4 KiB, where its header is, decodes only those.
+/// A read of its first 4 KiB, which contain its header, decodes only those.
 #[derive(Debug)]
 pub struct CarvedEvtx<R> {
     source: R,
@@ -242,53 +230,62 @@ struct Carved {
     stored: Stored,
 }
 
-/// Where a chunk of the virtual file came from: see [`CarvedEvtx::chunk_origin`].
+/// Where a chunk of the virtual file came from: see [`CarvedEvtx::chunk_origins`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ChunkOrigin<'a> {
-    /// A chunk that the source holds as it is.
-    #[non_exhaustive]
-    Raw {
-        /// The source offset of the chunk's magic, as in [`CarvedEvtx::chunk_offsets`].
-        offset: u64,
-        /// The source ranges that hold the chunk's bytes, in order: one range, or one for each
-        /// piece of a chunk put together from pieces of a fragmented file (see
-        /// [Chunks split across fragments](crate::carve#chunks-split-across-fragments)).
-        extents: &'a [Range<u64>],
-    },
-    /// A chunk decoded from NTFS-compressed (LZNT1) data (see
-    /// [Logs that NTFS compressed](crate::carve#logs-that-ntfs-compressed)).
-    #[non_exhaustive]
-    Lznt1 {
-        /// The source offset of the sub-block that holds the start of the chunk, as in
-        /// [`CarvedEvtx::chunk_offsets`].
-        offset: u64,
-        /// The source ranges that hold the chunk's LZNT1 data, in order: one range, or one for
-        /// each piece of a chunk put together from pieces of a fragmented file. They can hold a
-        /// few bytes past `compressed_len`: the header of the sub-block after the last one
-        /// decoded, which says where that one ends.
-        extents: &'a [Range<u64>],
-        /// How many bytes of LZNT1 data the decoded part of the chunk takes, counted along
-        /// `extents`.
-        compressed_len: u64,
-        /// The cluster size of the volume, in bytes: 512, 1024, 2048 or 4096. `None` when the
-        /// chunk does not show it. Then only the part that decodes the same with every
-        /// possible cluster size is read (its first 4, 12 or 28 KiB), and the rest of the chunk
-        /// reads as zeros. That happens when the chunk's records end early in its first
-        /// compression unit, when none of its records past its first 4 KiB is whole with any
-        /// cluster size, or when the carve's decoding budget ran out before this chunk.
-        cluster_size: Option<u32>,
-    },
-    /// A chunk that the carve wrote to hold lone records (see
+    /// A chunk carved from the source.
+    Carved(CarvedChunk<'a>),
+    /// A chunk that the carve wrote to contain lone records (see
     /// [`CarvedEvtx::lone_records`]).
     LoneRecords,
+}
+
+/// A chunk carved from the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CarvedChunk<'a> {
+    /// The source offset of the chunk's magic, or of the LZNT1 sub-block that contains it for a
+    /// compressed chunk. This is the offset in [`CarvedEvtx::chunk_offsets`].
+    pub offset: u64,
+    /// The source ranges that contain the chunk's bytes (its LZNT1 data, for a compressed
+    /// chunk), in order: one range, or one for each piece of a chunk reassembled from a
+    /// fragmented file (see [Chunks split across fragments](crate::carve#chunks-split-across-fragments)).
+    pub extents: &'a [Range<u64>],
+    /// How the chunk was compressed, or `None` for a chunk stored uncompressed in the source.
+    pub compression: Option<NtfsCompression>,
+}
+
+impl CarvedChunk<'_> {
+    /// Returns `true` if the chunk was reassembled from more than one piece of the source.
+    pub fn is_reassembled(&self) -> bool {
+        self.extents.len() > 1
+    }
+}
+
+/// How a carved chunk was compressed (see
+/// [Logs that NTFS compressed](crate::carve#logs-that-ntfs-compressed)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct NtfsCompression {
+    /// The number of bytes of LZNT1 data that the decoded part of the chunk takes, counted along
+    /// [`CarvedChunk::extents`]. The extents can contain a few bytes more: the header of the
+    /// sub-block after the last one decoded, which shows where that one ends.
+    pub compressed_len: u64,
+    /// The cluster size of the volume, in bytes: 512, 1024, 2048 or 4096. `None` when the
+    /// chunk does not show it. Then only the part that decodes the same with every possible
+    /// cluster size is read (its first 4, 12 or 28 KiB), and the rest of the chunk reads as
+    /// zeros. That happens when the chunk's records end early in its first compression unit,
+    /// when none of its records past its first 4 KiB is whole with any cluster size, or when the
+    /// carve's decoding budget ran out before this chunk.
+    pub cluster_size: Option<u32>,
 }
 
 /// What [`CarvedEvtx::with_options`] scans the source for. Chunks are always carved.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Scan {
-    /// Chunks only, as evtx 0.16 carved.
+    /// Chunks only.
     ChunksOnly,
     /// Chunks and lone records, with templates from the carved chunks, the other lone records
     /// and the WEVT cache.
@@ -300,8 +297,8 @@ pub enum Scan {
     LoneRecordsAndManifests,
 }
 
-/// What [`CarvedEvtx::with_options`] scans for, and where it finds lone records' templates.
-/// The default scans for chunks, lone records and template manifests, without a WEVT cache.
+/// Options for [`CarvedEvtx::with_options`]. The default scans for chunks, lone records and
+/// template manifests, without a WEVT cache.
 ///
 /// # Example
 ///
@@ -313,50 +310,62 @@ pub enum Scan {
 /// let carved = CarvedEvtx::with_options(File::open("unallocated.bin")?, options)?;
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CarveOptions<'c> {
+#[derive(Debug, Clone, Default)]
+pub struct CarveOptions {
     scan: Scan,
     #[cfg(feature = "wevt_templates")]
-    wevt_cache: Option<&'c crate::wevt_templates::WevtCache>,
-    #[cfg(not(feature = "wevt_templates"))]
-    wevt_cache: std::marker::PhantomData<&'c ()>,
+    wevt_cache: Option<Arc<WevtCache>>,
 }
 
-impl<'c> CarveOptions<'c> {
-    /// The default options.
+impl CarveOptions {
+    /// Creates the default options.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// What to scan the source for. [`Scan::LoneRecordsAndManifests`] by default.
+    /// Sets what to scan the source for. The default is [`Scan::LoneRecordsAndManifests`].
     pub fn scan(mut self, scan: Scan) -> Self {
         self.scan = scan;
         self
     }
 
-    /// A WEVT cache to find lone records' templates in, after the carved chunks and the other
-    /// lone records, and before the template manifests in the source. It is used only while
-    /// [`CarvedEvtx::with_options`] runs, and only for lone records: give the parser its own
-    /// (`ParserSettings::wevt_cache`) for the records of carved chunks.
+    /// Sets a WEVT cache in which to look for lone records' templates, after the carved chunks
+    /// and the other lone records, and before the template manifests in the source. The cache
+    /// is used only by [`CarvedEvtx::with_options`], and only for lone records: pass it to the
+    /// parser too (`ParserSettings::wevt_cache`) for the records of carved chunks.
     #[cfg(feature = "wevt_templates")]
-    pub fn wevt_cache(mut self, cache: &'c crate::wevt_templates::WevtCache) -> Self {
-        self.wevt_cache = Some(cache);
+    pub fn wevt_cache(mut self, cache: Option<Arc<WevtCache>>) -> Self {
+        self.wevt_cache = cache;
         self
     }
+}
+
+/// A chunk of the virtual file, read whole (see [`CarvedEvtx::read_chunk`]).
+pub(crate) struct ChunkRead {
+    /// Its 64 KiB.
+    pub(crate) bytes: Vec<u8>,
+    /// The lone records left out of it, for a chunk of lone records.
+    pub(crate) left_out: Vec<LeftOut>,
 }
 
 impl<R: Read + Seek> CarvedEvtx<R> {
     /// Scans all of `source` with the default [`CarveOptions`]: for chunks, lone records and
     /// template manifests.
     ///
-    /// Fails only when nothing of the source can be read. Bytes that can't be read are
+    /// # Errors
+    ///
+    /// Fails only when nothing of the source can be read. Bytes that cannot be read are
     /// skipped and counted in [`unreadable_bytes`](Self::unreadable_bytes).
     pub fn new(source: R) -> io::Result<Self> {
         Self::with_options(source, CarveOptions::default())
     }
 
-    /// Scans all of `source` as `options` say. Fails as [`new`](Self::new) does.
-    pub fn with_options(mut source: R, options: CarveOptions<'_>) -> io::Result<Self> {
+    /// Scans all of `source` with `options`.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`new`](Self::new) does.
+    pub fn with_options(mut source: R, options: CarveOptions) -> io::Result<Self> {
         let source_len = source.seek(SeekFrom::End(0))?;
         let scan = |source: &mut R, lone: Option<&mut LoneSearch<'_, '_>>| {
             find_chunks(source, source_len, lone)
@@ -403,7 +412,7 @@ impl<R: Read + Seek> CarvedEvtx<R> {
         let sources = lone::Sources {
             carved: &carved,
             #[cfg(feature = "wevt_templates")]
-            wevt_cache: options.wevt_cache,
+            wevt_cache: options.wevt_cache.as_deref(),
             manifests: &manifests.templates,
         };
         let lone = lone::build(&mut source, source_len, lone_records, &sources);
@@ -412,7 +421,7 @@ impl<R: Read + Seek> CarvedEvtx<R> {
             .iter()
             .map(|record| record.event_record_id.saturating_add(1))
             .fold(next_record_id, u64::max);
-        let header = file_header(chunks.len() + lone.len(), next_record_id, true);
+        let header = crate::rewrite::file_header(chunks.len() + lone.len(), next_record_id, true);
         Ok(CarvedEvtx {
             source,
             offsets: chunks.iter().map(|chunk| chunk.stored.offset()).collect(),
@@ -430,14 +439,14 @@ impl<R: Read + Seek> CarvedEvtx<R> {
         })
     }
 
-    /// The records found outside every carved chunk, in the order found, with where each
-    /// one's templates came from. The virtual file holds them in chunks of their own, after the
-    /// carved chunks (see [Lone records](self#lone-records)).
+    /// Returns the records found outside every carved chunk, in the order found, with where
+    /// each one's templates came from. The virtual file contains them in chunks of their own,
+    /// after the carved chunks (see [Lone records](self#lone-records)).
     pub fn lone_records(&self) -> &[LoneRecord] {
         &self.lone.records
     }
 
-    /// The template manifests found in the source, in order. Empty unless the scan was
+    /// Returns the template manifests found in the source, in order. Empty unless the scan was
     /// [`Scan::LoneRecordsAndManifests`].
     ///
     /// ```no_run
@@ -448,7 +457,7 @@ impl<R: Read + Seek> CarvedEvtx<R> {
     /// for manifest in carved.template_manifests() {
     ///     eprintln!(
     ///         "a manifest at offset {} lists {} templates",
-    ///         manifest.offset, manifest.listed_template_count
+    ///         manifest.offset, manifest.template_count
     ///     );
     /// }
     /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -457,15 +466,16 @@ impl<R: Read + Seek> CarvedEvtx<R> {
         &self.manifests
     }
 
-    /// The lone records that were found but that the virtual file does not give, by reason.
+    /// Returns counts of the lone records that were found but that the virtual file does not
+    /// contain, by reason.
     ///
     /// Records too large for a chunk, and records that could not be read when the chunks were
     /// planned, are known after the scan. A chunk of lone records is written from the source
     /// each time it is read, and a record that can no longer be read as it was found is left
-    /// out then: its bytes in the chunk are zeros, and the parser reports an error there
-    /// unless it is the chunk's last record. So the count is complete only once the whole
-    /// virtual file has been read, as it has after a parser has given all its records. A
-    /// record is counted once however often its chunk is written.
+    /// out then: its bytes in the chunk are zeros, and the parser reports an error there unless
+    /// it is the chunk's last record. So the counts are complete only once the whole virtual
+    /// file has been read, as it has after a parser has yielded all its records. A record is
+    /// counted once however often its chunk is written.
     ///
     /// ```no_run
     /// use evtx::EvtxParser;
@@ -483,63 +493,151 @@ impl<R: Read + Seek> CarvedEvtx<R> {
         self.lone.losses()
     }
 
-    /// How many bytes of the source the scan skipped because they could not be read: each
-    /// 4 KiB page with an unreadable byte, and up to as much again after a run of them. After
-    /// 1 GiB in a row with nothing readable, the scan stops, and the rest of the source counts
-    /// here. Zero for a source that reads without errors.
+    /// Returns the number of bytes of the source that the scan skipped because they could not
+    /// be read: each 4 KiB page with an unreadable byte, and up to as much again after a run of
+    /// them. After 1 GiB in a row with nothing readable, the scan stops, and the rest of the
+    /// source counts here. Zero for a source that reads without errors.
     pub fn unreadable_bytes(&self) -> u64 {
         self.unreadable
     }
 
-    /// The source offset of each carved chunk, by chunk number. A parser error about chunk
-    /// `n` of the virtual file is about the chunk at `chunk_offsets()[n]`. The chunks of lone
-    /// records, which follow the carved chunks, are not listed: see
-    /// [`chunk_origin`](Self::chunk_origin) for every chunk.
+    /// Returns the source offset of each carved chunk, by chunk number. A parser error about
+    /// chunk `n` of the virtual file is about the chunk at `chunk_offsets()[n]`. The chunks of
+    /// lone records, which follow the carved chunks, are not listed: use
+    /// [`chunk_origins`](Self::chunk_origins) for every chunk.
     pub fn chunk_offsets(&self) -> &[u64] {
         &self.offsets
     }
 
-    /// How many chunks the virtual file holds: the carved chunks, then the chunks of lone
-    /// records.
-    pub fn chunk_count(&self) -> u64 {
-        (self.offsets.len() + self.lone.len()) as u64
-    }
-
-    /// Where chunk `n` of the virtual file came from, or `None` past the last chunk.
+    /// Returns an iterator over where each chunk of the virtual file came from, in order: the
+    /// carved chunks, then the chunks of lone records. Use `.nth(n)` for chunk `n`.
     ///
     /// ```no_run
     /// use evtx::carve::{CarvedEvtx, ChunkOrigin};
     /// use std::fs::File;
     ///
     /// let carved = CarvedEvtx::new(File::open("disk.img")?)?;
-    /// for n in 0..carved.chunk_count() {
-    ///     match carved.chunk_origin(n) {
-    ///         Some(ChunkOrigin::Raw { offset, extents, .. }) if extents.len() > 1 => {
-    ///             eprintln!("chunk {n} at {offset} was put together from {extents:?}")
-    ///         }
-    ///         Some(ChunkOrigin::Lznt1 { offset, cluster_size, .. }) => {
-    ///             eprintln!("chunk {n} was decoded from LZNT1 data at {offset} ({cluster_size:?})")
-    ///         }
-    ///         _ => {}
+    /// for (n, origin) in carved.chunk_origins().enumerate() {
+    ///     if let ChunkOrigin::Carved(chunk) = origin
+    ///         && chunk.is_reassembled()
+    ///     {
+    ///         eprintln!("chunk {n} at {} was reassembled from {:?}", chunk.offset, chunk.extents)
     ///     }
     /// }
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn chunk_origin(&self, n: u64) -> Option<ChunkOrigin<'_>> {
-        let n = usize::try_from(n).ok()?;
-        let Some(chunk) = self.chunks.get(n) else {
-            return (n - self.chunks.len() < self.lone.len()).then_some(ChunkOrigin::LoneRecords);
-        };
-        let (offset, extents) = (self.offsets[n], chunk.stored.extents());
-        Some(match chunk.stored.layout() {
-            None => ChunkOrigin::Raw { offset, extents },
-            Some(layout) => ChunkOrigin::Lznt1 {
-                offset,
-                extents,
-                compressed_len: layout.input_len as u64,
-                cluster_size: layout.units.map(|units| units.clusters.size),
-            },
+    pub fn chunk_origins(&self) -> impl ExactSizeIterator<Item = ChunkOrigin<'_>> + '_ {
+        let carved = self
+            .chunks
+            .iter()
+            .zip(&self.offsets)
+            .map(|(chunk, &offset)| {
+                ChunkOrigin::Carved(CarvedChunk {
+                    offset,
+                    extents: chunk.stored.extents(),
+                    compression: chunk.stored.layout().map(|layout| NtfsCompression {
+                        compressed_len: layout.input_len as u64,
+                        cluster_size: layout.units.map(|units| units.clusters.size),
+                    }),
+                })
+            });
+        let lone = std::iter::repeat_n(ChunkOrigin::LoneRecords, self.lone.len());
+        ExactChain(carved, lone)
+    }
+
+    /// Reads chunk `index` of the virtual file whole: the bytes that a read of the virtual
+    /// file returns, and for a chunk of lone records, the records left out of it. A chunk of
+    /// lone records is written again each time.
+    pub(crate) fn read_chunk(&mut self, index: usize) -> io::Result<ChunkRead> {
+        if let Some(lone) = index.checked_sub(self.chunks.len()) {
+            let (bytes, left_out) = self
+                .lone
+                .write_chunk(&mut self.source, self.source_len, lone);
+            return Ok(ChunkRead { bytes, left_out });
+        }
+        let mut bytes = vec![0u8; EVTX_CHUNK_SIZE];
+        let held = self.chunks[index].held;
+        if self.chunks[index].stored.layout().is_none() {
+            let Carved { held, stored } = &self.chunks[index];
+            stored.read_raw(&mut self.source, *held, 0..*held, &mut bytes[..*held])?;
+        } else {
+            let chunk = self.decompressed(index, EVTX_CHUNK_SIZE)?;
+            bytes[..held].copy_from_slice(&chunk[..held]);
+        }
+        Ok(ChunkRead {
+            bytes,
+            left_out: Vec::new(),
         })
+    }
+
+    /// The number of chunks in the virtual file.
+    pub(crate) fn chunk_count(&self) -> usize {
+        self.chunks.len() + self.lone.len()
+    }
+
+    /// The lone records left out of the virtual file when its chunks were planned.
+    pub(crate) fn planning_losses(&self) -> LoneRecordLosses {
+        self.lone.planning_losses()
+    }
+
+    /// CLI-internal: renders the records of each chunk into one buffer per chunk, as
+    /// `EvtxParser::chunks_json_bytes` does for this virtual file, in the same order. A lone
+    /// record left out of its chunk yields no error: [`lone_record_losses`](Self::lone_record_losses)
+    /// counts it. Not part of the supported public API.
+    #[doc(hidden)]
+    pub fn rendered_chunks(
+        &mut self,
+        settings: crate::ParserSettings,
+        json: bool,
+        record_numbers: bool,
+    ) -> crate::err::Result<impl Iterator<Item = crate::RenderedChunk> + '_> {
+        self.seek(SeekFrom::Start(0))?;
+        let oldest = crate::EvtxParser::from_read_seek(&mut *self)?.oldest_chunk() as usize;
+        let validate = settings.validate_checksums;
+        let count = self.chunk_count();
+        let mut order = (oldest..count).chain(0..oldest);
+        let chunks = std::iter::from_fn(move || {
+            loop {
+                let n = order.next()?;
+                let number = n as u64;
+                let read = match self.read_chunk(n) {
+                    Ok(read) => read,
+                    Err(err) => {
+                        let err = crate::err::ChunkError::FailedToReadChunk(err);
+                        return Some((
+                            Err(crate::err::EvtxError::chunk(number, err)),
+                            number,
+                            vec![],
+                        ));
+                    }
+                };
+                let left_out: Vec<u64> =
+                    read.left_out.iter().map(|r| u64::from(r.offset)).collect();
+                match crate::evtx_parser::chunk_from_bytes(read.bytes, number, validate) {
+                    Ok(None) => continue,
+                    Ok(Some(chunk)) => return Some((Ok(chunk), number, left_out)),
+                    Err(err) => return Some((Err(err), number, left_out)),
+                }
+            }
+        });
+        Ok(crate::evtx_parser::rendered_chunks_over(
+            Arc::new(settings),
+            chunks,
+            json,
+            record_numbers,
+            |rendered, left_out: Vec<u64>| {
+                if !left_out.is_empty() {
+                    rendered.items.retain(|item| {
+                        !matches!(
+                            item,
+                            crate::RenderedChunkItem::Failed(
+                                crate::err::EvtxError::FailedToReadRecordAt { offset, .. }
+                            ) if left_out.contains(offset)
+                        )
+                    });
+                }
+            },
+        ))
     }
 
     /// Compressed chunk `index`, of which the bytes up to `end` are read: decoded from the
@@ -605,7 +703,7 @@ impl<R: Read + Seek> Read for CarvedEvtx<R> {
                 }
                 // Written when it is read, and kept until another one is.
                 if !written {
-                    let chunk = self
+                    let (chunk, _) = self
                         .lone
                         .write_chunk(&mut self.source, self.source_len, lone);
                     self.lone_chunk = Some((lone, chunk));
@@ -646,6 +744,29 @@ impl<R: Read + Seek> Seek for CarvedEvtx<R> {
         self.position = position;
         Ok(position)
     }
+}
+
+/// Two iterators one after the other, whose lengths are known.
+struct ExactChain<A, B>(A, B);
+
+impl<T, A: ExactSizeIterator<Item = T>, B: ExactSizeIterator<Item = T>> Iterator
+    for ExactChain<A, B>
+{
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        self.0.next().or_else(|| self.1.next())
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.0.len() + self.1.len();
+        (len, Some(len))
+    }
+}
+
+impl<T, A: ExactSizeIterator<Item = T>, B: ExactSizeIterator<Item = T>> ExactSizeIterator
+    for ExactChain<A, B>
+{
 }
 
 /// What tells two chunks apart: see [`chunk_identity`].
@@ -811,7 +932,7 @@ impl Found {
     }
 
     /// The chunks kept, in order, and what finding lone records' templates needs of each.
-    fn finish(self) -> (Vec<Carved>, Vec<lone::CarvedChunk>) {
+    fn finish(self) -> (Vec<Carved>, Vec<lone::KnownChunk>) {
         let kept: Vec<Entry> = self
             .entries
             .into_iter()
@@ -819,7 +940,7 @@ impl Found {
             .collect();
         let tables = kept
             .iter()
-            .map(|entry| lone::CarvedChunk {
+            .map(|entry| lone::KnownChunk {
                 carved: entry.carved.clone(),
                 ids: entry.header.record_id_range(),
                 templates: entry.templates.clone(),
@@ -1410,28 +1531,6 @@ fn chunk_identity(chunk: &[u8], header: &EvtxChunkHeader, verdict: &Verdict) -> 
         checksum_ieee(&chunk[..live])
     };
     (crc32, range)
-}
-
-/// A file header for `chunk_count` chunks: the oldest chunk is the first. A log of carved chunks
-/// is marked `dirty`, since it wasn't closed.
-pub(crate) fn file_header(chunk_count: usize, next_record_id: u64, dirty: bool) -> Vec<u8> {
-    let mut file_header = vec![0u8; EVTX_FILE_HEADER_SIZE];
-    file_header[..8].copy_from_slice(b"ElfFile\0");
-    let last_chunk = chunk_count.saturating_sub(1) as u64;
-    file_header[16..24].copy_from_slice(&last_chunk.to_le_bytes());
-    file_header[24..32].copy_from_slice(&next_record_id.to_le_bytes());
-    file_header[32..36].copy_from_slice(&128u32.to_le_bytes());
-    file_header[36..38].copy_from_slice(&1u16.to_le_bytes());
-    file_header[38..40].copy_from_slice(&3u16.to_le_bytes());
-    file_header[40..42].copy_from_slice(&(EVTX_FILE_HEADER_SIZE as u16).to_le_bytes());
-    // The parser counts the chunks from the file size, past what fits here.
-    let chunk_count = u16::try_from(chunk_count).unwrap_or(u16::MAX);
-    file_header[42..44].copy_from_slice(&chunk_count.to_le_bytes());
-    // DIRTY.
-    file_header[120..124].copy_from_slice(&u32::from(dirty).to_le_bytes());
-    let checksum = checksum_ieee(&file_header[..120]);
-    file_header[124..128].copy_from_slice(&checksum.to_le_bytes());
-    file_header
 }
 
 #[cfg(test)]

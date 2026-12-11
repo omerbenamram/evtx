@@ -37,6 +37,7 @@ mod evtx_file_header;
 mod evtx_parser;
 mod evtx_record;
 mod guid;
+mod rewrite;
 mod string_cache;
 mod utils;
 

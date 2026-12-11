@@ -1,3 +1,4 @@
+use crate::plural;
 use anyhow::{Context, Result};
 use bitflags::Flags;
 use bitflags::parser::WriteHex;
@@ -211,10 +212,6 @@ fn write_info(file: &mut (impl Read + Seek), out: &mut impl Write) -> Result<()>
         plural(failing, "chunk fails", "chunks fail"),
     )?;
     Ok(())
-}
-
-fn plural(count: u64, one: &'static str, many: &'static str) -> &'static str {
-    if count == 1 { one } else { many }
 }
 
 /// The names of the flags set, then any bits evtx doesn't define, in hex.

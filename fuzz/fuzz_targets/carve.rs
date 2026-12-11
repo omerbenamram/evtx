@@ -2,45 +2,60 @@
 
 use evtx::EvtxParser;
 use evtx::carve::{CarvedEvtx, ChunkOrigin};
+use evtx::rebuild::{CarveInput, EvtxInput, Rebuild};
 use libfuzzer_sys::fuzz_target;
 use std::io::Cursor;
 
 // Raw data to carve chunks from, raw or NTFS-compressed (LZNT1), with chunks split across
 // fragments put together, lone records and the template manifests they find templates in,
-// and each record carved as JSON.
+// and each record carved as JSON. Then the data rebuilt, as a carve and as an EVTX file,
+// whose header can be damaged: each input's counts balance.
 fuzz_target!(|data: &[u8]| {
-    let Ok(carved) = CarvedEvtx::new(Cursor::new(data.to_vec())) else {
+    let Ok(mut carved) = CarvedEvtx::new(Cursor::new(data.to_vec())) else {
         return;
     };
     let _ = carved.template_manifests().len();
     let _ = carved.lone_record_losses().total();
-    let carved_chunks = carved.chunk_offsets().len() as u64;
-    for n in 0..carved.chunk_count() {
-        match carved.chunk_origin(n).unwrap() {
-            ChunkOrigin::Raw {
-                offset, extents, ..
-            } => {
+    let carved_chunks = carved.chunk_offsets().len();
+    let origins = carved.chunk_origins();
+    let count = origins.len();
+    for (n, origin) in origins.enumerate() {
+        match origin {
+            ChunkOrigin::Carved(chunk) => {
                 assert!(n < carved_chunks);
-                assert_eq!(extents[0].start, offset);
-            }
-            ChunkOrigin::Lznt1 {
-                extents,
-                compressed_len,
-                ..
-            } => {
-                assert!(n < carved_chunks);
-                let len: u64 = extents.iter().map(|extent| extent.end - extent.start).sum();
-                assert!(compressed_len <= len);
+                assert_eq!(chunk.offset, carved.chunk_offsets()[n]);
+                match chunk.compression {
+                    None => assert_eq!(chunk.extents[0].start, chunk.offset),
+                    Some(compression) => {
+                        let len: u64 = chunk.extents.iter().map(|e| e.end - e.start).sum();
+                        assert!(compression.compressed_len <= len);
+                    }
+                }
             }
             ChunkOrigin::LoneRecords => assert!(n >= carved_chunks),
             _ => {}
         }
     }
-    assert!(carved.chunk_origin(carved.chunk_count()).is_none());
-    let Ok(mut parser) = EvtxParser::from_read_seek(carved) else {
+    assert!(count >= carved_chunks);
+    if let Ok(mut parser) = EvtxParser::from_read_seek(&mut carved) {
+        for record in parser.records_json() {
+            let _ = record;
+        }
+    }
+    let Ok(rebuilt) = Rebuild::new()
+        .threads(1)
+        .input(CarveInput::new("carve", &mut carved))
+        .input(EvtxInput::reader("file", Cursor::new(data)))
+        .write_to_memory()
+    else {
         return;
     };
-    for record in parser.records_json() {
-        let _ = record;
+    let report = &rebuilt.report;
+    for input in &report.inputs {
+        assert_eq!(
+            input.records,
+            input.written + input.duplicates + input.losses.total()
+        );
     }
+    assert_eq!(rebuilt.files.len(), report.files().count());
 });

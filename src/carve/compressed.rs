@@ -206,16 +206,14 @@ pub(super) fn unit_start(bytes: &[u8]) -> bool {
     let Some(header) = lznt1::parse_header(u16::from_le_bytes([low, high])) else {
         return false;
     };
-    let (compressed, len) = (
-        header.encoding == lznt1::Encoding::Compressed,
-        header.payload_len,
-    );
-    if compressed && bytes.get(2).is_none_or(|flags| flags & 1 != 0) {
-        return false;
+    match header.encoding {
+        lznt1::Encoding::Compressed if bytes.get(2).is_none_or(|flags| flags & 1 != 0) => {
+            return false;
+        }
+        lznt1::Encoding::Stored if header.payload_len != SUB_BLOCK_SIZE => return false,
+        _ => {}
     }
-    if !compressed && len != SUB_BLOCK_SIZE {
-        return false;
-    }
+    let len = header.payload_len;
     match bytes.get(2 + len..4 + len) {
         Some(&[0, 0]) => true,
         Some(&[low, high]) => lznt1::parse_header(u16::from_le_bytes([low, high])).is_some(),
@@ -489,7 +487,7 @@ mod tests {
     use crate::evtx_parser::EVTX_FILE_HEADER_SIZE;
     use crate::{EvtxParser, ParserSettings};
 
-    /// What [`CarvedEvtx::chunk_origin`] says of a chunk decoded from LZNT1 data.
+    /// What [`CarvedEvtx::chunk_origins`] says of a chunk decoded from LZNT1 data.
     #[derive(Debug, PartialEq, Eq)]
     struct Lznt1Chunk {
         offset: u64,
@@ -499,16 +497,11 @@ mod tests {
 
     /// Chunk `n` of `carved`, if it was decoded from LZNT1 data.
     fn compressed_chunk<R: Read + Seek>(carved: &CarvedEvtx<R>, n: u64) -> Option<Lznt1Chunk> {
-        match carved.chunk_origin(n)? {
-            ChunkOrigin::Lznt1 {
-                offset,
-                compressed_len,
-                cluster_size,
-                ..
-            } => Some(Lznt1Chunk {
-                offset,
-                compressed_len,
-                cluster_size,
+        match carved.chunk_origins().nth(usize::try_from(n).ok()?)? {
+            ChunkOrigin::Carved(chunk) => chunk.compression.map(|compression| Lznt1Chunk {
+                offset: chunk.offset,
+                compressed_len: compression.compressed_len,
+                cluster_size: compression.cluster_size,
             }),
             _ => None,
         }
@@ -738,8 +731,11 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].offset, at);
         assert_eq!(
-            found[0].template.origin,
-            crate::carve::TemplateOrigin::CarvedChunk { chunk_offset }
+            found[0].template,
+            crate::carve::LoneTemplate::Matched {
+                origin: crate::carve::TemplateOrigin::CarvedChunk { chunk_offset },
+                matched_by: crate::carve::MatchedBy::IdAndValueTypes,
+            }
         );
 
         // It renders as the record of the log does, with its names.
