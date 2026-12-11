@@ -736,6 +736,8 @@ struct Shared {
     bad: std::rc::Rc<std::cell::Cell<std::ops::Range<u64>>>,
     /// How many reads there were.
     reads: std::rc::Rc<std::cell::Cell<usize>>,
+    /// A byte to change, and after how many more reads that cover it.
+    flip: std::rc::Rc<std::cell::Cell<Option<(usize, u32)>>>,
     pos: u64,
 }
 
@@ -745,6 +747,7 @@ impl Shared {
             data: std::rc::Rc::new(std::cell::RefCell::new(data)),
             bad: Default::default(),
             reads: Default::default(),
+            flip: Default::default(),
             pos: 0,
         }
     }
@@ -757,6 +760,16 @@ impl std::io::Read for Shared {
         self.bad.set(bad.clone());
         if self.pos < bad.end && bad.start < self.pos + buf.len() as u64 {
             return Err(std::io::Error::other("bad sector"));
+        }
+        if let Some((byte, after)) = self.flip.get()
+            && (self.pos as usize..self.pos as usize + buf.len()).contains(&byte)
+        {
+            if after == 0 {
+                self.data.borrow_mut()[byte] ^= 0xff;
+                self.flip.set(None);
+            } else {
+                self.flip.set(Some((byte, after - 1)));
+            }
         }
         let data = self.data.borrow();
         let at = (self.pos as usize).min(data.len());
@@ -834,28 +847,33 @@ fn a_lone_record_whose_template_others_use_can_be_left_out() {
 #[test]
 fn printing_a_carve_counts_a_lone_record_left_out_once() {
     // `evtx_dump --carve` prints the chunks that `rendered_chunks` gives, and adds the lone
-    // records left out. A record left out of its chunk is no parser error there as well.
-    let (image, ends) = ten_lone_records();
-    let source = Shared::new(image);
-    let data = source.data.clone();
-    let mut carved = CarvedEvtx::new(source).unwrap();
-    data.borrow_mut()[ends[3] - 4 - 1 - 1] ^= 0xff;
-    let settings = ParserSettings::new().num_threads(1);
-    let (mut ids, mut errors) = (Vec::new(), 0);
-    for chunk in carved.rendered_chunks(settings, true, false).unwrap() {
-        for item in &chunk.items {
-            match item {
-                evtx::RenderedChunkItem::Record {
-                    event_record_id, ..
-                } => ids.push(*event_record_id),
-                evtx::RenderedChunkItem::Failed(_) => errors += 1,
+    // records left out. A record left out of its chunk is no parser error there as well. The
+    // chunk's CRC32s are the carve's, so checking them does not leave the others out.
+    for validate in [false, true] {
+        let (image, ends) = ten_lone_records();
+        let source = Shared::new(image);
+        let data = source.data.clone();
+        let mut carved = CarvedEvtx::new(source).unwrap();
+        data.borrow_mut()[ends[3] - 4 - 1 - 1] ^= 0xff;
+        let settings = ParserSettings::new()
+            .num_threads(1)
+            .validate_checksums(validate);
+        let (mut ids, mut errors) = (Vec::new(), 0);
+        for chunk in carved.rendered_chunks(settings, true, false).unwrap() {
+            for item in &chunk.items {
+                match item {
+                    evtx::RenderedChunkItem::Record {
+                        event_record_id, ..
+                    } => ids.push(*event_record_id),
+                    evtx::RenderedChunkItem::Failed(_) => errors += 1,
+                }
             }
         }
+        let expected: Vec<u64> = (1..=10).filter(|&id| id != 4).collect();
+        assert_eq!(ids, expected, "validate {validate}");
+        assert_eq!(errors, 0);
+        assert_eq!(carved.lone_record_losses().total(), 1);
     }
-    let expected: Vec<u64> = (1..=10).filter(|&id| id != 4).collect();
-    assert_eq!(ids, expected);
-    assert_eq!(errors, 0);
-    assert_eq!(carved.lone_record_losses().total(), 1);
 }
 
 /// Ten lone records with 50 bytes of noise after each, and where each ends.
@@ -1406,4 +1424,53 @@ fn many_fake_template_manifests_carve_in_linear_time() {
             .all(|m| m.template_count == 1)
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(60));
+}
+
+#[test]
+fn a_rebuild_counts_a_lone_record_that_changes_between_its_reads() {
+    // Record 4 reads as found when the rebuild first reads its chunk, and has changed when it
+    // reads the chunk again to write the record: the carve leaves it out of the chunk, and the
+    // rebuild counts it as lost instead of writing what is left of it.
+    use evtx::rebuild::{CarveInput, Rebuild};
+    let (image, ends) = ten_lone_records();
+    let source = Shared::new(image);
+    let flip = source.flip.clone();
+    let mut carved = CarvedEvtx::new(source).unwrap();
+    assert_eq!(carved.lone_records().len(), 10);
+    flip.set(Some((ends[3] - 4 - 1 - 1, 1)));
+    let rebuilt = Rebuild::new()
+        .threads(1)
+        .input(CarveInput::new("image", &mut carved))
+        .write_to_memory()
+        .unwrap();
+    let input = &rebuilt.report.inputs[0];
+    assert!(flip.get().is_none(), "the record was not read twice");
+    assert_eq!(input.records, 10, "{input:?}");
+    assert_eq!(input.written, 9, "{input:?}");
+    assert_eq!(input.losses.lone_records.changed, 1, "{input:?}");
+    assert_eq!(input.losses.total(), 1, "{input:?}");
+    let written: u64 = rebuilt.report.files().map(|file| file.records).sum();
+    assert_eq!(written, 9);
+}
+
+#[test]
+fn a_rebuild_that_checks_crc32s_keeps_a_chunk_of_lone_records_with_one_left_out() {
+    // The chunk keeps the header planned for it, whose CRC32 no longer matches once a record
+    // is left out: the carve wrote that header, so its CRC32 says nothing about the source.
+    use evtx::rebuild::{CarveInput, Rebuild};
+    let (image, ends) = ten_lone_records();
+    let source = Shared::new(image);
+    let data = source.data.clone();
+    let mut carved = CarvedEvtx::new(source).unwrap();
+    data.borrow_mut()[ends[3] - 4 - 1 - 1] ^= 0xff;
+    let rebuilt = Rebuild::new()
+        .validate_checksums(true)
+        .input(CarveInput::new("image", &mut carved))
+        .write_to_memory()
+        .unwrap();
+    let input = &rebuilt.report.inputs[0];
+    assert_eq!(input.unreadable_chunks, 0, "{input:?}");
+    assert_eq!(input.records, 10, "{input:?}");
+    assert_eq!(input.written, 9, "{input:?}");
+    assert_eq!(input.losses.lone_records.changed, 1, "{input:?}");
 }

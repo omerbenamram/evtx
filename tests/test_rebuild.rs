@@ -1516,6 +1516,7 @@ fn a_rebuild_says_which_kinds_of_input_contained_each_record() {
     let rebuilt = Rebuild::new()
         .input(EvtxInput::reader("damaged copy", Cursor::new(damaged)))
         .input(CarveInput::new("image", &mut carved))
+        .chunk_provenance(true)
         .write_to_memory()
         .unwrap();
     let report = &rebuilt.report;
@@ -1804,5 +1805,133 @@ fn a_rebuild_writes_the_same_bytes_on_every_run() {
         let again = run(threads);
         assert_eq!(again.1, first.1, "{threads} threads");
         assert!(again.0 == first.0, "{threads} threads: the files differ");
+    }
+}
+
+/// `chunk` with its events CRC32 changed, so that it no longer matches.
+fn with_bad_events_crc(chunk: &[u8]) -> Vec<u8> {
+    let mut chunk = chunk.to_vec();
+    chunk[52] ^= 0xff;
+    chunk
+}
+
+#[test]
+fn checking_crc32s_leaves_out_an_evtx_chunk_whose_crc32_does_not_match() {
+    let log = sample("security.evtx");
+    let chunks = chunks_of(&log);
+    let mut damaged = log[..EVTX_FILE_HEADER_SIZE].to_vec();
+    for (n, chunk) in chunks.iter().enumerate() {
+        if n == 1 {
+            damaged.extend(with_bad_events_crc(chunk));
+        } else {
+            damaged.extend_from_slice(chunk);
+        }
+    }
+    let all: u64 = chunks.iter().map(|chunk| records_in(chunk)).sum();
+    for (validate, unreadable_chunks, written) in
+        [(false, 0, all), (true, 1, all - records_in(chunks[1]))]
+    {
+        let report = rebuild_evtx(damaged.clone())
+            .validate_checksums(validate)
+            .write_to_memory()
+            .unwrap()
+            .report;
+        check_balance(&report);
+        let input = &report.inputs[0];
+        assert_eq!(
+            input.unreadable_chunks, unreadable_chunks,
+            "{validate}: {input:?}"
+        );
+        assert_eq!(input.written, written, "{validate}: {input:?}");
+        assert_eq!(report.is_incomplete(), validate);
+    }
+}
+
+#[test]
+fn a_record_that_changed_between_the_two_reads_is_not_written() {
+    // The second time the log is opened, the records of its second chunk are zeros: they are
+    // not written as empty records, but counted as not rewritten.
+    let log = sample("security.evtx");
+    let chunks = chunks_of(&log);
+    let mut changed = log.clone();
+    let second = EVTX_FILE_HEADER_SIZE + EVTX_CHUNK_SIZE;
+    changed[second + EVTX_CHUNK_HEADER_SIZE..second + EVTX_CHUNK_SIZE].fill(0);
+    let opened = std::cell::Cell::new(0);
+    let rebuilt = Rebuild::new()
+        .input(EvtxInput::open_with("log", || {
+            opened.set(opened.get() + 1);
+            Ok(Cursor::new(if opened.get() == 1 {
+                log.clone()
+            } else {
+                changed.clone()
+            }))
+        }))
+        .write_to_memory()
+        .unwrap();
+    assert!(opened.get() >= 2);
+    let report = &rebuilt.report;
+    check_balance(report);
+    let input = &report.inputs[0];
+    assert_eq!(
+        input.losses.not_rewritten,
+        records_in(chunks[1]),
+        "{input:?}"
+    );
+    assert!(report.is_incomplete());
+    let files = parse_files(&rebuilt, encoding_rs::WINDOWS_1252);
+    let written: usize = files.values().map(Vec::len).sum();
+    assert_eq!(written as u64, input.written);
+}
+
+#[test]
+fn an_input_that_is_not_an_evtx_file_is_an_error() {
+    for data in [b"some notes\n".to_vec(), Vec::new(), vec![0; 70_000]] {
+        let report = rebuild_evtx(data.clone()).write_to_memory().unwrap().report;
+        let input = &report.inputs[0];
+        assert!(input.error.is_some(), "{} bytes: {input:?}", data.len());
+        assert!(report.is_incomplete());
+    }
+}
+
+#[test]
+fn the_report_of_a_rebuild_that_stopped_says_why_in_full() {
+    let log = sample("security.evtx");
+    let source = FailsAfter {
+        limit: log.len() + 8 * EVTX_CHUNK_SIZE,
+        inner: Cursor::new(log),
+        read: 0,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    Rebuild::new()
+        .input(EvtxInput::reader("failing disk", source))
+        .write_to(&OutputDir::new(dir.path()))
+        .unwrap_err();
+    let json: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(dir.path().join(evtx::rebuild::REPORT_FILE_NAME)).unwrap(),
+    )
+    .unwrap();
+    let error = json["error"].as_str().unwrap();
+    assert!(error.contains("the disk is gone"), "{error}");
+}
+
+#[test]
+fn the_records_of_each_chunk_of_a_carve_are_listed_when_asked() {
+    let log = sample("security.evtx");
+    let mut image = noise(1000, 9);
+    image.extend_from_slice(&log[EVTX_FILE_HEADER_SIZE..]);
+    for provenance in [false, true] {
+        let mut carved = CarvedEvtx::new(Cursor::new(image.clone())).unwrap();
+        let report = rebuild_carve(&mut carved)
+            .chunk_provenance(provenance)
+            .write_to_memory()
+            .unwrap()
+            .report;
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(!report.inputs[0].chunks.is_empty(), provenance);
+        assert_eq!(
+            json["inputs"][0].get("chunks").is_some(),
+            provenance,
+            "{json}"
+        );
     }
 }

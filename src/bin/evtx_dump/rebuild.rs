@@ -40,8 +40,9 @@ pub fn command() -> Command {
             lost.
 
             An EVTX input can be damaged: if its file header can't be read, its chunks are
-            read anyway. An input that can't be read at all is reported, and the others are
-            rebuilt. DIR is created if needed; if it contains files, asks before replacing
+            read anyway. An input that can't be read at all, or that is no EVTX file, is
+            reported, and the others are rebuilt; so is a --carve source that can't be opened
+            or carved. DIR is created if needed; if it contains files, asks before replacing
             those with the same names, unless --no-confirm-overwrite. It never replaces an
             input, a --carve source or the --wevt-cache.
         "#
@@ -113,6 +114,12 @@ pub fn command() -> Command {
                 .help("A WEVT template cache file (`.wevtcache`) in which --carve looks for the templates of records outside every chunk."),
         )
         .arg(
+            Arg::new("chunk-provenance")
+                .long("chunk-provenance")
+                .action(ArgAction::SetTrue)
+                .help("List in the report, for each --carve source, the records found in each of its chunks and how many of them no INPUT has."),
+        )
+        .arg(
             Arg::new("verbose")
                 .short('v')
                 .action(ArgAction::Count)
@@ -148,33 +155,33 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
     let wevt_cache = wevt_cache_path
         .map(|path| evtx::wevt_templates::WevtCache::load(path).map(Arc::new))
         .transpose()?;
-    let mut carves = Vec::new();
-    for path in &carve_paths {
-        let source =
-            File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
-        let options = CarveOptions::new().wevt_cache(wevt_cache.clone());
-        let carved = CarvedEvtx::with_options(source, options)
-            .with_context(|| format!("Failed to carve chunks from {}", path.display()))?;
-        if !describe_carve(path, &carved) {
-            eprintln!(
-                "warning: no EVTX chunks or records were found in {}",
-                path.display()
-            );
-        }
-        carves.push(carved);
-    }
-
     let threads: u32 = *matches.get_one("num-threads").expect("has default");
     let mut rebuild = Rebuild::new()
         .threads(threads as usize)
         .recover_records(matches.get_flag("recover-records"))
         .validate_checksums(matches.get_flag("validate-checksums"))
-        .ansi_codec(*matches.get_one("ansi-codec").expect("has default"));
+        .ansi_codec(*matches.get_one("ansi-codec").expect("has default"))
+        .chunk_provenance(matches.get_flag("chunk-provenance"));
     for path in evtx_paths {
         rebuild = rebuild.input(EvtxInput::path(path));
     }
-    for (path, carved) in carve_paths.iter().zip(&mut carves) {
-        rebuild = rebuild.input(CarveInput::new(path.display().to_string(), carved));
+    // A source that can't be opened or carved is reported as an input that can't be read.
+    for path in carve_paths {
+        let wevt_cache = wevt_cache.clone();
+        rebuild = rebuild.input(CarveInput::open_with(
+            path.display().to_string(),
+            move || {
+                let options = CarveOptions::new().wevt_cache(wevt_cache);
+                let carved = CarvedEvtx::with_options(File::open(path)?, options)?;
+                if !describe_carve(path, &carved) {
+                    eprintln!(
+                        "warning: no EVTX chunks or records were found in {}",
+                        path.display()
+                    );
+                }
+                Ok(carved)
+            },
+        ));
     }
     let report = match rebuild.write_to(&dir) {
         Ok(report) => report,

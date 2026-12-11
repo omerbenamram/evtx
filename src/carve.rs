@@ -594,6 +594,9 @@ impl<R: Read + Seek> CarvedEvtx<R> {
         self.seek(SeekFrom::Start(0))?;
         let oldest = crate::EvtxParser::from_read_seek(&mut *self)?.oldest_chunk() as usize;
         let validate = settings.validate_checksums;
+        // A chunk of lone records has the header and CRC32s that the carve wrote, which say
+        // nothing of the evidence: only carved chunks are checked.
+        let carved_chunks = self.chunks.len();
         let count = self.chunk_count();
         let mut order = (oldest..count).chain(0..oldest);
         let chunks = std::iter::from_fn(move || {
@@ -613,7 +616,11 @@ impl<R: Read + Seek> CarvedEvtx<R> {
                 };
                 let left_out: Vec<u64> =
                     read.left_out.iter().map(|r| u64::from(r.offset)).collect();
-                match crate::evtx_parser::chunk_from_bytes(read.bytes, number, validate) {
+                match crate::evtx_parser::chunk_from_bytes(
+                    read.bytes,
+                    number,
+                    validate && n < carved_chunks,
+                ) {
                     Ok(None) => continue,
                     Ok(Some(chunk)) => return Some((Ok(chunk), number, left_out)),
                     Err(err) => return Some((Err(err), number, left_out)),

@@ -1,4 +1,7 @@
-use crate::plural;
+use std::fs::File;
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
+
 use anyhow::{Context, Result};
 use bitflags::Flags;
 use bitflags::parser::WriteHex;
@@ -8,9 +11,8 @@ use evtx::{
     EvtxFileHeader, HeaderFlags,
 };
 use indoc::indoc;
-use std::fs::File;
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+
+use crate::plural;
 
 pub fn command() -> Command {
     Command::new("info")

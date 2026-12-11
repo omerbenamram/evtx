@@ -68,20 +68,28 @@ and this project adheres to
   ones were written), how many records came from whole chunks, NTFS-compressed chunks, chunk
   slack and records outside every chunk (`sources`), how many were found only in EVTX inputs,
   only in carves, or in both (`found_in`), and how many came from each input. Under `inputs`,
-  for each input its label (its path), kind, the error if it could not be read at all, whether
-  its file header was damaged, and its records: `records` = `written` + `duplicates` +
-  `losses`, with the losses by reason (unreadable, not rewritten, too large, over the file
-  limit, and the lone records that the carve left out); for a carve, its unreadable source
-  bytes and, for each chunk of its virtual file, its records and those of them found in no
-  EVTX input. Then `records_left_out`, `incomplete`, and `error` when the rebuild stopped.
+  for each input its label (its path), kind, the error if it could not be read at all (with
+  each error under it), whether its file header was damaged, and its records: `records` =
+  `written` + `duplicates` + `losses`, with the losses by reason (unreadable, not rewritten,
+  too large, over the file limit, and the lone records that the carve left out, also those of
+  a chunk that can't be parsed); for a carve, its unreadable source bytes and, with
+  `--chunk-provenance`, for each chunk of its virtual file its records and those of them found
+  in no EVTX input. A record that is not the same when it is read the second time (its header
+  no longer has its ID and time, or the carve leaves it out) is not written, and is counted.
+  Then `records_left_out`, `incomplete`, and `error` when the rebuild stopped.
   stderr has a short summary of it, and a warning when `DIR` holds other `.evtx` files that
   the report does not list. The run exits with 3 exactly when the report says `incomplete`:
   an input could not be read, or records, chunks or source bytes were lost; not for IDs missing
-  between the records found. An input that can't be read does not stop the others.
+  between the records found. An input that can't be read does not stop the others; nor does
+  an input that is no EVTX file (a damaged header and no chunk after it), or a `--carve`
+  source that can't be opened or carved: each is reported with its error.
   `rebuild` asks before it writes into a directory that holds files, and
   `--no-confirm-overwrite` skips the question. It takes `--recover-records`,
-  `--validate-checksums`, `--threads`, `--ansi-codec`, `-v`, and `--wevt-cache` with
-  `--carve`. Each file's name is reserved first, by creating it empty, which fails if a file
+  `--validate-checksums`, `--threads`, `--ansi-codec`, `--chunk-provenance`, `-v`, and
+  `--wevt-cache` with `--carve`. `--validate-checksums` skips the chunks of EVTX inputs and
+  carves whose CRC32s do not match, but not the chunks that a carve writes for lone records,
+  whose CRC32s are the carve's own; `evtx_dump --carve --validate-checksums` does the same.
+  Each file's name is reserved first, by creating it empty, which fails if a file
   has the name unless replacing was confirmed; the file is written under a temporary name
   ending in `.partial` in `DIR` and renamed over its name when it is whole. It never replaces
   an input, a carve source or the WEVT cache. A run that stops on an error leaves no file that
@@ -95,9 +103,12 @@ and this project adheres to
   In the library, this is the new `evtx::rebuild` module. `Rebuild::new()` takes inputs with
   `.input()`: `EvtxInput::path(path)`, `EvtxInput::reader(label, reader)`,
   `EvtxInput::open_with(label, function)`, which opens the input only while it is read, at
-  most 64 at once, and `CarveInput::new(label, &mut carved)`. A bare reader is not an input:
+  most 64 at once, `CarveInput::new(label, &mut carved)`, and
+  `CarveInput::open_with(label, function)`, which carves when the input is read and reports an
+  error as the input's. A bare reader is not an input:
   each input has a label, which the report and errors name. The options are setters on
-  `Rebuild` (`recover_records`, `validate_checksums`, `threads`, `ansi_codec`; the rendering
+  `Rebuild` (`recover_records`, `validate_checksums`, `threads`, `ansi_codec`,
+  `chunk_provenance`, off by default, for `InputReport::chunks`; the rendering
   that tells copies apart is fixed). `.write_to(&OutputDir)` writes the files and
   `REPORT_FILE_NAME` into a directory (`OnExisting::Fail` by default, or `Replace`;
   `OutputDir::protect` names more files never to replace, and `OutputDir::write_json` writes

@@ -922,3 +922,32 @@ fn it_rebuilds_log_files_and_a_carve_together() {
     // The inputs are as they were.
     assert_eq!(std::fs::read(&image_path).unwrap(), image);
 }
+
+#[test]
+fn a_rebuild_reports_an_input_that_is_no_log_and_a_carve_source_that_is_missing() {
+    let d = tempdir().unwrap();
+    let notes = d.path().join("notes.txt");
+    std::fs::write(&notes, "some notes\n").unwrap();
+    let out = d.path().join("logs");
+    let output = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+        .arg("rebuild")
+        .arg(&notes)
+        .arg(samples_dir().join("post-Security.evtx"))
+        .arg("--carve")
+        .arg(d.path().join("missing.raw"))
+        .arg("-o")
+        .arg(&out)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "{stderr}");
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join("rebuild-report.json")).unwrap()).unwrap();
+    let inputs = report["inputs"].as_array().unwrap();
+    assert!(inputs[0]["error"].is_string(), "{report}");
+    assert!(inputs[1]["error"].is_null(), "{report}");
+    assert_eq!(inputs[2]["kind"], "carve", "{report}");
+    assert!(inputs[2]["error"].is_string(), "{report}");
+    assert_eq!(report["logs"].as_array().unwrap().len(), 2, "{report}");
+}
