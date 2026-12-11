@@ -85,9 +85,10 @@ and this project adheres to
   offset, size, number of templates), and `CarveOptions::template_manifests(false)` turns the
   search off. `evtx_dump --carve` prints `Found N template manifests (M templates) of event
   providers in …` when it finds any, and with `-v` a line for each. On a 517 MiB image with
-  2,000 manifests, 9 logs and 583 lone records, `--carve` took 4% more wall time and 20% more
-  CPU time than before (176 against 169 ms, and 296 against 248 ms); on a 2 GiB image without
-  manifests, about the same wall time and 10% more CPU time.
+  2,000 manifests, 20 logs and 583 lone records, `--carve` takes 20 to 25% more CPU time than
+  without the search (about 296 against 248 ms), and 4 to 18% more wall time, the more the
+  busier the machine; on a 2 GiB image without manifests, the same wall time within noise and
+  about 10% more CPU time.
 - A lone record's template is looked for among up to 4 templates with its GUID from each kind
   of source (carved chunks, lone records, the WEVT cache, manifests), so that templates of one
   kind that can't be read do not keep out those of the next.
