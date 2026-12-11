@@ -31,7 +31,9 @@
 //! - Two records of a log with the same ID and timestamp that render the same are one record,
 //!   found twice in one input or in several. Only one copy is written. A copy from an intact
 //!   chunk is preferred, then one from a compressed chunk, then one from chunk slack, then a
-//!   lone record. Among equals, the copy from the earliest input and chunk is written.
+//!   lone record. Among equals, the copy from the earliest input and chunk is written. If that
+//!   copy can't be written (it changed in its input after the first read, or it can't be
+//!   encoded again), the next copy in that order is, of up to 8.
 //!   [`InputReport::duplicates`] counts the copies dropped, and [`RebuiltFile::found_in`]
 //!   counts the written records by the kinds of input that held a copy.
 //!
@@ -52,10 +54,14 @@
 //! or rendered, when it cannot be encoded again without changing how it renders, when it does
 //! not fit in a chunk with its templates, or when it is past the limit of files. For a carve,
 //! the losses also count the lone records that the carve left out, and
-//! [`InputKind::Carve`] counts the source bytes that could not be read. If an input cannot be
-//! opened, the rebuild records the error ([`InputReport::error`]) and continues with the
-//! remaining inputs.
-//! [`RebuildReport::is_incomplete`] returns whether anything was lost.
+//! [`InputKind::Carve`] counts the source bytes that could not be read. The first read
+//! fingerprints each chunk with a hash of its bytes. A chunk that hashes otherwise when it is
+//! read again to write its records has changed in its input: its records are lost as not
+//! rewritten. If an input cannot be opened, the rebuild records the error
+//! ([`InputReport::error`]) and continues with the remaining inputs. A rebuild that stops on
+//! an error counts the records whose fate it had not decided as
+//! [`InputReport::not_processed`]. [`RebuildReport::is_incomplete`] returns whether anything
+//! was lost.
 //!
 //! [`RebuiltFile::missing`] lists the record IDs that a file does not contain. Each range of
 //! missing IDs comes with the records on either side of it. Their timestamps are what the

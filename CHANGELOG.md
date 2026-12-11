@@ -32,7 +32,8 @@ and this project adheres to
   2^20 chunks it finds starts, for finding the next chunk of a cut one.
   `CarvedEvtx::chunk_origins()` and `CarvedEvtx::chunk_origin(n)` give the extents of each
   chunk, where its bytes are in the source: one range for a chunk in one place, more for one
-  put together. `evtx_dump --carve` prints how many on stderr, and `-v` where. On test NTFS
+  put together, and `CarvedChunk::joined_by` says what proves the join (`JoinedBy::Crc32` or
+  `JoinedBy::RecordChain`; `None` for a chunk in one piece). `evtx_dump --carve` prints how many on stderr, and `-v` where and what proves each join. On test NTFS
   volumes that hold 28 sample logs compressed and
   fragmented, a carve with 512-byte clusters missed 1,660 of 100,025 records before and 1
   after (35 chunks put together), and one with 1 KiB clusters 327 before and 1 after; the
@@ -77,14 +78,26 @@ and this project adheres to
   only in carves, or in both (`found_in`), and how many came from each input. Under `inputs`,
   for each input its label (its path), `kind` (`evtx` or `carve`), the error if it could not
   be read at all (with each error under it), and its records: `records` = `written` +
-  `duplicates` + `losses`, with the losses by reason (unreadable, not rewritten, too large,
+  `duplicates` + `losses` + `not_processed`, with the losses by reason (unreadable, not rewritten, too large,
   over the file limit, and the lone records that the carve left out, also those of a chunk
   that can't be parsed). An EVTX input also has `damaged_file_header`. A carve also has
   `unreadable_bytes`, its unreadable source bytes, and, with `--chunk-provenance`,
-  `chunk_provenance`: for each chunk of its virtual file, its records and those of them found
-  in no EVTX input (`carve_only`). A record that is not the same when it is read the second time (its header
-  no longer has its ID and time, or the carve leaves it out) is not written, and is counted.
-  Then `records_lost`, `incomplete`, and `error` when the rebuild stopped.
+  `chunk_provenance`: for each chunk of its virtual file, its records, those of them found
+  in no EVTX input (`carve_only`), and where the chunk came from (`source`: for a carved chunk
+  its `offset`, `extents`, `compression` and `joined_by`, for a chunk of lone records the
+  `record_offsets` of its records), which stay in the report after the carve is gone. Records
+  are counted in `records` when the first read finds them; `not_processed` counts those whose
+  fate was not decided when a rebuild stopped on an error, and is 0 otherwise. The first read
+  fingerprints each chunk with a keyed 64-bit hash (aHash) of its bytes: a chunk whose bytes
+  differ when it is read the second time has changed in its input, and none of its records is
+  written (each counts as not rewritten), nor is a record whose header no longer has its ID
+  and time, or that the carve leaves out. Such a record, or one that can't be encoded again,
+  is written from its next best copy instead, of up to 8, when another place holds one: that
+  copy counts as written, and the one that failed as a duplicate. Chunks of lone records are
+  checked by the carve, record by record. The fingerprints cost about 1.1% more instructions
+  in a rebuild of a 517 MiB image of compressed logs, and 0.4% in one of a 2 GiB memory image.
+  Then `records_lost`, `incomplete`, and `error` when the rebuild stopped; a rebuild that
+  stopped on an error is always `incomplete`.
   stderr has a short summary of it, and a warning when `DIR` holds other `.evtx` files that
   the report does not list. The run exits with 3 exactly when the report says `incomplete`:
   an input could not be read, or records, chunks or source bytes were lost; not for IDs missing
@@ -95,12 +108,20 @@ and this project adheres to
   `--no-confirm-overwrite` skips the question. It takes `--recover-records`,
   `--validate-checksums`, `--threads`, `--ansi-codec`, `--chunk-provenance`, `-v`, and
   `--wevt-cache` with `--carve`. `--validate-checksums` skips the chunks of EVTX inputs and
-  carves whose CRC32s do not match, but not the chunks that a carve writes for lone records,
-  whose CRC32s are the carve's own; `evtx_dump --carve --validate-checksums` does the same.
-  Each file's name is reserved first, by creating it empty, which fails if a file
-  has the name unless replacing was confirmed; the file is written under a temporary name
-  ending in `.partial` in `DIR` and renamed over its name when it is whole. It never replaces
-  an input, a carve source or the WEVT cache. A run that stops on an error leaves no file that
+  carves whose CRC32s do not match; the chunks that a carve writes for lone records always
+  match, as their CRC32s are the carve's own, of what they hold.
+  Each file is written under a temporary name ending in `.partial` in `DIR` and put in place
+  under its name when it is whole. Unless replacing was confirmed, that is a hard link, which
+  fails if a file has the name, so a file that appears while the rebuild runs is never
+  replaced; on a file system without hard links (FAT, exFAT) the file is copied into a new
+  file created only if the name is free. No empty file reserves a name, and a run never removes
+  a file that it did not create. A file is never put in place of one that the same run wrote,
+  under either policy: where the file system takes two names for one (case, or Unicode
+  normalization), the later file gets `~2` in its name. It never replaces an input, a carve
+  source or the WEVT cache; with replacing confirmed, an error other than "not found" while
+  finding one of them stops the run (`RebuildErrorKind::Protect`), and they are found again
+  for each file rather than held open on Windows. At most 64 inputs given as paths or
+  closures are open at once: one whose header can't be read is closed at once. A run that stops on an error leaves no file that
   passes for a log, and still writes the report, with the error and the files completed; a
   run into a directory whose report may not be replaced fails before it reads anything. It
   reads each input twice and keeps an index of 48 bytes for each record and up to 512 chunks of
@@ -111,22 +132,26 @@ and this project adheres to
   In the library, this is the new `evtx::rebuild` module. `Rebuild::new()` takes EVTX inputs
   with `.evtx()`: `EvtxInput::from_path(path)`, `EvtxInput::from_reader(label, reader)`, or
   `EvtxInput::open_with(label, closure)`, which opens the input only while it is read, at most
-  64 at once. It takes carves with `.carve()`: `CarveInput::new(label, &mut carved)`, or
-  `CarveInput::from_fn(label, closure)`, which carves when the input is read and reports an
-  error as the input's. A bare reader is not an input: each input has a label, which the
+  64 at once. It takes carves with `.carve()`: `CarveInput::from_path(path, options)`, which carves the
+  file when the input is read, reports an error as the input's and protects the file (the CLI
+  uses `CarveInput::from_path_inspected`, which also lets it look at the carve);
+  `CarveInput::new(label, carved)`, with a `CarvedEvtx` given or lent (`&mut carved`); or
+  `CarveInput::from_fn(label, closure)`. A bare reader is not an input: each input has a label, which the
   report and errors name. The options are setters on `Rebuild` (`recover_records`,
   `validate_checksums`, `threads`, `ansi_codec`, and `chunk_provenance`, off by default; the
-  rendering that tells copies apart is fixed). `.write_to(&OutputDir)` writes the files and
+  rendering that tells copies apart is fixed). `Rebuild::new()` parses on as many threads as
+  there are CPUs, as `evtx_dump rebuild` does. `.write_to(&OutputDir)` writes the files and
   `REPORT_FILE_NAME` into a directory (`OnExisting::Fail` by default, or `Replace`;
-  `OutputDir::protect` names more files never to replace, and `OutputDir::write_json` writes
-  another JSON file the same way), and `.write_to_memory()` returns the files as
+  `OutputDir::protect` names more files never to replace), and `.write_to_memory()` returns the files as
   `MemoryFile { file_name, bytes }` with the report. Both return a `RebuildReport`, or a
   `RebuildError` with its `kind` (`RebuildErrorKind`), the report of what was done, and, from
   `write_to_memory`, the files that are complete (`files`). `RebuildReport` sums its inputs
   with `records_lost()`, `duplicates()`, `unreadable_chunks()`, `unreadable_bytes()` and
   `inputs_not_read()`. `InputReport::kind` is an `InputKind`: `Evtx { damaged_file_header }`
   or `Carve { unreadable_bytes, chunk_provenance }`. A `MissingRange` has the fields
-  `first_id`, `last_id`, `count`, `previous` and `next`, and `ids()`. A `RebuiltLog` has
+  `first_id`, `last_id`, `count`, `previous` and `next`, and `ids()`. `CarvedChunkRecords`
+  has `chunk`, `source` (a `ChunkSource`: `Carved { offset, extents, compression, joined_by }`
+  or `LoneRecords { record_offsets }`), `records` and `carve_only`. A `RebuiltLog` has
   `name` and `generations`. With no inputs, a rebuild writes no logs and an empty report.
 
 - `evtx_dump --carve` (and `evtx::carve::CarvedEvtx`) also finds the chunks of logs that NTFS
@@ -187,7 +212,10 @@ and this project adheres to
   BinXML that can't be read: its bytes name things by where they were in the record's lost
   chunk, so written as they are into a new chunk they could render as something else. The
   count is complete once the virtual file has been read: such a record's chunk keeps its
-  layout, with zeros for the record, so the parser gives one error for it.
+  layout, with zeros for the record, so the parser gives one error for it. The chunk's events
+  and header CRC32s are those of what it holds then, so every chunk of the virtual file
+  validates, and `EvtxParser::from_read_seek(carved)` with `validate_checksums(true)` reads it;
+  once written, the chunk's header reads as written.
 - `evtx_dump --carve` prints `Found N records outside the carved chunks` on standard error
   when it writes any, and how many of them have a template that was not found. With `-v` it
   prints one line for each, with its offset and the origin of its templates.

@@ -73,8 +73,8 @@
 //!   as an uncompressed chunk, and its bytes after the first unit are not its own.
 //! - Lone records inside compressed data are not found.
 //!
-//! The decoding is bounded: all chunks together decode to at most 64 MiB, and at most 32 bytes
-//! for each byte of the source. Past that, a chunk keeps only its first 4 KiB.
+//! The decoding is bounded: all chunks together decode to at most 64 MiB plus 32 bytes for each
+//! byte of the source scanned so far. Past that, a chunk keeps only its first 4 KiB.
 //!
 //! # Chunks split across fragments
 //!
