@@ -274,6 +274,7 @@ where
 
 /// The number of threads that a count of threads asks for: `0` for one for each CPU (the size of
 /// rayon's pool), and always 1 without the `multithreading` feature.
+#[cfg_attr(not(feature = "multithreading"), allow(dead_code))]
 pub(crate) fn threads_for(count: usize) -> usize {
     #[cfg(feature = "multithreading")]
     {
