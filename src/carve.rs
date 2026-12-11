@@ -133,8 +133,10 @@ use self::compressed::Layout;
 use self::lznt1::{Clusters, SUB_BLOCK_SIZE};
 use self::stored::Stored;
 use crate::checksum_ieee;
+use crate::err::{ChunkError, EvtxError};
 use crate::evtx_chunk::{
-    EVTX_CHUNK_HEADER_SIZE, EvtxChunkHeader, Verdict, chunk_header_crc, verdict, verdict_after_crc,
+    EVTX_CHUNK_HEADER_SIZE, EvtxChunkData, EvtxChunkHeader, Verdict, chunk_header_crc, verdict,
+    verdict_after_crc,
 };
 use crate::evtx_parser::{EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE};
 use crate::evtx_record::{EVTX_RECORD_HEADER_SIZE, EVTX_RECORD_MAGIC};
@@ -149,11 +151,12 @@ mod lznt1;
 pub(crate) mod manifests;
 mod stored;
 
+use lone::LeftOut;
+pub(crate) use lone::LoneLoss;
 pub use lone::{
     DefinitionSite, LoneRecord, LoneRecordLosses, LoneTemplate, MatchedBy, TemplateOrigin,
 };
 use lone::{FoundRecord, LoneSearch};
-pub(crate) use lone::{LeftOut, LoneLoss};
 pub use manifests::CarvedManifest;
 
 const CHUNK_MAGIC: &[u8; 8] = b"ElfChnk\0";
@@ -329,23 +332,93 @@ impl CarveOptions {
         self
     }
 
-    /// Sets a WEVT cache in which to look for lone records' templates, after the carved chunks
-    /// and the other lone records, and before the template manifests in the source. The cache
-    /// is used only by [`CarvedEvtx::with_options`], and only for lone records: pass it to the
-    /// parser too (`ParserSettings::wevt_cache`) for the records of carved chunks.
+    /// Sets a WEVT cache in which to look for the templates of lone records, after the carved
+    /// chunks and the other lone records, and before the template manifests in the source.
+    /// Only [`CarvedEvtx::with_options`] uses it, and only for lone records: to render the
+    /// records of carved chunks with it, pass it to the parser too
+    /// (`ParserSettings::wevt_cache`).
     #[cfg(feature = "wevt_templates")]
-    pub fn wevt_cache(mut self, cache: Option<Arc<WevtCache>>) -> Self {
-        self.wevt_cache = cache;
+    pub fn wevt_cache(mut self, cache: Arc<WevtCache>) -> Self {
+        self.wevt_cache = Some(cache);
         self
     }
 }
 
 /// A chunk of the virtual file, read whole (see [`CarvedEvtx::read_chunk`]).
 pub(crate) struct ChunkRead {
+    number: u64,
     /// Its 64 KiB.
-    pub(crate) bytes: Vec<u8>,
-    /// The lone records left out of it, for a chunk of lone records.
-    pub(crate) left_out: Vec<LeftOut>,
+    bytes: Vec<u8>,
+    /// Whether the carve wrote it to hold lone records.
+    lone: bool,
+    left_out: LeftOutRecords,
+}
+
+impl ChunkRead {
+    /// The chunk's bytes, and the lone records left out of it.
+    pub(crate) fn into_parts(self) -> (Vec<u8>, LeftOutRecords) {
+        (self.bytes, self.left_out)
+    }
+
+    /// The chunk's bytes.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Whether the carve wrote the chunk to hold lone records.
+    pub(crate) fn is_lone(&self) -> bool {
+        self.lone
+    }
+
+    /// The lone records left out of the chunk.
+    pub(crate) fn left_out(&self) -> &LeftOutRecords {
+        &self.left_out
+    }
+
+    /// Parses the chunk as the parser parses a chunk of a file: `None` for a chunk of zeros.
+    /// With `validate_checksums`, a carved chunk whose CRC32s do not match is an error. A chunk
+    /// of lone records is never checked: the carve wrote its header and CRC32s, which say
+    /// nothing of the source, and the records left out of it make its events CRC32 stale.
+    pub(crate) fn parse(
+        self,
+        validate_checksums: bool,
+    ) -> (crate::err::Result<Option<EvtxChunkData>>, LeftOutRecords) {
+        let validate = validate_checksums && !self.lone;
+        let chunk = crate::evtx_parser::chunk_from_bytes(self.bytes, self.number, validate);
+        (chunk, self.left_out)
+    }
+}
+
+/// The lone records left out of a chunk of lone records when it was written. Their bytes in
+/// the chunk are zeros, but for the names and template definitions that the records after them
+/// use, so the parser fails to read a record there.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LeftOutRecords(Vec<LeftOut>);
+
+impl LeftOutRecords {
+    /// Why the record that would start at `offset` in the chunk was left out, if it was.
+    pub(crate) fn at(&self, offset: u64) -> Option<LoneLoss> {
+        self.0
+            .iter()
+            .find(|left_out| u64::from(left_out.offset) == offset)
+            .map(|left_out| left_out.loss)
+    }
+
+    /// Whether `err`, from the parser, is the failure to read a record that was left out. The
+    /// carve counts that record ([`CarvedEvtx::lone_record_losses`]).
+    pub(crate) fn explains(&self, err: &EvtxError) -> bool {
+        matches!(err, EvtxError::FailedToReadRecordAt { offset, .. } if self.at(*offset).is_some())
+    }
+
+    /// Why each record was left out.
+    pub(crate) fn losses(&self) -> impl Iterator<Item = LoneLoss> + '_ {
+        self.0.iter().map(|left_out| left_out.loss)
+    }
+
+    /// Whether no record was left out.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 impl<R: Read + Seek> CarvedEvtx<R> {
@@ -509,8 +582,17 @@ impl<R: Read + Seek> CarvedEvtx<R> {
         &self.offsets
     }
 
+    /// Returns where chunk `n` of the virtual file came from, or `None` if the virtual file has
+    /// no chunk `n`.
+    pub fn chunk_origin(&self, n: usize) -> Option<ChunkOrigin<'_>> {
+        match n.checked_sub(self.chunks.len()) {
+            None => Some(self.carved_origin(n)),
+            Some(lone) => (lone < self.lone.len()).then_some(ChunkOrigin::LoneRecords),
+        }
+    }
+
     /// Returns an iterator over where each chunk of the virtual file came from, in order: the
-    /// carved chunks, then the chunks of lone records. Use `.nth(n)` for chunk `n`.
+    /// carved chunks, then the chunks of lone records.
     ///
     /// ```no_run
     /// use evtx::carve::{CarvedEvtx, ChunkOrigin};
@@ -526,47 +608,50 @@ impl<R: Read + Seek> CarvedEvtx<R> {
     /// }
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn chunk_origins(&self) -> impl ExactSizeIterator<Item = ChunkOrigin<'_>> + '_ {
-        let carved = self
-            .chunks
-            .iter()
-            .zip(&self.offsets)
-            .map(|(chunk, &offset)| {
-                ChunkOrigin::Carved(CarvedChunk {
-                    offset,
-                    extents: chunk.stored.extents(),
-                    compression: chunk.stored.layout().map(|layout| NtfsCompression {
-                        compressed_len: layout.input_len as u64,
-                        cluster_size: layout.units.map(|units| units.clusters.size),
-                    }),
-                })
-            });
+    pub fn chunk_origins(&self) -> impl Iterator<Item = ChunkOrigin<'_>> + '_ {
+        let carved = (0..self.chunks.len()).map(|n| self.carved_origin(n));
         let lone = std::iter::repeat_n(ChunkOrigin::LoneRecords, self.lone.len());
-        ExactChain(carved, lone)
+        carved.chain(lone)
+    }
+
+    /// Where carved chunk `n` came from.
+    fn carved_origin(&self, n: usize) -> ChunkOrigin<'_> {
+        let stored = &self.chunks[n].stored;
+        ChunkOrigin::Carved(CarvedChunk {
+            offset: self.offsets[n],
+            extents: stored.extents(),
+            compression: stored.layout().map(|layout| NtfsCompression {
+                compressed_len: layout.input_len as u64,
+                cluster_size: layout.units.map(|units| units.clusters.size),
+            }),
+        })
     }
 
     /// Reads chunk `index` of the virtual file whole: the bytes that a read of the virtual
     /// file returns, and for a chunk of lone records, the records left out of it. A chunk of
-    /// lone records is written again each time.
-    pub(crate) fn read_chunk(&mut self, index: usize) -> io::Result<ChunkRead> {
+    /// lone records is written again each time. An error reading the source is an error about
+    /// the chunk.
+    pub(crate) fn read_chunk(&mut self, index: usize) -> crate::err::Result<ChunkRead> {
+        let number = index as u64;
         if let Some(lone) = index.checked_sub(self.chunks.len()) {
             let (bytes, left_out) = self
                 .lone
                 .write_chunk(&mut self.source, self.source_len, lone);
-            return Ok(ChunkRead { bytes, left_out });
+            return Ok(ChunkRead {
+                number,
+                bytes,
+                lone: true,
+                left_out: LeftOutRecords(left_out),
+            });
         }
         let mut bytes = vec![0u8; EVTX_CHUNK_SIZE];
-        let held = self.chunks[index].held;
-        if self.chunks[index].stored.layout().is_none() {
-            let Carved { held, stored } = &self.chunks[index];
-            stored.read_raw(&mut self.source, *held, 0..*held, &mut bytes[..*held])?;
-        } else {
-            let chunk = self.decompressed(index, EVTX_CHUNK_SIZE)?;
-            bytes[..held].copy_from_slice(&chunk[..held]);
-        }
+        self.read_carved(index, 0, &mut bytes)
+            .map_err(|err| EvtxError::chunk(number, ChunkError::FailedToReadChunk(err)))?;
         Ok(ChunkRead {
+            number,
             bytes,
-            left_out: Vec::new(),
+            lone: false,
+            left_out: LeftOutRecords::default(),
         })
     }
 
@@ -580,47 +665,31 @@ impl<R: Read + Seek> CarvedEvtx<R> {
         self.lone.planning_losses()
     }
 
-    /// CLI-internal: renders the records of each chunk into one buffer per chunk, as
-    /// `EvtxParser::chunks_json_bytes` does for this virtual file, in the same order. A lone
-    /// record left out of its chunk yields no error: [`lone_record_losses`](Self::lone_record_losses)
-    /// counts it. Not part of the supported public API.
+    /// Renders the records of each chunk of the virtual file into one buffer for each chunk,
+    /// in the order in which the parser reads the chunks, as `EvtxParser::chunks_json_bytes`
+    /// does for a file. A lone record that was left out of its chunk yields no error: it is
+    /// counted in [`lone_record_losses`](Self::lone_record_losses). `evtx_dump --carve` prints
+    /// this; it is not part of the supported API.
     #[doc(hidden)]
     pub fn rendered_chunks(
         &mut self,
         settings: crate::ParserSettings,
-        json: bool,
-        record_numbers: bool,
+        options: crate::RenderOptions,
     ) -> crate::err::Result<impl Iterator<Item = crate::RenderedChunk> + '_> {
         self.seek(SeekFrom::Start(0))?;
         let oldest = crate::EvtxParser::from_read_seek(&mut *self)?.oldest_chunk() as usize;
         let validate = settings.validate_checksums;
-        // A chunk of lone records has the header and CRC32s that the carve wrote, which say
-        // nothing of the evidence: only carved chunks are checked.
-        let carved_chunks = self.chunks.len();
         let count = self.chunk_count();
         let mut order = (oldest..count).chain(0..oldest);
         let chunks = std::iter::from_fn(move || {
             loop {
                 let n = order.next()?;
                 let number = n as u64;
-                let read = match self.read_chunk(n) {
-                    Ok(read) => read,
-                    Err(err) => {
-                        let err = crate::err::ChunkError::FailedToReadChunk(err);
-                        return Some((
-                            Err(crate::err::EvtxError::chunk(number, err)),
-                            number,
-                            vec![],
-                        ));
-                    }
+                let (chunk, left_out) = match self.read_chunk(n) {
+                    Ok(read) => read.parse(validate),
+                    Err(err) => (Err(err), LeftOutRecords::default()),
                 };
-                let left_out: Vec<u64> =
-                    read.left_out.iter().map(|r| u64::from(r.offset)).collect();
-                match crate::evtx_parser::chunk_from_bytes(
-                    read.bytes,
-                    number,
-                    validate && n < carved_chunks,
-                ) {
+                match chunk {
                     Ok(None) => continue,
                     Ok(Some(chunk)) => return Some((Ok(chunk), number, left_out)),
                     Err(err) => return Some((Err(err), number, left_out)),
@@ -630,19 +699,11 @@ impl<R: Read + Seek> CarvedEvtx<R> {
         Ok(crate::evtx_parser::rendered_chunks_over(
             Arc::new(settings),
             chunks,
-            json,
-            record_numbers,
-            |rendered, left_out: Vec<u64>| {
-                if !left_out.is_empty() {
-                    rendered.items.retain(|item| {
-                        !matches!(
-                            item,
-                            crate::RenderedChunkItem::Failed(
-                                crate::err::EvtxError::FailedToReadRecordAt { offset, .. }
-                            ) if left_out.contains(offset)
-                        )
-                    });
-                }
+            options,
+            |rendered, left_out: LeftOutRecords| {
+                rendered.items.retain(|item| {
+                    !matches!(item, crate::RenderedChunkItem::Failed(err) if left_out.explains(err))
+                });
             },
         ))
     }
@@ -673,6 +734,25 @@ impl<R: Read + Seek> CarvedEvtx<R> {
         )?;
         decoded.index = Some(index);
         Ok(&decoded.bytes)
+    }
+
+    /// Reads the bytes of carved chunk `index` from `within` into `buf`: the part of the chunk
+    /// that the source has, then zeros.
+    fn read_carved(&mut self, index: usize, within: usize, buf: &mut [u8]) -> io::Result<()> {
+        let held = self.chunks[index].held;
+        let available = held.saturating_sub(within).min(buf.len());
+        if available > 0 {
+            let Carved { held, stored } = &self.chunks[index];
+            if stored.layout().is_none() {
+                let range = within..within + available;
+                stored.read_raw(&mut self.source, *held, range, &mut buf[..available])?;
+            } else {
+                let chunk = self.decompressed(index, within + available)?;
+                buf[..available].copy_from_slice(&chunk[within..within + available]);
+            }
+        }
+        buf[available..].fill(0);
+        Ok(())
     }
 
     /// The size of the virtual file.
@@ -720,19 +800,7 @@ impl<R: Read + Seek> Read for CarvedEvtx<R> {
                 self.position += n as u64;
                 return Ok(n);
             }
-            let Carved { held, stored } = &self.chunks[index];
-            // The part of the chunk that the source has, then zeros.
-            let available = held.saturating_sub(within).min(n);
-            if available > 0 {
-                if stored.layout().is_none() {
-                    let range = within..within + available;
-                    stored.read_raw(&mut self.source, *held, range, &mut buf[..available])?;
-                } else {
-                    let chunk = self.decompressed(index, within + available)?;
-                    buf[..available].copy_from_slice(&chunk[within..within + available]);
-                }
-            }
-            buf[available..n].fill(0);
+            self.read_carved(index, within, &mut buf[..n])?;
             n
         };
         self.position += read as u64;
@@ -751,29 +819,6 @@ impl<R: Read + Seek> Seek for CarvedEvtx<R> {
         self.position = position;
         Ok(position)
     }
-}
-
-/// Two iterators one after the other, whose lengths are known.
-struct ExactChain<A, B>(A, B);
-
-impl<T, A: ExactSizeIterator<Item = T>, B: ExactSizeIterator<Item = T>> Iterator
-    for ExactChain<A, B>
-{
-    type Item = T;
-
-    fn next(&mut self) -> Option<T> {
-        self.0.next().or_else(|| self.1.next())
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let len = self.0.len() + self.1.len();
-        (len, Some(len))
-    }
-}
-
-impl<T, A: ExactSizeIterator<Item = T>, B: ExactSizeIterator<Item = T>> ExactSizeIterator
-    for ExactChain<A, B>
-{
 }
 
 /// What tells two chunks apart: see [`chunk_identity`].

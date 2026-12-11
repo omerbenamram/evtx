@@ -3,19 +3,21 @@
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use indoc::indoc;
-use log::Level;
 
-use evtx::carve::{CarveOptions, CarvedEvtx};
+use evtx::carve::CarvedEvtx;
 use evtx::rebuild::{
-    CarveInput, EvtxInput, OnExisting, OutputDir, REPORT_FILE_NAME, Rebuild, RebuildReport,
+    CarveInput, EvtxInput, InputKind, MAX_LOGS, OnExisting, OutputDir, REPORT_FILE_NAME, Rebuild,
+    RebuildReport,
 };
 
-use crate::{Incomplete, confirm, describe_carve, parse_ansi_codec, plural};
+use crate::{
+    Incomplete, carve_options, confirm, describe_carve, init_logging, load_wevt_cache,
+    parse_ansi_codec, plural, verbosity,
+};
 
 pub fn command() -> Command {
     Command::new("rebuild")
@@ -40,7 +42,7 @@ pub fn command() -> Command {
             lost.
 
             An EVTX input can be damaged: if its file header can't be read, its chunks are
-            read anyway. An input that can't be read at all, or that is no EVTX file, is
+            read anyway. An input that can't be read at all, or that is not an EVTX file, is
             reported, and the others are rebuilt; so is a --carve source that can't be opened
             or carved. DIR is created if needed; if it contains files, asks before replacing
             those with the same names, unless --no-confirm-overwrite. It never replaces an
@@ -128,20 +130,7 @@ pub fn command() -> Command {
 }
 
 pub fn run(matches: &ArgMatches) -> Result<()> {
-    let level = match matches.get_count("verbose") {
-        0 => None,
-        1 => Some(Level::Info),
-        2 => Some(Level::Debug),
-        _ => Some(Level::Trace),
-    };
-    if let Some(level) = level {
-        simplelog::WriteLogger::init(
-            level.to_level_filter(),
-            simplelog::Config::default(),
-            std::io::stderr(),
-        )
-        .context("Failed to initialize logging")?;
-    }
+    init_logging(verbosity(matches));
     let evtx_paths: Vec<&PathBuf> = matches.get_many("input").into_iter().flatten().collect();
     let carve_paths: Vec<&PathBuf> = matches.get_many("carve").into_iter().flatten().collect();
     let wevt_cache_path = matches.get_one::<PathBuf>("wevt-cache");
@@ -152,9 +141,7 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
         .on_existing(on_existing)
         .protect(carve_paths.iter().copied().chain(wevt_cache_path));
 
-    let wevt_cache = wevt_cache_path
-        .map(|path| evtx::wevt_templates::WevtCache::load(path).map(Arc::new))
-        .transpose()?;
+    let wevt_cache = load_wevt_cache(wevt_cache_path.map(PathBuf::as_path))?;
     let threads: u32 = *matches.get_one("num-threads").expect("has default");
     let mut rebuild = Rebuild::new()
         .threads(threads as usize)
@@ -163,25 +150,21 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
         .ansi_codec(*matches.get_one("ansi-codec").expect("has default"))
         .chunk_provenance(matches.get_flag("chunk-provenance"));
     for path in evtx_paths {
-        rebuild = rebuild.input(EvtxInput::path(path));
+        rebuild = rebuild.evtx(EvtxInput::from_path(path));
     }
     // A source that can't be opened or carved is reported as an input that can't be read.
     for path in carve_paths {
-        let wevt_cache = wevt_cache.clone();
-        rebuild = rebuild.input(CarveInput::open_with(
-            path.display().to_string(),
-            move || {
-                let options = CarveOptions::new().wevt_cache(wevt_cache);
-                let carved = CarvedEvtx::with_options(File::open(path)?, options)?;
-                if !describe_carve(path, &carved) {
-                    eprintln!(
-                        "warning: no EVTX chunks or records were found in {}",
-                        path.display()
-                    );
-                }
-                Ok(carved)
-            },
-        ));
+        let options = carve_options(wevt_cache.as_ref());
+        rebuild = rebuild.carve(CarveInput::from_fn(path.display().to_string(), move || {
+            let carved = CarvedEvtx::with_options(File::open(path)?, options)?;
+            if !describe_carve(path, &carved) {
+                eprintln!(
+                    "warning: no EVTX chunks or records were found in {}",
+                    path.display()
+                );
+            }
+            Ok(carved)
+        }));
     }
     let report = match rebuild.write_to(&dir) {
         Ok(report) => report,
@@ -204,12 +187,11 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
     summarize(&report, dir.path())?;
     // The exit status says what the report says.
     if report.is_incomplete() {
-        let inputs = &report.inputs;
         return Err(Incomplete {
-            records: report.records_left_out(),
-            chunks: inputs.iter().map(|input| input.unreadable_chunks).sum(),
-            unread_bytes: inputs.iter().map(|input| input.unreadable_bytes).sum(),
-            inputs: inputs.iter().filter(|input| input.error.is_some()).count() as u64,
+            records: report.records_lost(),
+            chunks: report.unreadable_chunks(),
+            unread_bytes: report.unreadable_bytes(),
+            inputs: report.inputs_not_read() as u64,
         }
         .into());
     }
@@ -291,8 +273,8 @@ fn summarize(report: &RebuildReport, dir: &Path) -> Result<()> {
     for log in &report.logs {
         if log.past_log_limit > 0 {
             eprintln!(
-                "{} records name a log first seen after 4096 others, and are in the unknown \
-                 log's file",
+                "{} records name a log first seen after {MAX_LOGS} others, and are in the \
+                 unknown log's file",
                 log.past_log_limit
             );
         }
@@ -301,7 +283,7 @@ fn summarize(report: &RebuildReport, dir: &Path) -> Result<()> {
                 "{} {} of the log {} had no record that could be written, and no file",
                 log.generations_not_written,
                 plural(log.generations_not_written, "generation", "generations"),
-                log.log.as_ref().map_or_else(
+                log.name.as_ref().map_or_else(
                     || "of unknown records".to_string(),
                     |name| format!("{} on {}", name.channel, name.computer)
                 ),
@@ -312,7 +294,11 @@ fn summarize(report: &RebuildReport, dir: &Path) -> Result<()> {
         if let Some(error) = &input.error {
             eprintln!("Could not read {}: {error}", input.label);
         }
-        if input.damaged_file_header {
+        if let InputKind::Evtx {
+            damaged_file_header: true,
+            ..
+        } = input.kind
+        {
             eprintln!(
                 "The file header of {} could not be read; its chunks were read anyway",
                 input.label
@@ -321,7 +307,7 @@ fn summarize(report: &RebuildReport, dir: &Path) -> Result<()> {
         let losses = input.losses;
         if losses.total() > 0 {
             eprintln!(
-                "Left out {} records of {}: {} unreadable, {} that can't be written to render \
+                "Lost {} records of {}: {} unreadable, {} that can't be written to render \
                  the same, {} too large for a chunk, {} past the limit of files, {} found \
                  outside the carved chunks that the carve could not write (see the warnings \
                  with -v)",

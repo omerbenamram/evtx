@@ -17,9 +17,10 @@ fuzz_target!(|data: &[u8]| {
     let _ = carved.template_manifests().len();
     let _ = carved.lone_record_losses().total();
     let carved_chunks = carved.chunk_offsets().len();
-    let origins = carved.chunk_origins();
-    let count = origins.len();
-    for (n, origin) in origins.enumerate() {
+    let mut count = 0;
+    for (n, origin) in carved.chunk_origins().enumerate() {
+        count += 1;
+        assert_eq!(Some(origin), carved.chunk_origin(n));
         match origin {
             ChunkOrigin::Carved(chunk) => {
                 assert!(n < carved_chunks);
@@ -44,8 +45,8 @@ fuzz_target!(|data: &[u8]| {
     }
     let Ok(rebuilt) = Rebuild::new()
         .threads(1)
-        .input(CarveInput::new("carve", &mut carved))
-        .input(EvtxInput::reader("file", Cursor::new(data)))
+        .carve(CarveInput::new("carve", &mut carved))
+        .evtx(EvtxInput::from_reader("file", Cursor::new(data)))
         .write_to_memory()
     else {
         return;

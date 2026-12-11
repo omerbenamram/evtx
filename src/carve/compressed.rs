@@ -733,7 +733,9 @@ mod tests {
         assert_eq!(
             found[0].template,
             crate::carve::LoneTemplate::Matched {
-                origin: crate::carve::TemplateOrigin::CarvedChunk { chunk_offset },
+                origin: crate::carve::TemplateOrigin::CarvedChunk {
+                    offset: chunk_offset,
+                },
                 matched_by: crate::carve::MatchedBy::IdAndValueTypes,
             }
         );

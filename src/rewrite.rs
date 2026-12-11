@@ -208,6 +208,62 @@ impl Template {
     }
 }
 
+/// Templates, each kept once by its contents: adding a copy of a template gives the index of
+/// the first. An index stays the same as more templates are added.
+#[derive(Debug, Default)]
+pub(crate) struct TemplateSet {
+    templates: Vec<Template>,
+    /// The templates, by a hash of their contents.
+    by_hash: HashMap<u64, Vec<TemplateIndex>>,
+    /// About what the templates take in memory, in bytes.
+    template_bytes: usize,
+}
+
+impl TemplateSet {
+    /// Adds `template`, unless a copy of it is there. Returns its index.
+    pub(crate) fn add(&mut self, template: Template) -> TemplateIndex {
+        // A fixed key: the hash only finds copies, and nothing depends on its value.
+        let hash = ahash::RandomState::with_seeds(1, 2, 3, 4).hash_one(&template);
+        let same = self.by_hash.entry(hash).or_default();
+        if let Some(&index) = same
+            .iter()
+            .find(|&&index| self.templates[index] == template)
+        {
+            return index;
+        }
+        same.push(self.templates.len());
+        self.template_bytes += std::mem::size_of::<Template>()
+            + heap_size(&template.body)
+            + std::mem::size_of::<TemplateIndex>();
+        self.templates.push(template);
+        self.templates.len() - 1
+    }
+
+    /// The templates, by index.
+    pub(crate) fn as_slice(&self) -> &[Template] {
+        &self.templates
+    }
+
+    /// The templates, by index.
+    pub(crate) fn into_vec(self) -> Vec<Template> {
+        self.templates
+    }
+
+    /// About what it takes in memory, in bytes: its templates, and the hashes that find them.
+    pub(crate) fn bytes(&self) -> usize {
+        const HASH: usize = std::mem::size_of::<(u64, Vec<TemplateIndex>)>() + 8;
+        self.template_bytes + self.by_hash.len() * HASH
+    }
+}
+
+impl std::ops::Index<TemplateIndex> for TemplateSet {
+    type Output = Template;
+
+    fn index(&self, index: TemplateIndex) -> &Template {
+        &self.templates[index]
+    }
+}
+
 /// Where BinXML is read from, which says how its names and template definitions are found.
 #[derive(Clone, Copy)]
 pub(crate) enum Space<'a> {

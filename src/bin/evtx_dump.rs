@@ -7,7 +7,10 @@ use indoc::indoc;
 
 use evtx::carve::{CarveOptions, CarvedEvtx, ChunkOrigin};
 use evtx::err::EvtxError;
-use evtx::{AnsiCodec, EvtxParser, ParserSettings, RenderedChunk, RenderedChunkItem};
+use evtx::{
+    AnsiCodec, EvtxParser, ParserSettings, RenderFormat, RenderOptions, RenderedChunk,
+    RenderedChunkItem,
+};
 use log::Level;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -115,16 +118,7 @@ impl EvtxDump {
 
         let event_ranges = matches.get_one::<Ranges>("event-ranges").cloned();
 
-        let verbosity_level = match matches.get_count("verbose") {
-            0 => None,
-            1 => Some(Level::Info),
-            2 => Some(Level::Debug),
-            3 => Some(Level::Trace),
-            _ => {
-                eprintln!("using more than  -vvv does not affect verbosity level");
-                Some(Level::Trace)
-            }
-        };
+        let verbosity_level = verbosity(matches);
 
         let ansi_codec = *matches
             .get_one::<AnsiCodec>("ansi-codec")
@@ -158,9 +152,7 @@ impl EvtxDump {
             )?;
         }
 
-        let wevt_cache = wevt_cache_path
-            .map(|path| evtx::wevt_templates::WevtCache::load(path).map(std::sync::Arc::new))
-            .transpose()?;
+        let wevt_cache = load_wevt_cache(wevt_cache_path)?;
 
         let mta = mta_path
             .map(|path| evtx::mta::MtaFile::from_path(path).map(std::sync::Arc::new))
@@ -222,13 +214,11 @@ impl EvtxDump {
 
     /// Main entry point for `EvtxDump`
     pub fn run(&mut self) -> Result<()> {
-        if let Err(err) = self.try_to_initialize_logging() {
-            eprintln!("{:?}", err);
-        }
+        init_logging(self.verbosity_level);
 
         let input = self.open_input()?;
         if self.carve {
-            let options = CarveOptions::new().wevt_cache(self.wevt_cache.clone());
+            let options = carve_options(self.wevt_cache.as_ref());
             let mut carved = CarvedEvtx::with_options(input, options)
                 .with_context(|| format!("Failed to carve chunks from {}", self.input.display()))?;
             if !describe_carve(&self.input, &carved) {
@@ -241,8 +231,14 @@ impl EvtxDump {
             let chunks = carved
                 .rendered_chunks(
                     self.parser_settings.clone(),
-                    self.output_format == EvtxOutputFormat::JSON,
-                    self.show_record_number,
+                    RenderOptions {
+                        format: if self.output_format == EvtxOutputFormat::JSON {
+                            RenderFormat::Json
+                        } else {
+                            RenderFormat::Xml
+                        },
+                        record_numbers: self.show_record_number,
+                    },
                 )
                 .with_context(|| {
                     format!(
@@ -257,7 +253,7 @@ impl EvtxDump {
             // Known once their chunks have been read. A lone record left out of its chunk
             // yields no error of its own: it is counted here.
             let losses = carved.lone_record_losses();
-            let left_out = losses.total() - losses.too_large;
+            let left_out = losses.when_written();
             if left_out > 0 {
                 eprintln!(
                     "Left out {left_out} records outside the carved chunks: {} could not be read \
@@ -484,18 +480,55 @@ impl EvtxDump {
 
         Ok(())
     }
+}
 
-    fn try_to_initialize_logging(&self) -> Result<()> {
-        if let Some(level) = self.verbosity_level {
-            simplelog::WriteLogger::init(
-                level.to_level_filter(),
-                simplelog::Config::default(),
-                io::stderr(),
-            )
-            .with_context(|| "Failed to initialize logging")?;
+/// The log level that the `-v` flags in `matches` ask for: none, info, debug, or trace.
+fn verbosity(matches: &ArgMatches) -> Option<Level> {
+    match matches.get_count("verbose") {
+        0 => None,
+        1 => Some(Level::Info),
+        2 => Some(Level::Debug),
+        3 => Some(Level::Trace),
+        _ => {
+            eprintln!("using more than  -vvv does not affect verbosity level");
+            Some(Level::Trace)
         }
+    }
+}
 
-        Ok(())
+/// Starts logging to stderr at `level`, if one is given. A failure is printed, and the run
+/// goes on without logs.
+fn init_logging(level: Option<Level>) {
+    let Some(level) = level else {
+        return;
+    };
+    if let Err(err) = simplelog::WriteLogger::init(
+        level.to_level_filter(),
+        simplelog::Config::default(),
+        io::stderr(),
+    )
+    .context("Failed to initialize logging")
+    {
+        eprintln!("{err:?}");
+    }
+}
+
+/// Loads the WEVT template cache at `path`, if one is given.
+fn load_wevt_cache(
+    path: Option<&Path>,
+) -> Result<Option<std::sync::Arc<evtx::wevt_templates::WevtCache>>> {
+    path.map(|path| evtx::wevt_templates::WevtCache::load(path).map(std::sync::Arc::new))
+        .transpose()
+        .map_err(Into::into)
+}
+
+/// The options of a carve that finds the templates of lone records in `wevt_cache` too.
+fn carve_options(
+    wevt_cache: Option<&std::sync::Arc<evtx::wevt_templates::WevtCache>>,
+) -> CarveOptions {
+    match wevt_cache {
+        Some(cache) => CarveOptions::new().wevt_cache(std::sync::Arc::clone(cache)),
+        None => CarveOptions::new(),
     }
 }
 

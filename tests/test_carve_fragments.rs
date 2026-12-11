@@ -27,7 +27,7 @@ fn chunk_records(log: &[u8], n: usize) -> BTreeMap<u64, String> {
 
 /// The places in the source that chunk `n` of `carved` was read from, in order.
 fn extents(carved: &CarvedEvtx<Cursor<Vec<u8>>>, n: usize) -> Vec<Range<u64>> {
-    match carved.chunk_origins().nth(n) {
+    match carved.chunk_origin(n) {
         Some(ChunkOrigin::Carved(chunk)) => chunk.extents.to_vec(),
         other => panic!("chunk {n} is not a carved chunk: {other:?}"),
     }
@@ -504,7 +504,7 @@ fn check_compressed_split(cluster: usize, at_break: usize, gap: usize, second_fi
     let Some(ChunkOrigin::Carved(CarvedChunk {
         compression: Some(compression),
         ..
-    })) = carved.chunk_origins().nth(n)
+    })) = carved.chunk_origin(n)
     else {
         panic!("{what}: the chunk is not compressed");
     };

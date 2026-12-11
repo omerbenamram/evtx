@@ -69,8 +69,8 @@ pub(crate) fn read_chunk_bytes<T: Read + Seek>(
     Ok(bytes)
 }
 
-/// Chunk `chunk_number` of a file, whose bytes are `chunk_data` (see
-/// `EvtxParser::allocate_chunk`): `None` for a chunk of zeros, which a dirty file can have.
+/// Chunk `chunk_number` of a file, whose bytes are `chunk_data` (see [`read_chunk_bytes`]):
+/// `None` for a chunk of zeros, which a dirty file can have.
 pub(crate) fn chunk_from_bytes(
     chunk_data: Vec<u8>,
     chunk_number: u64,
@@ -97,6 +97,46 @@ pub(crate) fn chunk_from_bytes(
         );
     }
     Ok(Some(chunk))
+}
+
+/// Finds the first chunk of `data`, an EVTX file with `whole_chunks` whole chunks after its
+/// header, whose number is in `numbers`: returns it, or the error reading it, with its number.
+/// Chunks of zeros are skipped. A chunk that can't be read or parsed is an error, unless it is
+/// past the whole chunks and is not a chunk: then the file ends. With `validate_checksums`, a
+/// chunk whose CRC32s do not match is an error.
+pub(crate) fn find_next_chunk<T: Read + Seek>(
+    data: &mut T,
+    numbers: std::ops::Range<u64>,
+    whole_chunks: u64,
+    validate_checksums: bool,
+) -> Option<(Result<EvtxChunkData>, u64)> {
+    for chunk_number in numbers {
+        trace!("Reading chunk number `{}`", chunk_number);
+        let chunk = read_chunk_bytes(data, chunk_number)
+            .map_err(|e| EvtxError::chunk(chunk_number, e))
+            .and_then(|bytes| chunk_from_bytes(bytes, chunk_number, validate_checksums));
+        match chunk {
+            Ok(Some(chunk)) => return Some((Ok(chunk), chunk_number)),
+            // A dirty file can have chunks of zeros in the middle: read past them.
+            Ok(None) => {}
+            Err(err) => {
+                // Past the last whole chunk there is a cut-off chunk, which is read like the
+                // others, or the end of the file, or bytes that aren't a chunk.
+                let not_a_chunk = matches!(
+                    &err,
+                    EvtxError::FailedToParseChunk { source, .. } if matches!(
+                        **source,
+                        ChunkError::IncompleteChunk | ChunkError::FailedToParseChunkHeader(_)
+                    )
+                );
+                if chunk_number > whole_chunks || (chunk_number == whole_chunks && not_a_chunk) {
+                    return None;
+                }
+                return Some((Err(err), chunk_number));
+            }
+        }
+    }
+    None
 }
 
 /// Parses each chunk of `chunks` and turns it into a payload with `f` (a chunk that fails to
@@ -226,15 +266,37 @@ where
     })
 }
 
-/// CLI-internal: renders the records of each chunk of `chunks` into one buffer per chunk (see
+/// How records are rendered into a [`RenderedChunk`]. `evtx_dump` uses it; it is not part of
+/// the supported API.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderOptions {
+    /// The output format.
+    pub format: RenderFormat,
+    /// Whether each record starts with a line that gives its event record ID.
+    pub record_numbers: bool,
+}
+
+/// The output format of a [`RenderedChunk`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderFormat {
+    Xml,
+    Json,
+}
+
+/// Renders the records of each chunk of `chunks` into one buffer for each chunk (see
 /// [`EvtxParser::chunks_json_bytes`]), then lets `adjust` change it with the chunk's tag.
 pub(crate) fn rendered_chunks_over<'a, T: Send + 'static>(
     settings: Arc<ParserSettings>,
     chunks: impl Iterator<Item = (Result<EvtxChunkData>, u64, T)> + 'a,
-    json: bool,
-    record_numbers: bool,
+    options: RenderOptions,
     adjust: impl Fn(&mut RenderedChunk, T) + Send + Sync + Clone + 'static,
 ) -> impl Iterator<Item = RenderedChunk> + 'a {
+    let RenderOptions {
+        format,
+        record_numbers,
+    } = options;
     let failed = |err, _| RenderedChunk {
         data: Vec::new(),
         items: vec![RenderedChunkItem::Failed(err)],
@@ -242,10 +304,11 @@ pub(crate) fn rendered_chunks_over<'a, T: Send + 'static>(
     // Shared by the workers, to size each chunk's buffer (see `render_chunk`).
     let largest_output = Arc::new(AtomicUsize::new(0));
     chunk_pipeline_over(settings, chunks, failed, move |chunk, tag| {
-        let mut rendered = if json {
-            render_chunk::<JsonProgram>(chunk, record_numbers, &largest_output)
-        } else {
-            render_chunk::<XmlProgram>(chunk, record_numbers, &largest_output)
+        let mut rendered = match format {
+            RenderFormat::Json => {
+                render_chunk::<JsonProgram>(chunk, record_numbers, &largest_output)
+            }
+            RenderFormat::Xml => render_chunk::<XmlProgram>(chunk, record_numbers, &largest_output),
         };
         adjust(&mut rendered, tag);
         rendered
@@ -743,6 +806,10 @@ impl ParserSettings {
         self.indent
     }
 
+    pub(crate) fn get_num_threads(&self) -> usize {
+        self.num_threads
+    }
+
     pub(crate) fn should_recover_records(&self) -> bool {
         self.recover_records
     }
@@ -812,39 +879,6 @@ impl<T: ReadSeek> EvtxParser<T> {
         })
     }
 
-    /// Like [`from_read_seek`](Self::from_read_seek), for a file whose header may be damaged
-    /// or missing: then the chunks are still read at their fixed offsets after where the
-    /// header would be. Also returns whether the header could not be read.
-    pub(crate) fn from_read_seek_any_header(mut read_seek: T) -> Result<(Self, bool)> {
-        read_seek.seek(SeekFrom::Start(0))?;
-        match EvtxFileHeader::from_stream(&mut read_seek) {
-            Ok(_) => {
-                read_seek.seek(SeekFrom::Start(0))?;
-                Ok((Self::from_read_seek(read_seek)?, false))
-            }
-            Err(err) => {
-                debug!("EVTX file header can't be read ({err}); reading the chunks anyway");
-                // The header of an empty log, in place of the one that can't be read.
-                let header = EvtxFileHeader::from_bytes(&crate::rewrite::file_header(0, 1, false))?;
-                let stream_size = ReadSeek::stream_len(&mut read_seek)?;
-                let chunk_count = stream_size.saturating_sub(EVTX_FILE_HEADER_SIZE as u64)
-                    / EVTX_CHUNK_SIZE as u64;
-                let parser = EvtxParser {
-                    data: read_seek,
-                    header,
-                    config: Arc::new(ParserSettings::default()),
-                    calculated_chunk_count: chunk_count,
-                };
-                Ok((parser, true))
-            }
-        }
-    }
-
-    /// Returns the reader that the parser reads.
-    pub(crate) fn into_inner(self) -> T {
-        self.data
-    }
-
     pub fn with_configuration(mut self, configuration: ParserSettings) -> Self {
         self.config = Arc::new(configuration);
         self
@@ -858,70 +892,18 @@ impl<T: ReadSeek> EvtxParser<T> {
         &self.header
     }
 
-    /// Read the chunk at the offset expected by `chunk_number`.
-    /// If it holds data, an `Ok(Some(EvtxChunkData))` is returned. That goes for a last chunk
-    /// that the end of the file cuts off too, as long as its header is whole: its data is then
-    /// shorter than a chunk, and the records that fit are read.
-    /// If it is invalid (bad magic, bad checksum when `validate_checksum` is set to true), if
-    /// it can't be read, or if the file ends before the end of its header, an `Err` is returned.
-    /// If the chunk is empty, `Ok(None)` is returned.
-    fn allocate_chunk(
-        data: &mut T,
-        chunk_number: u64,
-        validate_checksum: bool,
-    ) -> Result<Option<EvtxChunkData>> {
-        trace!("Reading chunk number `{}`", chunk_number);
-        let chunk_data =
-            read_chunk_bytes(data, chunk_number).map_err(|e| EvtxError::chunk(chunk_number, e))?;
-        chunk_from_bytes(chunk_data, chunk_number, validate_checksum)
-    }
-
-    /// Find the next chunk, starting at `chunk_number` (inclusive) and before `end`.
-    /// If a chunk is found, returns the data of the chunk or the relevant error,
-    /// and the number of that chunk.
-    pub(crate) fn find_next_chunk(
+    /// Finds the next chunk, from `chunk_number` (inclusive) to `end` (see [`find_next_chunk`]).
+    fn find_next_chunk(
         &mut self,
-        mut chunk_number: u64,
+        chunk_number: u64,
         end: u64,
     ) -> Option<(Result<EvtxChunkData>, u64)> {
-        loop {
-            if chunk_number >= end {
-                return None;
-            }
-            match EvtxParser::allocate_chunk(
-                &mut self.data,
-                chunk_number,
-                self.config.validate_checksums,
-            ) {
-                Err(err) => {
-                    // Past the last whole chunk there is a cut-off chunk, which is read like
-                    // the others, or the end of the file, or bytes that aren't a chunk.
-                    let not_a_chunk = matches!(
-                        &err,
-                        EvtxError::FailedToParseChunk { source, .. } if matches!(
-                            **source,
-                            ChunkError::IncompleteChunk | ChunkError::FailedToParseChunkHeader(_)
-                        )
-                    );
-                    let whole_chunks = self.calculated_chunk_count;
-                    if chunk_number > whole_chunks || (chunk_number == whole_chunks && not_a_chunk)
-                    {
-                        return None;
-                    } else {
-                        return Some((Err(err), chunk_number));
-                    }
-                }
-                Ok(None) => {
-                    // We try to read past the `chunk_count` to allow for dirty files.
-                    // But if we get an empty chunk, we need to keep looking.
-                    // Increment and try again.
-                    chunk_number = chunk_number.checked_add(1)?
-                }
-                Ok(Some(chunk)) => {
-                    return Some((Ok(chunk), chunk_number));
-                }
-            };
-        }
+        find_next_chunk(
+            &mut self.data,
+            chunk_number..end,
+            self.calculated_chunk_count,
+            self.config.validate_checksums,
+        )
     }
 
     /// The next chunk in record order and its number, advancing `cursor` past it.
@@ -1049,7 +1031,10 @@ impl<T: ReadSeek> EvtxParser<T> {
         &mut self,
         record_numbers: bool,
     ) -> impl Iterator<Item = RenderedChunk> + '_ {
-        self.rendered_chunks(false, record_numbers)
+        self.rendered_chunks(RenderOptions {
+            format: RenderFormat::Xml,
+            record_numbers,
+        })
     }
 
     /// CLI-internal: see [`Self::chunks_xml_bytes`].
@@ -1058,19 +1043,21 @@ impl<T: ReadSeek> EvtxParser<T> {
         &mut self,
         record_numbers: bool,
     ) -> impl Iterator<Item = RenderedChunk> + '_ {
-        self.rendered_chunks(true, record_numbers)
+        self.rendered_chunks(RenderOptions {
+            format: RenderFormat::Json,
+            record_numbers,
+        })
     }
 
     fn rendered_chunks(
         &mut self,
-        json: bool,
-        record_numbers: bool,
+        options: RenderOptions,
     ) -> impl Iterator<Item = RenderedChunk> + '_ {
         let settings = Arc::clone(&self.config);
         let mut chunks = self.chunks();
         let chunks =
             std::iter::from_fn(move || chunks.next_numbered().map(|(chunk, n)| (chunk, n, ())));
-        rendered_chunks_over(settings, chunks, json, record_numbers, |_, ()| {})
+        rendered_chunks_over(settings, chunks, options, |_, ()| {})
     }
 
     /// Return an iterator over all the records.

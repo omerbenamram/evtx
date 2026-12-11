@@ -10,7 +10,7 @@
 //! lone records: they are the chunk's, for `ParserSettings::recover_records`. The records of a
 //! carved chunk past a byte of it that can't be read, up to its free space, are lone records:
 //! the virtual file reads zeros there. Its slack past such a byte is not recovered. A record
-//! with a byte in it that can't be read is no lone record either. Exact copies are dropped, and
+//! with a byte in it that can't be read is not a lone record either. Exact copies are dropped, and
 //! so is a record that a carved chunk holds as it is.
 //!
 //! # Finding templates
@@ -82,11 +82,13 @@ use crate::Guid;
 use crate::binxml::tokens::{ends_stream, single_instance_offset, token};
 use crate::evtx_chunk::{EVTX_CHUNK_HEADER_SIZE, EvtxChunkHeader};
 use crate::evtx_parser::EVTX_CHUNK_SIZE;
-use crate::evtx_record::{EVTX_RECORD_HEADER_SIZE, EVTX_RECORD_MAGIC, Timestamp};
+use crate::evtx_record::{
+    EVTX_RECORD_HEADER_SIZE, EVTX_RECORD_MAGIC, RecordHeader, Timestamp, record_header,
+};
 use crate::rewrite::{
     ChunkWriter, Fail, Footprint, Names, Packed, RecordToWrite, Request, Space, Template,
-    TemplateIndex, Templates, Tok, instance_layout, made_up_template, read_chunk_template,
-    read_definition_body, read_stream, read_wevt_template,
+    TemplateIndex, TemplateSet, Templates, Tok, instance_layout, made_up_template,
+    read_chunk_template, read_definition_body, read_stream, read_wevt_template,
 };
 use crate::utils::bytes;
 use crate::utils::windows::filetime_to_timestamp;
@@ -169,13 +171,13 @@ pub enum DefinitionSite {
     /// In another lone record of the same lost chunk.
     LostChunk {
         /// The source offset of the definition.
-        definition_offset: u64,
+        offset: u64,
     },
     /// In a carved chunk that ends before the record: a byte that could not be read cut the
     /// chunk short, and the record is one of its own.
     CarvedChunk {
         /// The source offset of the chunk.
-        chunk_offset: u64,
+        offset: u64,
     },
 }
 
@@ -183,11 +185,11 @@ impl fmt::Display for DefinitionSite {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DefinitionSite::InRecord => write!(f, "defined in the record"),
-            DefinitionSite::LostChunk { definition_offset } => {
-                write!(f, "defined in its lost chunk at offset {definition_offset}")
+            DefinitionSite::LostChunk { offset } => {
+                write!(f, "defined in its lost chunk at offset {offset}")
             }
-            DefinitionSite::CarvedChunk { chunk_offset } => {
-                write!(f, "defined in the chunk carved at offset {chunk_offset}")
+            DefinitionSite::CarvedChunk { offset } => {
+                write!(f, "defined in the chunk carved at offset {offset}")
             }
         }
     }
@@ -200,12 +202,12 @@ pub enum TemplateOrigin {
     /// A carved chunk.
     CarvedChunk {
         /// The source offset of the chunk.
-        chunk_offset: u64,
+        offset: u64,
     },
     /// A lone record of another lost chunk, which holds the template's definition.
     LoneRecord {
         /// The source offset of the definition.
-        definition_offset: u64,
+        offset: u64,
     },
     /// The WEVT cache given in [`CarveOptions::wevt_cache`](super::CarveOptions::wevt_cache).
     WevtCache {
@@ -215,7 +217,7 @@ pub enum TemplateOrigin {
     /// A template manifest in the source (see [`CarvedManifest`](super::CarvedManifest)).
     Manifest {
         /// The source offset of the manifest.
-        manifest_offset: u64,
+        offset: u64,
         /// The template's GUID.
         guid: Guid,
     },
@@ -224,23 +226,16 @@ pub enum TemplateOrigin {
 impl fmt::Display for TemplateOrigin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            TemplateOrigin::CarvedChunk { chunk_offset } => {
-                write!(f, "from the chunk carved at offset {chunk_offset}")
+            TemplateOrigin::CarvedChunk { offset } => {
+                write!(f, "from the chunk carved at offset {offset}")
             }
-            TemplateOrigin::LoneRecord { definition_offset } => {
-                write!(
-                    f,
-                    "from the lone record definition at offset {definition_offset}"
-                )
+            TemplateOrigin::LoneRecord { offset } => {
+                write!(f, "from the lone record definition at offset {offset}")
             }
             TemplateOrigin::WevtCache { guid } => write!(f, "from the WEVT cache ({guid})"),
-            TemplateOrigin::Manifest {
-                manifest_offset,
-                guid,
-            } => write!(
-                f,
-                "from the template manifest at offset {manifest_offset} ({guid})"
-            ),
+            TemplateOrigin::Manifest { offset, guid } => {
+                write!(f, "from the template manifest at offset {offset} ({guid})")
+            }
         }
     }
 }
@@ -293,13 +288,14 @@ impl LoneRecord {
     }
 }
 
-/// Counts of the lone records that the carve found but left out of the virtual file, by
-/// reason. Each record is counted once.
+/// The number of lone records that the carve found but lost: the virtual file does not
+/// contain them. Each record is counted once, by the reason it was lost.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct LoneRecordLosses {
     /// Records that do not fit in a chunk with their templates and names. They are listed in
-    /// [`CarvedEvtx::lone_records`](super::CarvedEvtx::lone_records) with no chunk.
+    /// [`CarvedEvtx::lone_records`](super::CarvedEvtx::lone_records) with no chunk. These are
+    /// known when the scan ends.
     pub too_large: u64,
     /// Records that could not be read from the source again.
     pub unreadable: u64,
@@ -315,13 +311,38 @@ impl LoneRecordLosses {
         self.too_large + self.unreadable + self.changed + self.unparsable
     }
 
-    pub(crate) fn add(&mut self, loss: LoneLoss) {
+    /// Returns the number of records lost when their chunks were written: all but
+    /// [`too_large`](Self::too_large).
+    pub fn when_written(&self) -> u64 {
+        self.total() - self.too_large
+    }
+
+    /// Counts `count` records lost for `loss`.
+    pub(crate) fn add(&mut self, loss: LoneLoss, count: u64) {
         *match loss {
             LoneLoss::TooLarge => &mut self.too_large,
             LoneLoss::Unreadable => &mut self.unreadable,
             LoneLoss::Changed => &mut self.changed,
             LoneLoss::Unparsable => &mut self.unparsable,
-        } += 1;
+        } += count;
+    }
+
+    /// The number of records lost for each reason.
+    pub(crate) fn by_reason(&self) -> [(LoneLoss, u64); 4] {
+        [
+            (LoneLoss::TooLarge, self.too_large),
+            (LoneLoss::Unreadable, self.unreadable),
+            (LoneLoss::Changed, self.changed),
+            (LoneLoss::Unparsable, self.unparsable),
+        ]
+    }
+}
+
+impl std::ops::AddAssign for LoneRecordLosses {
+    fn add_assign(&mut self, other: Self) {
+        for (loss, count) in other.by_reason() {
+            self.add(loss, count);
+        }
     }
 }
 
@@ -360,23 +381,6 @@ impl LoneLoss {
             ),
         }
     }
-}
-
-/// The fields of a record's header after its magic.
-#[derive(Debug, Clone, Copy)]
-struct RecordHeader {
-    size: u32,
-    event_record_id: u64,
-    filetime: u64,
-}
-
-/// The header of the record at `at` of `bytes`, if `bytes` hold it.
-fn record_header(bytes: &[u8], at: usize) -> Option<RecordHeader> {
-    Some(RecordHeader {
-        size: bytes::read_u32_le(bytes, at + 4)?,
-        event_record_id: bytes::read_u64_le(bytes, at + 8)?,
-        filetime: bytes::read_u64_le(bytes, at + 16)?,
-    })
 }
 
 /// The size of the record at the start of `bytes` (its magic), if it looks like a lone record:
@@ -1024,7 +1028,7 @@ impl LoneChunks {
     pub(super) fn losses(&self) -> LoneRecordLosses {
         let mut losses = self.planning_losses;
         for &loss in self.writing_losses.values() {
-            losses.add(loss);
+            losses.add(loss, 1);
         }
         losses
     }
@@ -1112,8 +1116,7 @@ pub(super) fn build<R: Read + Seek>(
     let mut resolver = Resolver {
         source,
         source_len,
-        templates: Vec::new(),
-        known: HashMap::new(),
+        templates: TemplateSet::default(),
         carved: sources.carved,
         groups: Vec::new(),
         by_guid: HashMap::new(),
@@ -1157,7 +1160,7 @@ pub(super) fn build<R: Read + Seek>(
             Ok(read) => read,
             Err(loss) => {
                 loss.warn(offset);
-                out.planning_losses.add(loss);
+                out.planning_losses.add(loss, 1);
                 continue;
             }
         };
@@ -1169,7 +1172,7 @@ pub(super) fn build<R: Read + Seek>(
         };
         // Only to see where it fits: the chunk is written again when it is read.
         let footprint = loop {
-            match writer.pack(&to_write, &resolver.templates) {
+            match writer.pack(&to_write, resolver.templates.as_slice()) {
                 Packed::In(footprint) => break Some(footprint),
                 Packed::TooLarge => break None,
                 Packed::Full(full) => end_chunk(&mut out, full, std::mem::take(&mut planned)),
@@ -1180,7 +1183,7 @@ pub(super) fn build<R: Read + Seek>(
             .then(|| first_chunk + out.chunks.len() as u64);
         if footprint.is_none() {
             LoneLoss::TooLarge.warn(offset);
-            out.planning_losses.add(LoneLoss::TooLarge);
+            out.planning_losses.add(LoneLoss::TooLarge, 1);
         }
         let mut origins = read.origins.into_iter();
         out.records.push(LoneRecord {
@@ -1205,12 +1208,7 @@ pub(super) fn build<R: Read + Seek>(
         end_chunk(&mut out, writer, planned);
     }
     // Only the templates are kept: the index of them goes with the resolver.
-    let templates = std::mem::take(&mut resolver.templates);
-    drop(resolver);
-    out.templates = templates
-        .into_iter()
-        .map(|template| Rc::try_unwrap(template).unwrap_or_else(|rc| (*rc).clone()))
-        .collect();
+    out.templates = std::mem::take(&mut resolver.templates).into_vec();
     out
 }
 
@@ -1229,8 +1227,7 @@ struct Resolver<'s, R> {
     source: &'s mut R,
     source_len: u64,
     /// The templates found, which instances name by index.
-    templates: Vec<Rc<Template>>,
-    known: HashMap<Rc<Template>, usize>,
+    templates: TemplateSet,
     carved: &'s [KnownChunk],
     /// The templates that may be used, one group for each GUID.
     groups: Vec<Group>,
@@ -1282,16 +1279,6 @@ impl<R: Read + Seek> Resolver<'_, R> {
             .saturating_add(EVTX_CHUNK_SIZE as u64)
             .min(self.source_len);
         self.window(Window::Source { offset: base, end })
-    }
-
-    fn add_template(&mut self, template: Template) -> usize {
-        if let Some(&index) = self.known.get(&template) {
-            return index;
-        }
-        let template = Rc::new(template);
-        self.templates.push(Rc::clone(&template));
-        self.known.insert(template, self.templates.len() - 1);
-        self.templates.len() - 1
     }
 
     /// Leaves out the exact copies among `records`, and lists the template definitions that
@@ -1490,7 +1477,7 @@ impl<R: Read + Seek> Resolver<'_, R> {
             Candidate::Manifest(index) => self.manifest_template(index),
         };
         match template {
-            Ok(template) => Some(self.add_template(template)),
+            Ok(template) => Some(self.templates.add(template)),
             Err(err) => {
                 log::debug!("carving: a template could not be read: {err}");
                 None
@@ -1521,16 +1508,16 @@ impl<R: Read + Seek> Resolver<'_, R> {
     fn origin(&self, candidate: &Candidate) -> TemplateOrigin {
         match *candidate {
             Candidate::Carved { chunk, .. } => TemplateOrigin::CarvedChunk {
-                chunk_offset: self.carved[chunk].carved.stored.offset(),
+                offset: self.carved[chunk].carved.stored.offset(),
             },
             Candidate::Lost { base, def_offset } => TemplateOrigin::LoneRecord {
-                definition_offset: base + u64::from(def_offset),
+                offset: base + u64::from(def_offset),
             },
             Candidate::Wevt { guid, .. } => TemplateOrigin::WevtCache { guid },
             Candidate::Manifest(index) => {
                 let template = &self.manifests[index];
                 TemplateOrigin::Manifest {
-                    manifest_offset: template.manifest_offset,
+                    offset: template.manifest_offset,
                     guid: Guid::from_bytes(template.guid),
                 }
             }
@@ -1619,7 +1606,7 @@ impl<R: Read + Seek> Resolver<'_, R> {
         let index = read_chunk_template(chunk, def_offset, &mut self.names)
             .inspect_err(|err| log::debug!("carving: a template in a lost chunk: {err}"))
             .ok()
-            .map(|template| self.add_template(template));
+            .map(|template| self.templates.add(template));
         self.lost_templates.insert((base, def_offset), index);
         index
     }
@@ -1635,7 +1622,7 @@ impl<R: Read + Seek> Resolver<'_, R> {
             guid = Some(own_guid);
             match read_definition_body(request.space, body.start, body.end, &mut self.names) {
                 Ok(body) => {
-                    let index = self.add_template(Template {
+                    let index = self.templates.add(Template {
                         guid: own_guid,
                         body,
                     });
@@ -1659,10 +1646,10 @@ impl<R: Read + Seek> Resolver<'_, R> {
                     .binary_search_by_key(&base, |chunk| chunk.carved.stored.offset())
                     .is_ok();
                 let site = if carved {
-                    DefinitionSite::CarvedChunk { chunk_offset: base }
+                    DefinitionSite::CarvedChunk { offset: base }
                 } else {
-                    let definition_offset = base + u64::from(request.def_offset);
-                    DefinitionSite::LostChunk { definition_offset }
+                    let offset = base + u64::from(request.def_offset);
+                    DefinitionSite::LostChunk { offset }
                 };
                 return (index, LoneTemplate::Defined(site));
             }
@@ -1687,7 +1674,7 @@ impl<R: Read + Seek> Resolver<'_, R> {
             }
         }
         let template = made_up_template(id, request.value_types);
-        (self.add_template(template), LoneTemplate::Synthetic)
+        (self.templates.add(template), LoneTemplate::Synthetic)
     }
 }
 
