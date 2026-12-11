@@ -142,7 +142,7 @@ A log copied from a running system is marked dirty, and often has a half-written
 | 1 | The run could not start or had to stop: the file is missing, or it is not an event log. |
 | 3 | The output is complete except for the records or chunks named on stderr. From evtx 0.16; before that this case also exits with 0. |
 
-In a script, treat 3 as "keep the output, and keep stderr next to it".
+In a script, treat 3 as "keep the output, and keep stderr next to it". With `--rebuild`, the run exits with 3 exactly when `rebuild-report.json` says `"incomplete": true`, and 2 when it is given an option that it would not honour, such as `-o` or `--stop-after-one-error`.
 
 ## When you need more
 

@@ -17,7 +17,9 @@ fuzz_target!(|data: &[u8]| {
     let carved_chunks = carved.chunk_offsets().len() as u64;
     for n in 0..carved.chunk_count() {
         match carved.chunk_origin(n).unwrap() {
-            ChunkOrigin::Raw { offset, extents, .. } => {
+            ChunkOrigin::Raw {
+                offset, extents, ..
+            } => {
                 assert!(n < carved_chunks);
                 assert_eq!(extents[0].start, offset);
             }

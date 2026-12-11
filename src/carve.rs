@@ -1,218 +1,93 @@
-//! Carving EVTX chunks out of raw data: a disk image, unallocated space, a memory dump or a
-//! damaged file whose header is gone.
+//! Carving EVTX chunks and records out of raw data: a disk image, unallocated space, a memory
+//! dump, or a damaged log whose file header is gone.
 //!
-//! A chunk is self-contained: 64 KiB that start with `ElfChnk\0` and hold the records, string
-//! table and templates they need. [`CarvedEvtx`] scans a source for chunk headers, keeps the
-//! ones that look like real chunks, drops copies of a chunk it already has, and presents them to
-//! [`EvtxParser`] as a virtual EVTX file: a file header it makes up, then each carved chunk in
-//! the order found. The parser reads that file as it reads any log, starting at the chunk with
-//! the lowest record ID and wrapping around, so records come out from that chunk on and not from
-//! the first found. So everything the parser does works on carved chunks too, including
-//! recovering stale records from their slack (`ParserSettings::recover_records`).
+//! [`CarvedEvtx`] scans a source once and presents what it found as a virtual EVTX file, which
+//! implements [`Read`] and [`Seek`]. Give it to [`EvtxParser`] and every parser setting and
+//! output format works on carved data, including the recovery of stale records from slack
+//! (`ParserSettings::recover_records`). To write the carved records back out as EVTX files, one
+//! for each log, see [`crate::rebuild`].
 //!
-//! Two chunks are copies when their header and records, up to the chunk's free space, are the
-//! same: the same log in a volume shadow copy or a backup. Their slack, after the records, is
-//! not compared. Of two copies, the one of which the source holds more bytes is kept, at the
-//! place of the first one found: a copy cut short in its slack, or a chunk of a log that NTFS
-//! compressed, which keeps less of its slack, gives way to a whole copy. A copy cut short in its
-//! records is a chunk of its own.
+//! # The virtual file
+//!
+//! The virtual file is a file header that the carve writes, then each carved chunk in the order
+//! of [`CarvedEvtx::chunk_offsets`], then the chunks that hold lone records. The parser starts at
+//! the chunk with the lowest record ID and wraps around, as it does for any log.
+//!
+//! - A chunk is carved where the source holds `ElfChnk\0` and a chunk header that holds up. Two
+//!   chunks are copies when their header and records, up to the chunk's free space, are the
+//!   same (the same log in a volume shadow copy or a backup). Of two copies, the one of which
+//!   the source holds more bytes is kept, at the place of the first one found.
+//! - A chunk of a log that NTFS compressed is decoded from its LZNT1 data (see
+//!   [Logs that NTFS compressed](#logs-that-ntfs-compressed)).
+//! - A chunk whose file is fragmented is put together from its pieces when the bytes prove the
+//!   join (see [Chunks split across fragments](#chunks-split-across-fragments)).
+//! - [`CarvedEvtx::chunk_origin`] says where each chunk of the virtual file came from.
+//! - A byte of the source that cannot be read reads as zero in the virtual file.
+//!   [`CarvedEvtx::unreadable_bytes`] counts them.
 //!
 //! # Lone records
 //!
-//! A record whose chunk header is gone (overwritten, or in a cluster that is lost while the
-//! rest of the chunk lies elsewhere) is not inside any carved chunk. [`CarvedEvtx`] finds such
-//! records too, unless [`CarveOptions::lone_records`] says not to: each record magic outside
-//! the carved chunks whose record holds up (its size fits a chunk and its copy of its size
-//! matches, its timestamp is from 1990 to 2100, and its BinXML is a template instance whose
-//! values end where it does). Records in a carved chunk's slack are not lone records: they are
-//! the chunk's, for `ParserSettings::recover_records`. The records of a carved chunk past a
-//! byte of it that can't be read, up to its free space, are lone records: the virtual file
-//! reads zeros there. Its slack past such a byte is not recovered: the virtual file has zeros
-//! for it, and its stale records are not lone records. A record with a byte in it that can't be
-//! read is no lone record either. Exact copies are dropped, and so is a record that a carved
-//! chunk holds as it is.
+//! A lone record is a record outside every carved chunk: its chunk header was overwritten, or
+//! is in a cluster that is lost. With [`Scan::LoneRecords`] or
+//! [`Scan::LoneRecordsAndManifests`] (the default), the scan finds them, finds the template that
+//! each one uses, and writes them into chunks of their own. [`CarvedEvtx::lone_records`] lists
+//! them, with where each of their templates came from and how it was matched
+//! ([`TemplateResolution`]).
 //!
-//! A record's names and template are in its chunk, so each lone record's template is looked
-//! for, from the most to the least certain source:
+//! A record's template is defined in its chunk, so a lone record's template is looked for in its
+//! own bytes, in the bytes of its lost chunk, then by GUID or by template ID and value types in
+//! the carved chunks, the other lone records, the WEVT cache ([`CarveOptions::wevt_cache`]) and
+//! the template manifests in the source. When none of these has it, the record comes out with a
+//! [synthetic template](TemplateOrigin::Synthetic) built from its values, which keeps its record
+//! ID, timestamp and values but not the names of its elements.
 //!
-//! 1. its own definition: the first record that uses a template in a chunk defines it right
-//!    after its template instance. Its GUID must start with the template ID that the instance
-//!    names, and the names it refers to elsewhere in the chunk are read where the chunk was
-//!    (the definition's place in the source says where the chunk started), each one only when
-//!    its stored hash is that of its name;
-//! 2. the definition that its chunk held where the instance says, when another lone record
-//!    with that definition shows where the chunk started and this record lies in it;
-//! 3. a template with the same GUID (when 1 or 2 gave it), or else the same template ID (the
-//!    first 4 bytes of the GUID), whose substitutions take values of the record's types: from
-//!    a carved chunk, from another lone record, from the WEVT cache
-//!    ([`CarveOptions::wevt_cache`]), or from a template manifest that the source holds (see
-//!    [Template manifests](#template-manifests)), in that order. A template GUID comes from
-//!    the provider's manifest, so other logs and other chunks of the same log hold the same
-//!    templates. The WEVT cache comes before the manifests in the source because the user
-//!    chose it, and its manifests were read whole and checked;
-//! 4. if none of these has it, a template made up from the record's values, which names
-//!    nothing that was lost (see [`TemplateOrigin::MadeUp`]). The record still comes out, with
-//!    its record ID, timestamp and values.
-//!
-//! Template instances in the record's BinXML values (the `EventData` or `UserData` of many
-//! events) are looked for the same way. [`CarvedEvtx::lone_records`] says where each lone
-//! record is and where each of its templates came from.
-//!
-//! The lone records are written into chunks of their own, with their templates and names,
-//! which the virtual file holds after the carved chunks. The header of such a chunk names an ID
-//! range that the parser never starts a log at. The parser reads from the oldest carved chunk
-//! to the end of the virtual file, then from its start: so the lone records come out after the
-//! records of the last carved chunk, and before those of the carved chunks that precede the
-//! oldest one, if any (the source holds a log that wrapped around, or several logs). Their
-//! output is that of any record: all output formats and settings work on them.
-//!
-//! A lone record whose BinXML can't be read token by token, a BinXML value in it included, is
-//! left out, logged and counted in [`CarvedEvtx::lone_records_left_out`]: its bytes name
-//! things by where they were in its lost chunk, so that written as they are into another chunk
-//! they could render as something else.
-//!
-//! The lone records and their chunks are not held in memory. Of each record, [`CarvedEvtx`]
-//! keeps where it is, a hash of its bytes and the templates found for it (with its
-//! [`LoneRecord`], a few hundred bytes), and it keeps each template found once, and the
-//! 512-byte header of each chunk. It writes a chunk of lone records from the source when the
-//! parser reads it, and keeps the last one written; a read of a chunk's header alone is
-//! answered from the header kept. A record that can't be read from the source again, or
-//! whose bytes there are no longer the ones found (the source changed), is left out of its
-//! chunk and logged, and [`CarvedEvtx::lone_records_left_out`] counts it. The chunk keeps the
-//! layout and header it was planned with: the record's bytes are zeros, so that the parser
-//! reports it as a record it can't read, but for the names and template definitions that the
-//! records after it use. Its events CRC32 then no longer checks out.
+//! A lone record that cannot be written into a chunk to render as it was found is left out,
+//! logged as a warning, and counted in [`CarvedEvtx::lone_record_losses`]. Lone records are
+//! written from the source when the parser reads their chunk, so a source that changes after the
+//! scan can lose more of them there.
 //!
 //! # Template manifests
 //!
 //! Windows keeps the templates of each event provider in the `WEVT_TEMPLATE` resource of the
 //! provider's DLL or EXE: a template manifest, which starts with `CRIM`. A disk image that holds
-//! event logs often holds those binaries too. So while it looks for lone records, the scan also
-//! looks for manifests, unless [`CarveOptions::template_manifests`] says not to, and lone
-//! records find templates in them (by GUID, or by template ID and value types, as above), with
-//! nothing for the user to supply. [`TemplateOrigin::Manifest`] says that a template came
-//! from one, and [`CarvedEvtx::template_manifests`] lists them.
-//!
-//! - A `CRIM` magic is a manifest when its header holds up: a version from 1 to 15, 1 to 1024
-//!   providers, a size that holds their descriptors, and a `WEVT` provider where the first
-//!   descriptor says. Noise rarely passes; each magic costs a few reads of bytes in memory.
-//! - Its templates are listed while the block of the source that holds it is in memory, on
-//!   the thread that searches the block for lone records: its providers, their template
-//!   tables, and each `TEMP` template definition in them, with its GUID and where it is. A
-//!   manifest that runs past the end of the block (the scan reads 8 MiB at a time) is read
-//!   from the source once the scan is done, up to 16 MiB of it, one at a time and as many
-//!   bytes in all as the source has at most. A template is read from the source again when a
-//!   lone record needs it. So the memory it takes is a few dozen bytes for each template
-//!   listed: at most 4 with each GUID (a template GUID is the same in each copy of a
-//!   provider) and 2^20 in all, of at most 2^16 manifests; and one manifest that ran past its
-//!   block, while it is listed.
-//! - A manifest is read leniently: a part of it that does not hold up (the DLL is fragmented,
-//!   or overwritten in part) is passed over, and the rest is still read. A `TEMP` is listed
-//!   only when the source holds all of it, as its size says, and its BinXML ends as a
-//!   template does, with its root element closed and the end-of-stream token. So a template
-//!   cut short, or with zeros over its end, is not taken for one with fewer elements, and
-//!   copies of it that do not read do not take the place of one that does. That check
-//!   applies to the templates of the WEVT cache too.
-//! - Each `CRIM` magic whose header holds up is read, also one inside a manifest found before
-//!   it: what a crafted or damaged manifest says about its size does not hide the manifests
-//!   after it. Reading a manifest takes a step for each descriptor and template (of each
-//!   provider, the first 64 element descriptors), and at most a step for each 4 of its bytes;
-//!   the manifests of a block of the scan take at most a step for each 4 bytes of the block.
-//!   When the steps run out, a warning says which manifests were not read whole.
-//! - A manifest that lists no template is left out of [`CarvedEvtx::template_manifests`].
-//! - Each kind of source keeps its own 4 templates with each GUID to try, so templates of
-//!   lone records or carved chunks that can't be read do not keep out those of the manifests.
-//! - The bytes that carved chunks hold are not searched, nor the NTFS-compressed data that
-//!   chunks are decoded from. A binary that NTFS compressed (or that Windows compressed with
-//!   WOF/XPRESS, as it does many system files) is not decoded: its manifest is not found.
+//! event logs often holds those binaries too. With [`Scan::LoneRecordsAndManifests`], the scan
+//! also finds manifests in the source, and lone records take templates from them.
+//! [`CarvedEvtx::template_manifests`] lists them, and [`TemplateOrigin::Manifest`] marks a
+//! template that came from one. A manifest that NTFS or WOF compressed is not found.
 //!
 //! # Logs that NTFS compressed
 //!
-//! Windows often keeps `winevt\Logs` compressed. A compressed log is on disk as LZNT1 data, not
-//! as chunks, but the 8 bytes of each chunk's magic are still there as they are, at the start of
-//! an LZNT1 sub-block. When the 2 or 3 bytes before a magic are the start of a sub-block, the
-//! chunk is decoded from there, and is then carved like any other: it is deduplicated with the
-//! rest, cut short where the source ends, and parsed, with its slack. Each such chunk is decoded
-//! when it is found, and again when the parser reads it: its first 4 KiB alone when the parser
-//! reads its header, and then all of it. So memory does not grow with the number of chunks.
-//! [`CarvedEvtx::chunks`] says which chunks were decoded, from where.
-//!
-//! NTFS compresses a file in units of 16 clusters, so a chunk is in 2 to 9 of them, depending on
-//! the cluster size (512 bytes to 4 KiB). The units are taken to follow each other on disk, each
-//! from the first cluster after the data of the one before, as NTFS writes a file that is not
-//! fragmented. Each cluster size, with each place the clusters can start at in the source (at a
-//! 512-byte sector), is tried until the chunk's events CRC32 matches. A unit whose data ends on
-//! a cluster boundary is followed by two zeros there when ntfs-3g wrote it, and maybe not when
-//! Windows did: when such zeros are met, both readings are tried.
-//!
-//! - A chunk whose records end in the first compression unit of more than one cluster size,
-//!   which decode them the same (in its first 4 KiB with any), keeps only what they all decode,
-//!   and its cluster size is not known (see [`CompressedChunk::cluster_size`]).
-//! - The bytes before a raw chunk can look like the start of a sub-block by chance. Of the chunk
-//!   decoded and the chunk as it is, the one whose events CRC32 matches is kept, then the one
-//!   with more bytes of whole records (a record is whole with its magic, its size at both ends,
-//!   a time stamp that reads and an ID in the chunk's range). When neither is ahead, the raw
-//!   one is kept if it has records that hold up past its first 4 KiB, and else the decoded one:
-//!   those 4 KiB are a sub-block stored as it is, and LZNT1 data follows them.
-//! - Once a chunk's events CRC32 matches, the chunk magics in the data it was decoded from are
-//!   not looked at: they are its data.
-//! - The source bytes that a compressed chunk decodes from are not searched for lone records:
-//!   the records of a decoded chunk are the chunk's. A decoded chunk is a source of templates
-//!   for lone records as a raw one is, read from it decoded.
-//! - A crafted source could have a chunk header that holds up every few hundred bytes, each
-//!   decoded in up to 30 ways. What all chunks decode to is limited to 64 MiB, and 32 bytes for
-//!   each byte of the source, so that the time a carve takes grows with the source and no
-//!   faster. A volume of compressed logs takes about 2 bytes for each of its own; past the
-//!   limit, a chunk keeps only its first 4 KiB.
+//! Windows often keeps `winevt\Logs` compressed. Each chunk of a compressed log starts a new
+//! LZNT1 sub-block, so its magic is still in the source as it is. The carve decodes the chunk
+//! from there, trying each cluster size from 512 bytes to 4 KiB until the chunk's events CRC32
+//! matches, and then treats it as any other chunk. [`ChunkOrigin::Lznt1`] gives the cluster
+//! size, or none when the chunk does not show it.
 //!
 //! What is not handled:
 //!
-//! - A chunk whose file is fragmented where the chunk is: its units do not follow each other.
-//!   It keeps its records up to the fragment's end, unless the rest is found (see
-//!   [Chunks split across fragments](#chunks-split-across-fragments)).
-//! - A chunk whose events CRC32 does not match with any cluster size (it is damaged, or was
-//!   being written) keeps the part up to the last of its records that is whole (its magic, its
-//!   size at both ends, an ID in the chunk's range), without its slack.
-//! - A log whose 4 KiB file header is not where an EVTX file has it, so that its chunks do not
-//!   start 4 KiB into a compression unit.
-//! - A chunk whose first 4 KiB were stored as they are, because they did not compress, and its
-//!   unit with them: then there is no LZNT1 data before the magic, and the chunk is carved as a
-//!   raw chunk, whose bytes after its first unit are not its own.
-//! - Lone records in compressed data. They are looked for in the source as it is, so the
-//!   records of a compressed chunk that could not be decoded, or of the part of one past what
-//!   was kept, are not found.
+//! - A chunk whose events CRC32 matches with no cluster size keeps the part up to its last
+//!   whole record, without its slack.
+//! - A log whose file header is not where an EVTX file has it.
+//! - A chunk whose first 4 KiB NTFS stored uncompressed, with the rest of its unit: it is carved
+//!   as a raw chunk, and its bytes after the first unit are not its own.
+//! - Lone records inside compressed data are not found.
+//!
+//! The decoding is bounded: all chunks together decode to at most 64 MiB, and at most 32 bytes
+//! for each byte of the source. Past that, a chunk keeps only its first 4 KiB.
 //!
 //! # Chunks split across fragments
 //!
-//! A log on a volume is often fragmented, and a chunk can start in one run of clusters and go
-//! on in another, anywhere in the source. The scan carves such a chunk up to the break: a cut
-//! chunk, whose events CRC32 does not match and whose records stop before its free space. Once
-//! the scan is done, the rest of each cut chunk is looked for, by the record ID and the place
-//! in the chunk of the record that comes after the break: among the lone records for a chunk
-//! stored as it is, and among the starts of compression units for a compressed one. The next
-//! chunk of the log, which starts with the record ID after the chunk's last, also says where
-//! the file goes on.
+//! A log on a volume is often fragmented, and a chunk can start in one run of clusters and go on
+//! in another. The scan carves such a chunk up to the break, then looks for its rest by the
+//! record that follows the break: among the lone records for a raw chunk, among the starts of
+//! compression units for a compressed one, and at the next chunk of the log. A chunk put
+//! together this way is kept only when its events CRC32 matches the bytes put together, or, for
+//! a chunk whose flags say that it has no CRC32, when its records follow each other with record
+//! IDs that count up by one. Otherwise the cut chunk is carved as it is.
 //!
-//! A chunk put together this way is kept only when its events CRC32 matches the bytes put
-//! together, or, for a chunk whose flags say that it has no CRC32, when its records follow
-//! each other from its header to its free space with record IDs that count up by one. A chunk
-//! whose events CRC32 is wrong for another reason (a log that was not closed) is not put
-//! together: a piece that fits its records could be another chunk's. When nothing proves a
-//! join, the cut chunk is carved as it would be without this search.
-//!
-//! [`CarvedChunk::reassembled`] says which chunks were put together, and
-//! [`CarvedEvtx::chunk_extents`] where the bytes of each chunk are. A chunk put together is
-//! kept up to its free space, without its slack. Its cut copies are dropped, and so are the
-//! lone records in its pieces: they come out once, from the chunk.
-//!
-//! The search uses what the decoding budget above leaves, and a few dozen joins for each cut
-//! chunk, so its time grows with the source. Each chunk is in at most 8 pieces, and each piece
-//! starts at a cluster boundary of the chunk. A chunk stored as it is is put together from the
-//! lone record after each break, so only with lone records on
-//! ([`CarveOptions::lone_records`]) and when that record holds up alone, or from the next
-//! chunk of the log when the break cuts its last record, which needs no lone records. A
-//! compressed chunk is put together only when a unit after the break holds LZNT1 data, or the
-//! next chunk of the log follows it.
+//! [`ChunkOrigin`] gives the extents of each chunk: more than one for a chunk put together. Such
+//! a chunk keeps its records up to its free space, without its slack, and its cut copies and the
+//! lone records in its pieces are dropped.
 //!
 //! [`EvtxParser`]: crate::EvtxParser
 //!
@@ -220,12 +95,18 @@
 //!
 //! ```no_run
 //! use evtx::EvtxParser;
-//! use evtx::carve::CarvedEvtx;
+//! use evtx::carve::{CarvedEvtx, ChunkOrigin};
 //! use std::fs::File;
 //!
 //! let carved = CarvedEvtx::new(File::open("unallocated.bin")?)?;
-//! for (number, offset) in carved.chunk_offsets().iter().enumerate() {
-//!     eprintln!("chunk {number} was carved at offset {offset}");
+//! for n in 0..carved.chunk_count() {
+//!     match carved.chunk_origin(n) {
+//!         Some(ChunkOrigin::Raw { offset, .. }) => eprintln!("chunk {n}: at offset {offset}"),
+//!         Some(ChunkOrigin::Lznt1 { offset, .. }) => {
+//!             eprintln!("chunk {n}: decoded from LZNT1 data at offset {offset}")
+//!         }
+//!         _ => eprintln!("chunk {n}: lone records"),
+//!     }
 //! }
 //! for record in carved.lone_records() {
 //!     eprintln!(

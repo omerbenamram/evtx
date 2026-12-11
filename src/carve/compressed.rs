@@ -14,6 +14,53 @@
 //! where the clusters start in the source is known, so each of the 15 ways (see
 //! [`Clusters::all`]) is tried until the chunk's events CRC32 matches. The way that worked last
 //! is tried first.
+//!
+//! # How chunks are decoded and chosen
+//!
+//! NTFS compresses a file in units of 16 clusters, so a chunk is in 2 to 9 of them, depending on
+//! the cluster size (512 bytes to 4 KiB). The units are taken to follow each other on disk, each
+//! from the first cluster after the data of the one before, as NTFS writes a file that is not
+//! fragmented. Each cluster size, with each place the clusters can start at in the source (at a
+//! 512-byte sector), is tried until the chunk's events CRC32 matches. A unit whose data ends on
+//! a cluster boundary is followed by two zeros there when ntfs-3g wrote it, and maybe not when
+//! Windows did: when such zeros are met, both readings are tried.
+//!
+//! - A chunk whose records end in the first compression unit of more than one cluster size,
+//!   which decode them the same (in its first 4 KiB with any), keeps only what they all decode,
+//!   and its cluster size is not known (see `ChunkOrigin::Lznt1`).
+//! - The bytes before a raw chunk can look like the start of a sub-block by chance. Of the chunk
+//!   decoded and the chunk as it is, the one whose events CRC32 matches is kept, then the one
+//!   with more bytes of whole records (a record is whole with its magic, its size at both ends,
+//!   a time stamp that reads and an ID in the chunk's range). When neither is ahead, the raw
+//!   one is kept if it has records that hold up past its first 4 KiB, and else the decoded one:
+//!   those 4 KiB are a sub-block stored as it is, and LZNT1 data follows them.
+//! - Once a chunk's events CRC32 matches, the chunk magics in the data it was decoded from are
+//!   not looked at: they are its data.
+//! - The source bytes that a compressed chunk decodes from are not searched for lone records:
+//!   the records of a decoded chunk are the chunk's. A decoded chunk is a source of templates
+//!   for lone records as a raw one is, read from it decoded.
+//! - A crafted source could have a chunk header that holds up every few hundred bytes, each
+//!   decoded in up to 30 ways. What all chunks decode to is limited to 64 MiB, and 32 bytes for
+//!   each byte of the source, so that the time a carve takes grows with the source and no
+//!   faster. A volume of compressed logs takes about 2 bytes for each of its own; past the
+//!   limit, a chunk keeps only its first 4 KiB.
+//!
+//! What is not handled:
+//!
+//! - A chunk whose file is fragmented where the chunk is: its units do not follow each other.
+//!   It keeps its records up to the fragment's end, unless the rest is found (see
+//!   the `fragments` module).
+//! - A chunk whose events CRC32 does not match with any cluster size (it is damaged, or was
+//!   being written) keeps the part up to the last of its records that is whole (its magic, its
+//!   size at both ends, an ID in the chunk's range), without its slack.
+//! - A log whose 4 KiB file header is not where an EVTX file has it, so that its chunks do not
+//!   start 4 KiB into a compression unit.
+//! - A chunk whose first 4 KiB were stored as they are, because they did not compress, and its
+//!   unit with them: then there is no LZNT1 data before the magic, and the chunk is carved as a
+//!   raw chunk, whose bytes after its first unit are not its own.
+//! - Lone records in compressed data. They are looked for in the source as it is, so the
+//!   records of a compressed chunk that could not be decoded, or of the part of one past what
+//!   was kept, are not found.
 
 use std::ops::Range;
 

@@ -1,6 +1,70 @@
 //! Records found outside every carved chunk: lone records (see the [carve module
 //! docs](super#lone-records)). This finds them while the source is scanned, finds their
 //! templates, and writes them into chunks of their own with [`ChunkWriter`].
+//!
+//! # What a lone record is
+//!
+//! Each record magic outside the carved chunks whose record holds up: its size fits a chunk
+//! and its copy of its size matches, its timestamp is from 1990 to 2100, and its BinXML is a
+//! template instance whose values end where it does. Records in a carved chunk's slack are not
+//! lone records: they are the chunk's, for `ParserSettings::recover_records`. The records of a
+//! carved chunk past a byte of it that can't be read, up to its free space, are lone records:
+//! the virtual file reads zeros there. Its slack past such a byte is not recovered. A record
+//! with a byte in it that can't be read is no lone record either. Exact copies are dropped, and
+//! so is a record that a carved chunk holds as it is.
+//!
+//! # Finding templates
+//!
+//! A record's names and template are in its chunk, so each lone record's template is looked
+//! for, from the most to the least certain source:
+//!
+//! 1. its own definition: the first record that uses a template in a chunk defines it right
+//!    after its template instance. Its GUID must start with the template ID that the instance
+//!    names, and the names it refers to elsewhere in the chunk are read where the chunk was
+//!    (the definition's place in the source says where the chunk started), each one only when
+//!    its stored hash is that of its name;
+//! 2. the definition that its chunk held where the instance says, when another lone record
+//!    with that definition shows where the chunk started and this record lies in it;
+//! 3. a template with the same GUID (when 1 or 2 gave it), or else the same template ID (the
+//!    first 4 bytes of the GUID), whose substitutions take values of the record's types: from
+//!    a carved chunk, from another lone record, from the WEVT cache
+//!    (`CarveOptions::wevt_cache`), or from a template manifest that the source holds (see
+//!    [`super::manifests`]), in that order. A template GUID comes from the provider's
+//!    manifest, so other logs and other chunks of the same log hold the same templates. The WEVT cache comes before the manifests in the source because the user
+//!    chose it, and its manifests were read whole and checked;
+//! 4. if none of these has it, a template made up from the record's values, which names
+//!    nothing that was lost (`TemplateOrigin::Synthetic`). The record still comes out, with
+//!    its record ID, timestamp and values.
+//!
+//! Template instances in the record's BinXML values (the `EventData` or `UserData` of many
+//! events) are looked for the same way. `CarvedEvtx::lone_records` says where each lone
+//! record is and where each of its templates came from.
+//!
+//! The lone records are written into chunks of their own, with their templates and names,
+//! which the virtual file holds after the carved chunks. The header of such a chunk names an ID
+//! range that the parser never starts a log at. The parser reads from the oldest carved chunk
+//! to the end of the virtual file, then from its start: so the lone records come out after the
+//! records of the last carved chunk, and before those of the carved chunks that precede the
+//! oldest one, if any (the source holds a log that wrapped around, or several logs). Their
+//! output is that of any record: all output formats and settings work on them.
+//!
+//! A lone record whose BinXML can't be read token by token, a BinXML value in it included, is
+//! left out, logged and counted in `CarvedEvtx::lone_record_losses`: its bytes name
+//! things by where they were in its lost chunk, so that written as they are into another chunk
+//! they could render as something else. So is a lone record that does not fit in a chunk with
+//! the templates that it needs.
+//!
+//! The lone records and their chunks are not held in memory. Of each record, `CarvedEvtx`
+//! keeps where it is, a hash of its bytes and the templates found for it (with its
+//! `LoneRecord`, a few hundred bytes), and it keeps each template found once, and the
+//! 512-byte header of each chunk. It writes a chunk of lone records from the source when the
+//! parser reads it, and keeps the last one written; a read of a chunk's header alone is
+//! answered from the header kept. A record that can't be read from the source again, or
+//! whose bytes there are no longer the ones found (the source changed), is left out of its
+//! chunk and logged, and `CarvedEvtx::lone_record_losses` counts it. The chunk keeps the
+//! layout and header it was planned with: the record's bytes are zeros, so that the parser
+//! reports it as a record it can't read, but for the names and template definitions that the
+//! records after it use. Its events CRC32 then no longer checks out.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;

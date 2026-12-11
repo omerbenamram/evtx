@@ -365,8 +365,10 @@ pub struct CarveLosses {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct InputReport {
-    /// The records that the parser gave from the input: those written and their copies, and
-    /// those that could not be written.
+    /// The records that the parser found in the input's readable chunks: those written, their
+    /// copies, those that could not be written, and those that it could not render. Records
+    /// that it could not read at all are not counted here, as their number is not known: see
+    /// `unreadable_records`.
     pub records: u64,
     /// Chunks that the parser could not read: their records are lost.
     pub unreadable_chunks: u64,

@@ -24,9 +24,8 @@ and this project adheres to
   A copy of a chunk cut short in its records is now dropped too when the chunk is found whole
   elsewhere in the source, before or after the copy: its records up to the cut are the whole
   chunk's.
-  `CarvedChunk::reassembled` says which chunks were put together, and
-  `CarvedEvtx::chunk_extents(n)` where the bytes of each chunk are in the source: one range for
-  a chunk in one place, more for one put together. `evtx_dump --carve` prints how many on
+  `CarvedEvtx::chunk_origin(n)` gives the extents of each chunk, where its bytes are in the
+  source: one range for a chunk in one place, more for one put together. `evtx_dump --carve` prints how many on
   stderr, and `-v` where. On test NTFS volumes that hold 28 sample logs compressed and
   fragmented, a carve with 512-byte clusters missed 1,660 of 100,025 records before and 1
   after (35 chunks put together), and one with 1 KiB clusters 327 before and 1 after; the
@@ -43,30 +42,50 @@ and this project adheres to
   one computer and channel, as the parser renders their `Computer` and `Channel`
   (`Security_WIN-03DLIIOFRRA.evtx`; a `/` in a channel name becomes `%4`, as Windows names its
   own files). When record IDs of one log repeat with other contents, as after the log was
-  cleared or the computer set up again, each run of IDs is a file of its own (`_gen1`, `_gen2`,
-  numbered by time); a generation none of whose records can be written has no file and no
-  number, and the report counts it. A copy of a record (same log, ID and time, rendering the
+  cleared or the computer set up again, each run of IDs is a file of its own, numbered by
+  time: the first keeps the log's name, and later ones get `_gen2`, `_gen3` and on. A
+  generation none of whose records can be written has no file and no number, and the report
+  counts it. A copy of a record (same log, ID and time, rendering the
   same, as a 128-bit hash of the rendering under a key chosen for each run says) is written
-  once, from the most certain place it was found; records with the same ID and other contents
-  are all kept. When two logs would have the same file name, the second gets `~2` once, before
-  `_gen` and `_part`, in all its files. Records whose `System` does not name both as text go to `unknown-log.evtx`.
+  once, from the most certain place it was found, across all inputs; records with the same ID
+  and other contents are all kept. When two logs would have the same file name, the second gets `~2` once, before
+  `_gen` and `_part`, in all its files. Records whose `System` does not name both as text go to
+  `unknown-log.evtx`, and so do the records of a log first seen after 4,096 others, which the
+  report counts as `past_log_limit`.
   Each file is a complete log with its file header, chunk headers, string and template tables
   and CRC32s, and its records keep their record IDs, in order; its chunks are new, so the
-  records of a file can come from many chunks of the image. `rebuild-report.json` in `DIR`
-  gives for each file its records, its first and last record ID and time, each run of missing
-  IDs with the records on either side, and how many records came from whole chunks,
-  NTFS-compressed chunks, chunk slack and records outside every chunk; stderr has a short
-  summary of it, and a warning when `DIR` holds other `.evtx` files that the report does not
-  list. As with a carve, the run exits with 3 when it found records or chunks that it could not
-  read or write, not for IDs missing between the records it found. `--rebuild` asks before it
-  writes into a directory that holds files, as `-f` asks before it replaces one, and
-  `--no-confirm-overwrite` skips the question. It cannot be used with `-f` or `--events`. Each
-  file is written as `<name>.partial` and renamed when it is whole, so a run that stops on an
-  error leaves no file that passes for a log. It reads the input twice and keeps an index of
+  records of a file can come from many chunks of the image. `rebuild-report.json` in `DIR` is
+  the library's `RebuildReport` as JSON: under `files`, for each file its `file_name`, log,
+  generation and part (numbered from 1), records, first and last record ID and time, each run
+  of missing IDs (`first_id`, `last_id`, `count`, and the records on either side, whose
+  timestamps are what those records say, not bounds on when the missing ones were written),
+  how many records came from whole chunks, NTFS-compressed chunks, chunk slack and records
+  outside every chunk, and how many from each input; under `inputs`, what each input gave and
+  lost, with the carve's unreadable bytes and the lone records that it left out, by reason;
+  then each kind of record left out, counted once, `records_left_out` and `incomplete`.
+  stderr has a short summary of it, and a warning when `DIR` holds other `.evtx` files that
+  the report does not list. The run exits with 3 exactly when the report says `incomplete`:
+  it lost records, chunks or source bytes, not for IDs missing between the records it found.
+  `--rebuild` asks before it writes into a directory that holds files, as `-f` asks before it
+  replaces one, and `--no-confirm-overwrite` skips the question. It refuses, as an argument
+  error with exit status 2, the options that it would not honour: `-f`, `--events`, `-o`,
+  `--no-indent`, `--separate-json-attributes`, `--dont-show-record-number`, `--mta`,
+  `--messages`, `--messages-locale` and `--stop-after-one-error`, and `--wevt-cache` without
+  `--carve`. Each file, and the report, is written under a temporary name ending in
+  `.partial` in `DIR` and gets its name only when it is whole, without replacing a file that
+  appeared there meanwhile unless replacing was confirmed, and never the input or the WEVT
+  cache: a run that stops on an error leaves no file that passes for a log, and names the
+  files that it completed. It reads the input twice and keeps an index of
   56 bytes for each record and up to 512 chunks of the input, not the records: rebuilding
-  100,107 records carved from a 2 GiB image took 0.94 s and 56 MiB. In the library, this is the new `evtx::rebuild` module (`evtx::rebuild::rebuild`
-  for a file, `CarvedEvtx::rebuild` for a carve), writing to a `DirectorySink`, a `MemorySink`
-  or any `LogSink`.
+  100,107 records carved from a 2 GiB image took 0.98 s and 57 MiB. In the library, this is
+  the new `evtx::rebuild` module: `Rebuild::from_evtx(reader)` or `Rebuild::from_carve(&mut
+  carved)`, more inputs with `.evtx()` and `.carve()`, `.options(RebuildOptions)` (record
+  recovery, checksum validation, threads and the ANSI codec: the rendering that tells copies
+  apart is fixed), then `.write_to(&OutputDir)` (`ExistingFiles::Refuse` by default, or
+  `Replace`; `OutputDir::protect` names files never to replace, and
+  `OutputDir::write_report` writes the report the same way) or `.into_memory()`, which returns
+  each file's bytes with its entry of the report. Both return a `RebuildReport`, or a
+  `RebuildFailure` with the cause (`RebuildError`) and the files completed.
 
 - `evtx_dump --carve` (and `evtx::carve::CarvedEvtx`) also finds the chunks of logs that NTFS
   compressed, as Windows often keeps `winevt\Logs`. Such a log is on disk as LZNT1 data, in
@@ -74,9 +93,9 @@ and this project adheres to
   (512 bytes to 4 KiB, found by trying each until the chunk's CRC32 matches), and is then
   carved, deduplicated and parsed like any other, with `--recover-records` too. Raw carving is
   as fast as before. `evtx_dump --carve -v` says which chunks were compressed, and
-  `CarvedEvtx::chunks()` lists each carved chunk: where it was found and, for a compressed one,
-  how many compressed bytes it took and the cluster size (`CarvedEvtx::compressed_chunk(n)`
-  gives the same for chunk `n`). A chunk whose records end in the first compression unit of
+  `CarvedEvtx::chunk_origin(n)` says where chunk `n` came from: `ChunkOrigin::Raw`,
+  `ChunkOrigin::Lznt1` with how many compressed bytes it took and the cluster size, or
+  `ChunkOrigin::LoneRecords`. A chunk whose records end in the first compression unit of
   more than one cluster size keeps only what those decode the same (its first 4, 12 or 28 KiB),
   and its cluster size is `None`: nothing shows which is right. When the bytes before a raw
   chunk look like the start of compressed data, the chunk whose CRC32 matches is kept, then the
@@ -94,7 +113,7 @@ and this project adheres to
   carved chunk or not, is dropped. Its template is taken from the record itself, from
   elsewhere in its lost chunk (read from the image, with each name checked against its hash),
   from a carved chunk or another such record, or from `--wevt-cache`, in that order. A record
-  whose template is found nowhere still comes out, with its ID and time, under a made-up
+  whose template is found nowhere still comes out, with its ID and time, under a synthetic
   template: `<Event><UnknownTemplate TemplateId="0x…"><Value0 Type="…">…</Value0>…`, one
   element for each value, with the value's type. The records are written into new chunks that
   the virtual file holds after the carved ones, so they come out after the records of the last
@@ -106,20 +125,23 @@ and this project adheres to
   be read is not taken. Neither the records nor their chunks are held in memory: a chunk is
   written from the source when the parser reads it. What is held is a few hundred bytes for
   each record, its templates, and each chunk's 512-byte header.
-- `CarveOptions` and `CarvedEvtx::with_options` choose whether to look for these records
-  (`lone_records`, on by default) and give a WEVT cache to find their templates in
-  (`wevt_cache`, with the `wevt_templates` feature). `CarvedEvtx::lone_records()` lists them,
-  as `LoneRecord`s: offset, size, record ID, time, the chunk of the virtual file it is in, and
-  where its template and nested templates came from (`TemplateOrigin`).
-  `LoneRecord::is_rendered` says whether the virtual file holds it, and
-  `LoneRecord::has_made_up_template` whether any of its templates was made up.
-  `CarvedEvtx::lone_records_left_out()` counts the records found that could not be read again
-  from the source, had changed there, or whose BinXML could not be read. A BinXML value whose
-  tokens can't be read counts as BinXML that can't be read: its bytes name things by where
-  they were in the record's lost chunk, so written as they are into a new chunk they could
-  render as something else. It is exact once the
-  virtual file has been read: such a record's chunk keeps its layout, with zeros for the
-  record, so the parser gives one error for it.
+- `CarveOptions` and `CarvedEvtx::with_options` choose what the scan looks for (`scan`:
+  `Scan::ChunksOnly`, `Scan::LoneRecords`, or `Scan::LoneRecordsAndManifests`, the default)
+  and lend a WEVT cache to find templates in (`wevt_cache(&cache)`, with the `wevt_templates`
+  feature). `CarvedEvtx::lone_records()` lists the records found, as `LoneRecord`s: offset,
+  size, record ID, time, the chunk of the virtual file that it was planned for
+  (`planned_chunk`, `None` when it was too large for one), and for its template and each
+  nested template a `TemplateResolution`: where it came from (`TemplateOrigin`, with
+  `Synthetic` for one built from the values) and how it was matched (`MatchedBy`: its own
+  `Definition`, its `Guid`, its `IdAndValueTypes`, or `Synthetic`).
+  `LoneRecord::has_synthetic_template` says whether any of its templates is synthetic.
+  `CarvedEvtx::lone_record_losses()` counts, by reason, the records found that the virtual file
+  does not give: too large for a chunk, unreadable or changed when read again from the source,
+  or with BinXML that could not be read. A BinXML value whose tokens can't be read counts as
+  BinXML that can't be read: its bytes name things by where they were in the record's lost
+  chunk, so written as they are into a new chunk they could render as something else. The
+  count is complete once the virtual file has been read: such a record's chunk keeps its
+  layout, with zeros for the record, so the parser gives one error for it.
 - `evtx_dump --carve` prints `Found N records outside the carved chunks` on standard error
   when it writes any, and how many of them have a template that was not found. With `-v` it
   prints one line for each, with its offset and the origin of its templates.
@@ -145,11 +167,11 @@ and this project adheres to
   are checked the same way. Only the bytes outside carved chunks are searched, and
   a binary that NTFS or WOF compressed is not decoded. Each manifest is listed while its block
   of the source is in memory, on the thread that searches it for lone records; one that runs
-  past its block is read again after the scan. Then each template is read from the source when
-  a record needs it. `TemplateOrigin::Manifest` says that a template came from one,
-  `CarvedEvtx::template_manifests()` lists those that list templates (`CarvedManifest`:
-  offset, size, number of templates), and `CarveOptions::template_manifests(false)` turns the
-  search off. `evtx_dump --carve` prints `Found N template manifests (M templates) of event
+  past its block is read again after the scan. Each template is read during the scan to check
+  it, and again from the source when a record needs it. `TemplateOrigin::Manifest` says that a
+  template came from one, `CarvedEvtx::template_manifests()` lists those that list templates
+  (`CarvedManifest`: offset, `declared_size` and `listed_template_count`), and
+  `CarveOptions::new().scan(Scan::LoneRecords)` turns the search off. `evtx_dump --carve` prints `Found N template manifests (M templates) of event
   providers in …` when it finds any, and with `-v` a line for each. On a 517 MiB image with
   2,000 manifests, 20 logs and 583 lone records, `--carve` takes 20 to 25% more CPU time than
   without the search (about 296 against 248 ms), and 4 to 18% more wall time, the more the
