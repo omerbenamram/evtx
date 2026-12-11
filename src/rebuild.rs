@@ -624,6 +624,13 @@ impl InputReport {
         }
     }
 
+    /// Takes back one record counted as a copy dropped, whose fate is decided again.
+    fn uncount_duplicate(&mut self) {
+        debug_assert!(self.duplicates > 0);
+        self.duplicates = self.duplicates.saturating_sub(1);
+        self.not_processed += 1;
+    }
+
     /// Counts one record found and lost at once, as [`lose`](Self::lose) does.
     fn lose_found(&mut self, loss: Loss, why: Option<fmt::Arguments<'_>>) {
         self.found(1);
@@ -2033,6 +2040,55 @@ struct Entry {
     flags: Flags,
 }
 
+impl Entry {
+    /// Where it is: no other record is there.
+    fn place(&self) -> RecordPlace {
+        (self.input, self.chunk, self.binxml_offset)
+    }
+}
+
+/// Where a record is: its input, chunk and BinXML offset.
+type RecordPlace = (u16, u64, u16);
+
+/// How many of the copies dropped of a record are kept to write instead of the copy kept, if
+/// it can't be written: a record found in more places is written from one of its first 8.
+const MAX_ALTERNATES: usize = 7;
+
+/// A copy of a record, dropped for a better one, kept to write instead if that one can't be
+/// written: where it is. 16 bytes.
+#[derive(Debug, Clone, Copy)]
+struct Alternate {
+    chunk: u64,
+    input: u16,
+    binxml_offset: u16,
+    binxml_len: u16,
+    source: RecordSource,
+}
+
+impl Alternate {
+    fn of(entry: &Entry) -> Self {
+        Alternate {
+            chunk: entry.chunk,
+            input: entry.input,
+            binxml_offset: entry.binxml_offset,
+            binxml_len: entry.binxml_len,
+            source: entry.source,
+        }
+    }
+
+    /// `kept`, as found here.
+    fn instead_of(&self, kept: &Entry) -> Entry {
+        Entry {
+            chunk: self.chunk,
+            input: self.input,
+            binxml_offset: self.binxml_offset,
+            binxml_len: self.binxml_len,
+            source: self.source,
+            ..*kept
+        }
+    }
+}
+
 /// What the first read gathers.
 #[derive(Default)]
 struct Index {
@@ -2042,6 +2098,16 @@ struct Index {
     by_name: HashMap<LogName, u32>,
     unknown: Option<u32>,
     report: RebuildReport,
+    /// The copies to write instead of a record kept that can't be written, by the place of the
+    /// record kept, in the order in which they are preferred: up to [`MAX_ALTERNATES`] for each
+    /// record found more than once, 16 bytes each and the map's own.
+    alternates: HashMap<RecordPlace, Box<[Alternate]>>,
+    /// The key of the hashes of what records render.
+    key: std::hash::RandomState,
+    /// The key of the fingerprints of chunks ([`chunk_fingerprint`]).
+    chunk_key: ahash::RandomState,
+    /// The fingerprint of each chunk that has records to read again ([`chunk_fingerprint`]).
+    fingerprints: HashMap<ChunkPlace, u64>,
     /// Where each chunk of each carve came from, by input, for [`Rebuild::chunk_provenance`].
     chunk_locations: HashMap<usize, Vec<ChunkSource>>,
 }
@@ -2089,6 +2155,16 @@ impl RenderHash {
     }
 }
 
+/// The bytes of a chunk of an input, hashed with aHash under a key chosen for each run, so that
+/// a chunk read again can be told to be the one that the first read indexed: its records, and
+/// the names and templates that they use, wherever in the chunk they are. A chunk that changed
+/// between the reads hashes the same with a chance of about 2^-64.
+fn chunk_fingerprint(key: &ahash::RandomState, data: &[u8]) -> u64 {
+    let mut hasher = key.build_hasher();
+    hasher.write(data);
+    hasher.finish()
+}
+
 /// A record of one chunk that the first read found.
 struct Found {
     id: u64,
@@ -2119,6 +2195,10 @@ struct ChunkIndex {
     names: Vec<LogName>,
     /// The records lost, and why.
     lost: Vec<(Loss, String)>,
+    /// The chunk's bytes hashed ([`chunk_fingerprint`]), when it has records to read again from
+    /// the input. A chunk of lone records has none: the carve checks each record that it
+    /// writes again against what it found.
+    fingerprint: Option<u64>,
 }
 
 /// What the first read learns about an input outside its chunks.
@@ -2442,12 +2522,12 @@ fn index_inputs(
         reading: None,
     };
     // One key for every thread and input, so that copies hash the same; another for each run.
-    let key = std::hash::RandomState::new();
+    let (key, chunk_key) = (index.key.clone(), index.chunk_key.clone());
     let chunks = chunk_pipeline_over(
         Arc::new(settings),
         &mut read,
         |err, tag: ChunkTag| Err((err, tag)),
-        move |chunk, tag| Ok(index_chunk(chunk, &key, tag)),
+        move |chunk, tag| Ok(index_chunk(chunk, &key, &chunk_key, tag)),
     );
     for chunk in chunks {
         match chunk {
@@ -2520,6 +2600,13 @@ fn add_chunk(index: &mut Index, chunk: ChunkIndex, kinds: &[Flags]) {
         report.lose_found(*loss, Some(format_args!("chunk {}: {why}", chunk.number)));
     }
     report.found(chunk.records.len() as u64);
+    if let Some(fingerprint) = chunk.fingerprint {
+        let place = ChunkPlace {
+            input,
+            chunk: chunk.number,
+        };
+        index.fingerprints.insert(place, fingerprint);
+    }
     let kind = kinds[usize::from(input)];
     let logs: Vec<u32> = chunk
         .names
@@ -2565,6 +2652,7 @@ fn add_chunk(index: &mut Index, chunk: ChunkIndex, kinds: &[Flags]) {
 fn index_chunk(
     chunk: &mut EvtxChunk<'_>,
     key: &std::hash::RandomState,
+    chunk_key: &ahash::RandomState,
     tag: ChunkTag,
 ) -> ChunkIndex {
     let number = chunk.number.unwrap_or_default();
@@ -2575,6 +2663,7 @@ fn index_chunk(
         records: Vec::new(),
         names: Vec::new(),
         lost: Vec::new(),
+        fingerprint: None,
     };
     let mut names: HashMap<LogName, u32> = HashMap::new();
     let mut xml = Vec::new();
@@ -2641,6 +2730,9 @@ fn index_chunk(
             recovered: record.recovered,
             name,
         });
+    }
+    if !index.records.is_empty() && index.tag.source != RecordSource::LoneRecord {
+        index.fingerprint = Some(chunk_fingerprint(chunk_key, data));
     }
     index
 }
@@ -2818,6 +2910,7 @@ fn dedup_copies(index: &mut Index, chunk_provenance: bool) {
             .any(|report| matches!(report.kind, InputKind::Carve { .. }));
     // The records of each chunk of each carve, and those of them that no EVTX input has.
     let mut carved: HashMap<(u16, u64), (u64, u64)> = HashMap::new();
+    let alternates = &mut index.alternates;
     for group in entries.chunk_by_mut(copies) {
         let kinds = group
             .iter()
@@ -2835,6 +2928,12 @@ fn dedup_copies(index: &mut Index, chunk_provenance: bool) {
         group[0].flags |= kinds;
         for copy in &group[1..] {
             reports[usize::from(copy.input)].count(Fate::Duplicate, 1);
+        }
+        // The next best copies, to write if the first can't be: one counted as a copy dropped
+        // is counted as written instead then.
+        if group.len() > 1 {
+            let copies = group[1..].iter().take(MAX_ALTERNATES).map(Alternate::of);
+            alternates.insert(group[0].place(), copies.collect());
         }
     }
     entries.dedup_by(|later, kept| copies(later, kept));
@@ -2992,6 +3091,9 @@ fn place_group(
 struct ChunkCache {
     slots: Vec<CachedChunk>,
     by_place: HashMap<ChunkPlace, usize>,
+    /// What each chunk read again must hash to ([`chunk_fingerprint`]), under `key`.
+    fingerprints: HashMap<ChunkPlace, u64>,
+    key: ahash::RandomState,
     clock: u64,
     /// The inputs open to be read again that can be opened again when they are needed, the
     /// least recently used first.
@@ -3019,6 +3121,8 @@ struct CachedChunk {
     data: Vec<u8>,
     /// The lone records that a carve left out of it on this read.
     left_out: LeftOutRecords,
+    /// Whether it is not what the first read indexed: its records can't be written.
+    changed: bool,
     used: u64,
 }
 
@@ -3034,11 +3138,18 @@ fn read_error(err: EvtxError) -> io::Error {
 }
 
 impl ChunkCache {
-    /// A cache that holds the chunks `seeds` until they are replaced.
-    fn new(seeds: Vec<Seed>) -> Self {
+    /// A cache that holds the chunks `seeds` until they are replaced, and checks each chunk
+    /// that it reads against its fingerprint in `fingerprints`, hashed under `key`.
+    fn new(
+        seeds: Vec<Seed>,
+        fingerprints: HashMap<ChunkPlace, u64>,
+        key: ahash::RandomState,
+    ) -> Self {
         let mut cache = ChunkCache {
             slots: Vec::new(),
             by_place: HashMap::new(),
+            fingerprints,
+            key,
             clock: 0,
             open: Vec::new(),
         };
@@ -3048,6 +3159,7 @@ impl ChunkCache {
                 place: seed.place,
                 data: seed.data,
                 left_out: seed.left_out,
+                changed: false,
                 used: 0,
             });
         }
@@ -3065,10 +3177,23 @@ impl ChunkCache {
             return Ok(&self.slots[at]);
         }
         let (data, left_out) = self.read(inputs, place)?;
+        let changed = self
+            .fingerprints
+            .get(&place)
+            .is_some_and(|&fingerprint| chunk_fingerprint(&self.key, &data) != fingerprint);
+        if changed {
+            log::warn!(
+                "rebuild: {}: chunk {} changed after it was first read: its records are not \
+                 written",
+                inputs[usize::from(place.input)].label(),
+                place.chunk
+            );
+        }
         let chunk = CachedChunk {
             place,
             data,
             left_out,
+            changed,
             used: self.clock,
         };
         let at = if self.slots.len() < CHUNK_CACHE {
@@ -3274,8 +3399,13 @@ fn write_logs<S: Sink>(
 ) -> Result<(), RebuildErrorKind> {
     let mut writer = LogWriter {
         inputs,
-        cache: ChunkCache::new(seeds),
+        cache: ChunkCache::new(
+            seeds,
+            std::mem::take(&mut index.fingerprints),
+            index.chunk_key.clone(),
+        ),
         names: FileNames::default(),
+        alternates: std::mem::take(&mut index.alternates),
         report: &mut index.report,
         limits,
         naming: LogNaming::default(),
@@ -3345,9 +3475,19 @@ struct LogWriter<'w, 'i> {
     cache: ChunkCache,
     names: FileNames,
     report: &'w mut RebuildReport,
+    /// The copies to write instead of records that can't be written ([`Index::alternates`]).
+    alternates: HashMap<RecordPlace, Box<[Alternate]>>,
     limits: Limits,
     /// How the files of the log being written are named.
     naming: LogNaming,
+}
+
+/// What became of a copy of a record offered to the file being written.
+enum CopyOffered {
+    /// It was taken, or the file is full.
+    Done(Offered),
+    /// That copy can't be written, for this reason: another can be.
+    Failed(Loss, String),
 }
 
 /// A record's ID and timestamp as its record header holds them.
@@ -3521,13 +3661,50 @@ impl LogWriter<'_, '_> {
         Ok(taken)
     }
 
-    /// Puts `entry` in the chunk being filled, writing the chunk when it is full.
+    /// Puts `entry` in the chunk being filled, writing the chunk when it is full. If that copy
+    /// of the record can't be written, its next best copy is, if one can be: then that one
+    /// is counted as written, and `entry` as a copy dropped.
     fn offer<S: Sink>(
         &mut self,
         sink: &mut S,
         file: &mut FileInProgress<S::Pending>,
         entry: &Entry,
     ) -> Result<Offered, RebuildErrorKind> {
+        let (loss, why) = match self.offer_copy(sink, file, entry)? {
+            CopyOffered::Done(offered) => return Ok(offered),
+            CopyOffered::Failed(loss, why) => (loss, why),
+        };
+        let alternates = self.alternates.get(&entry.place()).cloned();
+        for alternate in alternates.iter().flat_map(|copies| copies.iter()) {
+            let copy = alternate.instead_of(entry);
+            match self.offer_copy(sink, file, &copy)? {
+                CopyOffered::Done(Offered::Taken) => {
+                    log::info!(
+                        "rebuild: {}: {why}; it is written from its copy in {}, chunk {}",
+                        self.report.inputs[usize::from(entry.input)].label,
+                        self.report.inputs[usize::from(copy.input)].label,
+                        copy.chunk,
+                    );
+                    self.report.inputs[usize::from(copy.input)].uncount_duplicate();
+                    self.report.inputs[usize::from(entry.input)].count(Fate::Duplicate, 1);
+                    return Ok(Offered::Taken);
+                }
+                CopyOffered::Done(Offered::FileFull) => return Ok(Offered::FileFull),
+                CopyOffered::Failed(..) => {}
+            }
+        }
+        self.report.inputs[usize::from(entry.input)].lose(loss, Some(format_args!("{why}")));
+        Ok(Offered::Taken)
+    }
+
+    /// Puts the copy of a record `entry` in the chunk being filled, writing the chunk when it
+    /// is full; or says why that copy can't be written.
+    fn offer_copy<S: Sink>(
+        &mut self,
+        sink: &mut S,
+        file: &mut FileInProgress<S::Pending>,
+        entry: &Entry,
+    ) -> Result<CopyOffered, RebuildErrorKind> {
         let limit = self.limits.context;
         let at = RecordAt(entry);
         let input = usize::from(entry.input);
@@ -3539,17 +3716,16 @@ impl LogWriter<'_, '_> {
             let start = u64::from(entry.binxml_offset).wrapping_sub(EVTX_RECORD_HEADER_SIZE as u64);
             if let Some(loss) = chunk.left_out.at(start) {
                 // The carve left the record out when it read the chunk again.
-                self.report.inputs[input].lose(Loss::LoneRecord(loss), None);
-                return Ok(Offered::Taken);
+                return Ok(CopyOffered::Failed(
+                    Loss::LoneRecord(loss),
+                    format!("{at} was left out of its chunk when the carve read it again"),
+                ));
             }
-            if !record_header_matches(&chunk.data, entry) {
-                self.report.inputs[input].lose(
+            if chunk.changed || !record_header_matches(&chunk.data, entry) {
+                return Ok(CopyOffered::Failed(
                     Loss::NotRewritten,
-                    Some(format_args!(
-                        "{at} changed in its input after it was first read"
-                    )),
-                );
-                return Ok(Offered::Taken);
+                    format!("{at} changed in its input after it was first read"),
+                ));
             }
             let read = read_record_body(&chunk.data, entry, &mut file.context);
             if file.context.is_over() {
@@ -3561,21 +3737,20 @@ impl LogWriter<'_, '_> {
                         Loss::NotRewritten,
                         Some(format_args!("{at} takes too much to write")),
                     );
-                    return Ok(Offered::Taken);
+                    return Ok(CopyOffered::Done(Offered::Taken));
                 }
                 if !file.chunk.is_empty() && self.flush(sink, file)? == Offered::FileFull {
-                    return Ok(Offered::FileFull);
+                    return Ok(CopyOffered::Done(Offered::FileFull));
                 }
                 continue;
             }
             let body = match read {
                 Ok(body) => body,
                 Err(err) => {
-                    self.report.inputs[input].lose(
+                    return Ok(CopyOffered::Failed(
                         Loss::NotRewritten,
-                        Some(format_args!("{at} can't be written again: {err}")),
-                    );
-                    return Ok(Offered::Taken);
+                        format!("{at} can't be written again: {err}"),
+                    ));
                 }
             };
             let record = RecordToWrite {
@@ -3587,7 +3762,7 @@ impl LogWriter<'_, '_> {
                 match file.chunk.pack(&record, file.context.templates.as_slice()) {
                     Packed::In(_) => {
                         file.stats.add(entry);
-                        return Ok(Offered::Taken);
+                        return Ok(CopyOffered::Done(Offered::Taken));
                     }
                     Packed::TooLarge => {
                         self.report.inputs[input].lose(
@@ -3597,11 +3772,11 @@ impl LogWriter<'_, '_> {
                             )),
                         );
                         file.context = ChunkContext::new(limit);
-                        return Ok(Offered::Taken);
+                        return Ok(CopyOffered::Done(Offered::Taken));
                     }
                     Packed::Full(full) => {
                         if self.write_chunk(sink, file, full)? == Offered::FileFull {
-                            return Ok(Offered::FileFull);
+                            return Ok(CopyOffered::Done(Offered::FileFull));
                         }
                         // The record goes into the next chunk as it was read, unless the
                         // templates read for the chunks before take too much.
@@ -3908,7 +4083,7 @@ mod tests {
             let mut inputs = vec![input_of(&log)];
             let mut index = Index::default();
             index.report.inputs = vec![inputs[0].report()];
-            let seeds = index_inputs(&mut inputs, ParserSettings::new(), 0, &mut index);
+            let seeds = index_inputs(&mut inputs, ParserSettings::new(), 0, false, &mut index);
             index.entries.retain(|entry| !gone.contains(&entry.id));
             dedup_copies(&mut index, false);
             assign_generations(&mut index);

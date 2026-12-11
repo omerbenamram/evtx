@@ -1985,6 +1985,112 @@ fn a_record_that_changed_between_the_two_reads_is_not_written() {
 }
 
 #[test]
+fn a_value_that_changed_between_the_two_reads_is_not_written() {
+    // The second time the log is opened, a letter of a text in the last record of its second
+    // chunk is another: the record's header is the same, and it still renders. No record is
+    // written as it renders now, and the records of the chunk that changed are counted as not
+    // rewritten.
+    let log = sample("security.evtx");
+    let chunks = chunks_of(&log);
+    let second = EVTX_FILE_HEADER_SIZE + EVTX_CHUNK_SIZE;
+    let record = records_in(chunks[1]).pop().unwrap();
+    let letter = (record.start + 24..record.end - 4)
+        .rev()
+        .find(|&at| {
+            let chunk = chunks[1];
+            chunk[at].is_ascii_lowercase()
+                && chunk[at] != b'z'
+                && chunk[at + 1] == 0
+                && chunk[at - 1] == 0
+        })
+        .unwrap();
+    let mut changed = log.clone();
+    changed[second + letter] += 1;
+    let opened = std::cell::Cell::new(0);
+    let rebuilt = Rebuild::new()
+        .evtx(EvtxInput::open_with("log", || {
+            opened.set(opened.get() + 1);
+            Ok(Cursor::new(if opened.get() == 1 {
+                log.clone()
+            } else {
+                changed.clone()
+            }))
+        }))
+        .write_to_memory()
+        .unwrap();
+    assert!(opened.get() >= 2);
+    let report = &rebuilt.report;
+    check_balance(report);
+    let input = &report.inputs[0];
+    assert_eq!(
+        input.losses.not_rewritten,
+        records_in(chunks[1]).len() as u64,
+        "{input:?}"
+    );
+    assert!(report.is_incomplete());
+    // What is written renders as it did when it was first read.
+    let settings = ParserSettings::new().validate_checksums(true);
+    let original: BTreeSet<String> =
+        records_json(EvtxParser::from_buffer(log.clone()).unwrap(), &settings)
+            .into_iter()
+            .map(|(_, json)| json)
+            .collect();
+    let files = parse_files(&rebuilt, encoding_rs::WINDOWS_1252);
+    let written: Vec<&String> = files.values().flatten().map(|(_, json)| json).collect();
+    assert_eq!(written.len() as u64, input.written);
+    for json in written {
+        assert!(original.contains(json), "{json}");
+    }
+}
+
+#[test]
+fn a_record_whose_copy_kept_cant_be_written_is_written_from_another_copy() {
+    // Two copies of a log. The second time the first is opened, the records of its second
+    // chunk are zeros: they are written from the second copy, which the report says.
+    let log = sample("security.evtx");
+    let chunks = chunks_of(&log);
+    let mut changed = log.clone();
+    let second = EVTX_FILE_HEADER_SIZE + EVTX_CHUNK_SIZE;
+    changed[second + EVTX_CHUNK_HEADER_SIZE..second + EVTX_CHUNK_SIZE].fill(0);
+    let opened = std::cell::Cell::new(0);
+    let rebuilt = Rebuild::new()
+        .evtx(EvtxInput::open_with("changes", || {
+            opened.set(opened.get() + 1);
+            Ok(Cursor::new(if opened.get() == 1 {
+                log.clone()
+            } else {
+                changed.clone()
+            }))
+        }))
+        .evtx(EvtxInput::from_reader("copy", Cursor::new(log.clone())))
+        .write_to_memory()
+        .unwrap();
+    assert!(opened.get() >= 2);
+    let report = &rebuilt.report;
+    check_balance(report);
+    assert!(!report.is_incomplete(), "{report:?}");
+    let in_second = records_in(chunks[1]).len() as u64;
+    let (first, copy) = (&report.inputs[0], &report.inputs[1]);
+    assert_eq!(first.losses.total(), 0, "{first:?}");
+    assert_eq!(copy.written, in_second, "{copy:?}");
+    assert_eq!(first.written, first.records - in_second, "{first:?}");
+    assert_eq!(first.duplicates, in_second, "{first:?}");
+    let from_copy: u64 = report
+        .files()
+        .flat_map(|file| &file.from_inputs)
+        .filter(|from| from.input == 1)
+        .map(|from| from.records)
+        .sum();
+    assert_eq!(from_copy, in_second);
+    // The same records as one copy alone gives.
+    let alone = rebuild_evtx(log).write_to_memory().unwrap();
+    assert_eq!(
+        parse_files(&rebuilt, encoding_rs::WINDOWS_1252),
+        parse_files(&alone, encoding_rs::WINDOWS_1252)
+    );
+}
+
+#[test]
 fn an_input_that_is_not_an_evtx_file_is_an_error() {
     for data in [b"some notes\n".to_vec(), Vec::new(), vec![0; 70_000]] {
         let report = rebuild_evtx(data.clone()).write_to_memory().unwrap().report;
