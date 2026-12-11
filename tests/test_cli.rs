@@ -951,3 +951,25 @@ fn a_rebuild_reports_an_input_that_is_not_a_log_and_a_carve_source_that_is_missi
     assert!(inputs[2]["error"].is_string(), "{report}");
     assert_eq!(report["logs"].as_array().unwrap().len(), 2, "{report}");
 }
+
+#[test]
+fn rebuild_refuses_inputs_and_options_that_would_be_ignored() {
+    let dir = tempdir().unwrap();
+    let out = dir.path().join("logs");
+    for args in [
+        &["samples/security.evtx", "rebuild"][..],
+        &["--validate-checksums", "rebuild"],
+        &["--events", "7", "rebuild"],
+        &["rebuild", "--chunk-provenance"],
+    ] {
+        let output = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+            .args(args)
+            .arg(regular_sample())
+            .arg("-o")
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(!out.exists(), "{args:?}");
+    }
+}
