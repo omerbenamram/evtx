@@ -856,6 +856,44 @@ struct Entry {
     dropped: bool,
 }
 
+impl Entry {
+    /// The source bytes that the chunk, kept as it is, is known to own. A chunk found whole,
+    /// or put together and proven by its events CRC32, owns all of its pieces. A cut chunk owns
+    /// only its records up to the break, though the parser is given all of the bytes the source
+    /// holds after it: they are another file's. A chunk put together because its records follow
+    /// each other, which its flags say has no CRC32, owns only its first piece: the pieces after
+    /// it are not proven to be its own (two pieces could fit its records alike).
+    fn owned(&self) -> Vec<Range<u64>> {
+        let extents = self.carved.stored.extents();
+        match self.owned_len() {
+            Some(len) => extents
+                .first()
+                .map(|first| first.start..first.end.min(first.start + len as u64))
+                .into_iter()
+                .collect(),
+            None => extents.to_vec(),
+        }
+    }
+
+    /// How much of the chunk, from its start, it is known to own (see [`Entry::owned`]), or
+    /// `None` for all of it. Of a chunk in NTFS-compressed data put together by its records,
+    /// none: its decoded bytes do not map to its first piece alone.
+    fn owned_len(&self) -> Option<usize> {
+        let extents = self.carved.stored.extents();
+        if self.verdict.is_cut(&self.header) {
+            Some(self.verdict.chain.end)
+        } else if extents.len() > 1 && !self.verdict.crc32_matches {
+            let first = extents.first().map_or(0, |first| first.end - first.start);
+            Some(match self.carved.stored.layout() {
+                None => first as usize,
+                Some(_) => 0,
+            })
+        } else {
+            None
+        }
+    }
+}
+
 impl Found {
     fn new(want_tables: bool) -> Found {
         Found {
@@ -957,7 +995,7 @@ impl Found {
         }
     }
 
-    /// The lone records of `lone` without those whose bytes a chunk kept as it is holds: they
+    /// The lone records of `lone` without those whose bytes a chunk kept as it is owns: they
     /// are its records, or its slack. The scan looks for lone records past where the records
     /// of a cut chunk stop, as they can go on elsewhere: the rest of the chunk then holds them.
     fn without_owned(&self, mut lone: Vec<FoundRecord>) -> Vec<FoundRecord> {
@@ -965,7 +1003,7 @@ impl Found {
             .entries
             .iter()
             .filter(|entry| !entry.dropped && entry.carved.stored.layout().is_none())
-            .flat_map(|entry| entry.carved.stored.extents().iter().cloned())
+            .flat_map(Entry::owned)
             .collect();
         held.sort_unstable_by_key(|range| range.start);
         let mut merged: Vec<Range<u64>> = Vec::with_capacity(held.len());
@@ -996,6 +1034,7 @@ impl Found {
                 carved: entry.carved.clone(),
                 ids: entry.header.record_id_range(),
                 templates: entry.templates.clone(),
+                owned: entry.owned_len().unwrap_or(usize::MAX),
             })
             .collect();
         (kept.into_iter().map(|entry| entry.carved).collect(), tables)
@@ -1442,7 +1481,7 @@ fn add(
     // The next chunk of the log, which starts with the record ID after a cut chunk's last,
     // shows where the cut chunk's last piece ends: copies count too, as each copy of a log
     // can be fragmented elsewhere.
-    after.chunk_starts.push(fragments::ChunkStart {
+    after.note_chunk_start(fragments::ChunkStart {
         first_id: header.first_event_record_id,
         offset: reading.offset,
         compressed: stored.layout().is_some(),

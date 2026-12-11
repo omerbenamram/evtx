@@ -21,12 +21,19 @@ and this project adheres to
   its records follow each other to its free space with record IDs one apart; a chunk whose
   CRC32 is stale is not put together. It is kept up to its free space, without its slack, and
   its cut copies and the lone records that it holds are dropped, so its records come out once.
-  A copy of a chunk cut short in its records is now dropped too when the chunk is found whole
-  elsewhere in the source, before or after the copy: its records up to the cut are the whole
-  chunk's.
+  The proof by records alone is weaker, as two pieces can fit the records' IDs and sizes with
+  other values: a chunk without a CRC32 is not put together when two pieces prove it with
+  other bytes, and the lone records in the pieces after its first are kept, so those records
+  come out twice. A copy of a chunk cut short in its records is now dropped too when the chunk
+  is found whole elsewhere in the source, before or after the copy: its records up to the cut
+  are the whole chunk's. A cut chunk that is not put together keeps all the bytes the source
+  holds of it, but it owns only its records up to the break: a lone record after the break is
+  kept, where before it was dropped as part of the chunk. The scan keeps where each of the first
+  2^20 chunks it finds starts, for finding the next chunk of a cut one.
   `CarvedEvtx::chunk_origins()` and `CarvedEvtx::chunk_origin(n)` give the extents of each
-  chunk, where its bytes are in the source: one range for a chunk in one place, more for one put together. `evtx_dump --carve`
-  prints how many on stderr, and `-v` where. On test NTFS volumes that hold 28 sample logs compressed and
+  chunk, where its bytes are in the source: one range for a chunk in one place, more for one
+  put together. `evtx_dump --carve` prints how many on stderr, and `-v` where. On test NTFS
+  volumes that hold 28 sample logs compressed and
   fragmented, a carve with 512-byte clusters missed 1,660 of 100,025 records before and 1
   after (35 chunks put together), and one with 1 KiB clusters 327 before and 1 after; the
   record still missed was missed before as well.

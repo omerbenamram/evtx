@@ -847,6 +847,9 @@ pub(super) struct KnownChunk {
     pub(super) ids: Option<RangeInclusive<u64>>,
     /// The offset and GUID of each template definition of its template table.
     pub(super) templates: Vec<(u32, [u8; 16])>,
+    /// How much of it, from its start, is known to be its own: a lone record that is a copy of
+    /// one of its records past that is kept (see `Entry::owned` in the parent module).
+    pub(super) owned: usize,
 }
 
 /// Where to find lone records' templates.
@@ -1367,6 +1370,9 @@ impl<R: Read + Seek> Resolver<'_, R> {
             while let Some(hit) = memchr::memmem::find(&data[at..], EVTX_RECORD_MAGIC) {
                 let start = at + hit;
                 at = start + 1;
+                if start >= chunk.owned {
+                    break;
+                }
                 let Some(header) = record_header(&data, start) else {
                     continue;
                 };
