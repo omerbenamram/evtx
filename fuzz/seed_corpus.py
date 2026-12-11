@@ -6,8 +6,9 @@
 - wevt_pe: the PE files in samples/dlls, which git-lfs keeps.
 - wevt_template: the WEVT_TEMPLATE (CRIM) blobs in those PE files.
 - mta: the .MTA files.
-- carve: the NTFS-compressed logs in samples/ntfs_compressed, and the first chunk of a log
-  without its file header.
+- carve: the NTFS-compressed logs in samples/ntfs_compressed, the first chunk of a log
+  without its file header, and chunks split in two with a gap between the pieces, raw and
+  compressed, for the search that puts them together.
 """
 
 import hashlib
@@ -59,6 +60,14 @@ for mta in sorted(samples.rglob("*.MTA")):
 for image in sorted((samples / "ntfs_compressed").glob("*.bin")):
     seed("carve", image.read_bytes())
 seed("carve", (samples / "security.evtx").read_bytes()[FILE_HEADER : FILE_HEADER + CHUNK])
+
+# A chunk is put together from pieces when its file is fragmented: one split 20 KiB into its
+# records with a sector of zeros in between, followed by the next chunk, and a compressed one
+# split inside a compression unit, at a 512-byte cluster.
+security = (samples / "security.evtx").read_bytes()[FILE_HEADER : FILE_HEADER + 2 * CHUNK]
+seed("carve", security[:20480] + bytes(512) + security[20480:])
+compressed = (samples / "ntfs_compressed" / "post-Security_c512.bin").read_bytes()
+seed("carve", compressed[:11264] + bytes(1024) + compressed[11264:])
 
 for target, count in sorted(seeds.items()):
     print(f"{target}: {count} seeds")

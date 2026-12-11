@@ -14,14 +14,22 @@
 //! - In a chunk stored as it is, the next record is a lone record (see [`super::lone`]), at the
 //!   place where the piece starts plus how far into it the record is. The piece starts at a
 //!   512-byte sector of the chunk, after the record before the break. Each such place is tried.
+//!   When the break cuts the chunk's last record, there is no next record: the next chunk of
+//!   the log, the one whose first record ID is one more than this chunk's last, starts right
+//!   after the chunk when the file goes on there, so the piece is looked for before it.
 //! - In a chunk that NTFS compressed, a fragment ends between compression units or inside one.
 //!   The scan notes each place, at a 512-byte sector outside the chunks whose events CRC32
-//!   matches, where a compressed unit could start (see [`compressed::unit_start`]). The first
-//!   4 KiB of each is decoded once, and the record IDs in it of the cut chunks are kept. A unit
-//!   that holds the next record at the place that the cut chunk's next unit would hold it goes
-//!   on with the chunk. When the break is inside a unit, the unit after it is found the same way,
-//!   and the end of the broken unit is looked for in the 15 clusters before that unit, where
-//!   the sub-blocks of the broken unit must end at the start of the next.
+//!   matches, where a compressed unit could start (see [`compressed::unit_start`]). Each is
+//!   decoded once, one 4 KiB sub-block after the other up to the first that holds a record,
+//!   and the record IDs in that sub-block of the cut chunks are kept. A unit that holds the
+//!   next record at the place that the cut chunk's next unit would hold it goes on with the
+//!   chunk. When the break is inside a unit (the one where the cut record starts, or one that
+//!   the rest of that record would be in), a unit after it is found the same way, by a record
+//!   past the break, or else the unit where the next chunk of the log starts is taken. The end
+//!   of the broken unit is then looked for in the clusters before that unit: the sub-blocks of
+//!   the units from the break on must end where it starts.
+//! - A piece found this way can itself end before the chunk does: the search then goes on from
+//!   the new break, up to 8 pieces.
 //!
 //! A chunk put together this way is kept only when it is proven: its events CRC32 matches the
 //! bytes put together. A chunk whose flags say that it has no CRC32 is proven when its records
@@ -29,7 +37,19 @@
 //! one before, from the first to the last that its header names. Nothing else is taken for
 //! proof: a chunk whose events CRC32 is wrong (stale, as in a log that was not closed) is not
 //! put together, as a piece that fits its records but not its CRC32 could be another chunk's.
-//! A chunk put together is kept up to its free space: its slack is not.
+//! A chunk put together is kept up to its free space: its slack is not. Its cut copies, and the
+//! lone records in the part of it that the scan carved, are dropped: they are its records. A
+//! cut chunk that is not put together keeps its records up to the break, as before, and the
+//! lone records after it are kept.
+//!
+//! Limits: a chunk stored as it is is put together only from lone records, so not when
+//! [`super::CarveOptions::lone_records`] turns them off, nor when the record after the break
+//! is not one (it does not hold up alone). A compressed chunk is put together only when the
+//! units after the break hold LZNT1 data: a unit stored as it is holds no index entry. A chunk
+//! is not put together when each break needs a piece of the source that holds none of its
+//! records' starts and no next chunk follows it. The pieces must start at a cluster boundary
+//! of the chunk: a 512-byte sector for a raw one, a cluster of the cluster size of a compressed
+//! one.
 //!
 //! The search has a budget: the decoding that a source is allowed (see the
 //! [module docs](super)), and a few dozen joins for each cut chunk.

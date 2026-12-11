@@ -117,7 +117,8 @@
 //! What is not handled:
 //!
 //! - A chunk whose file is fragmented where the chunk is: its units do not follow each other.
-//!   It keeps its records up to the fragment's end.
+//!   It keeps its records up to the fragment's end, unless the rest is found (see
+//!   [Chunks split across fragments](#chunks-split-across-fragments)).
 //! - A chunk whose events CRC32 does not match with any cluster size (it is damaged, or was
 //!   being written) keeps the part up to the last of its records that is whole (its magic, its
 //!   size at both ends, an ID in the chunk's range), without its slack.
@@ -129,6 +130,37 @@
 //! - Lone records in compressed data. They are looked for in the source as it is, so the
 //!   records of a compressed chunk that could not be decoded, or of the part of one past what
 //!   was kept, are not found.
+//!
+//! # Chunks split across fragments
+//!
+//! A log on a volume is often fragmented, and a chunk can start in one run of clusters and go
+//! on in another, anywhere in the source. The scan carves such a chunk up to the break: a cut
+//! chunk, whose events CRC32 does not match and whose records stop before its free space. Once
+//! the scan is done, the rest of each cut chunk is looked for, by the record ID and the place
+//! in the chunk of the record that comes after the break: among the lone records for a chunk
+//! stored as it is, and among the starts of compression units for a compressed one. The next
+//! chunk of the log, which starts with the record ID after the chunk's last, also says where
+//! the file goes on.
+//!
+//! A chunk put together this way is kept only when its events CRC32 matches the bytes put
+//! together, or, for a chunk whose flags say that it has no CRC32, when its records follow
+//! each other from its header to its free space with record IDs that count up by one. A chunk
+//! whose events CRC32 is wrong for another reason (a log that was not closed) is not put
+//! together: a piece that fits its records could be another chunk's. When nothing proves a
+//! join, the cut chunk is carved as it would be without this search.
+//!
+//! [`CarvedChunk::reassembled`] says which chunks were put together, and
+//! [`CarvedEvtx::chunk_fragments`] where their pieces are. A chunk put together is kept up to
+//! its free space, without its slack. Its cut copies are dropped, and so are the lone records
+//! that the part of it that the scan carved holds: they come out once, from the chunk.
+//!
+//! The search uses what the decoding budget above leaves, and a few dozen joins for each cut
+//! chunk, so its time grows with the source. Each chunk is in at most 8 pieces, and each piece
+//! starts at a cluster boundary of the chunk. A chunk stored as it is is put together only with
+//! lone records on ([`CarveOptions::lone_records`]), and only when the record after each break
+//! holds up alone or the next chunk of the log follows the break. A compressed chunk is put
+//! together only when a unit after the break holds LZNT1 data, or the next chunk of the log
+//! follows it.
 //!
 //! [`EvtxParser`]: crate::EvtxParser
 //!
@@ -302,7 +334,8 @@ pub struct CarvedChunk {
 ///
 /// NTFS stores a compressed file in compression units of 16 clusters, each as LZNT1 data or,
 /// when it does not compress, as it is. A carved chunk decodes from compression units that
-/// follow each other on disk.
+/// follow each other on disk, or, when it was put together from pieces of the source (see
+/// [`CarvedChunk::reassembled`]), from the bytes of those pieces one after the other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CompressedChunk {
@@ -310,7 +343,7 @@ pub struct CompressedChunk {
     /// chunk. This is also its entry in [`CarvedEvtx::chunk_offsets`].
     pub offset: u64,
     /// How many bytes of the source the part of the chunk that was decoded takes, from
-    /// `offset`.
+    /// `offset`: in all of its pieces, for a chunk put together from pieces of the source.
     pub compressed_len: u64,
     /// The cluster size of the volume that it was on, in bytes: 512, 1024, 2048 or 4096. `None`
     /// when the chunk does not show it:
