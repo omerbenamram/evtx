@@ -265,6 +265,16 @@ pub struct IterChunkRecords<'a> {
     ir_template_cache: IrTemplateCache<'a>,
 }
 
+impl IterChunkRecords<'_> {
+    /// Takes `record`, carved from the chunk's slack, for noise: one that its caller could
+    /// not render, as the chunk renderer takes one. Carving goes on just after its magic, as
+    /// real records may sit inside the span it claimed.
+    pub(crate) fn skip_noise(&mut self, record: &EvtxRecord<'_>) {
+        debug_assert!(record.recovered);
+        self.raw.rescan_after_binxml_at(record.binxml_offset);
+    }
+}
+
 impl<'a> Iterator for IterChunkRecords<'a> {
     type Item = std::result::Result<EvtxRecord<'a>, EvtxError>;
 
@@ -477,7 +487,12 @@ impl<'a> IterRawRecords<'a> {
     /// Resume carving just after `raw`'s magic, for a hit that turned out to be noise
     /// (real records may sit inside the span it claimed).
     pub(crate) fn rescan_after(&mut self, raw: &RawRecord<'_>) {
-        self.carve.start = raw.binxml_offset - EVTX_RECORD_HEADER_SIZE as u64 + 1;
+        self.rescan_after_binxml_at(raw.binxml_offset);
+    }
+
+    /// [`rescan_after`](Self::rescan_after) the record whose BinXML starts at `binxml_offset`.
+    fn rescan_after_binxml_at(&mut self, binxml_offset: u64) {
+        self.carve.start = binxml_offset - EVTX_RECORD_HEADER_SIZE as u64 + 1;
     }
 
     /// The record at `record_start` and the offset it ends at. A carved one must also end

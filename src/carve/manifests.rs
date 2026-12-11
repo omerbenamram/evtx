@@ -24,6 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 
 use super::lone::CANDIDATES_KEPT;
+use super::portable::{Names, read_wevt_template};
 use crate::utils::bytes;
 
 /// The magic that a manifest starts with.
@@ -380,6 +381,8 @@ impl ManifestScan {
         if temps.is_empty() {
             return;
         }
+        // Names are checked as when a lone record's template is read from here.
+        let mut names = Names::checked();
         for &(at, temp_size, guid) in temps {
             if self.templates.len() == MAX_TEMPLATES {
                 self.full = true;
@@ -392,7 +395,7 @@ impl ManifestScan {
             // `walk` lists only templates that `blob` holds whole.
             let fragment =
                 &blob[at as usize + TEMP_HEADER_SIZE..][..temp_size as usize - TEMP_HEADER_SIZE];
-            if super::portable::read_wevt_template(guid, fragment).is_err() {
+            if read_wevt_template(guid, fragment, &mut names).is_err() {
                 log::debug!(
                     "carving: the template at offset {} of a manifest does not read as a whole \
                      one",
@@ -602,7 +605,7 @@ pub(super) mod tests {
                 for &(at, size, guid) in &found {
                     let temp = &blob[at as usize..][..size as usize];
                     let fragment = &temp[TEMP_HEADER_SIZE..];
-                    super::super::portable::read_wevt_template(guid, fragment).unwrap();
+                    read_wevt_template(guid, fragment, &mut Names::checked()).unwrap();
                 }
                 #[cfg(feature = "wevt_templates")]
                 {

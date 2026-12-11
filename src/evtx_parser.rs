@@ -44,6 +44,31 @@ fn chunk_offset(chunk_number: u64) -> Option<u64> {
         .checked_add(EVTX_FILE_HEADER_SIZE as u64)
 }
 
+/// The bytes of chunk `chunk_number` of `data`: 64 KiB, or fewer where `data` ends. The end of
+/// the data is a short read, not an error: an error is the reader's (a disk that can't be
+/// read, an exception from a Python file object).
+pub(crate) fn read_chunk_bytes<T: Read + Seek>(
+    data: &mut T,
+    chunk_number: u64,
+) -> std::result::Result<Vec<u8>, ChunkError> {
+    // No file reaches an offset that doesn't fit.
+    let offset = chunk_offset(chunk_number).ok_or(ChunkError::IncompleteChunk)?;
+    data.seek(SeekFrom::Start(offset))
+        .map_err(ChunkError::FailedToSeekToChunk)?;
+    let mut bytes = vec![0; EVTX_CHUNK_SIZE];
+    let mut filled = 0;
+    while filled < bytes.len() {
+        match data.read(&mut bytes[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(ChunkError::FailedToReadChunk(err)),
+        }
+    }
+    bytes.truncate(filled);
+    Ok(bytes)
+}
+
 /// One processed chunk's payload plus its (reusable) bump arena.
 struct ChunkBatch<P> {
     payload: P,
@@ -629,25 +654,10 @@ impl<T: ReadSeek> EvtxParser<T> {
         chunk_number: u64,
         validate_checksum: bool,
     ) -> Result<Option<EvtxChunkData>> {
-        let mut chunk_data = Vec::with_capacity(EVTX_CHUNK_SIZE);
-        // No file reaches an offset that doesn't fit.
-        let chunk_offset = chunk_offset(chunk_number)
-            .ok_or_else(|| EvtxError::chunk(chunk_number, ChunkError::IncompleteChunk))?;
-
-        trace!(
-            "Offset `0x{:08x} ({})` - Reading chunk number `{}`",
-            chunk_offset, chunk_offset, chunk_number
-        );
-
-        data.seek(SeekFrom::Start(chunk_offset))
-            .map_err(|e| EvtxError::chunk(chunk_number, ChunkError::FailedToSeekToChunk(e)))?;
-
-        // The end of the file is a short read, not an error: an error here is the reader's
-        // (a disk that can't be read, an exception from a Python file object).
-        let amount_read = data
-            .take(EVTX_CHUNK_SIZE as u64)
-            .read_to_end(&mut chunk_data)
-            .map_err(|e| EvtxError::chunk(chunk_number, ChunkError::FailedToReadChunk(e)))?;
+        trace!("Reading chunk number `{}`", chunk_number);
+        let chunk_data =
+            read_chunk_bytes(data, chunk_number).map_err(|e| EvtxError::chunk(chunk_number, e))?;
+        let amount_read = chunk_data.len();
 
         if amount_read < EVTX_CHUNK_HEADER_SIZE {
             return Err(EvtxError::chunk(chunk_number, ChunkError::IncompleteChunk));
@@ -799,7 +809,7 @@ impl<T: ReadSeek> EvtxParser<T> {
     /// bounded streaming pipeline: up to `2 * num_threads` chunks are in flight while
     /// already-completed chunks are drained by the caller, so workers never idle behind
     /// the (serial) consumer.
-    fn chunk_pipeline<'a, P: Send + 'static>(
+    pub(crate) fn chunk_pipeline<'a, P: Send + 'static>(
         &'a mut self,
         on_err: impl Fn(EvtxError) -> P + Send + Sync + Clone + 'static,
         f: impl Fn(&mut EvtxChunk<'_>) -> P + Send + Sync + Clone + 'static,

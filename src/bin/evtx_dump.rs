@@ -7,6 +7,7 @@ use indoc::indoc;
 
 use evtx::carve::{CarveOptions, CarvedEvtx};
 use evtx::err::EvtxError;
+use evtx::rebuild::{DirectorySink, LogSink, RebuildError, RebuildReport};
 use evtx::{AnsiCodec, EvtxParser, ParserSettings, RenderedChunk, RenderedChunkItem};
 use log::Level;
 use std::fs::{self, File};
@@ -68,6 +69,9 @@ struct EvtxDump {
     carve: bool,
     /// The `--wevt-cache`, which carving also finds lone records' templates in.
     wevt_cache: Option<std::sync::Arc<evtx::wevt_templates::WevtCache>>,
+    /// `--rebuild`: where to write the logs instead of printing the records, and whether files
+    /// there may be replaced.
+    rebuild: Option<(PathBuf, bool)>,
 }
 
 impl EvtxDump {
@@ -182,6 +186,14 @@ impl EvtxDump {
             })
             .transpose()?;
 
+        let rebuild = matches
+            .get_one::<PathBuf>("rebuild")
+            .map(|dir| -> Result<_> {
+                let prompt = !matches.get_flag("no-confirm-overwrite");
+                Ok((dir.clone(), Self::check_rebuild_dir(dir, prompt)?))
+            })
+            .transpose()?;
+
         let carve = matches.get_flag("carve");
         let recover_records = matches.get_flag("recover-records");
         if mta.is_some() && (carve || recover_records) {
@@ -215,6 +227,7 @@ impl EvtxDump {
             missing: Incomplete::default(),
             carve,
             wevt_cache,
+            rebuild,
         })
     }
 
@@ -325,23 +338,36 @@ impl EvtxDump {
                     record.template
                 );
             }
-            let parser = EvtxParser::from_read_seek(&mut carved).with_context(|| {
-                format!(
-                    "Failed to read the chunks carved from {}",
-                    self.input.display()
-                )
-            })?;
-            self.dump(parser)?;
+            if let Some((dir, overwrite)) = self.rebuild.clone() {
+                self.rebuild(&dir, overwrite, |settings, sink| {
+                    carved.rebuild(settings, sink)
+                })?;
+            } else {
+                let parser = EvtxParser::from_read_seek(&mut carved).with_context(|| {
+                    format!(
+                        "Failed to read the chunks carved from {}",
+                        self.input.display()
+                    )
+                })?;
+                self.dump(parser)?;
+            }
             // Known once their chunks have been read.
             let left_out = carved.lone_records_left_out();
             if left_out > 0 {
                 eprintln!(
                     "Left out {left_out} records outside the carved chunks: they could not be \
-                     read again from {} (see the warnings above)",
+                     read again from {}, or their BinXML could not be read to be written into a \
+                     chunk (see the warnings above)",
                     self.input.display()
                 );
                 self.missing.records += left_out;
             }
+            return self.finish();
+        }
+        if let Some((dir, overwrite)) = self.rebuild.clone() {
+            self.rebuild(&dir, overwrite, |settings, sink| {
+                evtx::rebuild::rebuild(input, settings, sink)
+            })?;
             return self.finish();
         }
         let parser = if Self::is_stdin_input(&self.input) {
@@ -352,6 +378,164 @@ impl EvtxDump {
         }?;
         self.dump(parser)?;
         self.finish()
+    }
+
+    /// Refuse a `--rebuild` directory that this run can't or mustn't write into, without
+    /// touching it. A directory that holds files already is written into only when the user
+    /// agrees (or passed `--no-confirm-overwrite`): files there with the names of the logs are
+    /// replaced. Gives whether files there may be replaced.
+    fn check_rebuild_dir(dir: &Path, prompt: bool) -> Result<bool> {
+        if dir.exists() && !dir.is_dir() {
+            bail!(
+                "--rebuild needs a directory, and {} is not one",
+                dir.display()
+            );
+        }
+        let has_files = dir.is_dir()
+            && fs::read_dir(dir)
+                .with_context(|| format!("Failed to read the directory {}", dir.display()))?
+                .next()
+                .is_some();
+        if !has_files {
+            return Ok(false);
+        }
+        if prompt {
+            confirm(format!(
+                "{} is not empty: replace the files there that have the names of the rebuilt logs?",
+                dir.display()
+            ))?;
+        }
+        Ok(true)
+    }
+
+    /// Runs `rebuild` into `dir` (replacing files there when `overwrite`), writes its report
+    /// there, and prints a summary of it.
+    fn rebuild(
+        &mut self,
+        dir: &Path,
+        overwrite: bool,
+        rebuild: impl FnOnce(&ParserSettings, &mut RebuildSink) -> Result<RebuildReport, RebuildError>,
+    ) -> Result<()> {
+        let sink = DirectorySink::new(dir)
+            .with_context(|| format!("Failed to create the directory {}", dir.display()))?
+            .overwrite(overwrite);
+        let mut sink = RebuildSink {
+            inner: sink,
+            input: (!Self::is_stdin_input(&self.input)).then(|| self.input.clone()),
+        };
+        let report = rebuild(&self.parser_settings, &mut sink)
+            .with_context(|| format!("Failed to rebuild the logs of {}", self.input.display()))?;
+        let report_path = dir.join(REBUILD_REPORT);
+        (|| -> io::Result<()> {
+            let mut file = sink.create(REBUILD_REPORT)?;
+            let written = serde_json::to_writer_pretty(&mut file, &report.to_json())
+                .map_err(io::Error::from)
+                .and_then(|_| writeln!(file));
+            match written {
+                Ok(()) => sink.finish(REBUILD_REPORT, file),
+                Err(err) => {
+                    let _ = sink.abort(REBUILD_REPORT, file);
+                    Err(err)
+                }
+            }
+        })()
+        .with_context(|| format!("Failed to write {}", report_path.display()))?;
+
+        eprintln!(
+            "Rebuilt {} log{} in {} (report: {})",
+            report.logs.len(),
+            if report.logs.len() == 1 { "" } else { "s" },
+            dir.display(),
+            report_path.display()
+        );
+        let time = |t: evtx::Timestamp| t.strftime("%Y-%m-%d %H:%M:%S").to_string();
+        for log in &report.logs {
+            let missing = match log.missing.len() {
+                0 => "no IDs missing".to_string(),
+                gaps => format!(
+                    "{} IDs missing in {gaps} gap{}",
+                    log.missing_records(),
+                    if gaps == 1 { "" } else { "s" }
+                ),
+            };
+            let sources = &log.sources;
+            let found = [
+                (sources.chunk, "in chunks"),
+                (sources.compressed_chunk, "in compressed chunks"),
+                (sources.slack, "in chunk slack"),
+                (sources.lone_record, "lone"),
+            ]
+            .iter()
+            .filter(|(count, _)| *count > 0)
+            .map(|(count, place)| format!("{count} {place}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+            eprintln!(
+                "  {}: {} record{}, IDs {} to {} ({} to {} UTC), {missing}; {found}",
+                log.file_name,
+                log.records,
+                if log.records == 1 { "" } else { "s" },
+                log.first.event_record_id,
+                log.last.event_record_id,
+                time(log.first.timestamp),
+                time(log.last.timestamp),
+            );
+        }
+        if report.duplicates > 0 {
+            eprintln!(
+                "Dropped {} copies of records found more than once",
+                report.duplicates
+            );
+        }
+        if report.generations_not_written > 0 {
+            eprintln!(
+                "{} generation{} of a log had no record that could be written, and no file",
+                report.generations_not_written,
+                if report.generations_not_written == 1 {
+                    ""
+                } else {
+                    "s"
+                }
+            );
+        }
+        let left_out = report.records_left_out();
+        if left_out > 0 {
+            eprintln!(
+                "Left out {left_out} records that could not be read or written again \
+                 ({} unreadable, {} that can't be written to render the same, {} too large \
+                 for a chunk, {} past the limit of files; see the warnings with -v)",
+                report.unreadable_records,
+                report.not_rewritten,
+                report.too_large,
+                report.over_limit
+            );
+        }
+        // Files of another run, which the report does not name, would pass for this run's.
+        let written: std::collections::HashSet<&str> = report
+            .logs
+            .iter()
+            .map(|log| log.file_name.as_str())
+            .collect();
+        let others = fs::read_dir(dir)
+            .with_context(|| format!("Failed to read the directory {}", dir.display()))?
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.to_lowercase().ends_with(".evtx") && !written.contains(name.as_ref())
+            })
+            .count();
+        if others > 0 {
+            eprintln!(
+                "warning: {} holds {others} other .evtx file{} that this run did not write and \
+                 its report does not list",
+                dir.display(),
+                if others == 1 { "" } else { "s" }
+            );
+        }
+        self.missing.records += left_out;
+        self.missing.chunks += report.unreadable_chunks;
+        Ok(())
     }
 
     /// Fails when something is missing from the output: a script must be able to tell.
@@ -467,7 +651,7 @@ impl EvtxDump {
         }
         // Creating the output empties it, under any of its names (a link, another spelling).
         for input in inputs {
-            if same_file::is_same_file(input, p).unwrap_or(false) {
+            if is_same_file(input, p) {
                 bail!(
                     "The output file {} is {}, which this run reads: refusing to overwrite it",
                     p.display(),
@@ -476,18 +660,10 @@ impl EvtxDump {
             }
         }
         if prompt {
-            match Confirm::new()
-                .with_prompt(format!(
-                    "Are you sure you want to override output file at {}",
-                    p.display()
-                ))
-                .default(false)
-                .interact()
-            {
-                Ok(true) => {}
-                Ok(false) => bail!("Cancelled"),
-                Err(_e) => bail!("Failed to display confirmation prompt"),
-            }
+            confirm(format!(
+                "Are you sure you want to override output file at {}",
+                p.display()
+            ))?;
         }
         Ok(())
     }
@@ -677,6 +853,57 @@ fn main() -> Result<()> {
     }
 }
 
+/// Asks the user `prompt`, and fails unless they agree.
+fn confirm(prompt: String) -> Result<()> {
+    match Confirm::new().with_prompt(prompt).default(false).interact() {
+        Ok(true) => Ok(()),
+        Ok(false) => bail!("Cancelled"),
+        Err(_e) => bail!("Failed to display confirmation prompt"),
+    }
+}
+
+/// Whether `a` and `b` are one file, under any of its names (a link, another spelling).
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    same_file::is_same_file(a, b).unwrap_or(false)
+}
+
+/// The name of the report that `--rebuild` writes next to the logs.
+const REBUILD_REPORT: &str = "rebuild-report.json";
+
+/// The `--rebuild` directory, which never replaces the input with a log.
+struct RebuildSink {
+    inner: DirectorySink,
+    input: Option<PathBuf>,
+}
+
+impl LogSink for RebuildSink {
+    type File = File;
+
+    fn create(&mut self, file_name: &str) -> io::Result<File> {
+        let path = self.inner.dir().join(file_name);
+        if let Some(input) = &self.input
+            && is_same_file(input, &path)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "{} is the input of this run: refusing to replace it",
+                    path.display()
+                ),
+            ));
+        }
+        self.inner.create(file_name)
+    }
+
+    fn finish(&mut self, file_name: &str, file: File) -> io::Result<()> {
+        self.inner.finish(file_name, file)
+    }
+
+    fn abort(&mut self, file_name: &str, file: File) -> io::Result<()> {
+        self.inner.abort(file_name, file)
+    }
+}
+
 /// The exit status of a run that wrote everything it could read, but could not read it all.
 /// A failure that stops the run exits with 1, and clap exits with 2 for arguments it refuses.
 const INCOMPLETE_EXIT_CODE: i32 = 3;
@@ -790,6 +1017,24 @@ fn run_cli() -> Result<()> {
                 found nowhere comes out with its values under <UnknownTemplate>, one <ValueN Type=\"...\">
                 element each. With -v, it lists each such record and where its template came from, and
                 where each template manifest is.")),
+        )
+        .arg(
+            Arg::new("rebuild")
+                .long("rebuild")
+                .value_name("DIR")
+                .value_parser(clap::value_parser!(PathBuf))
+                .conflicts_with_all(["output-target", "event-ranges"])
+                .help(indoc!("Writes the records as EVTX files into DIR, one for each log, instead of printing them.
+                A log is a Channel on a Computer, as each record's System element names them: Security_PC1.evtx,
+                Microsoft-Windows-Sysmon%4Operational_PC1.evtx. Records whose System element does not name both
+                go to unknown-log.evtx. Each record renders as it does when printed. A log whose record IDs repeat with other records (it was cleared and started again)
+                comes out in one file for each generation (_gen1, _gen2, ...). A record found more than once is
+                written once. Also writes rebuild-report.json: for each file, its records, first and last record
+                ID and time, where they were found, and each range of record IDs that is missing, with the times
+                of the records on either side; and prints a summary. Works with --carve, and on an EVTX file
+                (the records of a damaged log come out in new, undamaged files). Takes --recover-records and
+                --validate-checksums. DIR is created if needed; if it holds files, asks before replacing those
+                with the same names, unless --no-confirm-overwrite.")),
         )
         .arg(
             Arg::new("no-indent")

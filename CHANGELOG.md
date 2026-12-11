@@ -10,6 +10,39 @@ and this project adheres to
 
 ### Added
 
+- `evtx_dump --rebuild <DIR>` writes the records that a run reads back as `.evtx` files in
+  `DIR`, one for each log, in place of printing them. With `--carve`, these are the logs found in
+  a disk image or other raw data; without it, the logs mixed in one damaged `.evtx` file. The
+  records written are the ones that the same run would print, and each renders as it did where
+  it was found; one that can't be written so is left out and counted. A log is the records of
+  one computer and channel, as the parser renders their `Computer` and `Channel`
+  (`Security_WIN-03DLIIOFRRA.evtx`; a `/` in a channel name becomes `%4`, as Windows names its
+  own files). When record IDs of one log repeat with other contents, as after the log was
+  cleared or the computer set up again, each run of IDs is a file of its own (`_gen1`, `_gen2`,
+  numbered by time); a generation none of whose records can be written has no file and no
+  number, and the report counts it. A copy of a record (same log, ID and time, rendering the
+  same, as a 128-bit hash of the rendering under a key chosen for each run says) is written
+  once, from the most certain place it was found; records with the same ID and other contents
+  are all kept. When two logs would have the same file name, the second gets `~2` once, before
+  `_gen` and `_part`, in all its files. Records whose `System` does not name both as text go to `unknown-log.evtx`.
+  Each file is a complete log with its file header, chunk headers, string and template tables
+  and CRC32s, and its records keep their record IDs, in order; its chunks are new, so the
+  records of a file can come from many chunks of the image. `rebuild-report.json` in `DIR`
+  gives for each file its records, its first and last record ID and time, each run of missing
+  IDs with the records on either side, and how many records came from whole chunks,
+  NTFS-compressed chunks, chunk slack and records outside every chunk; stderr has a short
+  summary of it, and a warning when `DIR` holds other `.evtx` files that the report does not
+  list. As with a carve, the run exits with 3 when it found records or chunks that it could not
+  read or write, not for IDs missing between the records it found. `--rebuild` asks before it
+  writes into a directory that holds files, as `-f` asks before it replaces one, and
+  `--no-confirm-overwrite` skips the question. It cannot be used with `-f` or `--events`. Each
+  file is written as `<name>.partial` and renamed when it is whole, so a run that stops on an
+  error leaves no file that passes for a log. It reads the input twice and keeps an index of
+  56 bytes for each record and up to 512 chunks of the input, not the records: rebuilding
+  100,107 records carved from a 2 GiB image took 0.94 s and 56 MiB. In the library, this is the new `evtx::rebuild` module (`evtx::rebuild::rebuild`
+  for a file, `CarvedEvtx::rebuild` for a carve), writing to a `DirectorySink`, a `MemorySink`
+  or any `LogSink`.
+
 - `evtx_dump --carve` (and `evtx::carve::CarvedEvtx`) also finds the chunks of logs that NTFS
   compressed, as Windows often keeps `winevt\Logs`. Such a log is on disk as LZNT1 data, in
   which a raw scan finds no chunks. Each chunk is decoded with the cluster size of its volume
@@ -57,7 +90,10 @@ and this project adheres to
   `LoneRecord::is_rendered` says whether the virtual file holds it, and
   `LoneRecord::has_made_up_template` whether any of its templates was made up.
   `CarvedEvtx::lone_records_left_out()` counts the records found that could not be read again
-  from the source, had changed there, or whose BinXML could not be read. It is exact once the
+  from the source, had changed there, or whose BinXML could not be read. A BinXML value whose
+  tokens can't be read counts as BinXML that can't be read: its bytes name things by where
+  they were in the record's lost chunk, so written as they are into a new chunk they could
+  render as something else. It is exact once the
   virtual file has been read: such a record's chunk keeps its layout, with zeros for the
   record, so the parser gives one error for it.
 - `evtx_dump --carve` prints `Found N records outside the carved chunks` on standard error
@@ -100,6 +136,11 @@ and this project adheres to
   checked, while a lost chunk's is read from where a lone record says the chunk started.
 
 ### Changed
+
+- The chunks that `evtx_dump --carve` builds for records outside every chunk now also fill the
+  chunk's template table, pad each record to a multiple of 8 bytes, and leave the last 8 bytes of
+  the chunk free, as Windows does. The records they hold do not change. libevtx read some of the
+  records at the end of such a chunk as damaged before.
 
 - `evtx_dump --carve` (and `CarvedEvtx`) takes two chunks to be copies when their header and
   records, up to the free space offset, are the same, whatever is in their slack after that.

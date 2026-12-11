@@ -8,30 +8,9 @@ use evtx::{EvtxParser, ParserSettings};
 
 mod fixtures;
 use fixtures::{
-    BadSectors, EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE, EVTX_RECORD_MAGIC, crafted_definition,
-    crafted_instance, crafted_record, samples_dir,
+    BadSectors, CLUSTER, EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE, EVTX_RECORD_MAGIC,
+    crafted_definition, crafted_instance, crafted_record, noise, sample,
 };
-
-const CLUSTER: usize = 4096;
-
-fn sample(name: &str) -> Vec<u8> {
-    std::fs::read(samples_dir().join(name)).unwrap()
-}
-
-/// Bytes that are not EVTX: a simple generator, so that the images are the same each run.
-fn noise(len: usize, seed: u64) -> Vec<u8> {
-    let mut state = seed
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407);
-    (0..len)
-        .map(|_| {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (state >> 33) as u8
-        })
-        .collect()
-}
 
 /// Each record's JSON, by record ID, from a parser over `data`.
 fn json_by_id<T: std::io::Read + std::io::Seek>(parser: EvtxParser<T>) -> BTreeMap<u64, String> {
@@ -311,15 +290,17 @@ fn a_wevt_cache_gives_lost_templates() {
     assert!(from_cache > 50, "{from_cache}");
 }
 
-fn carve_crafted(records: &[Vec<u8>]) -> (Vec<evtx::carve::LoneRecord>, Vec<String>) {
+/// The lone records carved from `records` among noise, what the parser gives of them, and how
+/// many are left out.
+fn carve_crafted(records: &[Vec<u8>]) -> (Vec<evtx::carve::LoneRecord>, Vec<String>, u64) {
     let mut image = noise(1000, 3);
     for record in records {
         image.extend_from_slice(record);
         image.extend(noise(100, record.len() as u64));
     }
-    let carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let mut carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
     let lone = carved.lone_records().to_vec();
-    let mut parser = EvtxParser::from_read_seek(carved).unwrap();
+    let mut parser = EvtxParser::from_read_seek(&mut carved).unwrap();
     let xml = parser
         .records()
         .map(|record| {
@@ -328,7 +309,8 @@ fn carve_crafted(records: &[Vec<u8>]) -> (Vec<evtx::carve::LoneRecord>, Vec<Stri
                 .unwrap_or_else(|err| err.to_string())
         })
         .collect();
-    (lone, xml)
+    drop(parser);
+    (lone, xml, carved.lone_records_left_out())
 }
 
 #[test]
@@ -360,7 +342,8 @@ fn crafted_lone_records_do_not_break_carving() {
         6,
         &crafted_instance(0x1234, 0xdead_beef, &[], &[(0x08, vec![1, 0, 0, 0])]),
     ));
-    // BinXML values nested 200 deep.
+    // BinXML values nested 200 deep: deeper than a value is read, so it can't be written into
+    // a chunk to render as it did, and is left out.
     let mut nested = crafted_instance(0x55, 600, &[], &[]);
     for _ in 0..200 {
         nested = crafted_instance(0x55, 600, &[], &[(0x21, nested)]);
@@ -370,16 +353,17 @@ fn crafted_lone_records_do_not_break_carving() {
     let many: Vec<(u8, Vec<u8>)> = (0..12_000).map(|_| (0x00, Vec::new())).collect();
     records.push(crafted_record(8, &crafted_instance(0x66, 600, &[], &many)));
 
-    let (lone, xml) = carve_crafted(&records);
+    let (lone, xml, left_out) = carve_crafted(&records);
     let ids: Vec<u64> = lone.iter().map(|record| record.event_record_id).collect();
-    assert_eq!(ids, [3, 4, 5, 6, 7, 8]);
+    assert_eq!(ids, [3, 4, 5, 6, 8]);
+    assert_eq!(left_out, 1);
     for record in &lone[..4] {
         assert_eq!(record.template, TemplateOrigin::MadeUp, "{record:?}");
         assert!(record.chunk.is_some());
     }
-    assert_eq!(lone[5].chunk, None, "too big for a chunk");
+    assert_eq!(lone[4].chunk, None, "too big for a chunk");
     // The records that fit come out, each with its value.
-    assert_eq!(xml.len(), 5, "{xml:?}");
+    assert_eq!(xml.len(), 4, "{xml:?}");
     for (record, text) in xml.iter().take(3).zip(["text", "text", "text"]) {
         assert!(
             record.contains("<UnknownTemplate TemplateId=\"0x00000009\">"),
@@ -406,7 +390,7 @@ fn many_lone_records_carve_in_linear_time() {
         })
         .collect();
     let started = std::time::Instant::now();
-    let (lone, xml) = carve_crafted(&records);
+    let (lone, xml, _) = carve_crafted(&records);
     assert_eq!(lone.len(), 30_000);
     assert_eq!(xml.len(), 30_000);
     assert!(started.elapsed() < std::time::Duration::from_secs(60));
@@ -930,8 +914,11 @@ fn the_slack_past_a_bad_sector_in_a_carved_chunk_is_not_searched() {
 }
 
 #[test]
-fn a_nested_value_that_cannot_be_read_names_no_template() {
-    // A BinXML value that holds a template instance, then a token that is none.
+fn a_record_with_a_nested_value_that_cannot_be_read_is_left_out() {
+    // A BinXML value that holds a template instance, then a token that is none. Its bytes
+    // name things where they were in the record's lost chunk: written as they are into a
+    // chunk of lone records, they could render as something else. The record is left out,
+    // and counted.
     let mut value = crafted_instance(0x77, 600, &[], &[]);
     value.pop();
     value.push(0xff);
@@ -939,10 +926,10 @@ fn a_nested_value_that_cannot_be_read_names_no_template() {
         5,
         &crafted_instance(0x1234, 600, &[], &[(0x21, value), (0x08, vec![1, 0, 0, 0])]),
     );
-    let (lone, _) = carve_crafted(&[record]);
-    assert_eq!(lone.len(), 1);
-    assert_eq!(lone[0].template, TemplateOrigin::MadeUp);
-    assert!(lone[0].nested_templates.is_empty(), "{:?}", lone[0]);
+    let (lone, xml, left_out) = carve_crafted(&[record]);
+    assert!(lone.is_empty(), "{lone:?}");
+    assert!(xml.is_empty(), "{xml:?}");
+    assert_eq!(left_out, 1);
 }
 
 /// The provider binaries of `samples/dlls`, whose template manifests define the event data of

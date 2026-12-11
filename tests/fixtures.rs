@@ -33,6 +33,29 @@ pub fn samples_dir() -> PathBuf {
         .unwrap()
 }
 
+/// The bytes of the sample `name`.
+pub fn sample(name: &str) -> Vec<u8> {
+    std::fs::read(samples_dir().join(name)).unwrap()
+}
+
+/// The cluster size of the test images: a damaged cluster is this long.
+pub const CLUSTER: usize = 4096;
+
+/// Bytes that are not EVTX: a simple generator, so that the images are the same each run.
+pub fn noise(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    (0..len)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u8
+        })
+        .collect()
+}
+
 pub fn regular_sample() -> PathBuf {
     samples_dir().join("security.evtx")
 }

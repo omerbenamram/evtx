@@ -26,6 +26,7 @@ pub mod carve;
 pub mod err;
 pub mod model;
 pub mod mta;
+pub mod rebuild;
 
 // Optional: PE resource parsing to extract WEVT_TEMPLATE blobs (see issue #103).
 #[cfg(feature = "wevt_templates")]
