@@ -234,6 +234,13 @@ impl EvtxDump {
                 carved.chunk_offsets().len(),
                 self.input.display()
             );
+            let reassembled = carved.chunks().filter(|chunk| chunk.reassembled).count();
+            if reassembled > 0 {
+                eprintln!(
+                    "Put together {reassembled} chunks from pieces of the input: their file is \
+                     fragmented where they are (see -v for where the pieces are)"
+                );
+            }
             let lone = carved.lone_records();
             let rendered = lone.iter().filter(|record| record.is_rendered()).count();
             let left_out = lone.len() - rendered;
@@ -289,6 +296,22 @@ impl EvtxDump {
                         )
                     ),
                     None => log::info!("chunk {number}: offset {offset} ({offset:#x})"),
+                }
+                if let Some(pieces) = carved.chunk_fragments(number) {
+                    let pieces: Vec<String> = pieces
+                        .iter()
+                        .map(|piece| {
+                            format!(
+                                "{}..{} ({:#x}..{:#x})",
+                                piece.start, piece.end, piece.start, piece.end
+                            )
+                        })
+                        .collect();
+                    log::info!(
+                        "chunk {number}: put together from {} pieces of the input: {}",
+                        pieces.len(),
+                        pieces.join(", ")
+                    );
                 }
             }
             for record in lone {

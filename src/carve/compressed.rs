@@ -25,7 +25,7 @@ use crate::evtx_record::{EVTX_RECORD_MAGIC, whole_record_end};
 use crate::utils::bytes;
 
 /// Where in its compression unit a chunk starts: after the 4 KiB file header.
-const CHUNK_IN_UNIT: usize = 4096;
+pub(super) const CHUNK_IN_UNIT: usize = 4096;
 /// How many bytes of the source decoding a chunk looks at, at most, from the start of its first
 /// sub-block (see [`max_input_len`]).
 pub(super) const MAX_INPUT_LEN: usize = max_input_len();
@@ -84,7 +84,7 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    fn new(units: Option<Units>, decoded_len: usize) -> Layout {
+    pub(super) fn new(units: Option<Units>, decoded_len: usize) -> Layout {
         Layout {
             units,
             decoded_len,
@@ -150,6 +150,31 @@ pub(super) fn sub_block_before(before: &[u8]) -> Option<usize> {
         // A sub-block stored as it is.
         [.., low, high] if u16::from_le_bytes([*low, *high]) == lznt1::STORED_HEADER => Some(2),
         _ => None,
+    }
+}
+
+/// Whether `bytes` start as a compression unit stored compressed could: with the header of a
+/// sub-block, whose first token is a literal when it is compressed, and after that sub-block
+/// the header of another or the header of zero that ends the unit. Reads at most 4100 bytes.
+/// A chunk split across fragments of its file goes on at such a place (see
+/// [`super::fragments`]).
+pub(super) fn unit_start(bytes: &[u8]) -> bool {
+    let (Some(&low), Some(&high)) = (bytes.first(), bytes.get(1)) else {
+        return false;
+    };
+    let Some((compressed, len)) = lznt1::parse_header(u16::from_le_bytes([low, high])) else {
+        return false;
+    };
+    if compressed && bytes.get(2).is_none_or(|flags| flags & 1 != 0) {
+        return false;
+    }
+    if !compressed && len != SUB_BLOCK_SIZE {
+        return false;
+    }
+    match bytes.get(2 + len..4 + len) {
+        Some(&[0, 0]) => true,
+        Some(&[low, high]) => lznt1::parse_header(u16::from_le_bytes([low, high])).is_some(),
+        _ => false,
     }
 }
 
@@ -370,12 +395,12 @@ fn before_cut_record(chunk: &[u8], from: usize) -> usize {
 }
 
 /// How much of a chunk the compression unit that it starts in holds, with clusters of `size`.
-fn first_unit_len(size: u32) -> usize {
+pub(super) fn first_unit_len(size: u32) -> usize {
     size as usize * lznt1::CLUSTERS_PER_UNIT - CHUNK_IN_UNIT
 }
 
 /// Where the compression unit that holds the chunk's byte before `offset` ends in the chunk.
-fn unit_end(clusters: Clusters, offset: usize) -> usize {
+pub(super) fn unit_end(clusters: Clusters, offset: usize) -> usize {
     let unit = clusters.unit_size();
     let in_file = CHUNK_IN_UNIT + offset.max(1);
     (in_file.div_ceil(unit) * unit - CHUNK_IN_UNIT).min(EVTX_CHUNK_SIZE)

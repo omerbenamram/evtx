@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::compressed::Layout;
+use super::fragments::Fragmented;
 use super::lznt1::Prefix;
 use super::portable::{
     ChunkWriter, Fail, Footprint, RecordToWrite, Request, Space, Template, Templates, Tok,
@@ -222,6 +223,16 @@ impl FoundRecord {
 
     fn len(&self) -> usize {
         self.key.len
+    }
+
+    /// Where it is in the source.
+    pub(super) fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// Its record ID.
+    pub(super) fn event_record_id(&self) -> u64 {
+        self.header.event_record_id
     }
 }
 
@@ -541,6 +552,9 @@ pub(super) struct CarvedChunk {
     /// For a chunk decoded from NTFS-compressed data, how it decodes and how many bytes of it
     /// are kept. Its templates are read from it decoded.
     pub(super) decoded: Option<(Layout, usize)>,
+    /// For a chunk put together from pieces of the source, the pieces and how many bytes of it
+    /// are kept. Its templates are read from it put together.
+    pub(super) fragmented: Option<(Fragmented, usize)>,
     /// The record IDs its header names.
     pub(super) ids: Option<RangeInclusive<u64>>,
     /// The offset and GUID of each template definition of its template table.
@@ -577,6 +591,11 @@ enum Window {
 
 /// The 64 KiB of carved chunk `chunk`, as the virtual file holds them: zeros after its bytes.
 fn read_carved<R: Read + Seek>(source: &mut R, chunk: &CarvedChunk) -> Vec<u8> {
+    if let Some((fragmented, held)) = &chunk.fragmented {
+        let mut window = Vec::new();
+        fragmented.chunk(source, *held, &mut Vec::new(), &mut window);
+        return window;
+    }
     let Some((mut layout, held)) = chunk.decoded else {
         return read_window(source, chunk.offset, chunk.end);
     };
@@ -1248,6 +1267,7 @@ impl<R: Read + Seek> Resolver<'_, R> {
         // A compressed chunk's bytes in the source are not its records.
         if let Some(chunk) = after.checked_sub(1).map(|i| &self.carved[i])
             && chunk.decoded.is_none()
+            && chunk.fragmented.is_none()
             && fits(chunk.offset)
         {
             return Some(chunk.offset);

@@ -211,7 +211,7 @@ impl Clusters {
     }
 
     /// The first cluster boundary at or after `offset`.
-    fn next_boundary(self, offset: u64) -> u64 {
+    pub(crate) fn next_boundary(self, offset: u64) -> u64 {
         let size = u64::from(self.size);
         let into = (offset + size - u64::from(self.phase)) % size;
         if into == 0 {
@@ -248,6 +248,28 @@ pub(crate) struct Decoded {
     pub(crate) ambiguous: bool,
     /// How many bytes it decoded or copied: the work it did.
     pub(crate) work: usize,
+    /// Where each compression unit that it started to decode starts, in the input and in the
+    /// output, in order: the first one at 0 in both. Past [`MAX_UNITS`] they are not kept.
+    pub(crate) unit_starts: [(usize, usize); MAX_UNITS],
+    /// How many of `unit_starts` are set.
+    pub(crate) units: usize,
+}
+
+/// How many compression units a chunk is in, at most: 9 with 512-byte clusters.
+pub(crate) const MAX_UNITS: usize = 10;
+
+impl Decoded {
+    /// Where each compression unit that was decoded starts, in the input and in the output.
+    pub(crate) fn unit_starts(&self) -> &[(usize, usize)] {
+        &self.unit_starts[..self.units]
+    }
+
+    fn unit_at(&mut self, input: usize, output: usize) {
+        if let Some(start) = self.unit_starts.get_mut(self.units) {
+            *start = (input, output);
+            self.units += 1;
+        }
+    }
 }
 
 /// The sub-blocks of the first compression unit that [`decode_units`] decodes, which are the
@@ -349,7 +371,10 @@ pub(crate) fn decode_units(
         read_len: 0,
         ambiguous: false,
         work: 0,
+        unit_starts: [(0, 0); MAX_UNITS],
+        units: 0,
     };
+    decoded.unit_at(0, 0);
     // The first unit: it started before the input, so it takes as much of it as it needs.
     let wanted = (unit_size - out_in_unit).min(out.len());
     let count = wanted.div_ceil(SUB_BLOCK_SIZE);
@@ -388,6 +413,7 @@ pub(crate) fn decode_units(
             break;
         }
         let unit_start = at;
+        decoded.unit_at(at, decoded.len);
         let wanted = unit_size.min(out.len() - decoded.len);
         let unit_out = &mut out[decoded.len..decoded.len + wanted];
         let mut looked = 0;
