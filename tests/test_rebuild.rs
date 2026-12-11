@@ -43,7 +43,7 @@ fn check_balance(report: &RebuildReport) {
     for input in &report.inputs {
         assert_eq!(
             input.records,
-            input.written + input.duplicates + input.losses.total(),
+            input.written + input.duplicates + input.losses.total() + input.not_processed,
             "{input:?}"
         );
     }
@@ -1684,32 +1684,6 @@ fn a_rebuild_into_a_directory_with_a_report_fails_before_it_reads_anything() {
 }
 
 #[test]
-fn an_output_directory_writes_json_as_it_writes_logs() {
-    let dir = tempfile::tempdir().unwrap();
-    let out = OutputDir::new(dir.path().join("out"));
-    let path = out
-        .write_json("notes.json", &serde_json::json!({"a": 1}))
-        .unwrap();
-    assert_eq!(path, dir.path().join("out").join("notes.json"));
-    let written: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(written["a"], 1);
-    // Not over a file, unless told to; never out of the directory.
-    let err = out.write_json("notes.json", &2).unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
-    let out = out.on_existing(OnExisting::Replace);
-    out.write_json("notes.json", &2).unwrap();
-    assert_eq!(std::fs::read(&path).unwrap(), b"2\n");
-    assert!(out.write_json("../escape.json", &3).is_err());
-    assert!(!dir.path().join("escape.json").exists());
-    // No temporary file is left.
-    assert_eq!(
-        std::fs::read_dir(dir.path().join("out")).unwrap().count(),
-        1
-    );
-}
-
-#[test]
 fn an_input_given_by_its_path_is_never_replaced() {
     // The input is in the output directory under the name of a file that the rebuild writes.
     let dir = tempfile::tempdir().unwrap();
@@ -1735,6 +1709,60 @@ fn an_input_given_by_its_path_is_never_replaced() {
         let _ = std::fs::remove_file(dir.path().join(evtx::rebuild::REPORT_FILE_NAME));
         let _ = std::fs::remove_file(dir.path().join("Security_37L4247F27-25.evtx"));
     }
+}
+
+#[test]
+fn a_carve_given_by_its_path_is_never_replaced() {
+    // The source of the carve is in the output directory under the name of a file that the
+    // rebuild writes.
+    let dir = tempfile::tempdir().unwrap();
+    let log = sample("post-Security.evtx");
+    let input = dir.path().join("Security_John-PC.evtx");
+    std::fs::write(&input, &log).unwrap();
+    let inspected = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = inspected.clone();
+    let failure = Rebuild::new()
+        .carve(CarveInput::from_path_inspected(
+            &input,
+            CarveOptions::new(),
+            move |carved| seen.set(carved.chunk_offsets().len()),
+        ))
+        .write_to(&OutputDir::new(dir.path()).on_existing(OnExisting::Replace))
+        .unwrap_err();
+    assert!(
+        matches!(&failure.kind, RebuildErrorKind::Write { path, .. } if *path == input),
+        "{failure:?}"
+    );
+    assert_eq!(std::fs::read(&input).unwrap(), log);
+    assert_eq!(failure.report.inputs[0].label, input.display().to_string());
+    assert!(inspected.get() > 0);
+    // Elsewhere it is carved and rebuilt as a carve lent to the rebuild is, or given to it.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let report = Rebuild::new()
+        .carve(CarveInput::from_path(&input, CarveOptions::new()))
+        .write_to(&OutputDir::new(elsewhere.path()))
+        .unwrap();
+    let mut carved = CarvedEvtx::new(Cursor::new(log.clone())).unwrap();
+    let lent = rebuild_carve(&mut carved).write_to_memory().unwrap();
+    let given = Rebuild::new()
+        .carve(CarveInput::new(
+            "carve",
+            CarvedEvtx::new(Cursor::new(log)).unwrap(),
+        ))
+        .write_to_memory()
+        .unwrap();
+    assert_eq!(report.logs, lent.report.logs);
+    assert_eq!(given.report.logs, lent.report.logs);
+    // A source that is not there is an input that could not be read.
+    let report = Rebuild::new()
+        .carve(CarveInput::from_path(
+            dir.path().join("none.img"),
+            CarveOptions::new(),
+        ))
+        .write_to_memory()
+        .unwrap()
+        .report;
+    assert!(report.inputs[0].error.is_some(), "{report:?}");
 }
 
 #[test]
