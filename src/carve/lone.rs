@@ -11,6 +11,10 @@ use std::sync::Arc;
 
 use super::compressed::Layout;
 use super::lznt1::Prefix;
+use super::manifests::{
+    FoundManifest, MANIFEST_MAGIC, MAX_MANIFEST_SIZE, MAX_MANIFESTS, ManifestTemplate,
+    manifest_size, read_template,
+};
 use super::portable::{
     ChunkWriter, Fail, Footprint, RecordToWrite, Request, Space, Template, Templates, Tok,
     instance_layout, made_up_template, read_chunk_template, read_definition_body, read_stream,
@@ -64,6 +68,15 @@ pub enum TemplateOrigin {
         /// The template's GUID.
         guid: Guid,
     },
+    /// A template manifest that the source holds (the `WEVT_TEMPLATE` resource of an event
+    /// provider's DLL or EXE, see [`CarvedManifest`](super::CarvedManifest)) has a template
+    /// with the same GUID, or the same template ID and substitution types.
+    Manifest {
+        /// Where in the source the manifest starts.
+        manifest_offset: u64,
+        /// The template's GUID.
+        guid: Guid,
+    },
     /// Found nowhere. The record is rendered with a template that names nothing that was lost:
     ///
     /// ```xml
@@ -100,6 +113,13 @@ impl fmt::Display for TemplateOrigin {
                 )
             }
             TemplateOrigin::WevtCache { guid } => write!(f, "from the WEVT cache ({guid})"),
+            TemplateOrigin::Manifest {
+                manifest_offset,
+                guid,
+            } => write!(
+                f,
+                "from the template manifest at offset {manifest_offset} ({guid})"
+            ),
             TemplateOrigin::MadeUp => write!(f, "not found, values only"),
         }
     }
@@ -268,6 +288,11 @@ struct LoneScan {
     holes: Vec<Range<u64>>,
     /// Where the search goes on.
     from: u64,
+    /// Whether to look for template manifests too, the ones found, and where the last one
+    /// found ends: a manifest found inside another is not kept.
+    want_manifests: bool,
+    manifests: Vec<FoundManifest>,
+    manifests_end: u64,
 }
 
 impl LoneScan {
@@ -328,7 +353,26 @@ impl LoneScan {
 
     /// Takes the lone records among the record magics `hits` of `block` (the bytes of the
     /// source at `start`), which are in `gaps` and searched up to `until`.
-    fn take(&mut self, block: &[u8], start: u64, until: u64, hits: &[u64]) {
+    fn take(&mut self, block: &[u8], start: u64, until: u64, hits: &Hits) {
+        for &manifest in &hits.manifests {
+            if manifest.offset < self.manifests_end {
+                continue;
+            }
+            if self.manifests.len() == MAX_MANIFESTS {
+                log::warn!(
+                    "carving: more than {MAX_MANIFESTS} template manifests; the one at offset \
+                     {} and those after it are not used",
+                    manifest.offset
+                );
+                self.want_manifests = false;
+                break;
+            }
+            self.manifests.push(manifest);
+            // What is read of it.
+            let size = manifest.size.min(MAX_MANIFEST_SIZE);
+            self.manifests_end = manifest.offset + u64::from(size);
+        }
+        let hits = &hits.records;
         let mut at = self.from;
         for &offset in hits {
             if offset < at {
@@ -348,21 +392,45 @@ impl LoneScan {
     }
 }
 
-/// Where the record magics in `gaps` of `block` (the bytes of the source at `start`) are, in
-/// order.
-fn find_magic(block: &[u8], start: u64, gaps: &[Range<u64>]) -> Vec<u64> {
-    let mut hits = Vec::new();
-    for gap in gaps {
+/// What the search of a block found: where the record magics are, and the template
+/// manifests whose start holds up, in order.
+struct Hits {
+    records: Vec<u64>,
+    manifests: Vec<FoundManifest>,
+}
+
+/// Where `magic` is in `gaps` of `block` (the bytes of the source at `start`), in order.
+fn find_in_gaps<'b>(
+    block: &'b [u8],
+    start: u64,
+    gaps: &'b [Range<u64>],
+    magic: &'b [u8],
+) -> impl Iterator<Item = u64> + 'b {
+    gaps.iter().flat_map(move |gap| {
         let from = (gap.start - start) as usize;
         // A magic that starts in the gap may end after it.
-        let until = ((gap.end - start) as usize + EVTX_RECORD_MAGIC.len() - 1).min(block.len());
-        hits.extend(
-            memchr::memmem::find_iter(&block[from..until], EVTX_RECORD_MAGIC)
-                .map(|hit| gap.start + hit as u64)
-                .filter(|&offset| offset < gap.end),
-        );
-    }
-    hits
+        let until = ((gap.end - start) as usize + magic.len() - 1).min(block.len());
+        memchr::memmem::find_iter(&block[from..until], magic)
+            .map(move |hit| gap.start + hit as u64)
+            .filter(move |&offset| offset < gap.end)
+    })
+}
+
+/// Where the record magics in `gaps` of `block` (the bytes of the source at `start`) are, and
+/// the template manifests there when `manifests` says to look for them.
+fn find_magic(block: &[u8], start: u64, gaps: &[Range<u64>], manifests: bool) -> Hits {
+    let records = find_in_gaps(block, start, gaps, EVTX_RECORD_MAGIC).collect();
+    let manifests = if manifests {
+        find_in_gaps(block, start, gaps, MANIFEST_MAGIC)
+            .filter_map(|offset| {
+                let size = manifest_size(&block[(offset - start) as usize..])?;
+                Some(FoundManifest { offset, size })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Hits { records, manifests }
 }
 
 /// A block of the source being searched for record magics on a thread of its own.
@@ -374,7 +442,7 @@ struct Job<'scope> {
     len: usize,
     block_len: usize,
     gaps: Vec<Range<u64>>,
-    thread: std::thread::ScopedJoinHandle<'scope, Vec<u64>>,
+    thread: std::thread::ScopedJoinHandle<'scope, Hits>,
 }
 
 /// Searches each block of the source for lone records once the scan for chunks is done with it.
@@ -390,10 +458,17 @@ pub(super) struct LoneSearch<'scope, 'env> {
 }
 
 impl<'scope, 'env> LoneSearch<'scope, 'env> {
-    /// A search on threads of `scope`, or on the calling thread without one.
-    pub(super) fn new(scope: Option<&'scope std::thread::Scope<'scope, 'env>>) -> Self {
+    /// A search on threads of `scope`, or on the calling thread without one. It looks for
+    /// template manifests too when `manifests` says to.
+    pub(super) fn new(
+        scope: Option<&'scope std::thread::Scope<'scope, 'env>>,
+        manifests: bool,
+    ) -> Self {
         LoneSearch {
-            scan: LoneScan::default(),
+            scan: LoneScan {
+                want_manifests: manifests,
+                ..LoneScan::default()
+            },
             scope,
             job: None,
         }
@@ -426,7 +501,7 @@ impl<'scope, 'env> LoneSearch<'scope, 'env> {
     ) -> Vec<u8> {
         let gaps = self.scan.gaps(start, len, at_end);
         let Some(scope) = self.scope else {
-            let hits = find_magic(&block[..len], start, &gaps);
+            let hits = find_magic(&block[..len], start, &gaps, self.scan.want_manifests);
             self.take(&block[..block_len], start, &gaps, &hits);
             let mut block = block;
             block.copy_within(block_len - carried..block_len, 0);
@@ -437,7 +512,8 @@ impl<'scope, 'env> LoneSearch<'scope, 'env> {
         let block = Arc::new(block);
         let thread = {
             let (block, gaps) = (Arc::clone(&block), gaps.clone());
-            scope.spawn(move || find_magic(&block[..len], start, &gaps))
+            let manifests = self.scan.want_manifests;
+            scope.spawn(move || find_magic(&block[..len], start, &gaps, manifests))
         };
         self.job = Some(Job {
             block,
@@ -460,7 +536,12 @@ impl<'scope, 'env> LoneSearch<'scope, 'env> {
                  is done here",
                 job.start
             );
-            find_magic(&job.block[..job.len], job.start, &job.gaps)
+            find_magic(
+                &job.block[..job.len],
+                job.start,
+                &job.gaps,
+                self.scan.want_manifests,
+            )
         });
         // Past what was read, the buffer holds a block before it.
         self.take(&job.block[..job.block_len], job.start, &job.gaps, &hits);
@@ -468,15 +549,15 @@ impl<'scope, 'env> LoneSearch<'scope, 'env> {
         Arc::try_unwrap(job.block).ok()
     }
 
-    fn take(&mut self, block: &[u8], start: u64, gaps: &[Range<u64>], hits: &[u64]) {
+    fn take(&mut self, block: &[u8], start: u64, gaps: &[Range<u64>], hits: &Hits) {
         let until = gaps.last().map_or(self.scan.from, |gap| gap.end);
         self.scan.take(block, start, until, hits);
     }
 
-    /// The lone records found, once the last block is searched.
-    pub(super) fn finish(mut self) -> Vec<FoundRecord> {
+    /// The lone records and the template manifests found, once the last block is searched.
+    pub(super) fn finish(mut self) -> (Vec<FoundRecord>, Vec<FoundManifest>) {
         self.wait();
-        self.scan.found
+        (self.scan.found, self.scan.manifests)
     }
 }
 
@@ -513,6 +594,8 @@ enum Candidate {
     /// In the WEVT cache, under this key.
     #[cfg_attr(not(feature = "wevt_templates"), allow(dead_code))]
     Wevt { key: String, guid: Guid },
+    /// In a template manifest that the source holds: this one of [`Sources::manifests`].
+    Manifest(usize),
 }
 
 /// How many templates with one GUID are kept to try: the first that can be read is the one
@@ -553,6 +636,8 @@ pub(super) struct Sources<'o> {
     pub(super) carved: &'o [CarvedChunk],
     #[cfg(feature = "wevt_templates")]
     pub(super) wevt_cache: Option<&'o crate::wevt_templates::WevtCache>,
+    /// The templates of the template manifests that the source holds.
+    pub(super) manifests: &'o [ManifestTemplate],
 }
 
 /// Reads the bytes of the source from `offset` up to `end` into a 64 KiB buffer, zeros after.
@@ -824,6 +909,7 @@ pub(super) fn build<R: Read + Seek>(
         lost_templates: HashMap::new(),
         #[cfg(feature = "wevt_templates")]
         wevt_cache: sources.wevt_cache,
+        manifests: sources.manifests,
         origins: Vec::new(),
         found: Vec::new(),
         base: None,
@@ -832,6 +918,7 @@ pub(super) fn build<R: Read + Seek>(
     let records = resolver.index_carved_chunks(records);
     #[cfg(feature = "wevt_templates")]
     resolver.index_wevt_cache();
+    resolver.index_manifests();
 
     let first_chunk = sources.carved.len() as u64;
     let mut out = LoneChunks::default();
@@ -945,6 +1032,7 @@ struct Resolver<'s, R> {
     lost_templates: HashMap<(u64, u32), Option<usize>>,
     #[cfg(feature = "wevt_templates")]
     wevt_cache: Option<&'s crate::wevt_templates::WevtCache>,
+    manifests: &'s [ManifestTemplate],
     /// Where the templates of the record being read came from, in order.
     origins: Vec<TemplateOrigin>,
     /// The templates of the record being read, in order.
@@ -1108,6 +1196,14 @@ impl<R: Read + Seek> Resolver<'_, R> {
         }
     }
 
+    /// Lists the templates of the template manifests that the source holds, after those of
+    /// the WEVT cache: a cache that the user gives is the one they chose.
+    fn index_manifests(&mut self) {
+        for (index, template) in self.manifests.iter().enumerate() {
+            self.add_candidate(template.guid, Candidate::Manifest(index));
+        }
+    }
+
     fn add_candidate(&mut self, guid: [u8; 16], candidate: Candidate) {
         let group = *self.by_guid.entry(guid).or_insert_with(|| {
             self.groups.push(Group {
@@ -1153,6 +1249,7 @@ impl<R: Read + Seek> Resolver<'_, R> {
                 read_chunk_template(&data, def_offset)
             }
             Candidate::Wevt { ref key, guid } => self.wevt_template(key, guid),
+            Candidate::Manifest(index) => self.manifest_template(index),
         };
         match template {
             Ok(template) => Some(self.add_template(template)),
@@ -1179,6 +1276,17 @@ impl<R: Read + Seek> Resolver<'_, R> {
         Err("no WEVT cache")
     }
 
+    fn manifest_template(&mut self, index: usize) -> Result<Template, Fail> {
+        let template = self.manifests[index];
+        let fragment = read_template(self.source, &template)
+            .ok_or("the template is no longer in its manifest")?;
+        let body = read_definition_body(Space::Wevt(&fragment), 0, fragment.len())?;
+        Ok(Template {
+            guid: template.guid,
+            body,
+        })
+    }
+
     /// Where `candidate` comes from.
     fn origin(&self, candidate: &Candidate) -> TemplateOrigin {
         match *candidate {
@@ -1189,6 +1297,13 @@ impl<R: Read + Seek> Resolver<'_, R> {
                 definition_offset: base + u64::from(def_offset),
             },
             Candidate::Wevt { guid, .. } => TemplateOrigin::WevtCache { guid },
+            Candidate::Manifest(index) => {
+                let template = &self.manifests[index];
+                TemplateOrigin::Manifest {
+                    manifest_offset: template.manifest_offset,
+                    guid: Guid::from_bytes(template.guid),
+                }
+            }
         }
     }
 
@@ -1463,16 +1578,16 @@ mod tests {
         block[at..at + record.len()].copy_from_slice(&record);
         let search = |mut lone: LoneSearch<'_, '_>| {
             lone.hand_off(block.clone(), 0, block_len, true, block_len, 0);
-            lone.finish().len()
+            lone.finish().0.len()
         };
-        assert_eq!(search(LoneSearch::new(None)), 0);
-        std::thread::scope(|threads| assert_eq!(search(LoneSearch::new(Some(threads))), 0));
+        assert_eq!(search(LoneSearch::new(None, true)), 0);
+        std::thread::scope(|threads| assert_eq!(search(LoneSearch::new(Some(threads), true)), 0));
         // Read whole, it is found.
         let found = |mut lone: LoneSearch<'_, '_>| {
             lone.hand_off(block.clone(), 0, 4096, true, 4096, 0);
-            lone.finish().len()
+            lone.finish().0.len()
         };
-        assert_eq!(found(LoneSearch::new(None)), 1);
+        assert_eq!(found(LoneSearch::new(None, true)), 1);
     }
 
     #[test]

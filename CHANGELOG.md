@@ -64,6 +64,25 @@ and this project adheres to
   when it writes any, and how many of them have a template that was not found. With `-v` it
   prints one line for each, with its offset and the origin of its templates.
   `--wevt-cache` is used to find their templates too.
+- `evtx_dump --carve` and `CarvedEvtx` also find the template manifests that the source holds
+  (the `WEVT_TEMPLATE` resource, which starts with `CRIM`, of each event provider's DLL or
+  EXE), and take the templates of records outside the carved chunks from them, after
+  `--wevt-cache`, by template GUID or by template ID and value types. A disk image with event
+  logs on it usually holds those binaries, so such records get their names with nothing to
+  supply: in a test image of a Security chunk without its first 4 KiB and the binaries of
+  `samples/dlls`, the event data of 69 of 72 records comes out named, where before it came out
+  as `Value0`, `Value1` and so on. A `CRIM` magic counts only when its header holds up, and a
+  manifest is read leniently: one cut short or damaged gives the templates that are still
+  whole. Only the bytes outside carved chunks are searched, and a binary that NTFS or WOF
+  compressed is not decoded. One manifest is held at a time while their templates are listed;
+  then each template is read from the source when a record needs it. `TemplateOrigin::Manifest`
+  says that a template came from one, `CarvedEvtx::template_manifests()` lists them
+  (`CarvedManifest`: offset, size, number of templates), and
+  `CarveOptions::template_manifests(false)` turns the search off. `evtx_dump --carve` prints
+  `Found N template manifests (M templates) of event providers in …` when it finds any, and
+  with `-v` a line for each. On a 2 GiB image without manifests, `--carve` takes the same wall
+  time and about 10% more CPU time, for one more search of the bytes outside the chunks on the
+  thread that already searches them for records.
 
 ### Changed
 

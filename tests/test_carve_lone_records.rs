@@ -950,3 +950,249 @@ fn a_nested_value_that_cannot_be_read_names_no_template() {
     assert_eq!(lone[0].template, TemplateOrigin::MadeUp);
     assert!(lone[0].nested_templates.is_empty(), "{:?}", lone[0]);
 }
+
+/// The provider binaries of `samples/dlls`, whose template manifests define the event data of
+/// the Security log's events.
+const PROVIDER_BINARIES: [&str; 5] = [
+    "adtschema.dll",
+    "lsasrv.dll",
+    "scesrv.dll",
+    "services.exe",
+    "wevtsvc.dll",
+];
+
+/// Chunk 1 of a Security log without its first cluster (its names), and after it, in noise,
+/// what `binaries` gives.
+fn headless_security_chunk_with(binaries: impl IntoIterator<Item = Vec<u8>>) -> Vec<u8> {
+    let log = sample("2-system-Security-dirty.evtx");
+    let (mut image, _) = headless_chunk(&log, 1, CLUSTER);
+    for (i, binary) in binaries.into_iter().enumerate() {
+        image.extend(binary);
+        image.extend(noise(3000 + i, 20 + i as u64));
+    }
+    image
+}
+
+/// The template manifest of `adtschema.dll`, the Security auditing provider.
+fn adtschema_manifest() -> Vec<u8> {
+    let dll = sample("dlls/adtschema.dll");
+    let at = dll.windows(4).position(|w| w == b"CRIM").unwrap();
+    let size = u32::from_le_bytes(dll[at + 4..at + 8].try_into().unwrap()) as usize;
+    dll[at..at + size].to_vec()
+}
+
+/// How many lone records got the template of their event data from a template manifest.
+fn from_manifests(lone: &[evtx::carve::LoneRecord]) -> usize {
+    lone.iter()
+        .filter(|record| {
+            matches!(
+                record.nested_templates[..],
+                [TemplateOrigin::Manifest { .. }]
+            )
+        })
+        .count()
+}
+
+#[test]
+fn template_manifests_in_the_source_give_lost_templates() {
+    let log = sample("2-system-Security-dirty.evtx");
+    let intact = intact(&log);
+    let (_, expected) = headless_chunk(&log, 1, CLUSTER);
+    let binaries = PROVIDER_BINARIES.map(|name| sample(&format!("dlls/{name}")));
+    let image = headless_security_chunk_with(binaries);
+
+    let carved = CarvedEvtx::new(Cursor::new(image.clone())).unwrap();
+    let manifests = carved.template_manifests().to_vec();
+    // `scesrv.dll` has none.
+    assert_eq!(manifests.len(), 4, "{manifests:?}");
+    assert!(manifests.iter().all(|manifest| manifest.templates > 0));
+    let lone = carved.lone_records().to_vec();
+    let carved = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
+    assert_eq!(lone.len(), expected.len());
+    let mut named = 0;
+    for record in &lone {
+        let [
+            TemplateOrigin::Manifest {
+                manifest_offset, ..
+            },
+        ] = record.nested_templates[..]
+        else {
+            continue;
+        };
+        named += 1;
+        assert!(manifests.iter().any(|m| m.offset == manifest_offset));
+        // Its outer template (the System part) is lost: its event data comes out in a value,
+        // with its names, as in the intact log.
+        let carved: serde_json::Value =
+            serde_json::from_str(&carved[&record.event_record_id]).unwrap();
+        let intact: serde_json::Value =
+            serde_json::from_str(&intact[&record.event_record_id]).unwrap();
+        let values = carved["Event"]["UnknownTemplate"].as_object().unwrap();
+        let mut binxml = values
+            .values()
+            .find(|value| value["#attributes"]["Type"] == "BinXml")
+            .unwrap()
+            .clone();
+        binxml.as_object_mut().unwrap().remove("#attributes");
+        let event = &intact["Event"];
+        let expected = match event.get("EventData") {
+            Some(event_data) => serde_json::json!({ "EventData": event_data }),
+            None => event["UserData"].clone(),
+        };
+        assert_eq!(binxml, expected);
+    }
+    eprintln!(
+        "{named} of {} lone records named from manifests",
+        lone.len()
+    );
+    assert!(named > 50, "{named}");
+
+    // Without them, those templates are made up.
+    let options = CarveOptions::new().template_manifests(false);
+    let carved = CarvedEvtx::with_options(Cursor::new(image), options).unwrap();
+    assert!(carved.template_manifests().is_empty());
+    assert_eq!(from_manifests(carved.lone_records()), 0);
+    let made_up = carved
+        .lone_records()
+        .iter()
+        .filter(|record| record.nested_templates == [TemplateOrigin::MadeUp])
+        .count();
+    assert!(made_up >= named, "{made_up} {named}");
+}
+
+#[test]
+fn a_manifest_alone_gives_lost_templates() {
+    // Its blob without the rest of its DLL, as a fragment of the DLL would be.
+    let image = headless_security_chunk_with([adtschema_manifest()]);
+    let carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    assert_eq!(carved.template_manifests().len(), 1);
+    assert!(from_manifests(carved.lone_records()) > 50);
+}
+
+#[test]
+fn crafted_template_manifests_do_not_break_carving() {
+    let manifest = adtschema_manifest();
+    let with_manifest = |blob: Vec<u8>| {
+        let image = headless_security_chunk_with([blob]);
+        let carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+        let named = from_manifests(carved.lone_records());
+        let manifests = carved.template_manifests().to_vec();
+        // The records all come out.
+        let lone = carved.lone_records().len();
+        let records = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
+        assert_eq!(records.len(), lone);
+        (manifests, named)
+    };
+    let whole = with_manifest(manifest.clone()).1;
+
+    // A size of 4 GiB: what the source holds of it is read.
+    let mut huge = manifest.clone();
+    huge[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+    let (manifests, named) = with_manifest(huge);
+    assert_eq!(manifests[0].size, u32::MAX);
+    assert_eq!(named, whole);
+
+    // Cut short: the templates it still holds whole are used.
+    let (manifests, named) = with_manifest(manifest[..manifest.len() / 2].to_vec());
+    assert_eq!(manifests.len(), 1);
+    assert!(0 < named && named <= whole, "{named} {whole}");
+
+    // Cut short at the end of the source.
+    let mut image = headless_security_chunk_with([]);
+    image.extend_from_slice(&manifest[..manifest.len() / 3]);
+    let carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    assert_eq!(carved.template_manifests().len(), 1);
+    assert!(from_manifests(carved.lone_records()) > 0);
+
+    // Its provider's element count, its template table's count and a template's size are
+    // huge: what holds up before them is used.
+    let provider = u32::from_le_bytes(manifest[32..36].try_into().unwrap()) as usize;
+    let mut corrupt = manifest.clone();
+    corrupt[provider + 12..provider + 16].copy_from_slice(&u32::MAX.to_le_bytes());
+    let ttbl = corrupt.windows(4).position(|w| w == b"TTBL").unwrap();
+    corrupt[ttbl + 8..ttbl + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+    let temps: Vec<usize> = corrupt
+        .windows(4)
+        .enumerate()
+        .filter(|(_, w)| *w == b"TEMP")
+        .map(|(at, _)| at)
+        .collect();
+    let cut = temps[temps.len() / 2];
+    corrupt[cut + 4..cut + 8].copy_from_slice(&0xffff_0000u32.to_le_bytes());
+    let (_, named) = with_manifest(corrupt);
+    assert!(named <= whole, "{named} {whole}");
+
+    // 1024 providers that are all the same one, whose 1000 elements are all the same template
+    // table, which says it has 2^32 templates and holds 1000: each is listed once.
+    let providers = 16 + 1024 * 20;
+    let elements = providers + 20;
+    let table = elements + 1000 * 8;
+    let mut looping = Vec::new();
+    looping.extend_from_slice(b"CRIM\0\0\0\0");
+    looping.extend_from_slice(&5u16.to_le_bytes());
+    looping.extend_from_slice(&1u16.to_le_bytes());
+    looping.extend_from_slice(&1024u32.to_le_bytes());
+    for _ in 0..1024 {
+        looping.extend_from_slice(&[0x22; 16]);
+        looping.extend_from_slice(&(providers as u32).to_le_bytes());
+    }
+    looping.extend_from_slice(b"WEVT");
+    looping.extend_from_slice(&0u32.to_le_bytes());
+    looping.extend_from_slice(&u32::MAX.to_le_bytes());
+    looping.extend_from_slice(&u32::MAX.to_le_bytes());
+    looping.extend_from_slice(&0u32.to_le_bytes());
+    for _ in 0..1000 {
+        looping.extend_from_slice(&(table as u32).to_le_bytes());
+        looping.extend_from_slice(&0u32.to_le_bytes());
+    }
+    looping.extend_from_slice(b"TTBL");
+    looping.extend_from_slice(&0u32.to_le_bytes());
+    looping.extend_from_slice(&u32::MAX.to_le_bytes());
+    for i in 0..1000u32 {
+        looping.extend_from_slice(b"TEMP");
+        looping.extend_from_slice(&40u32.to_le_bytes());
+        looping.extend_from_slice(&[0; 16]);
+        looping.extend_from_slice(&i.to_le_bytes());
+        looping.extend_from_slice(&[0x44; 12]);
+    }
+    let len = looping.len() as u32;
+    looping[4..8].copy_from_slice(&len.to_le_bytes());
+    let (manifests, named) = with_manifest(looping);
+    assert_eq!(manifests.len(), 1);
+    assert_eq!(manifests[0].templates, 1000);
+    assert_eq!(named, 0);
+}
+
+#[test]
+fn many_fake_template_manifests_carve_in_linear_time() {
+    // 48 MiB of manifest headers that hold up, each with a provider whose element count is
+    // huge and whose elements all point back at it, 64 bytes apart.
+    let mut fake = Vec::new();
+    fake.extend_from_slice(b"CRIM");
+    fake.extend_from_slice(&64u32.to_le_bytes());
+    fake.extend_from_slice(&5u16.to_le_bytes());
+    fake.extend_from_slice(&1u16.to_le_bytes());
+    fake.extend_from_slice(&1u32.to_le_bytes());
+    fake.extend_from_slice(&[0x33; 16]);
+    fake.extend_from_slice(&36u32.to_le_bytes());
+    fake.extend_from_slice(b"WEVT");
+    fake.extend_from_slice(&28u32.to_le_bytes());
+    fake.extend_from_slice(&u32::MAX.to_le_bytes());
+    fake.extend_from_slice(&u32::MAX.to_le_bytes());
+    fake.extend_from_slice(&0u32.to_le_bytes());
+    fake.resize(64, 0);
+    let mut image = headless_security_chunk_with([]);
+    for _ in 0..(48 << 20) / 64 {
+        image.extend_from_slice(&fake);
+    }
+    // Magics alone, which cost a look each.
+    for _ in 0..(16 << 20) / 8 {
+        image.extend_from_slice(b"CRIM\0\0\0\0");
+    }
+    let started = std::time::Instant::now();
+    let carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    // Only the first 2^16 are kept.
+    assert_eq!(carved.template_manifests().len(), 1 << 16);
+    assert!(carved.template_manifests().iter().all(|m| m.templates == 0));
+    assert!(started.elapsed() < std::time::Duration::from_secs(60));
+}

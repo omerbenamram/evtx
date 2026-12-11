@@ -6,8 +6,9 @@
 - wevt_pe: the PE files in samples/dlls, which git-lfs keeps.
 - wevt_template: the WEVT_TEMPLATE (CRIM) blobs in those PE files.
 - mta: the .MTA files.
-- carve: the NTFS-compressed logs in samples/ntfs_compressed, and the first chunk of a log
-  without its file header.
+- carve: the NTFS-compressed logs in samples/ntfs_compressed, the first chunk of a log
+  without its file header, and a chunk without its first 4 KiB (its records are lone
+  records) followed by the template manifest of services.exe.
 """
 
 import hashlib
@@ -59,6 +60,13 @@ for mta in sorted(samples.rglob("*.MTA")):
 for image in sorted((samples / "ntfs_compressed").glob("*.bin")):
     seed("carve", image.read_bytes())
 seed("carve", (samples / "security.evtx").read_bytes()[FILE_HEADER : FILE_HEADER + CHUNK])
+services = (samples / "dlls" / "services.exe").read_bytes()
+start = services.find(b"CRIM")
+if start >= 0:
+    (size,) = struct.unpack_from("<I", services, start + 4)
+    log = (samples / "security.evtx").read_bytes()
+    headless = log[FILE_HEADER + CHUNK + 4096 : FILE_HEADER + 2 * CHUNK]
+    seed("carve", headless + services[start : start + size])
 
 for target, count in sorted(seeds.items()):
     print(f"{target}: {count} seeds")
