@@ -230,6 +230,22 @@ fn a_chunk_cut_short_with_nothing_to_go_on_with_is_carved_as_before() {
     assert!(!carved.chunks().next().unwrap().reassembled);
 }
 
+#[test]
+fn a_chunk_whose_records_end_at_the_largest_id_is_carved_without_a_panic() {
+    // First and last record IDs of u64::MAX, and a first record with that ID: the walk over the
+    // records stops there instead of counting past it, and nothing outside the header's range
+    // is taken as one of its records.
+    let log = sample("security.evtx");
+    let mut chunk = chunk_of(&log, 0).to_vec();
+    chunk[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
+    chunk[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+    chunk[512 + 8..512 + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+    let (image, _) = lay_out(&[(&chunk, 4096)]);
+    let carved = carve(image);
+    let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
+    assert!(got.keys().all(|&id| id == u64::MAX), "{:?}", got.keys());
+}
+
 /// Whether the chunk carved at `offset` was put together from pieces of the source.
 fn reassembled_at(carved: &CarvedEvtx<Cursor<Vec<u8>>>, offset: u64) -> bool {
     let n = carved
@@ -378,6 +394,45 @@ fn lone_records_after_the_break_of_a_cut_copy_of_a_chunk_are_kept() {
     for id in lone {
         assert!(got.contains_key(&id), "record {id}");
     }
+}
+
+#[test]
+fn many_cut_chunks_take_linear_time() {
+    // Chunk headers each followed by the start of a record and nothing more: each a cut chunk
+    // of its own, with nothing to go on with and no copy. Looking for copies of each among all
+    // the chunks found takes time that grows with the square of their number, and reading each
+    // one before the budget is charged reads 64 KiB for each 520 bytes of the source.
+    let log = sample("security.evtx");
+    let chunk = chunk_of(&log, 0);
+    let mut image = Vec::new();
+    let count = 40_000u64;
+    for n in 0..count {
+        let mut head = chunk[..520].to_vec();
+        let first = 1_000 * n + 1;
+        head[24..32].copy_from_slice(&first.to_le_bytes());
+        head[32..40].copy_from_slice(&(first + 90).to_le_bytes());
+        image.extend_from_slice(&head);
+    }
+    let len = image.len() as u64;
+    let bytes = Rc::new(Cell::new(0));
+    let source = Counting {
+        inner: Cursor::new(image),
+        bytes: Rc::clone(&bytes),
+    };
+    let started = Instant::now();
+    let carved = CarvedEvtx::new(source).unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(carved.chunk_offsets().len(), count as usize);
+    // Each cut chunk is read up to its free space, 64 KiB, only while the budget lasts: 64 MiB,
+    // and 40 bytes for each byte of the source.
+    let read = bytes.get();
+    assert!(
+        read <= 2 * len + (64 << 20) + 40 * len,
+        "{read} bytes read of {len}"
+    );
+    // About 13 s in a debug build, where looking for copies among all chunks took 77 s and read
+    // 2.6 GB of this 21 MB source.
+    assert!(elapsed.as_secs() < 60, "{elapsed:?}");
 }
 
 /// The places where the compression units of a log stored compressed as `image` start, from
@@ -541,6 +596,51 @@ fn a_compressed_chunk_split_inside_a_unit_is_put_together() {
 }
 
 #[test]
+fn a_unit_before_a_raw_chunk_before_the_first_compressed_chunk_goes_on_with_it() {
+    // The rest of a compressed chunk at 1 MiB, a raw chunk whose CRC32 matches at 2 MiB, and
+    // the start of the compressed chunk, the first one found, at 3 MiB: all in one block of the
+    // scan. The places where a unit could start are looked at from the start of the source.
+    let cluster = 1024;
+    let image = compressed_log(cluster);
+    let data = first_chunk_data(&image);
+    let at_break = unit_starts(&image, cluster)
+        .into_iter()
+        .filter(|&start| start > data)
+        .nth(1)
+        .unwrap();
+    // The rest of the first chunk, up to the sub-block where the second one starts.
+    let second = image
+        .windows(8)
+        .enumerate()
+        .filter(|(_, bytes)| *bytes == b"ElfChnk\0")
+        .nth(1)
+        .unwrap()
+        .0;
+    let second_data = if image[second - 2..second] == [0xFF, 0x3F] {
+        second - 2
+    } else {
+        second - 3
+    };
+    let log = sample("security.evtx");
+    let mut laid_out = noise(1 << 20, 1);
+    laid_out.extend_from_slice(&image[at_break..second_data]);
+    laid_out.extend(noise((2 << 20) - laid_out.len(), 2));
+    laid_out.extend_from_slice(chunk_of(&log, 0));
+    laid_out.extend(noise((3 << 20) - laid_out.len(), 3));
+    laid_out.extend_from_slice(&image[..at_break]);
+    laid_out.extend(noise(4096, 4));
+    let carved = carve(laid_out);
+    let start = (3 << 20) + data as u64;
+    let n = carved
+        .chunk_offsets()
+        .iter()
+        .position(|&offset| offset == start)
+        .unwrap();
+    assert!(carved.chunks().nth(n).unwrap().reassembled);
+    assert_eq!(carved.chunk_extents(n).unwrap()[1].start, 1 << 20);
+}
+
+#[test]
 fn thousands_of_cut_chunks_with_pieces_that_almost_fit_stay_fast() {
     // Cut chunks, each a little different, and for each record after the break many pieces
     // that fit the records but not the CRC32, raw and compressed.
@@ -596,7 +696,7 @@ fn thousands_of_cut_chunks_with_pieces_that_almost_fit_stay_fast() {
     let elapsed = started.elapsed();
     assert!(carved.chunk_offsets().len() > 1000);
     // The scan reads the source once, and putting chunks together reads at most what the
-    // budget of decoding lets it: 64 MiB, and 32 bytes for each byte of the source.
+    // budget of decoding lets it: 64 MiB, and 40 bytes for each byte of the source.
     let read = bytes.get();
     assert!(
         read <= 2 * len + (64 << 20) + 40 * len,

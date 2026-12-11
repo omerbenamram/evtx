@@ -388,8 +388,10 @@ pub struct CompressedChunk {
     /// Where its LZNT1 data starts in the source: at the sub-block that holds the start of the
     /// chunk. This is also its entry in [`CarvedEvtx::chunk_offsets`].
     pub offset: u64,
-    /// How many bytes of LZNT1 data the chunk is read from: the length of its extents (see
-    /// [`CarvedEvtx::chunk_extents`]) all together.
+    /// How many bytes of LZNT1 data the part of the chunk that was decoded takes, in its
+    /// extents (see [`CarvedEvtx::chunk_extents`]) one after the other. The extents can hold a
+    /// few bytes more: the header after the last unit, which decoding looks at to tell where
+    /// that unit ends.
     pub compressed_len: u64,
     /// The cluster size of the volume that it was on, in bytes: 512, 1024, 2048 or 4096. `None`
     /// when the chunk does not show it:
@@ -744,7 +746,7 @@ impl<R: Read + Seek> CarvedEvtx<R> {
         let layout = stored.layout()?;
         Some(CompressedChunk {
             offset: self.offsets[n],
-            compressed_len: stored.len(),
+            compressed_len: layout.input_len as u64,
             cluster_size: layout.units.map(|units| units.clusters.size),
         })
     }
@@ -1322,20 +1324,12 @@ fn find_chunks<R: Read + Seek>(
                     reading.offset,
                 );
             }
-            // Compressed chunks are noted from the block where the first one is found on: the
-            // places before it where a compressed unit could start are looked for only if a
-            // cut one is found (see `fragments::reassemble`).
+            // The places where a compressed unit could start are noted from where the first
+            // compressed chunk could start on: those before it are looked for only if a cut
+            // one is found (see `fragments::reassemble`).
             if matches!(reading.kind, Kind::Lznt1 { .. }) && after.units_noted_from.is_none() {
-                after.units_noted_from = Some(block_start);
-                units_from = block_start;
-                find_unit_starts(
-                    &mut after.unit_starts,
-                    searched,
-                    block_start,
-                    &mut units_from,
-                    could_start,
-                    records_end,
-                );
+                after.units_noted_from = Some(could_start);
+                units_from = could_start;
             }
             if reading.verdict.proven {
                 records_end = match reading.kind {

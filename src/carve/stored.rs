@@ -65,14 +65,6 @@ impl Stored {
         self.layout
     }
 
-    /// How many bytes of the source its pieces take.
-    pub(super) fn len(&self) -> u64 {
-        self.extents
-            .iter()
-            .map(|extent| extent.end - extent.start)
-            .sum()
-    }
-
     /// Whether the source holds it as it is, in one place: its records are bytes of the source.
     pub(super) fn is_plain(&self) -> bool {
         self.layout.is_none() && self.extents.len() == 1

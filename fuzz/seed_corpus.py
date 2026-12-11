@@ -82,5 +82,12 @@ seed("carve", security[:20480] + bytes(512) + security[20480:])
 compressed = (samples / "ntfs_compressed" / "post-Security_c512.bin").read_bytes()
 seed("carve", compressed[:11264] + bytes(1024) + compressed[11264:])
 
+# A chunk whose first and last record IDs are the largest a record can have, and whose first
+# record has that ID: the walk over its records must stop there, not count past it.
+largest = bytearray(security[:CHUNK])
+largest[24:40] = (2**64 - 1).to_bytes(8, "little") * 2
+largest[512 + 8 : 512 + 16] = (2**64 - 1).to_bytes(8, "little")
+seed("carve", bytes(largest))
+
 for target, count in sorted(seeds.items()):
     print(f"{target}: {count} seeds")

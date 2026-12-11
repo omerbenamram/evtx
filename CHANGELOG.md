@@ -21,6 +21,9 @@ and this project adheres to
   its records follow each other to its free space with record IDs one apart; a chunk whose
   CRC32 is stale is not put together. It is kept up to its free space, without its slack, and
   its cut copies and the lone records that it holds are dropped, so its records come out once.
+  A copy of a chunk cut short in its records is now dropped too when the chunk is found whole
+  elsewhere in the source, before or after the copy: its records up to the cut are the whole
+  chunk's.
   `CarvedChunk::reassembled` says which chunks were put together, and
   `CarvedEvtx::chunk_extents(n)` where the bytes of each chunk are in the source: one range for
   a chunk in one place, more for one put together. `evtx_dump --carve` prints how many on

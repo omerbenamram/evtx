@@ -688,11 +688,15 @@ pub(crate) fn verdict_after_crc(
     let walk_end = live_end.min(chunk.len());
     let mut at = EVTX_CHUNK_HEADER_SIZE;
     let mut id = header.first_event_record_id;
-    while at < walk_end && id <= last_id {
+    // Whether the walk reached the last record ID that the header names: it stops there, as
+    // the next ID can be past `u64::MAX`.
+    let mut all = false;
+    while at < walk_end && !all && id <= last_id {
         match whole_record_end(chunk, at, walk_end, &(id..=id)) {
             Some(end) => {
                 at = end;
-                id += 1;
+                all = id == last_id;
+                id = id.wrapping_add(1);
             }
             None => break,
         }
@@ -709,9 +713,7 @@ pub(crate) fn verdict_after_crc(
         cut_size,
     };
     Verdict {
-        proven: header.flags.contains(ChunkFlags::NO_CRC32)
-            && at == live_end
-            && id == last_id.wrapping_add(1),
+        proven: header.flags.contains(ChunkFlags::NO_CRC32) && at == live_end && all,
         crc32_matches: false,
         chain,
     }
@@ -942,6 +944,24 @@ mod tests {
             offsets.push(offsets[id] + size as usize);
         }
         (data, offsets)
+    }
+
+    #[test]
+    fn a_verdict_stops_at_a_last_record_id_of_u64_max() {
+        let (mut data, offsets) = security_chunk();
+        data[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
+        data[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+        data[offsets[1] + 8..offsets[1] + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+        let header = EvtxChunkHeader::from_bytes(&data).unwrap();
+        let verdict = verdict(&data, &header);
+        assert!(!verdict.proven);
+        assert_eq!(verdict.chain.end, offsets[2]);
+        assert_eq!(verdict.chain.next_id, 0);
+        // Without CRC32s, a chunk whose free space follows that record is proven.
+        data[48..52].copy_from_slice(&(offsets[2] as u32).to_le_bytes());
+        data[120..124].copy_from_slice(&ChunkFlags::NO_CRC32.bits().to_le_bytes());
+        let header = EvtxChunkHeader::from_bytes(&data).unwrap();
+        assert!(verdict_after_crc(&data, &header, false).proven);
     }
 
     /// The raw records of a chunk: `(ID, recovered)` for each, `None` for an error.

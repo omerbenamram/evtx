@@ -18,7 +18,7 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(chunk.reassembled, extents.len() > 1);
         if let Some(compressed) = chunk.compressed {
             let len: u64 = extents.iter().map(|extent| extent.end - extent.start).sum();
-            assert_eq!(compressed.compressed_len, len);
+            assert!(compressed.compressed_len <= len);
         }
     }
     let Ok(mut parser) = EvtxParser::from_read_seek(carved) else {

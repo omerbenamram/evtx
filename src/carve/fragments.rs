@@ -57,7 +57,7 @@
 //! The search has a budget: the decoding that a source is allowed (see the
 //! [module docs](super)), and a few dozen joins for each cut chunk.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 use std::ops::{Range, RangeInclusive};
 
@@ -90,8 +90,8 @@ pub(super) struct AfterScan {
     pub(super) budget: u64,
     /// The places, in order, where a compressed unit could start, from `units_noted_from` on.
     pub(super) unit_starts: Vec<u64>,
-    /// Where the block of the first compressed chunk found starts: no place is noted before a
-    /// compressed chunk is found, and those before it are looked for only if one is cut.
+    /// Where the first compressed chunk found could start: no place is noted before it, and
+    /// those before it are looked for only if a compressed chunk is cut.
     pub(super) units_noted_from: Option<u64>,
     /// Where each chunk found starts, copies too: the next chunk of a log shows where the last
     /// piece of a cut chunk ends, and each copy of a log can be fragmented elsewhere.
@@ -118,14 +118,14 @@ pub(super) struct Outcome {
 /// Stores the chunk of entry `index` of `found` as `stored`, of which its free space is held,
 /// when its bytes there prove it (see [`Verdict`](crate::evtx_chunk::Verdict)): in the place of
 /// the entry, or dropped with it when it is a copy of a chunk kept (see [`Found::store`]). Gives
-/// whether it was proven. A read error is not a proof.
+/// where the chunk is kept, when it was proven. A read error is not a proof.
 pub(super) fn install<R: Read + Seek>(
     found: &mut Found,
     source: &mut R,
     index: usize,
     stored: Stored,
     header: &EvtxChunkHeader,
-) -> bool {
+) -> Option<usize> {
     let held = header.free_space_offset as usize;
     let mut chunk = vec![0u8; EVTX_CHUNK_SIZE];
     if let Err(error) =
@@ -135,11 +135,11 @@ pub(super) fn install<R: Read + Seek>(
             "carving: the pieces of the chunk at offset {} could not be read: {error}",
             stored.offset()
         );
-        return false;
+        return None;
     }
     let verdict = verdict(&chunk, header);
     if !verdict.proven {
-        return false;
+        return None;
     }
     log::info!(
         "carving: the chunk at offset {} is put together from {} pieces of the source: {:?}",
@@ -148,8 +148,7 @@ pub(super) fn install<R: Read + Seek>(
         stored.extents()
     );
     let entry = found.entry(stored, held, &chunk, header, &verdict);
-    found.store(entry, Some(index));
-    true
+    Some(found.store(entry, Some(index)))
 }
 
 /// Puts together the cut chunks of `found`, where the source proves how (see the
@@ -189,8 +188,11 @@ pub(super) fn reassemble<R: Read + Seek>(
         units: Index::default(),
         lone: Index::new(
             lone.iter()
-                .map(|record| (record.event_record_id(), record.offset()))
-                .filter(|&(id, _)| in_ranges(&raw_ids, id))
+                .filter(|record| in_ranges(&raw_ids, record.event_record_id()))
+                .map(|record| {
+                    let key = (record.event_record_id(), sector_phase(record.offset()));
+                    (key, record.offset())
+                })
                 .collect(),
         ),
         next_chunks: Index::new(
@@ -198,9 +200,17 @@ pub(super) fn reassemble<R: Read + Seek>(
                 .chunk_starts
                 .iter()
                 .filter(|start| after_cut.contains(&start.first_id))
-                .map(|start| (start.first_id, (start.offset, start.compressed)))
+                .map(|start| {
+                    let phase = if start.compressed {
+                        0
+                    } else {
+                        sector_phase(start.offset)
+                    };
+                    ((start.first_id, start.compressed, phase), start.offset)
+                })
                 .collect(),
         ),
+        scratch: Scratch::default(),
     };
     if !compressed_ids.is_empty() {
         let mut starts = match after.units_noted_from {
@@ -211,13 +221,20 @@ pub(super) fn reassemble<R: Read + Seek>(
         search.units = index_units(&mut search, &starts, &compressed_ids);
     }
 
+    // The proven chunks, by the CRC32 of their header.
+    let mut proven: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (n, entry) in found.entries.iter().enumerate() {
+        if !entry.dropped && entry.verdict.proven {
+            proven.entry(entry.head_crc).or_default().push(n);
+        }
+    }
     for &index in &cut {
         if found.entries[index].dropped {
             continue;
         }
         // A copy of a chunk found whole adds nothing: its records up to the cut are that
         // chunk's.
-        if copy_of_proven(found, search.source, index) {
+        if copy_of_proven(found, &proven, search.source, index) {
             found.remove(index);
             outcome.copies += 1;
             continue;
@@ -233,17 +250,21 @@ pub(super) fn reassemble<R: Read + Seek>(
         ) else {
             continue;
         };
-        if install(found, search.source, index, stored, &header) {
+        if let Some(kept) = install(found, search.source, index, stored, &header) {
             if found.entries[index].dropped {
                 outcome.copies += 1;
             } else {
                 outcome.joined += 1;
             }
+            let twins = proven.entry(found.entries[kept].head_crc).or_default();
+            if !twins.contains(&kept) {
+                twins.push(kept);
+            }
         }
     }
     // The cut chunks before a copy of theirs that was put together.
     for &index in &cut {
-        if is_cut(found, index) && copy_of_proven(found, search.source, index) {
+        if is_cut(found, index) && copy_of_proven(found, &proven, search.source, index) {
             found.remove(index);
             outcome.copies += 1;
         }
@@ -258,13 +279,23 @@ fn is_cut(found: &Found, n: usize) -> bool {
 }
 
 /// Whether the cut chunk of entry `index` of `found` is a copy of a proven chunk kept: one with
-/// the same header whose bytes up to where the cut one's records stop are the same.
-fn copy_of_proven<R: Read + Seek>(found: &Found, source: &mut R, index: usize) -> bool {
+/// the same header whose bytes up to where the cut one's records stop are the same. `proven`
+/// are the entries that are proven, by the CRC32 of their header; up to [`MAX_PLACES`] of them
+/// are compared, as a crafted source can hold any number of chunks with one header.
+fn copy_of_proven<R: Read + Seek>(
+    found: &Found,
+    proven: &HashMap<u32, Vec<usize>>,
+    source: &mut R,
+    index: usize,
+) -> bool {
     let entry = &found.entries[index];
     let end = entry.verdict.chain.end;
-    let mut twins = found.entries.iter().enumerate().filter(|&(n, twin)| {
-        n != index && !twin.dropped && twin.verdict.proven && twin.head_crc == entry.head_crc
-    });
+    let candidates = proven.get(&entry.head_crc).map_or(&[][..], Vec::as_slice);
+    let mut twins = candidates
+        .iter()
+        .map(|&n| (n, &found.entries[n]))
+        .filter(|&(n, twin)| n != index && !twin.dropped && twin.verdict.proven)
+        .take(MAX_PLACES);
     let Some(first) = twins.next() else {
         return false;
     };
@@ -306,31 +337,37 @@ fn in_ranges(ranges: &[RangeInclusive<u64>], id: u64) -> bool {
     ranges.get(after).is_some_and(|range| range.contains(&id))
 }
 
-/// Things found in the source, by record ID, each ID in the order found.
-struct Index<T>(Vec<(u64, T)>);
+/// Things found in the source, by a key that starts with a record ID, each key in the order
+/// found.
+struct Index<K, T>(Vec<(K, T)>);
 
-impl<T> Default for Index<T> {
+impl<K, T> Default for Index<K, T> {
     fn default() -> Self {
         Index(Vec::new())
     }
 }
 
-impl<T> Index<T> {
-    fn new(mut entries: Vec<(u64, T)>) -> Self {
-        entries.sort_by_key(|&(id, _)| id);
+impl<K: Ord + Copy, T> Index<K, T> {
+    fn new(mut entries: Vec<(K, T)>) -> Self {
+        entries.sort_by_key(|&(key, _)| key);
         Index(entries)
     }
 
-    /// Those with a record ID in `ids`, by record ID.
-    fn range(&self, ids: RangeInclusive<u64>) -> impl Iterator<Item = &T> {
-        let from = self.0.partition_point(|&(id, _)| id < *ids.start());
-        let to = self.0.partition_point(|&(id, _)| id <= *ids.end());
+    /// Those with a key in `keys`, by key.
+    fn range(&self, keys: RangeInclusive<K>) -> impl Iterator<Item = &T> {
+        let from = self.0.partition_point(|&(key, _)| key < *keys.start());
+        let to = self.0.partition_point(|&(key, _)| key <= *keys.end());
         self.0[from..to.max(from)].iter().map(|(_, found)| found)
     }
 
-    fn get(&self, id: u64) -> impl Iterator<Item = &T> {
-        self.range(id..=id)
+    fn get(&self, key: K) -> impl Iterator<Item = &T> {
+        self.range(key..=key)
     }
+}
+
+/// Where `offset` is in its 512-byte sector.
+fn sector_phase(offset: u64) -> u16 {
+    (offset % SECTOR as u64) as u16
 }
 
 /// A record found in what a compression unit decodes to: in the first of its sub-blocks that
@@ -352,12 +389,26 @@ struct Search<'s, R> {
     /// How many joins are left for the chunk being put together.
     tries: usize,
     /// The records of the cut compressed chunks in units that may go on with them.
-    units: Index<UnitRecord>,
-    /// The lone records of the cut raw chunks: where they are in the source.
-    lone: Index<u64>,
+    units: Index<u64, UnitRecord>,
+    /// The lone records of the cut raw chunks: where they are in the source, by record ID and
+    /// where they are in their sector, so that those at a sector of a chunk are found without
+    /// looking at the others.
+    lone: Index<(u64, u16), u64>,
     /// The chunks that may come after the cut chunks in their log: where they start in the
-    /// source, and whether they are compressed.
-    next_chunks: Index<(u64, bool)>,
+    /// source, by first record ID, whether they are compressed, and, for a raw one, where it
+    /// starts in its sector.
+    next_chunks: Index<(u64, bool, u16), u64>,
+    /// The buffers of the chunk being put together, kept for the next.
+    scratch: Scratch,
+}
+
+/// The buffers of a [`Break`].
+#[derive(Default)]
+struct Scratch {
+    joined: Joined,
+    trial: Joined,
+    chunk: Vec<u8>,
+    window: Vec<u8>,
 }
 
 impl<R: Read + Seek> Search<'_, R> {
@@ -438,7 +489,7 @@ fn index_units<R: Read + Seek>(
     search: &mut Search<'_, R>,
     starts: &[u64],
     wanted: &[RangeInclusive<u64>],
-) -> Index<UnitRecord> {
+) -> Index<u64, UnitRecord> {
     /// How much of the source is read at once, at most.
     const WINDOW: usize = 1 << 20;
     /// How many bytes a unit takes, at most: 16 clusters of 4 KiB.
@@ -512,6 +563,10 @@ fn index_units<R: Read + Seek>(
 /// record at the break itself may also start right at the break.
 fn keys(chain: &Chain, header: &EvtxChunkHeader) -> Vec<(u64, usize)> {
     let mut keys = Vec::with_capacity(2);
+    // Past the last record ID, which can be `u64::MAX`, no record follows.
+    if chain.next_id < header.first_event_record_id {
+        return keys;
+    }
     if let Some(size) = chain.cut_size
         && chain.next_id < header.last_event_record_id
     {
@@ -651,14 +706,24 @@ fn put_together<R: Read + Seek>(
     } else {
         header.free_space_offset as usize
     };
-    let mut joined = Joined {
-        pieces: vec![Piece {
-            at: 0,
-            from: offset,
-        }],
-        input: vec![0u8; len],
-    };
+    if !search.charge(len as u64) {
+        return None;
+    }
+    let Scratch {
+        mut joined,
+        trial,
+        mut chunk,
+        window,
+    } = std::mem::take(&mut search.scratch);
+    joined.pieces.clear();
+    joined.pieces.push(Piece {
+        at: 0,
+        from: offset,
+    });
+    joined.input.clear();
+    joined.input.resize(len, 0);
     search.read(offset, &mut joined.input);
+    chunk.resize(EVTX_CHUNK_SIZE, 0);
     // The scan takes the cluster size that decodes the most bytes of whole records. When the
     // records that follow each other end in the first unit, a unit from elsewhere can decode
     // whole records with another cluster size, at other places in the chunk: then the cluster
@@ -670,63 +735,79 @@ fn put_together<R: Read + Seek>(
         offset,
         header,
         compressed,
-        trial: joined.clone(),
+        trial,
         joined,
         units,
         chain,
         decoded: Vec::new(),
         lead: None,
         proven: None,
-        chunk: vec![0u8; EVTX_CHUNK_SIZE],
-        window: Vec::new(),
+        chunk,
+        window,
     };
-    // Where the records stop, as the units are taken to be.
-    if compressed {
-        // With the cluster size not known, the chunk's records end in its first unit with any:
-        // decoded as with 4 KiB clusters, its first unit is all there is.
-        at.decoded(search, units.unwrap_or(Units::FIRST_UNIT))?;
-    } else {
-        at.chunk[..len].copy_from_slice(&at.joined.input);
-    }
-    at.chain = verdict(&at.chunk, header).chain;
-    // The units that the next chunk of the log starts in.
-    let next_chunk_units: Vec<u64> = if compressed {
-        let next_chunks: Vec<u64> = search
-            .next_chunks
-            .get(header.last_event_record_id.wrapping_add(1))
-            .filter(|&&(_, compressed)| compressed)
-            .map(|&(offset, _)| offset)
-            .take(MAX_PLACES)
-            .collect();
-        next_chunks
-            .into_iter()
-            .flat_map(|next_chunk| unit_before(search, next_chunk))
-            .collect()
-    } else {
-        Vec::new()
+    let stored = at.run(search);
+    search.scratch = Scratch {
+        joined: at.joined,
+        trial: at.trial,
+        chunk: at.chunk,
+        window: at.window,
     };
-    for _ in 1..MAX_FRAGMENTS {
-        match at.look(search, &next_chunk_units) {
-            Weight::Proven => {
-                let (joined, units) = at.proven.take()?;
-                return at.finish(&joined, units);
-            }
-            Weight::Spent => return None,
-            Weight::Lead | Weight::Nothing => {}
-        }
-        let lead = at.lead.take()?;
-        at.decoded.clear();
-        if let (Some(units), Some(decoded)) = (lead.units, lead.decoded) {
-            at.decoded.push((units, decoded));
-        }
-        at.trial = std::mem::replace(&mut at.joined, lead.joined);
-        at.units = lead.units.or(at.units);
-        at.chain = lead.chain;
-    }
-    None
+    stored
 }
 
 impl Break<'_> {
+    /// Looks for the pieces that go on with the chunk, break after break, up to
+    /// [`MAX_FRAGMENTS`]: those that prove it.
+    fn run<R: Read + Seek>(&mut self, search: &mut Search<'_, R>) -> Option<Stored> {
+        let header = self.header;
+        let len = self.joined.input.len();
+        // Where the records stop, as the units are taken to be.
+        if self.compressed {
+            // With the cluster size not known, the chunk's records end in its first unit with
+            // any: decoded as with 4 KiB clusters, its first unit is all there is.
+            self.decoded(search, self.units.unwrap_or(Units::FIRST_UNIT))?;
+        } else {
+            self.chunk[..len].copy_from_slice(&self.joined.input);
+            self.chunk[len..].fill(0);
+        }
+        self.chain = verdict(&self.chunk, header).chain;
+        // The units that the next chunk of the log starts in.
+        let next_chunk_units: Vec<u64> = if self.compressed {
+            let next_id = header.last_event_record_id.wrapping_add(1);
+            let next_chunks: Vec<u64> = search
+                .next_chunks
+                .get((next_id, true, 0))
+                .copied()
+                .take(MAX_PLACES)
+                .collect();
+            next_chunks
+                .into_iter()
+                .flat_map(|next_chunk| unit_before(search, next_chunk))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for _ in 1..MAX_FRAGMENTS {
+            match self.look(search, &next_chunk_units) {
+                Weight::Proven => {
+                    let (joined, units) = self.proven.take()?;
+                    return self.finish(&joined, units);
+                }
+                Weight::Spent => return None,
+                Weight::Lead | Weight::Nothing => {}
+            }
+            let lead = self.lead.take()?;
+            self.decoded.clear();
+            if let (Some(units), Some(decoded)) = (lead.units, lead.decoded) {
+                self.decoded.push((units, decoded));
+            }
+            self.trial = std::mem::replace(&mut self.joined, lead.joined);
+            self.units = lead.units.or(self.units);
+            self.chain = lead.chain;
+        }
+        None
+    }
+
     /// Tries each way of going on with the chunk at this break: those the record after the
     /// break shows, then, for a compressed chunk, those that start at a unit further on.
     fn look<R: Read + Seek>(
@@ -868,11 +949,10 @@ impl Break<'_> {
         let Some(&last) = self.joined.pieces.last() else {
             return Vec::new();
         };
-        // Where the sectors are, in the source: the chunk starts at one.
+        // Where the sectors are, in the source: the chunk starts at one. A place that is
+        // `place_at` into the chunk is at `phase(place_at)` in its sector.
         let grid = self.offset % SECTOR as u64;
-        let on_grid = |place: u64, place_at: usize| {
-            place.wrapping_sub(place_at as u64) % SECTOR as u64 == grid
-        };
+        let phase = |place_at: usize| sector_phase(grid + place_at as u64);
         let after_last = (last.at + 1).next_multiple_of(SECTOR);
         let mut splices = Vec::new();
         // Each way that the piece that holds `place`, which is at `place_at` in the chunk, can
@@ -906,10 +986,7 @@ impl Break<'_> {
             } else {
                 chain.end.next_multiple_of(SECTOR)
             };
-            let places = search
-                .lone
-                .get(id)
-                .filter(|&&place| on_grid(place, record_at));
+            let places = search.lone.get((id, phase(record_at)));
             for &place in places.take(MAX_PLACES) {
                 push(place, record_at, first.max(after_last), record_at);
             }
@@ -920,11 +997,11 @@ impl Break<'_> {
             .max(chain.end + EVTX_RECORD_HEADER_SIZE)
             .min(fso - 1);
         let first = chain.end.next_multiple_of(SECTOR).max(after_last);
+        let next_id = header.last_event_record_id.wrapping_add(1);
         let next_chunks = search
             .next_chunks
-            .get(header.last_event_record_id.wrapping_add(1))
-            .filter(|&&(place, compressed)| !compressed && on_grid(place, EVTX_CHUNK_SIZE));
-        for &(place, _) in next_chunks.take(MAX_PLACES) {
+            .get((next_id, false, phase(EVTX_CHUNK_SIZE)));
+        for &place in next_chunks.take(MAX_PLACES) {
             push(place, EVTX_CHUNK_SIZE, first, last_at);
         }
         splices
