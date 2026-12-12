@@ -95,14 +95,16 @@ Without an `.MTA` file, `evtx_dump` builds the same `RenderingInfo` from the pro
 
 - `evtx_dump --messages C:/copy/of/Windows/System32 Security.evtx`
 
-`--messages` takes a folder or a single binary, and can be given more than once. `--messages-locale` picks another locale folder. Use the binaries of the machine that wrote the log: the text differs between Windows builds. Rendering with messages is several times slower. In the library, this is `ParserSettings::messages` with a `wevt_templates::messages::MessageCatalog`.
+`--messages` takes a folder or a single binary, and can be given more than once. `--messages-locale` picks another locale folder. Use the binaries of the machine that wrote the log: the text differs between Windows builds. Rendering with messages is several times slower. In the library, this is `ParserSettings::messages` with a `wevt_templates::messages::MessageCatalog`. These APIs require the `wevt_templates` feature.
 
 ### Records whose template is missing (WEVT_TEMPLATE cache)
 
 A record refers to a template, which is normally stored in the same chunk. When that template is missing or damaged, the record can't be rendered. The same templates are in the provider's binary (EXE, DLL or SYS), and `evtx_dump` can collect them into a cache file and fall back to it.
 
 - Build a cache, a single `.wevtcache` file: `evtx_dump extract-wevt-templates --input <provider.dll> --output /tmp/wevt_cache.wevtcache --overwrite`
-- Use it: `evtx_dump --wevt-cache /tmp/wevt_cache.wevtcache <log.evtx>`. The cache is consulted only for a record that fails because its template GUID is missing or damaged, so the output of a healthy log does not change.
+- Use it: `evtx_dump --wevt-cache /tmp/wevt_cache.wevtcache <log.evtx>`. For records in chunks, the parser uses the cache when the embedded template cannot be read and its GUID is still available.
+
+Library users can load `evtx::wevt_templates::WevtCache` and pass it to `ParserSettings::wevt_cache` or `CarveOptions::wevt_cache` with default features disabled. Enable `wevt_templates` to extract resources from provider binaries. The default CLI build already enables it.
 
 Two commands help when you debug this:
 

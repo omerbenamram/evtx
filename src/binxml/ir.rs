@@ -212,14 +212,12 @@ impl<'a> IrTemplateCache<'a> {
         }
         let header = read_template_definition_header_at(chunk.data, template_def_offset)?;
 
-        let parsed = template_body_at(chunk.data, template_def_offset, &header).and_then(|bytes| {
-            build_template_in(Stream::chunk(chunk, self.arena), bytes, self, depth, budget)
-        });
-        // If the embedded chunk template is corrupt/missing, optionally fall back to an
-        // offline WEVT cache (provider resources) when configured.
-        #[cfg(feature = "wevt_templates")]
-        let parsed =
-            parsed.or_else(|err| self.wevt_template(chunk, &header, depth, budget).ok_or(err));
+        let parsed = template_body_at(chunk.data, template_def_offset, &header)
+            .and_then(|bytes| {
+                build_template_in(Stream::chunk(chunk, self.arena), bytes, self, depth, budget)
+            })
+            // Only fall back to the offline cache if the embedded template failed.
+            .or_else(|err| self.wevt_template(chunk, &header, depth, budget).ok_or(err));
 
         let template = Rc::new(parsed?);
         let stats = TemplateStats::of(&template)?;
@@ -228,7 +226,6 @@ impl<'a> IrTemplateCache<'a> {
         Ok((template, stats))
     }
 
-    #[cfg(feature = "wevt_templates")]
     fn wevt_template(
         &mut self,
         chunk: &'a EvtxChunk<'a>,
@@ -932,7 +929,6 @@ fn read_single_instance_stream<'a>(
 ///
 /// The input `binxml` should start at the BinXML fragment header (token 0x0f).
 /// This parses in `TemplateDefinition` mode, producing a tree that may contain `Node::Placeholder`.
-#[cfg(feature = "wevt_templates")]
 pub(crate) fn build_wevt_template_definition_ir<'a>(
     binxml: &'a [u8],
     ansi_codec: crate::AnsiCodec,
@@ -988,7 +984,6 @@ fn build_template_in<'a>(
 /// Instantiate a template-definition IR tree by resolving all placeholders.
 ///
 /// This returns a fully-resolved IR tree that is ready for XML/JSON rendering.
-#[cfg(feature = "wevt_templates")]
 pub(crate) fn instantiate_template_definition_ir<'a>(
     template: &IrTree<'a>,
     values: &[ValidatedValue<'a>],

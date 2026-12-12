@@ -1,22 +1,15 @@
 mod fixtures;
 
-#[cfg(feature = "wevt_templates")]
 mod wevt_templates {
-    use super::fixtures::CLI_TEST_LOCK;
     use evtx::binxml::value_variant::BinXmlValue;
     use evtx::wevt_templates::manifest::{
         CrimManifest, EventKey, MapDefinition, WevtManifestError,
     };
-    use evtx::wevt_templates::{ResourceIdentifier, extract_wevt_template_resources};
     use evtx::wevt_templates::{
         render_template_definition_to_xml, render_template_definition_to_xml_with_values,
     };
-    use std::fs;
-    use std::path::Path;
-    use std::process::Command;
-    use tempfile::tempdir;
 
-    const MINIMAL_PE: &[u8] = include_bytes!("fixtures/wevt_template_minimal_pe.bin");
+    #[cfg(feature = "wevt_templates")]
     const MINIMAL_RESOURCE_DATA: &[u8] = b"CRIM|K\0\0WEVTTEST";
 
     fn sized_utf16_z_bytes(s: &str) -> Vec<u8> {
@@ -123,8 +116,12 @@ mod wevt_templates {
         blob
     }
 
+    #[cfg(feature = "wevt_templates")]
     #[test]
     fn it_extracts_wevt_template_from_minimal_synthetic_pe() {
+        use evtx::wevt_templates::{ResourceIdentifier, extract_wevt_template_resources};
+
+        const MINIMAL_PE: &[u8] = include_bytes!("fixtures/wevt_template_minimal_pe.bin");
         let resources =
             extract_wevt_template_resources(MINIMAL_PE).expect("extract should succeed");
         assert_eq!(resources.len(), 1);
@@ -135,8 +132,17 @@ mod wevt_templates {
         assert_eq!(r.data.as_slice(), MINIMAL_RESOURCE_DATA);
     }
 
+    #[cfg(feature = "evtx_dump")]
     #[test]
     fn cli_extracts_wevt_template_from_minimal_synthetic_pe() {
+        use std::fs;
+        use std::path::Path;
+        use std::process::Command;
+
+        use tempfile::tempdir;
+
+        use super::fixtures::CLI_TEST_LOCK;
+
         let _guard = CLI_TEST_LOCK.lock().unwrap();
         let d = tempdir().unwrap();
         let out_file = d.path().join("cache.wevtcache");
@@ -1283,22 +1289,11 @@ mod wevt_templates {
             ));
         }
     }
-}
-
-#[cfg(feature = "wevt_templates")]
-mod wevt_templates_research {
-    use evtx::wevt_templates::manifest::CrimManifest;
-    use evtx::wevt_templates::{
-        ResourceIdentifier, extract_temp_templates_from_wevt_blob, extract_wevt_template_resources,
-        render_template_definition_to_xml,
-    };
-    use std::fs;
-    use std::path::Path;
-    use std::process::Command;
-    use tempfile::tempdir;
 
     #[test]
     fn it_finds_temp_entries_in_a_synthetic_ttbl_blob() {
+        use evtx::wevt_templates::extract_temp_templates_from_wevt_blob;
+
         // Minimal CRIM + WEVT + TTBL with a single TEMP entry (no BinXML payload).
         //
         // This is structured according to libfwevt's "Windows Event manifest binary format":
@@ -1368,6 +1363,19 @@ mod wevt_templates_research {
         assert_eq!(t.header.template_items_offset, ttbl_off + 12 + temp_size);
         assert_eq!(t.header.event_type, 1);
     }
+}
+
+#[cfg(feature = "wevt_templates")]
+mod wevt_templates_research {
+    use evtx::wevt_templates::manifest::CrimManifest;
+    use evtx::wevt_templates::{
+        ResourceIdentifier, extract_temp_templates_from_wevt_blob, extract_wevt_template_resources,
+        render_template_definition_to_xml,
+    };
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+    use tempfile::tempdir;
 
     /// Stats extracted from a DLL fixture, validated against libfwevt (pyfwevt).
     #[derive(Debug, serde::Serialize)]

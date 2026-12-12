@@ -10,6 +10,10 @@ and this project adheres to
 
 ### Added
 
+- With default features disabled, the library can read and write `.wevtcache` files,
+  parse WEVT manifests, render templates and use `WevtCache` in the parser and carver.
+  Enable `wevt_templates` for PE extraction and provider messages. Only `evtx_dump`
+  needs `glob` for command-line patterns.
 - `evtx_dump --carve` and `CarvedEvtx` put together a chunk that is split across fragments of
   its file, raw or NTFS-compressed, when the join is proven. Before, such a chunk kept only its
   records up to the break, and the rest came out, if at all, as lone records without their

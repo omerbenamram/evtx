@@ -78,6 +78,19 @@ impl WevtCache {
     }
 
     /// Load a `.wevtcache` file and index all of its `CRIM` blobs into a [`WevtCache`].
+    ///
+    /// The parser uses the cache for records in chunks. Give the same cache to the
+    /// carver to recover missing templates in lone records, too.
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    /// use evtx::{ParserSettings, carve::CarveOptions, wevt_templates::WevtCache};
+    ///
+    /// let cache = Arc::new(WevtCache::load("providers.wevtcache")?);
+    /// let options = CarveOptions::new().wevt_cache(Arc::clone(&cache));
+    /// let settings = ParserSettings::new().wevt_cache(Some(cache));
+    /// # Ok::<(), evtx::wevt_templates::WevtCacheFileError>(())
+    /// ```
     pub fn load(path: impl AsRef<Path>) -> Result<Self, WevtCacheFileError> {
         let path = path.as_ref();
         let mut cache = Self::new();

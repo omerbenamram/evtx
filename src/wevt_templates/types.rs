@@ -1,24 +1,5 @@
 use crate::Guid;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum ResourceIdentifier {
-    Id(u32),
-    Name(String),
-}
-
-/// A resource of a PE file, of any type (see [`super::extract_resources`]).
-pub type PeResource = WevtTemplateResource;
-
-#[derive(Debug, Clone)]
-pub struct WevtTemplateResource {
-    /// The second-level entry under the `WEVT_TEMPLATE` resource type (often `1`).
-    pub resource: ResourceIdentifier,
-    /// Language ID associated with this resource data.
-    pub lang_id: u32,
-    /// Raw resource bytes (typically starts with `CRIM|K\0\0`).
-    pub data: Vec<u8>,
-}
-
 // === Parsing of WEVT_TEMPLATE payloads (CRIM/WEVT/TTBL/TEMP) ===
 //
 // Primary references:

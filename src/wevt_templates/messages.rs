@@ -42,9 +42,11 @@ use bumpalo::Bump;
 use thiserror::Error;
 
 use super::WevtTemplateExtractError;
-use super::extract::{RT_MESSAGETABLE, extract_resources, extract_wevt_template_resources};
+use super::extract::{
+    PeResource, RT_MESSAGETABLE, ResourceIdentifier, extract_resources,
+    extract_wevt_template_resources,
+};
 use super::manifest::{CrimManifest, Provider, WevtManifestError};
-use super::types::{PeResource, ResourceIdentifier};
 use crate::Guid;
 use crate::binxml::compiled::MAX_RECORD_OUTPUT;
 use crate::binxml::value_variant::BinXmlValue;
