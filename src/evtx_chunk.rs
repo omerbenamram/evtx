@@ -265,7 +265,15 @@ pub struct IterChunkRecords<'a> {
     ir_template_cache: IrTemplateCache<'a>,
 }
 
-impl IterChunkRecords<'_> {
+impl<'a> Iterator for IterChunkRecords<'a> {
+    type Item = std::result::Result<EvtxRecord<'a>, EvtxError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_with_raw(|_| {})
+    }
+}
+
+impl<'a> IterChunkRecords<'a> {
     /// Takes `record`, carved from the chunk's slack, for noise: one that its caller could
     /// not render, as the chunk renderer takes one. Carving goes on just after its magic, as
     /// real records may sit inside the span it claimed.
@@ -273,12 +281,13 @@ impl IterChunkRecords<'_> {
         debug_assert!(record.recovered);
         self.raw.rescan_after_binxml_at(record.binxml_offset);
     }
-}
 
-impl<'a> Iterator for IterChunkRecords<'a> {
-    type Item = std::result::Result<EvtxRecord<'a>, EvtxError>;
-
-    fn next(&mut self) -> Option<<Self as Iterator>::Item> {
+    /// Visit each record before trying to build it. Rebuild needs the bytes even when
+    /// the chunk's template cannot be read, including for a failed hit in slack.
+    pub(crate) fn next_with_raw(
+        &mut self,
+        mut visit: impl FnMut(&RawRecord<'a>),
+    ) -> Option<Result<EvtxRecord<'a>, EvtxError>> {
         let chunk = self.raw.chunk;
         loop {
             let raw = match self.raw.next()? {
@@ -286,6 +295,7 @@ impl<'a> Iterator for IterChunkRecords<'a> {
                 Err(err) => return Some(Err(err)),
             };
 
+            visit(&raw);
             let cache = &mut self.ir_template_cache;
             let built = chunk
                 .render_budget

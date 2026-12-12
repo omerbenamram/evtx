@@ -900,19 +900,23 @@ fn read_lost_chunk<R: Read + Seek>(source: &mut R, source_len: u64, base: u64) -
     read_window(source, base, end)
 }
 
+/// Read a complete record. A failed read must never compare equal to zero bytes.
+fn read_at<R: Read + Seek>(source: &mut R, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+    let mut bytes = vec![0; len];
+    source.seek(SeekFrom::Start(offset))?;
+    source.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// The bytes of the lone record `record`, if they can be read and are still what was found.
 fn read_lone<R: Read + Seek>(source: &mut R, record: &FoundRecord) -> Result<Vec<u8>, LoneLoss> {
-    let mut bytes = vec![0u8; record.len()];
-    source
-        .seek(SeekFrom::Start(record.offset))
-        .and_then(|_| source.read_exact(&mut bytes))
-        .map_err(|err| {
-            log::warn!(
-                "carving: reading the lone record at offset {} again failed: {err}",
-                record.offset
-            );
-            LoneLoss::Unreadable
-        })?;
+    let bytes = read_at(source, record.offset, record.len()).map_err(|err| {
+        log::warn!(
+            "carving: reading the lone record at offset {} again failed: {err}",
+            record.offset
+        );
+        LoneLoss::Unreadable
+    })?;
     if RecordKey::of(&bytes) != record.key {
         return Err(LoneLoss::Changed);
     }
@@ -973,6 +977,7 @@ pub(super) struct LoneChunks {
 /// one template. Only the original bytes can identify an exact copy in another input.
 pub(crate) struct IsolatedRecord {
     pub(crate) id: u64,
+    pub(crate) filetime: u64,
     pub(crate) chunk: u64,
     pub(crate) binxml_offset: u16,
     pub(crate) key: RecordKey,
@@ -999,12 +1004,7 @@ impl<R: Read + Seek> super::CarvedEvtx<R> {
     /// Compare with the original bytes only for a possible copy. A read failure or a
     /// changed source leaves the lone record in the rebuild.
     pub(crate) fn matches_original(&mut self, offset: u64, bytes: &[u8]) -> bool {
-        let mut original = vec![0; bytes.len()];
-        self.source
-            .seek(SeekFrom::Start(offset))
-            .and_then(|_| self.source.read_exact(&mut original))
-            .is_ok()
-            && original == bytes
+        read_at(&mut self.source, offset, bytes.len()).is_ok_and(|original| original == bytes)
     }
 
     /// Offer the keys of isolated records without reading the source again. Never
@@ -1045,6 +1045,7 @@ impl<R: Read + Seek> super::CarvedEvtx<R> {
                     .collect();
                 if !visit(IsolatedRecord {
                     id: record.event_record_id,
+                    filetime: plan.record.header.filetime,
                     chunk,
                     binxml_offset,
                     key: plan.record.key,
