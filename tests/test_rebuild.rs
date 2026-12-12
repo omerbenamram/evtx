@@ -1905,6 +1905,29 @@ fn a_reader_that_fails_to_start_is_closed_before_the_next_input() {
 }
 
 #[test]
+fn an_input_is_closed_before_the_sixty_fifth_is_reopened() {
+    // Give each log a distinct name so that deduplication keeps a record from every input.
+    let open = std::rc::Rc::new(std::cell::Cell::new(0));
+    let mut rebuild = Rebuild::new();
+    for n in 0..65 {
+        let open = open.clone();
+        let name = format!("pc-{n}");
+        let log: std::sync::Arc<[u8]> = log_naming(&[(&name, "Security")]).into();
+        rebuild = rebuild.evtx(EvtxInput::open_with(name, move || {
+            assert!(open.get() < 64, "the next open would exceed the limit");
+            open.set(open.get() + 1);
+            Ok(Counted {
+                inner: Cursor::new(log.clone()),
+                open: open.clone(),
+            })
+        }));
+    }
+    let rebuilt = rebuild.write_to_memory().unwrap();
+    assert_eq!(rebuilt.files.len(), 65);
+    assert_eq!(open.get(), 0);
+}
+
+#[test]
 fn many_inputs_that_open_themselves_are_not_all_held_open() {
     // 300 copies of a log, each opened when it is read: they are rebuilt as one copy is, and
     // at most 64 are open at once.

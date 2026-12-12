@@ -2392,6 +2392,19 @@ impl ChunkCache {
             chunk: place.chunk,
             source,
         };
+        if let Input::Evtx(evtx) = &inputs[number]
+            && matches!(evtx.opener, Opener::Open(_))
+        {
+            // Make room before opening another reader. Caller-owned readers stay open.
+            self.open.retain(|&open| open != number);
+            if self.open.len() == OPEN_INPUTS {
+                let oldest = self.open.remove(0);
+                if let Input::Evtx(input) = &mut inputs[oldest] {
+                    input.close();
+                }
+            }
+            self.open.push(number);
+        }
         let evtx = match &mut inputs[number] {
             Input::Evtx(evtx) => evtx,
             input @ Input::Carve(_) => {
@@ -2417,15 +2430,6 @@ impl ChunkCache {
             }
         };
         let data = read_chunk_bytes(reader, place.chunk);
-        // The least recently used input that can be opened again is closed.
-        self.open.retain(|&open| open != number);
-        self.open.push(number);
-        if self.open.len() > OPEN_INPUTS {
-            let oldest = self.open.remove(0);
-            if let Input::Evtx(input) = &mut inputs[oldest] {
-                input.close();
-            }
-        }
         data.map(|data| (data, LeftOutRecords::default()))
             .map_err(|err| read_error(EvtxError::chunk(place.chunk, err)))
             .map_err(|source| read_err(&inputs[number], source))

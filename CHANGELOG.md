@@ -330,6 +330,8 @@ and this project adheres to
   A cut in free space after all the records still counts as a complete read.
 - Rebuild closes a file it opened as soon as a seek or length query fails. A batch
   of unreadable files can no longer keep those handles open until the rebuild ends.
+  On the second read it closes the oldest reader before opening another, keeping
+  at most 64 inputs opened from paths or callbacks open at once.
 - `evtx_dump` rejects inputs and options before `rebuild` instead of silently ignoring
   them. The command exits with status 2 before creating the output directory.
 - A fatal error now marks both `RebuildError::report` and the saved `rebuild-report.json`
