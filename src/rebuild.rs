@@ -12,8 +12,9 @@
 //!
 //! - A *log* is a channel on a computer: the `Channel` and `Computer` elements of a record's
 //!   `System` element, as the parser renders them. A record that does not name both as plain
-//!   text goes to the unknown log. So does a record of a log that is first seen after
-//!   [`MAX_LOGS`] others ([`RebuiltLog::past_log_limit`] counts those).
+//!   text goes to the unknown log. The rebuild allows 4,096 distinct names, rising to
+//!   the number of inputs for larger batches, up to 16,384. [`RebuiltLog::past_log_limit`]
+//!   counts records grouped under the unknown log because of that limit.
 //! - A log that was cleared, or archived and started again, reuses its record IDs. The rebuild
 //!   infers such *generations* from the records. Within a log, the records are taken in the
 //!   order of their IDs. A record goes on the generation that it continues, whose last ID is
@@ -159,10 +160,6 @@ const MAX_NAME_LEN: usize = 1024;
 const MAX_COMPUTER_PART: usize = 64;
 const MAX_CHANNEL_PART: usize = 128;
 
-/// How many logs a rebuild tells apart. The records of a log that is first seen after this
-/// many others go to the unknown log, and [`RebuiltLog::past_log_limit`] counts them.
-pub const MAX_LOGS: usize = 4096;
-
 #[cfg(not(target_arch = "wasm32"))]
 mod output;
 #[cfg(not(target_arch = "wasm32"))]
@@ -212,7 +209,7 @@ bitflags! {
         const EVTX = 1;
         /// A copy was found in a carve.
         const CARVE = 2;
-        /// The log was first seen after [`MAX_LOGS`] others.
+        /// The log appeared after the limit on distinct names.
         const PAST_LOG_LIMIT = 4;
     }
 }
@@ -373,8 +370,8 @@ pub struct RebuiltLog {
     /// Generations that produced no file because none of their records could be written. They
     /// are not numbered. Their records are counted in the losses of their inputs.
     pub generations_not_written: u64,
-    /// For the unknown log: the number of its records that name a log, but a log that was
-    /// first seen after [`MAX_LOGS`] others. Zero for any other log.
+    /// Records grouped here because the rebuild reached its limit on distinct names.
+    /// Zero for any log other than the unknown log.
     pub past_log_limit: u64,
 }
 
@@ -1273,37 +1270,32 @@ struct Entry {
 #[derive(Default)]
 struct Index {
     entries: Vec<Entry>,
-    /// Each log, by the index that records name it by; `None` is the unknown log.
-    logs: Vec<Option<LogName>>,
     by_name: HashMap<LogName, u32>,
     unknown: Option<u32>,
     report: RebuildReport,
 }
 
 impl Index {
-    /// The index of the log called `name`, or of the unknown log for `None` and once there
-    /// are too many.
-    fn log(&mut self, name: Option<LogName>) -> u32 {
-        let Some(name) = name else {
-            return self.unknown_log();
-        };
+    fn log_count(&self) -> usize {
+        self.by_name.len() + usize::from(self.unknown.is_some())
+    }
+
+    fn log(&mut self, name: LogName) -> u32 {
         if let Some(&log) = self.by_name.get(&name) {
             return log;
         }
-        if self.by_name.len() == MAX_LOGS {
+        // Bound a single carve that invents a host per record, but allow a batch
+        // of ordinary files to name a different log per input.
+        if self.by_name.len() >= self.report.inputs.len().clamp(4096, MAX_FILES) {
             return self.unknown_log();
         }
-        let log = self.logs.len() as u32;
-        self.by_name.insert(name.clone(), log);
-        self.logs.push(Some(name));
+        let log = self.log_count() as u32;
+        self.by_name.insert(name, log);
         log
     }
 
     fn unknown_log(&mut self) -> u32 {
-        *self.unknown.get_or_insert_with(|| {
-            self.logs.push(None);
-            (self.logs.len() - 1) as u32
-        })
+        *self.unknown.get_or_insert(self.by_name.len() as u32)
     }
 }
 
@@ -1845,7 +1837,7 @@ fn add_chunk(index: &mut Index, chunk: ChunkIndex, isolated: &mut Isolated) {
     let logs: Vec<u32> = chunk
         .names
         .into_iter()
-        .map(|name| index.log(Some(name)))
+        .map(|name| index.log(name))
         .collect();
     for found in chunk.records {
         let (log, flags) = match found.name {
@@ -2567,6 +2559,11 @@ fn write_logs<S: Sink>(
     sink: &mut S,
     limits: Limits,
 ) -> Result<(), RebuildErrorKind> {
+    // Move each name from the lookup table to its report in first-seen order.
+    let mut names = vec![None; index.log_count()];
+    for (name, id) in std::mem::take(&mut index.by_name) {
+        names[id as usize] = Some(name);
+    }
     let mut writer = LogWriter {
         inputs,
         cache: ChunkCache::new(seeds),
@@ -2582,7 +2579,7 @@ fn write_logs<S: Sink>(
             .filter(|entry| entry.flags.contains(Flags::PAST_LOG_LIMIT))
             .count() as u64;
         writer.report.logs.push(RebuiltLog {
-            name: index.logs[log[0].log as usize].clone(),
+            name: names[log[0].log as usize].take(),
             generations: 0,
             files: Vec::new(),
             generations_not_written: 0,
@@ -3185,6 +3182,22 @@ mod tests {
         assert_eq!(threads(Rebuild::new().threads(1)), 1);
         assert_eq!(threads(Rebuild::new().threads(3)), 3);
         rayon::scope(|_| assert_eq!(threads(Rebuild::new().threads(3)), 1));
+    }
+
+    #[test]
+    fn one_named_log_per_input_fits_even_in_a_large_batch() {
+        let mut index = Index::default();
+        index.report.inputs = vec![input_of(&[]).report(); 5_000];
+        let name = |id| LogName {
+            computer: format!("host-{id}"),
+            channel: "Security".into(),
+        };
+        let unknown = index.unknown_log();
+        for id in 0..5_000 {
+            assert_ne!(index.log(name(id)), unknown, "host-{id}");
+        }
+        assert_eq!(index.log(name(5_000)), unknown);
+        assert_ne!(index.log(name(4_999)), unknown);
     }
 
     #[test]

@@ -11,7 +11,7 @@ use indoc::indoc;
 
 use evtx::carve::CarvedEvtx;
 use evtx::rebuild::{
-    CarveInput, EvtxInput, InputKind, MAX_LOGS, OnExisting, OutputDir, REPORT_FILE_NAME, Rebuild,
+    CarveInput, EvtxInput, InputKind, OnExisting, OutputDir, REPORT_FILE_NAME, Rebuild,
     RebuildReport,
 };
 
@@ -277,7 +277,7 @@ fn summarize(report: &RebuildReport, dir: &Path) {
     for log in &report.logs {
         if log.past_log_limit > 0 {
             eprintln!(
-                "Grouped {} {} under the unknown log after reaching the limit of {MAX_LOGS} logs",
+                "Grouped {} {} under the unknown log after reaching the limit on distinct log names",
                 log.past_log_limit,
                 plural(log.past_log_limit, "record", "records")
             );
