@@ -520,8 +520,10 @@ impl ParserSettings {
     }
 
     /// Also yield records carved from unallocated chunk space (cleared chunks, chunk slack).
-    /// Such records have `recovered` set; the record iterators skip ones that fail to parse
-    /// or render. `evtx_dump --recover-records` marks them in its output.
+    /// Such records have `recovered` set. The record iterators skip one that fails to parse
+    /// or render, that fails to convert to a string or JSON value, or whose
+    /// [`EvtxParser::serialized_records`] callback returns an error, and look for other records
+    /// inside the bytes it claimed. `evtx_dump --recover-records` marks them in its output.
     ///
     /// ```rust
     /// # use evtx::{EvtxParser, ParserSettings};
@@ -968,7 +970,9 @@ impl<T: ReadSeek> EvtxParser<T> {
     /// Return an iterator over all the records.
     /// The callback `f` must produce owned data from each record. If it returns an
     /// error for a recovered record, the iterator drops that result and looks for
-    /// other records inside the bytes the rejected record claimed.
+    /// other records inside the bytes the rejected record claimed. `f` then runs on
+    /// those records too, so it can see records that overlap the rejected one, and
+    /// whatever `f` did before it returned the error is not undone.
     pub fn serialized_records<'a, U: Send + 'static>(
         &'a mut self,
         f: impl FnMut(Result<EvtxRecord<'_>>) -> Result<U> + Send + Sync + Clone + 'static,

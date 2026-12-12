@@ -178,6 +178,14 @@ and this project adheres to
   chunk's header names an ID range whose first ID is above its last, so that the parser never
   starts the log at it.
 
+### Fixed
+
+- With `recover_records` enabled, the record iterators now look for records inside a
+  recovered record that failed to render, as `evtx_dump` and rebuild already do. They
+  also resume scanning after a failed string or JSON conversion or an error from a
+  `serialized_records` callback. The callback can now see records whose bytes overlap.
+  Any side effects of earlier calls remain.
+
 ## [0.16.1 - 2026-12-05]
 
 0.16.0's release build failed, so 0.16.0 never reached crates.io: this is the first
@@ -186,10 +194,6 @@ notes](https://github.com/omerbenamram/evtx/releases/tag/v0.16.0) before upgradi
 Breaking changes section says what to change.
 
 ### Fixed
-
-- With `recover_records` enabled, the record iterators now also find records inside the
-  span of a recovered record that failed to render. This matches `evtx_dump` and rebuild.
-  The same applies when the callback passed to `serialized_records` returns an error.
 
 - The release build of `evtx_dump` for Linux and macOS works again. `build_pgo.sh` profiles
   `evtx_dump` on the sample logs. Since 0.16.0 `evtx_dump` exits with status 3 for a damaged

@@ -292,12 +292,12 @@ impl<'a> IterChunkRecords<'a> {
     /// returns `None`, the record goes through the same decoder, error
     /// wrapping and recovery rules as `Iterator::next`. When it returns an
     /// error, that error is the record's result: the decoder does not try the
-    /// record again. Recovered records always go through the decoder, which
-    /// resumes carving after a hit that does not parse.
+    /// record again. Recovered records always go through the decoder.
     ///
-    /// `finish` gets every result that `Iterator::next` would yield, errors
-    /// included. A recovered record that `finish` fails is dropped as noise,
-    /// like one that does not parse.
+    /// `finish` gets every result that `Iterator::next` would yield, including
+    /// errors. When a recovered record fails to parse or `finish` rejects it,
+    /// scanning resumes one byte after its start. The callback can therefore
+    /// see records that overlap a rejected one.
     pub(crate) fn next_with<T>(
         &mut self,
         mut direct: impl FnMut(&'a EvtxChunk<'a>, &RawRecord<'a>) -> Option<crate::err::Result<T>>,
@@ -320,32 +320,30 @@ impl<'a> IterChunkRecords<'a> {
             let built = chunk
                 .render_budget
                 .build(|budget| build_record_content(raw.bytes, chunk, cache, budget));
-            let (content, nodes) = match built {
-                Ok(built) => built,
-                // Carved hits that don't parse are noise, not errors.
-                Err(err) if raw.recovered => {
-                    debug!("Skipping carved record {}: {err:?}", raw.event_record_id);
-                    self.raw.rescan_after(&raw);
-                    continue;
-                }
+            let result = match built {
+                Ok((content, nodes)) => finish(Ok(EvtxRecord {
+                    chunk,
+                    event_record_id: raw.event_record_id,
+                    timestamp: raw.timestamp,
+                    content,
+                    nodes,
+                    binxml_offset: raw.binxml_offset,
+                    binxml_size: raw.bytes.len() as u32,
+                    recovered: raw.recovered,
+                })),
+                // A hit that failed to parse never reaches the callback.
+                Err(err) if raw.recovered => Err(err),
                 Err(err) => return Some(finish(Err(EvtxError::record(raw.event_record_id, err)))),
             };
-
-            let result = finish(Ok(EvtxRecord {
-                chunk,
-                event_record_id: raw.event_record_id,
-                timestamp: raw.timestamp,
-                content,
-                nodes,
-                binxml_offset: raw.binxml_offset,
-                binxml_size: raw.bytes.len() as u32,
-                recovered: raw.recovered,
-            }));
-            if !raw.recovered || result.is_ok() {
-                return Some(result);
+            if raw.recovered
+                && let Err(err) = &result
+            {
+                debug!("Skipping carved record {}: {err:?}", raw.event_record_id);
+                // The rejected hit may claim the bytes of another record.
+                self.raw.rescan_after(&raw);
+                continue;
             }
-            // As on a failed build, the rejected hit may contain a real record.
-            self.raw.rescan_after(&raw);
+            return Some(result);
         }
     }
 }
