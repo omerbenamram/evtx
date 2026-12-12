@@ -126,9 +126,7 @@ done
 
 `-f` creates `out/` if needed. By default the dump asks before replacing a file.
 
-<Callout title="Not in a release yet" type="warn">
-The next release adds `--overwrite` and accepts `evtx_dump info Security.evtx`. With earlier releases, use `--no-confirm-overwrite` and `evtx_dump info -i Security.evtx`. Both older spellings still work.
-</Callout>
+From version 0.17, use `--overwrite` and `evtx_dump info Security.evtx`. The earlier spellings `--no-confirm-overwrite` and `evtx_dump info -i Security.evtx` still work.
 
 **A compressed log**, without unpacking it to disk:
 
@@ -149,9 +147,7 @@ A log copied from a running system is marked dirty, and often has a half-written
 
 Keep stderr next to the output when a run exits with 3.
 
-<Callout title="Not in a release yet" type="warn">
-`evtx` 0.17 adds `evtx_dump rebuild`. A partial rebuild exits with 3. A fatal error exits with 1 and can leave complete files from earlier in the run. Both mark the report `"incomplete": true`. Add `--json` to get this run's report on stdout even when the command cannot save it.
-</Callout>
+With [`evtx_dump rebuild`](/docs/guides/deleted-events#rebuild-event-logs) (0.17 and later), a partial rebuild exits with 3. A fatal error exits with 1 and can leave complete files from earlier in the run. Both mark the report `"incomplete": true`. Add `--json` to get this run's report on stdout even when the command cannot save it.
 
 ## When you need more
 
