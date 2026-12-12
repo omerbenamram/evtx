@@ -447,24 +447,39 @@ impl ValueRenderer {
     }
 }
 
-/// The text before the first NUL of a UTF-16LE string of at most 8 code units, when it is all
-/// printable ASCII that neither XML nor JSON escapes, and its length. Many values are short
-/// names and numbers like these, which skip the escaping writers.
+/// Return the text before the first NUL and its length for strings of at most
+/// eight UTF-16LE units that need no escaping in either XML or JSON.
+#[inline(always)]
 fn short_unescaped_ascii(bytes: &[u8]) -> Option<([u8; 8], usize)> {
+    // Reject bytes outside printable ASCII and any character that either format escapes.
+    const REJECT: [u8; 256] = {
+        let mut table = [1; 256];
+        let mut b = b' ';
+        while b <= b'~' {
+            table[b as usize] = matches!(b, b'"' | b'\'' | b'&' | b'<' | b'>' | b'\\') as u8;
+            b += 1;
+        }
+        table
+    };
+
     if bytes.len() > 16 {
         return None;
     }
-    let mut text = [0; 8];
     let units = bytes.as_chunks::<2>().0;
+    let mut text = [0; 8];
+    let mut len = units.len();
+    // Check the accumulated flag even when the loop stops at NUL. Any earlier
+    // nonzero high byte or rejected low byte still requires the escaping writer.
+    let mut rejected = 0;
     for (i, &[lo, hi]) in units.iter().enumerate() {
-        match (lo, hi) {
-            (0, 0) => return Some((text, i)),
-            (b'"' | b'\'' | b'&' | b'<' | b'>' | b'\\', _) => return None,
-            (b' '..=b'~', 0) => text[i] = lo,
-            _ => return None,
+        if (lo | hi) == 0 {
+            len = i;
+            break;
         }
+        rejected |= hi | REJECT[usize::from(lo)];
+        text[i] = lo;
     }
-    Some((text, units.len()))
+    (rejected == 0).then_some((text, len))
 }
 
 /// Fill `out` with the zero-padded decimal digits of `value` (lowest digit last).
@@ -518,8 +533,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn raw_utf16_strings_render_as_the_escaping_writers_do() {
+    /// Check that the raw UTF-16 value path writes `units` as the escaping writer does in
+    /// every mode, up to the first NUL.
+    fn assert_raw_utf16_matches_escaped(units: &[u16]) {
         let modes = [
             StringEscapeMode::Json,
             StringEscapeMode::Xml { in_attribute: true },
@@ -528,34 +544,67 @@ mod tests {
             },
             StringEscapeMode::Plain,
         ];
-        // Every ASCII unit, NUL among them, and some that are not ASCII.
-        let specials = (0..0x80).chain([0xe9, 0x100, 0x4e2d, 0xd83d, 0xfffe]);
+        let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let nul = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+        for mode in modes {
+            let (mut raw, mut escaped) = (Vec::new(), Vec::new());
+            let mut renderer = ValueRenderer::new();
+            renderer
+                .write_raw_value_text(&mut raw, value_ty::UTF16_STRING, &bytes, None, mode)
+                .unwrap();
+            let slice = Utf16LeSlice::new(&bytes, nul);
+            renderer
+                .write_utf16_escaped(&mut escaped, slice, mode)
+                .unwrap();
+            assert_eq!(raw, escaped, "{units:x?} in {mode:?}");
+        }
+    }
+
+    #[test]
+    fn raw_utf16_strings_render_as_the_escaping_writers_do() {
+        // Exercise every table entry. The low byte of 0x141 looks like 'A'
+        // and the low byte of 0x2000 looks like NUL.
+        let specials = (0..0x100).chain([0x100, 0x141, 0x2000, 0x4e2d, 0xd83d, 0xfffe]);
         for special in specials {
             // 8 units is the longest string of the short path, and 9 the shortest past it.
             for len in 1..=10 {
                 for at in [0, len / 2, len - 1] {
                     let mut units: Vec<u16> = (0..len).map(|i| u16::from(b'a') + i).collect();
                     units[usize::from(at)] = special;
-                    let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
-                    let nul = units.iter().position(|&u| u == 0).unwrap_or(units.len());
-                    for mode in modes {
-                        let (mut raw, mut escaped) = (Vec::new(), Vec::new());
-                        let mut renderer = ValueRenderer::new();
-                        renderer
-                            .write_raw_value_text(
-                                &mut raw,
-                                value_ty::UTF16_STRING,
-                                &bytes,
-                                None,
-                                mode,
-                            )
-                            .unwrap();
-                        let slice = Utf16LeSlice::new(&bytes, nul);
-                        renderer
-                            .write_utf16_escaped(&mut escaped, slice, mode)
-                            .unwrap();
-                        assert_eq!(raw, escaped, "{units:x?} in {mode:?}");
-                    }
+                    assert_raw_utf16_matches_escaped(&units);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raw_utf16_strings_stop_at_nul_before_or_after_a_rejected_unit() {
+        // A rejected unit matters only if it precedes the first NUL.
+        let rejected = [
+            u16::from(b'"'),
+            u16::from(b'\''),
+            u16::from(b'&'),
+            u16::from(b'<'),
+            u16::from(b'>'),
+            u16::from(b'\\'),
+            0x1f,
+            0x7f,
+            0x80,
+            0x141,
+            0x2000,
+        ];
+        for unit in rejected {
+            for at in 0..8 {
+                for nul in (0..8).filter(|&nul| nul != at) {
+                    let mut units = [u16::from(b'a'); 8];
+                    units[at] = unit;
+                    units[nul] = 0;
+                    let bytes = units.map(u16::to_le_bytes);
+                    assert_eq!(
+                        short_unescaped_ascii(bytes.as_flattened()).is_some(),
+                        nul < at
+                    );
+                    assert_raw_utf16_matches_escaped(&units);
                 }
             }
         }

@@ -145,10 +145,11 @@ and this project adheres to
   for nested elements when a template instance contains only scalar values. The chunk renderer
   also reuses checks on repeated value descriptors while reading each record's own values.
 
-- The renderer formats single-digit integers, hexadecimal values and short ASCII strings
-  faster. It also finds the end of UTF-16 strings four code units at a time.
+- The renderer formats single-digit integers and hexadecimal values faster.
+  It also finds the end of UTF-16 strings four code units at a time.
 
-- XML and JSON rendering is faster for templates with many short pieces of fixed text.
+- XML and JSON rendering is faster for short ASCII values that need no escaping
+  and for templates with many short pieces of fixed text.
 
 - The record iterators and `evtx_dump` now reuse a 64 KiB input buffer alongside each
   parse arena. After a full chunk passes validation, the next read can skip allocating
