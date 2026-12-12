@@ -16,6 +16,7 @@ use crate::{ParserSettings, checksum_ieee};
 
 /// Size in bytes of an EVTX chunk header.
 pub const EVTX_CHUNK_HEADER_SIZE: usize = 512;
+pub(crate) const CHUNK_MAGIC: &[u8; 8] = b"ElfChnk\0";
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +50,29 @@ pub struct EvtxChunkHeader {
     //  ----------       ------------------
     strings_offsets: [u32; 64],
     template_offsets: [u32; 32],
+    /// Keep the original signature so the record iterator can report a damaged header.
+    magic: [u8; 8],
+}
+
+/// How to read the chunk header. A request to validate checksums takes precedence
+/// over recovering records without a header, since there are no checksums to verify.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChunkMode {
+    Read,
+    Validate,
+    Recover,
+}
+
+impl ChunkMode {
+    pub(crate) fn new(validate: bool, recover: bool) -> Self {
+        if validate {
+            Self::Validate
+        } else if recover {
+            Self::Recover
+        } else {
+            Self::Read
+        }
+    }
 }
 
 /// A struct which owns all the data associated with a chunk.
@@ -65,14 +89,28 @@ impl EvtxChunkData {
     /// Construct a new chunk from the given data.
     /// Note that even when validate_checksum is set to false, the header magic is still checked.
     pub fn new(data: Vec<u8>, validate_checksum: bool) -> EvtxChunkResult<Self> {
-        let header = EvtxChunkHeader::from_bytes(&data)?;
+        Self::read(data, ChunkMode::new(validate_checksum, false))
+    }
 
+    /// Only a full chunk at a known offset can be recovered without its header.
+    /// Its records iterator reports the header error before carving the data.
+    pub(crate) fn read(data: Vec<u8>, mode: ChunkMode) -> EvtxChunkResult<Self> {
+        let header = match EvtxChunkHeader::from_bytes(&data) {
+            Err(DeserializationError::InvalidEvtxChunkMagic { magic })
+                if mode == ChunkMode::Recover && data.len() == crate::EVTX_CHUNK_SIZE =>
+            {
+                EvtxChunkHeader::lost(magic)
+            }
+            header => header?,
+        };
         let chunk = EvtxChunkData {
             header,
             data,
             number: None,
         };
-        if validate_checksum && let Some(err) = chunk.checksum_error() {
+        if mode == ChunkMode::Validate
+            && let Some(err) = chunk.checksum_error()
+        {
             return Err(err);
         }
 
@@ -97,17 +135,23 @@ impl EvtxChunkData {
     }
 
     pub fn validate_data_checksum(&self) -> bool {
+        if &self.header.magic != CHUNK_MAGIC {
+            return false;
+        }
         self.header.flags.contains(ChunkFlags::NO_CRC32)
             || events_crc_matches(&self.data, &self.header)
     }
 
     pub fn validate_header_checksum(&self) -> bool {
+        if &self.header.magic != CHUNK_MAGIC {
+            return false;
+        }
         self.header.flags.contains(ChunkFlags::NO_CRC32)
             || self.header.header_chunk_checksum == self.header_crc()
     }
 
     pub fn validate_checksum(&self) -> bool {
-        self.checksum_error().is_none()
+        &self.header.magic == CHUNK_MAGIC && self.checksum_error().is_none()
     }
 
     /// The first check `validate_checksum` fails: the header's CRC32, then the records'.
@@ -385,6 +429,14 @@ impl<'a> Iterator for IterRawRecords<'a> {
             let offset = self.walk?;
             if offset >= self.live_end() {
                 self.skip_to(offset, None);
+                let magic = self.chunk.header.magic;
+                if &magic != CHUNK_MAGIC {
+                    let err = DeserializationError::InvalidEvtxChunkMagic { magic };
+                    return Some(Err(EvtxError::chunk(
+                        self.chunk.number.unwrap_or_default(),
+                        err.into(),
+                    )));
+                }
                 // The chunk's data ends where its header says more records are: the end of
                 // the file cut the chunk off between two records.
                 if self.cut_off()
@@ -592,6 +644,27 @@ impl EvtxChunkHeader {
         &self.template_offsets
     }
 
+    /// The header of a chunk that lost its own: no live records (the free space starts right
+    /// after the header) and empty string and template tables.
+    #[cold]
+    fn lost(magic: [u8; 8]) -> EvtxChunkHeader {
+        EvtxChunkHeader {
+            first_event_record_number: 0,
+            last_event_record_number: 0,
+            first_event_record_id: 0,
+            last_event_record_id: 0,
+            header_size: 0,
+            last_event_record_data_offset: 0,
+            free_space_offset: EVTX_CHUNK_HEADER_SIZE as u32,
+            events_checksum: 0,
+            header_chunk_checksum: 0,
+            flags: ChunkFlags::EMPTY,
+            strings_offsets: [0; 64],
+            template_offsets: [0; 32],
+            magic,
+        }
+    }
+
     pub fn from_bytes(data: &[u8]) -> DeserializationResult<EvtxChunkHeader> {
         // We only parse the fixed header prefix; the rest of the chunk may be shorter in some
         // corrupted cases, but the header itself must be present.
@@ -599,7 +672,7 @@ impl EvtxChunkHeader {
 
         let magic = bytes::read_array_r::<8>(data, 0, "chunk header magic")?;
 
-        if &magic != b"ElfChnk\x00" {
+        if &magic != CHUNK_MAGIC {
             return Err(DeserializationError::InvalidEvtxChunkMagic { magic });
         }
 
@@ -645,6 +718,7 @@ impl EvtxChunkHeader {
             flags,
             template_offsets,
             strings_offsets,
+            magic,
         })
     }
 }
@@ -788,6 +862,7 @@ mod tests {
             flags: ChunkFlags::EMPTY,
             strings_offsets: [0_u32; 64],
             template_offsets: [0_u32; 32],
+            magic: *CHUNK_MAGIC,
         };
 
         assert_eq!(

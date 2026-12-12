@@ -138,8 +138,8 @@ use self::stored::Stored;
 use crate::checksum_ieee;
 use crate::err::{ChunkError, EvtxError};
 use crate::evtx_chunk::{
-    EVTX_CHUNK_HEADER_SIZE, EvtxChunkData, EvtxChunkHeader, Verdict, chunk_header_crc, verdict,
-    verdict_after_crc,
+    CHUNK_MAGIC, ChunkMode, EVTX_CHUNK_HEADER_SIZE, EvtxChunkData, EvtxChunkHeader, Verdict,
+    chunk_header_crc, verdict, verdict_after_crc,
 };
 use crate::evtx_parser::{EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE};
 use crate::evtx_record::{EVTX_RECORD_HEADER_SIZE, EVTX_RECORD_MAGIC};
@@ -161,7 +161,6 @@ use lone::{FoundRecord, LoneSearch};
 pub(crate) use lone::{IsolatedRecord, LoneLoss, RecordKey};
 pub use manifests::CarvedManifest;
 
-const CHUNK_MAGIC: &[u8; 8] = b"ElfChnk\0";
 /// Enough of a candidate to tell whether it is a chunk (see [`looks_like_a_chunk`]): its
 /// header, and the magic of the record after it.
 const CHUNK_HEAD_SIZE: usize = EVTX_CHUNK_HEADER_SIZE + EVTX_RECORD_MAGIC.len();
@@ -384,7 +383,8 @@ impl ChunkRead {
         validate_checksums: bool,
     ) -> (crate::err::Result<Option<EvtxChunkData>>, LeftOutRecords) {
         let validate = validate_checksums && !self.lone;
-        let chunk = crate::evtx_parser::chunk_from_bytes(&mut self.bytes, self.number, validate);
+        let mode = ChunkMode::new(validate, false);
+        let chunk = crate::evtx_parser::chunk_from_bytes(&mut self.bytes, self.number, mode);
         (chunk, self.left_out)
     }
 }

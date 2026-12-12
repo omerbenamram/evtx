@@ -38,6 +38,18 @@ pub fn sample(name: &str) -> Vec<u8> {
     std::fs::read(samples_dir().join(name)).unwrap()
 }
 
+/// An empty chunk, a full chunk with records 92 through 177 and no readable header,
+/// then a short copy of the same damaged chunk. Only the full chunk can be recovered.
+pub fn log_with_damaged_chunk_header() -> Vec<u8> {
+    let mut log = sample("security.evtx");
+    let start = EVTX_FILE_HEADER_SIZE + EVTX_CHUNK_SIZE;
+    log.truncate(start + EVTX_CHUNK_SIZE);
+    log[EVTX_FILE_HEADER_SIZE..start].fill(0);
+    log[start..start + EVTX_CHUNK_HEADER_SIZE].fill(0xff);
+    log.extend_from_within(start..start + 20_000);
+    log
+}
+
 /// The cluster size of the test images: a damaged cluster is this long.
 pub const CLUSTER: usize = 4096;
 

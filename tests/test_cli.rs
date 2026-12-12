@@ -1257,6 +1257,36 @@ fn rebuild_never_overwrites_an_input_alias() {
 }
 
 #[test]
+fn dump_and_rebuild_report_a_damaged_chunk_even_after_recovery() {
+    let d = tempdir().unwrap();
+    let log = d.path().join("damaged.evtx");
+    std::fs::write(&log, log_with_damaged_chunk_header()).unwrap();
+    for (recover, validate, expected) in [(false, false, 0), (true, true, 0), (true, false, 86)] {
+        let mut args = vec![log.as_os_str(), "--threads".as_ref(), "4".as_ref()];
+        if recover {
+            args.push("--recover-records".as_ref());
+        }
+        if validate {
+            args.push("--validate-checksums".as_ref());
+        }
+        let (status, stdout, stderr) = dump_jsonl(&args);
+        assert_eq!(status, Some(3), "{stderr}");
+        assert_eq!(stdout.lines().count(), expected);
+        assert!(
+            stderr.contains("could not read 0 record(s), 1 chunk(s)"),
+            "{stderr}"
+        );
+
+        let out = tempdir().unwrap();
+        let run = run_rebuild(out.path(), &args);
+        assert_eq!(run.status, Some(3), "{}", run.stderr);
+        let report = run.report.unwrap();
+        assert_eq!(report["inputs"][0]["written"], expected);
+        assert_eq!(report["inputs"][0]["unreadable_chunks"], 1);
+    }
+}
+
+#[test]
 fn dump_and_rebuild_only_read_chunk_slack_when_requested() {
     let log = samples_dir().join("Microsoft-Windows-WorkFolders%4WHC.evtx");
     for recover in [false, true] {

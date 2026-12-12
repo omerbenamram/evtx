@@ -116,7 +116,7 @@ use crate::carve::{
     RecordKey,
 };
 use crate::err::{ChunkError, EvtxError, Result as EvtxResult};
-use crate::evtx_chunk::{EvtxChunkData, RawRecord};
+use crate::evtx_chunk::{ChunkMode, EvtxChunkData, RawRecord};
 use crate::evtx_parser::{
     ChunkInput, EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE, ReadSeek, find_next_chunk,
     next_chunk_batch, read_chunk_bytes,
@@ -183,7 +183,8 @@ pub struct SourceCounts {
     pub chunk: u64,
     /// Records in a chunk that a carve decoded from NTFS-compressed data.
     pub compressed_chunk: u64,
-    /// Records in the slack of a chunk, past its records ([`Rebuild::recover_records`]).
+    /// Records recovered outside a chunk's known live area, including those from
+    /// chunks with an unreadable header ([`Rebuild::recover_records`]).
     pub slack: u64,
     /// Records outside every chunk that a carve found
     /// (see [`CarvedEvtx::lone_records`](crate::carve::CarvedEvtx::lone_records)).
@@ -483,8 +484,8 @@ pub struct InputReport {
     pub duplicates: u64,
     /// Its records that no file contains, by reason.
     pub losses: Losses,
-    /// The number of chunks that the parser could not read. Their records are lost, and are
-    /// not counted in `records`.
+    /// Chunks that the parser could not read normally. With [`Rebuild::recover_records`],
+    /// intact records from a chunk with a damaged header are still counted in `records`.
     pub unreadable_chunks: u64,
 }
 
@@ -1085,15 +1086,15 @@ impl<'a> Rebuild<'a> {
         self
     }
 
-    /// Sets whether to also take the records in the slack of each chunk, past its records, as
-    /// the parser does with `ParserSettings::recover_records`.
+    /// Also take records in chunk slack and full EVTX chunks with unreadable headers,
+    /// as the parser does with [`ParserSettings::recover_records`].
     pub fn recover_records(mut self, recover_records: bool) -> Self {
         self.settings = self.settings.recover_records(recover_records);
         self
     }
 
-    /// Sets whether to skip the records of a chunk whose CRC32s do not match, as the parser
-    /// does with `ParserSettings::validate_checksums`.
+    /// Skip chunks with bad CRC32s or unreadable headers, as the parser does with
+    /// [`ParserSettings::validate_checksums`].
     pub fn validate_checksums(mut self, validate_checksums: bool) -> Self {
         self.settings = self.settings.validate_checksums(validate_checksums);
         self
@@ -1455,6 +1456,7 @@ struct ChunkTag {
 struct ChunkIndex {
     tag: ChunkTag,
     number: u64,
+    damaged_header: bool,
     records: Vec<Found>,
     /// A matching record with no validated context rules out the comparison.
     copies: Vec<(RecordKey, Option<Candidate>)>,
@@ -1483,7 +1485,7 @@ struct FirstRead<'i, 'a> {
     max_seeds: usize,
     next_input: usize,
     reading: Option<Reading>,
-    validate_checksums: bool,
+    mode: ChunkMode,
 }
 
 /// The input being read.
@@ -1602,7 +1604,7 @@ impl FirstRead<'_, '_> {
     fn next_evtx(
         inputs: &mut [Input<'_>],
         reading: &mut EvtxReading,
-        validate_checksums: bool,
+        mode: ChunkMode,
         buffer: &mut Vec<u8>,
     ) -> Option<ReadChunk> {
         let Input::Evtx(input) = &mut inputs[reading.input] else {
@@ -1612,7 +1614,7 @@ impl FirstRead<'_, '_> {
             input.reader().ok()?,
             reading.next..u64::MAX,
             reading.whole_chunks,
-            validate_checksums,
+            mode,
             buffer,
         )?;
         reading.next = number.saturating_add(1);
@@ -1652,7 +1654,7 @@ impl FirstRead<'_, '_> {
                             left_out,
                         });
                     }
-                    read.parse(self.validate_checksums)
+                    read.parse(self.mode == ChunkMode::Validate)
                 }
                 Err(err) => (Err(err), LeftOutRecords::default()),
             };
@@ -1713,9 +1715,7 @@ impl ChunkInput<ChunkTag> for FirstRead<'_, '_> {
                 continue;
             };
             let chunk = match &mut reading {
-                Reading::Evtx(evtx) => {
-                    Self::next_evtx(self.inputs, evtx, self.validate_checksums, buffer)
-                }
+                Reading::Evtx(evtx) => Self::next_evtx(self.inputs, evtx, self.mode, buffer),
                 Reading::Carve(carve) => self.next_carve(carve, buffer),
             };
             if chunk.is_some() {
@@ -1792,7 +1792,7 @@ fn index_inputs(
     // One key for every thread and input, so that copies hash the same. Another for each run.
     let key = std::hash::RandomState::new();
     let mut read = FirstRead {
-        validate_checksums: settings.validate_checksums,
+        mode: settings.chunk_mode(),
         inputs,
         index,
         seeds: Vec::new(),
@@ -1826,6 +1826,14 @@ fn add_chunk(index: &mut Index, chunk: ChunkIndex, isolated: &mut Isolated) {
     let first = index.entries.len();
     let input = chunk.tag.input;
     let report = &mut index.report.inputs[usize::from(input)];
+    if chunk.damaged_header {
+        report.unreadable_chunks += 1;
+        log::warn!(
+            "rebuild: {}: chunk {} has an unreadable header",
+            report.label,
+            chunk.number
+        );
+    }
     report.lose_left_out(&chunk.tag.left_out);
     for (loss, why) in &chunk.lost {
         report.lose(*loss, Some(format_args!("chunk {}: {why}", chunk.number)));
@@ -1889,6 +1897,7 @@ fn index_chunk(
     let mut index = ChunkIndex {
         tag,
         number,
+        damaged_header: false,
         records: Vec::new(),
         copies: Vec::new(),
         names: Vec::new(),
@@ -1919,6 +1928,11 @@ fn index_chunk(
     ) {
         let record = match record {
             Ok(record) => record,
+            Err(EvtxError::FailedToParseChunk { .. }) => {
+                // Header recovery reports one chunk error before yielding records.
+                index.damaged_header = true;
+                continue;
+            }
             Err(err) if index.tag.left_out.explains(&err) => continue,
             Err(err) => {
                 index
@@ -3377,7 +3391,7 @@ mod tests {
                 max_seeds: 0,
                 next_input: 0,
                 reading: None,
-                validate_checksums: false,
+                mode: ChunkMode::Read,
             };
             let (isolated, originals) = read.open_carves(&std::hash::RandomState::new(), budget);
             assert_eq!(isolated.places.len(), expected);
