@@ -376,7 +376,7 @@
 
 <h2>The slow path</h2>
 
-<p>Some records can't run on a compiled template: the compiler turns down templates whose output structure depends on values in ways the instruction set doesn't express, the per-record validation rejects irregular value tables, and the <code>--separate-json-attributes</code> output mode isn't compiled at all. Those records are parsed into a full tree and rendered from that, the way v0.12 rendered everything.</p>
+<p>The compiler skips templates whose output structure depends on the values in ways the instruction set cannot express. The validator also rejects irregular value tables. In both cases the renderer builds and walks the full tree, as v0.12 did for every record. At the time of these measurements, <code>--separate-json-attributes</code> always used the tree. The compiler now handles simple templates in this mode too.</p>
 
 <p>The part worth being careful about: the slow path is not a second rendering implementation. The compiler type itself renders trees. Walking a template, it emits an instruction wherever it finds a hole; walking a fully parsed record tree, there are no holes left, and the same walk writes its text directly to the output instead. Layout classification, escaping, emptiness rules — one copy of each. This matters because the path is chosen per record, and a record must render to the same bytes no matter which path it took.</p>
 
@@ -390,7 +390,7 @@
   <div class="lane slow">
     <h4>Slow path — full parse</h4>
     <p>Build the record's tree, then render it with the same walker in direct mode.</p>
-    <p>Handles whatever the fast path rejected: exotic value types, malformed tables, separate-attributes JSON, deeply nested structures.</p>
+    <p>Handles unusual value types, malformed tables, deeply nested structures and attribute layouts that need a tree.</p>
   </div>
 </div>
 <p class="converge">Both paths produce identical bytes — checked by hashing 27 sample logs × 5 output modes against the previous release, on every commit.</p>

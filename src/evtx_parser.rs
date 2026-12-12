@@ -1034,8 +1034,7 @@ impl<T: ReadSeek> EvtxParser<T> {
             |err| vec![Err(err)],
             move |chunk| {
                 let settings = &chunk.settings;
-                let use_programs = !settings.record_needs_tree()
-                    && (!json || !settings.should_separate_json_attributes());
+                let use_programs = !settings.record_needs_tree();
                 let mut renderer = use_programs.then(CompiledRenderer::default);
                 let mut iter = chunk.iter();
                 std::iter::from_fn(|| {

@@ -149,6 +149,13 @@ and this project adheres to
   faster. It also finds the end of UTF-16 strings four code units at a time and writes
   record numbers in `evtx_dump` with the same integer formatter.
 
+- JSON with `--separate-json-attributes` (`ParserSettings::separate_json_attributes`) now
+  renders most records from compiled templates too, in `evtx_dump` and in the record
+  iterators, instead of building each record's tree. The output, errors and limits do not
+  change: a compiled record charges the nodes that building its tree would. Records with an
+  `.MTA` file or a message catalog, arrays, BinXML values other than one nested template, or
+  keys that could take the same number still build their tree.
+
 - The chunks that `evtx_dump --carve` builds for records outside every chunk now also fill the
   chunk's template table, pad each record to a multiple of 8 bytes, and leave the last 8 bytes of
   the chunk free, as Windows does. The records they hold do not change. libevtx read some of the

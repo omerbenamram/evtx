@@ -18,8 +18,8 @@ use crate::ChunkOffset;
 use crate::ParserSettings;
 use crate::binxml::ir::{
     IrTemplateCache, MAX_ELEMENT_DEPTH, TEMPLATE_DEFINITION_HEADER_SIZE, TemplateContent,
-    ValidatedValue, binxml_slice_offset_in, build_fragment_from_binxml_bytes, element_in_attr,
-    read_template_definition_header_at, template_body_at,
+    TemplateStats, ValidatedValue, binxml_slice_offset_in, build_fragment_from_binxml_bytes,
+    element_in_attr, read_template_definition_header_at, template_body_at,
 };
 use crate::binxml::name::read_name_link;
 use crate::binxml::tokens::{
@@ -65,6 +65,8 @@ pub(crate) const MAX_RECORD_OUTPUT: usize = 16 << 20;
 /// value renders nothing. On any other tree they visit each node once, and building paid for
 /// it. The compiled lanes count only the templates and fragments they build: they render each
 /// value once, from programs of bounded size, so their output bounds the rest of their work.
+/// In `--separate-json-attributes` mode, which built a tree for every record before, they also
+/// charge the nodes of that tree (see `JsonProgram::clone_cost`), so that the same records fail.
 pub(crate) const MAX_RENDER_NODES: usize = 1 << 18;
 
 /// Output one pass over a chunk's records may render, failed records' included. Records share
@@ -413,12 +415,22 @@ fn finish_json_key(out: &mut Vec<u8>, suffix: u32) {
     out.extend_from_slice(b"\":");
 }
 
+/// Write `"<name>[_<suffix>]` to `out`: a member's key without its closing quote, which a
+/// separate-attributes member follows with `_attributes"`.
+#[inline(always)]
+fn write_member_stem(out: &mut Vec<u8>, name: &[u8], suffix: u32) {
+    out.push(b'"');
+    out.extend_from_slice(name);
+    if suffix > 0 {
+        push_suffix_digits(out, suffix);
+    }
+}
+
 /// Write `"<name>[_<suffix>]":` to `out`.
 #[inline(always)]
 fn write_json_key(out: &mut Vec<u8>, name: &[u8], suffix: u32) {
-    out.push(b'"');
-    out.extend_from_slice(name);
-    finish_json_key(out, suffix);
+    write_member_stem(out, name, suffix);
+    out.extend_from_slice(b"\":");
 }
 
 impl KeptKeys {
@@ -1118,6 +1130,11 @@ pub(crate) trait TemplateProgram: Sized {
     /// Whether the executor can render non-instance BinXml fragments in
     /// element position (via a materialized fallback).
     const ALLOW_GENERIC_FRAGS: bool;
+    /// Whether the program renders `--separate-json-attributes` and so charges the nodes of
+    /// the tree it replaces (see `JsonProgram::clone_cost`), which a rollback refunds.
+    fn separate_attributes(&self) -> bool {
+        false
+    }
     /// `(slot, child_indent)` pairs rendered in element position.
     fn elem_slots(&self) -> &[(u16, u16)];
     fn constraints(&self) -> &[SlotConstraint] {
@@ -2803,16 +2820,19 @@ pub(crate) struct CompiledRenderer<'a> {
 /// The chunk API supplies the template cache. The record API passes `None`
 /// to use only programs that it already prepared by decoding another record.
 /// In that mode nothing compiles and no fragment is built, so the render
-/// builds no tree, changes no cache and spends none of `budget`'s nodes. A
-/// miss then leaves the record's whole budget to the normal decoder.
+/// builds no tree and changes no cache. It spends none of `budget`'s nodes,
+/// except that a separate-attributes program charges for the tree it replaces
+/// (see `JsonProgram::clone_cost`), as the decoder's render would. A miss,
+/// rolled back or not, leaves the record's whole budget to the normal decoder.
 ///
 /// Returns `Ok(false)` with `out` untouched when the record isn't covered (the
 /// caller then uses the regular path). On `Ok(true)` the record was rendered
 /// byte-identically to `P::render_tree` over the materialized record, with
 /// `mta::add_rendering_info` applied when an `.MTA` file is set, except that only
-/// the walkers count nodes (see `MAX_RENDER_NODES`): a record that visits too many
-/// there can render here. A record that renders past `MAX_RECORD_OUTPUT` fails
-/// here, as it would there, and leaves its partial output in `out`.
+/// the walkers count the nodes they visit (see `MAX_RENDER_NODES`): a record that
+/// visits too many there can render here. A record that renders past
+/// `MAX_RECORD_OUTPUT` fails here, as it would there, and leaves its partial
+/// output in `out`.
 pub(crate) fn try_render_compiled<'a, P: StoredProgram>(
     raw: &RawRecord<'_>,
     chunk: &'a EvtxChunk<'a>,
@@ -2882,18 +2902,18 @@ pub(crate) fn try_render_compiled<'a, P: StoredProgram>(
         out.reserve((4 * bytes.len()).min(bytes.len() + 1024));
     }
     let start = out.len();
+    let separate = progs.programs[instance.prog].separate_attributes();
     let rendered = exec_or_rollback(instance, progs, &values, chunk, cache, vr, out);
-    if speculative {
-        // Fragments are built only with a template cache, so the executor
-        // spent no nodes, and a miss leaves the record's budget as it was.
-        debug_assert_eq!(values.budget.nodes.get(), budget.nodes.get());
-    } else {
-        budget.nodes.set(values.budget.nodes.get());
-    }
+    // Fragments are built only with a template cache, so without one only a
+    // separate-attributes program spends nodes, which a rollback refunded.
+    debug_assert!(!speculative || separate || values.budget.nodes.get() == budget.nodes.get());
+    budget.nodes.set(values.budget.nodes.get());
     if !rendered? {
         return Ok(false);
     }
     if let Some(info) = rendering_info {
+        // With an MTA file, separate attributes always use the tree walker.
+        debug_assert!(!separate);
         let appended = append_rendering_info::<P>(&info, chunk, start, out);
         values.budget().check(out.len())?;
         if !appended {
@@ -2942,10 +2962,16 @@ fn exec_or_rollback<'a, P: TemplateProgram, V: ValueSource<'a>>(
     out: &mut Vec<u8>,
 ) -> Result<bool> {
     let start = out.len();
+    let nodes = values.budget().nodes.get();
     let ok = P::exec(instance, progs, values, chunk, cache, vr, out).is_ok();
     values.budget().check(out.len())?;
     if !ok {
         out.truncate(start);
+        // The fallback builds the tree that a separate-attributes program charged for, and
+        // pays for it then. Those programs build nothing, so this refunds only that charge.
+        if progs.programs[instance.prog].separate_attributes() {
+            values.budget().nodes.set(nodes);
+        }
     }
     Ok(ok)
 }
@@ -3230,11 +3256,15 @@ enum JOp {
     },
     /// `write_element_value` for an element with placeholder attributes and
     /// at most one placeholder content child (no element children possible).
+    /// In separate mode, the whole member as `member_key_plain` writes it: the
+    /// attributes' member when it has one, then the value's unless only the
+    /// attributes have something to write.
     Elem {
         attrs: Box<[JAttrPart]>,
         content: Option<u16>,
-        /// `null` / `""` for the all-empty case.
-        empty: LitRange,
+        /// In separate mode the member's key without its closing quote (see
+        /// `write_member_stem`). Empty otherwise, for the `#attributes` form.
+        key: LitRange,
     },
     /// A placeholder in element-child position inside an object: emits
     /// `,"<NestedRootName>[_N]": { ... }` when the slot is a nested instance,
@@ -3301,6 +3331,13 @@ impl CompiledOp for JOp {
 
 /// A compiled JSON template program.
 pub(crate) struct JsonProgram {
+    /// What running the program charges the record's nodes (see [`MAX_RENDER_NODES`]). In
+    /// separate-attributes mode, where these programs replace building the record's tree,
+    /// they charge what building it does (`materialize_instance`), so that a record fails or
+    /// renders as it did there: the template's nodes, and one more for placing a nested root
+    /// (`separate_clone_cost`). A template has at least its root, so this is zero only in the
+    /// default format, where programs charge nothing.
+    clone_cost: usize,
     lits: Vec<u8>,
     ops: Vec<JOp>,
     /// The values that `JOp::LeftOut` ops test.
@@ -3317,6 +3354,9 @@ pub(crate) struct JsonProgram {
 
 impl TemplateProgram for JsonProgram {
     const ALLOW_GENERIC_FRAGS: bool = false;
+    fn separate_attributes(&self) -> bool {
+        self.clone_cost != 0
+    }
     fn elem_slots(&self) -> &[(u16, u16)] {
         &self.elem_slots
     }
@@ -3398,7 +3438,7 @@ struct JsonCompiler<'t, 'a> {
     tree: Option<&'t IrTree<'a>>,
     core: CompilerCore<JOp>,
     constraints: Vec<SlotConstraint>,
-    /// `--separate-json-attributes` (slow lane only; such templates bail).
+    /// Emit attribute objects as siblings of the corresponding member.
     separate: bool,
     /// Whether to number the `Data` names that repeat in a container, and put runs of one in an
     /// array: when compiling, and for trees whose names may repeat.
@@ -3428,25 +3468,49 @@ fn compile_json_template(
     settings: &ParserSettings,
     budget: &mut usize,
 ) -> Option<JsonProgram> {
-    if has_literal_array || settings.should_separate_json_attributes() {
+    if has_literal_array {
         return None;
     }
+    let separate = settings.should_separate_json_attributes();
+    let clone_cost = if separate {
+        separate_clone_cost(tree, is_root, settings)?
+    } else {
+        0
+    };
     let root = tree.root_element();
     let root_container = is_data_container_name(root.name.as_str());
     let mut c = JsonCompiler::new(
         Some(tree),
         Vec::with_capacity(512),
-        false,
+        separate,
         Budget::program(),
     );
     // Template stats aren't at hand, and compiling happens once.
     c.data_names = true;
     c.core.ops.reserve(32);
-    if is_root {
-        c.core.lits.push(b'{');
-        c.key_with_suffix_plain(root.name.as_str(), 0);
-    }
-    let compiled = c.compile_element_value(tree.root(), root_container);
+    let compiled = (|| {
+        if is_root {
+            c.core.lits.push(b'{');
+            c.root_key_plain(root).map_err(|_| Bail)?;
+        }
+        c.compile_element_value(tree.root(), root_container)?;
+        // A dependency must never skip the nested instance whose nodes we
+        // charge. Permit just one direct child of the outer root.
+        if separate && !c.core.elem_slots.is_empty() {
+            let &[(slot, _)] = c.core.elem_slots.as_slice() else {
+                return Err(Bail);
+            };
+            if !is_root
+                || !root
+                    .children
+                    .iter()
+                    .any(|n| matches!(n, Node::Placeholder(ph) if ph.id == slot))
+            {
+                return Err(Bail);
+            }
+        }
+        Ok(())
+    })();
     let written = c.core.lits.len() + std::mem::size_of_val(c.core.ops.as_slice());
     let program = match compiled {
         Ok(()) if c.core.check_size().is_ok() && each_slot_once(JOp::slots(&c.core.ops)) => {
@@ -3456,6 +3520,7 @@ fn compile_json_template(
             c.core.shrink_to_fit();
             c.constraints.shrink_to_fit();
             Some(JsonProgram {
+                clone_cost,
                 lits: c.core.lits,
                 ops: c.core.ops,
                 deps: c.core.deps,
@@ -3470,6 +3535,32 @@ fn compile_json_template(
     };
     *budget = budget.saturating_sub(program.as_ref().map_or(written, JsonProgram::size));
     program
+}
+
+/// Return the node count the tree builder would charge for a template.
+/// Leave layouts where the count could vary to the tree builder.
+fn separate_clone_cost(
+    tree: &IrTree<'_>,
+    is_root: bool,
+    settings: &ParserSettings,
+) -> Option<usize> {
+    let root = tree.root_element();
+    let declines = settings.record_needs_tree()
+        // Bound the combined depth of the outer and nested templates.
+        || tree.arena().count() > MAX_ELEMENT_DEPTH / 2
+        // The tree walker never flattens `Data` at the outer root.
+        || (is_root && is_data_container_name(root.name.as_str()))
+        || root.attrs.iter().any(|a| a.value.iter().any(is_placeholder))
+        // The parent's `JOp::SlotChild` writes a nested root's key, and no attributes member.
+        || (!is_root
+            && (!root.attrs.is_empty() || ends_as_a_made_key(root.name.as_str().as_bytes())));
+    if declines {
+        return None;
+    }
+    // Placing a nested root in its parent costs one more (`resolve_placeholder_into`).
+    let nodes = TemplateStats::simple_clone_cost(tree)? + usize::from(!is_root);
+    // The outer and the nested charge then fit one record's budget together.
+    (nodes <= MAX_RENDER_NODES / 2).then_some(nodes)
 }
 
 /// Whether `name` ends as a numbered key does, in `_` and digits.
@@ -3515,7 +3606,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         // same implementation the slow lane uses).
         if !subtree_varies(self.tree(), element) {
             return self
-                .write_element_value_with(element, container, false, false)
+                .write_element_value_with(element, container, self.separate, false)
                 .map_err(|_| Bail);
         }
 
@@ -3530,20 +3621,22 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
 
         match classify_children(element) {
             ChildrenKind::SinglePlaceholder(ph) => {
-                if !ph_attrs && !static_attr_text {
+                // In separate mode the caller writes the attributes apart.
+                if self.separate || (!ph_attrs && !static_attr_text) {
                     // Leaf shape: `null` when empty, primitive otherwise.
                     self.compile_leaf_val(ph.id, b"null", container)
                 } else {
-                    self.compile_elem_op(element, Some(ph.id))
+                    self.compile_elem_op(element, Some(ph.id), None)
                 }
             }
             ChildrenKind::Empty => {
-                if !ph_attrs {
+                if !ph_attrs || self.separate {
                     // Statically resolvable: `null` or attrs-only object.
-                    // (subtree_varies was true, so this can't happen.)
+                    // (subtree_varies was true, so this can't happen.) In separate mode
+                    // `compile_separate_member` takes these.
                     Err(Bail)
                 } else {
-                    self.compile_elem_op(element, None)
+                    self.compile_elem_op(element, None, None)
                 }
             }
             ChildrenKind::StaticInline => Err(Bail), // literal text + ph attrs: rare
@@ -3569,6 +3662,42 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         });
     }
 
+    /// Compile a member with attributes in separate mode: its attributes' member, then its
+    /// value's, which the tree walker leaves out when the attributes have one and the element
+    /// has no content (`member_key_plain`). A leaf or empty element decides that per instance,
+    /// in `JOp::Elem`. Any other must decide it here: literal attributes, and an element child
+    /// that no dependency can leave out.
+    fn compile_separate_member(
+        &mut self,
+        id: ElementId,
+        suffix: u32,
+    ) -> std::result::Result<(), Bail> {
+        let child = self.element_ref(id);
+        let varies = subtree_varies(self.tree(), child);
+        if varies {
+            match classify_children(child) {
+                ChildrenKind::SinglePlaceholder(ph) => {
+                    return self.compile_elem_op(child, Some(ph.id), Some(suffix));
+                }
+                ChildrenKind::Empty => return self.compile_elem_op(child, None, Some(suffix)),
+                ChildrenKind::StaticLines
+                    if child.children.iter().any(|node| {
+                        matches!(node, Node::Element(id)
+                            if self.element_ref(*id).dependency.is_none())
+                    }) && !(child.attrs.iter()).any(|a| a.value.iter().any(is_placeholder)) => {}
+                _ => return Err(Bail),
+            }
+        }
+        if self.separate_attrs_plain(child, suffix).map_err(|_| Bail)? {
+            if !varies && Self::content_layout_plain(child) == (false, false) {
+                return Ok(());
+            }
+            self.core.lits.push(b',');
+        }
+        self.key_with_suffix_plain(child.name.as_str(), suffix);
+        self.compile_element_value(id, is_data_container_name(child.name.as_str()))
+    }
+
     /// Leaf value op (single placeholder content, no attribute text).
     fn compile_leaf_val(
         &mut self,
@@ -3585,9 +3714,21 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         let empty = self
             .core
             .side_range(|lits| lits.extend_from_slice(empty_form));
-        self.core.elem_slots.push((slot, 0));
+        self.leaf_slot(slot, false);
         self.push_leaf_val(slot, empty);
         Ok(())
+    }
+
+    /// Lets the value of a leaf at `slot` be a nested instance and, when `expandable`, an
+    /// array. Separate mode takes neither: it renders nested instances only as
+    /// `JOp::SlotChild` (see `separate_clone_cost`).
+    fn leaf_slot(&mut self, slot: u16, expandable: bool) {
+        if !self.separate {
+            self.core.elem_slots.push((slot, 0));
+            if expandable {
+                self.core.expand_slots.push(slot);
+            }
+        }
     }
 
     /// `JOp::Elem` for `<Tag attr=%a ...>%c?</Tag>` shapes.
@@ -3599,6 +3740,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         &mut self,
         element: &'t Element<'a>,
         content: Option<u16>,
+        separate_suffix: Option<u32>,
     ) -> std::result::Result<(), Bail> {
         let mut parts: Vec<JAttrPart> = Vec::with_capacity(element.attrs.len());
         self.core.flush_lit_run();
@@ -3643,11 +3785,16 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         if let Some(slot) = content {
             self.constraints.push(SlotConstraint::ForbidElem(slot));
         }
-        let empty = self.core.side_range(|lits| lits.extend_from_slice(b"null"));
+        let key = match separate_suffix {
+            None => LitRange(0, 0),
+            Some(suffix) => self.core.side_range(|lits| {
+                write_member_stem(lits, element.name.as_str().as_bytes(), suffix);
+            }),
+        };
         self.core.ops.push(JOp::Elem {
             attrs: parts.into_boxed_slice(),
             content,
-            empty,
+            key,
         });
         Ok(())
     }
@@ -3670,14 +3817,15 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         }
         // Members that each depend on a value can all be left out, which leaves an element
         // without attributes `null`: `JOp::LeftOut` writes that then.
-        let attrs_text = self.attr_flags_plain(&element.attrs).1;
+        let attrs_text = !self.separate && self.attr_flags_plain(&element.attrs).1;
         let left_out = (children_all_depend(self.tree().arena(), element)? && !attrs_text)
             .then(|| self.core.open_guard());
         self.core.lits.push(b'{');
         let mut members = Members::default();
 
         // `#attributes` for literal attrs (static decision + static bytes).
-        let has_attributes = !element.attrs.is_empty()
+        let has_attributes = !self.separate
+            && !element.attrs.is_empty()
             && self.attrs_object_plain(&element.attrs).map_err(|_| Bail)?;
         members.certain |= has_attributes;
 
@@ -3805,6 +3953,12 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
                     }
                     // Normal member. Leaving one out mustn't change another's `_N` suffix, so
                     // no member whose name repeats may be one an instance can leave out.
+                    // In separate mode a name that ends as an attributes key or a numbered key
+                    // does, or one beside `Data` names, can make `Keys` number a key that the
+                    // count here doesn't: such templates keep the tree walker.
+                    if self.separate && (flatten_named || ends_as_a_made_key(cname.as_bytes())) {
+                        return Err(Bail);
+                    }
                     let suffix = static_names.next_suffix(cname.as_bytes());
                     if keys.suffix(cname.as_bytes(), false) != suffix {
                         return Err(Bail);
@@ -3820,6 +3974,9 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
                         return Err(Bail);
                     }
                     self.compile_member(&mut members, dependency, |c| {
+                        if c.separate && !child.attrs.is_empty() {
+                            return c.compile_separate_member(*id, suffix);
+                        }
                         write_json_key(&mut c.core.lits, cname.as_bytes(), suffix);
                         c.compile_element_value(*id, is_data_container_name(cname))
                     })?;
@@ -3935,10 +4092,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         {
             self.core.flush_lit_run();
             let empty = self.core.side_range(|lits| lits.extend_from_slice(b"\"\""));
-            self.core.elem_slots.push((ph.id, 0));
-            if expandable {
-                self.core.expand_slots.push(ph.id);
-            }
+            self.leaf_slot(ph.id, expandable);
             self.push_leaf_val(ph.id, empty);
             return Ok(());
         }
@@ -4223,6 +4377,22 @@ impl<'a> DecodedValues<'_, 'a> {
             progs,
             TemplateSource::Validated(&input.template, input.stats.has_literal_array),
         )?;
+        if (input.has_templates || input.has_fragments)
+            && progs.programs[prog].separate_attributes()
+        {
+            // Building the tree builds every nested template, used or not, and a JSON program
+            // renders no fragment. So a separate-attributes program takes only the nested
+            // instance it renders, for its charge to be what building would charge.
+            let rendered =
+                (progs.programs[prog].elem_slots().first()).map(|&(id, _)| usize::from(id));
+            if input.values.iter().enumerate().any(|(i, v)| match v {
+                ValidatedValue::Scalar(_) => false,
+                ValidatedValue::Template(_) => Some(i) != rendered,
+                ValidatedValue::Fragment(_) => true,
+            }) {
+                return None;
+            }
+        }
         if input.has_arrays {
             for (i, value) in input.values.iter().enumerate() {
                 if let ValidatedValue::Scalar(value) = value
@@ -4339,6 +4509,9 @@ fn exec_json<'a, V: ValueSource<'a>>(
     // Instances can share a program.
     pf.budget().check(out.len())?;
     let prog = &progs.programs[instance.prog];
+    if prog.clone_cost != 0 {
+        pf.budget().build(prog.clone_cost)?;
+    }
     let lits = &prog.lits;
     let slots = pf.slots(instance.slots);
     let slot_at = |id: u16| slots.get(usize::from(id));
@@ -4448,52 +4621,58 @@ fn exec_json<'a, V: ValueSource<'a>>(
             JOp::Elem {
                 attrs,
                 content,
-                empty,
+                key,
             } => {
-                // Evaluate attribute member presence.
-                let attr_present = attrs.iter().any(|part| match *part {
-                    JAttrPart::Literal(_) => true,
-                    JAttrPart::Placeholder { slot, .. } => {
-                        slot_at(slot).is_some_and(|s| !pf.empty(s))
-                    }
-                });
-                let content_slot = content.and_then(|c| slot_at(c).filter(|s| !pf.empty(*s)));
-                match (attr_present, content_slot) {
-                    (false, None) => write_lit!(*empty),
-                    (false, Some(s)) => write_scalar!(s),
-                    (true, content_slot) => {
+                // The attributes with a value, in `{"#attributes":{…}` or `"K_attributes":{…}`,
+                // then the value as `"#text":…` or `"K":…`, which is `null` when neither has one.
+                let separate = key.0 != key.1;
+                let mut wrote = false;
+                for part in attrs.iter() {
+                    let (member, value) = match *part {
+                        JAttrPart::Literal(member) => (member, None),
+                        JAttrPart::Placeholder { key, slot } => {
+                            let Some(s) = slot_at(slot).filter(|s| !pf.empty(*s)) else {
+                                continue;
+                            };
+                            (key, Some(s))
+                        }
+                    };
+                    if wrote {
+                        out.push(b',');
+                    } else if separate {
+                        write_lit!(*key);
+                        out.extend_from_slice(b"_attributes\":{");
+                    } else {
                         out.extend_from_slice(b"{\"#attributes\":{");
-                        let mut first = true;
-                        for part in attrs.iter() {
-                            match *part {
-                                JAttrPart::Literal(member) => {
-                                    if !first {
-                                        out.push(b',');
-                                    }
-                                    first = false;
-                                    write_lit!(member);
-                                }
-                                JAttrPart::Placeholder { key, slot } => {
-                                    if let Some(s) = slot_at(slot)
-                                        && !pf.empty(s)
-                                    {
-                                        if !first {
-                                            out.push(b',');
-                                        }
-                                        first = false;
-                                        write_lit!(key);
-                                        write_scalar!(s);
-                                    }
-                                }
-                            }
-                        }
-                        out.push(b'}');
-                        if let Some(s) = content_slot {
-                            out.extend_from_slice(b",\"#text\":");
-                            write_scalar!(s);
-                        }
-                        out.push(b'}');
                     }
+                    wrote = true;
+                    write_lit!(member);
+                    if let Some(s) = value {
+                        write_scalar!(s);
+                    }
+                }
+                if wrote {
+                    out.push(b'}');
+                }
+                let value = content.and_then(|c| slot_at(c).filter(|s| !pf.empty(*s)));
+                if !wrote || value.is_some() {
+                    if separate {
+                        if wrote {
+                            out.push(b',');
+                        }
+                        write_lit!(*key);
+                        out.extend_from_slice(b"\":");
+                    } else if wrote {
+                        out.extend_from_slice(b",\"#text\":");
+                    }
+                    if let Some(s) = value {
+                        write_scalar!(s);
+                    } else {
+                        out.extend_from_slice(b"null");
+                    }
+                }
+                if !separate && wrote {
+                    out.push(b'}');
                 }
             }
             JOp::SlotChild {
@@ -4570,19 +4749,20 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         let root = self.tree().root_element();
         self.core.visit(root)?;
         self.core.lits.push(b'{');
-        if self.separate {
-            let has_text = self.attr_flags_plain(&root.attrs).1;
-            if self.render_separate_attrs_plain(root, 0, has_text)? {
-                self.core.lits.push(b',');
-            }
-            self.key_with_suffix_plain(root.name.as_str(), 0);
-            self.write_element_value_with(root, false, true, false)?;
-        } else {
-            self.key_with_suffix_plain(root.name.as_str(), 0);
-            self.write_element_value_with(root, false, false, false)?;
-        }
+        self.root_key_plain(root)?;
+        self.write_element_value_with(root, false, self.separate, false)?;
         self.core.lits.push(b'}');
         self.core.check_size()
+    }
+
+    /// The root's key, after its attributes' member in separate-attributes mode. Shared with
+    /// the compiler, which writes it the same way.
+    fn root_key_plain(&mut self, root: &Element<'a>) -> Result<()> {
+        if self.separate && self.separate_attrs_plain(root, 0)? {
+            self.core.lits.push(b',');
+        }
+        self.key_with_suffix_plain(root.name.as_str(), 0);
+        Ok(())
     }
 
     fn element_ref(&self, id: ElementId) -> &'t Element<'a> {
@@ -4900,20 +5080,21 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         if !has_text {
             return Ok(false);
         }
-        self.core.lits.push(b'"');
-        self.core
-            .lits
-            .extend_from_slice(element.name.as_str().as_bytes());
-        if suffix > 0 {
-            self.core.lits.push(b'_');
-            self.core
-                .vr
-                .write_u64(&mut self.core.lits, u64::from(suffix))?;
-        }
+        write_member_stem(
+            &mut self.core.lits,
+            element.name.as_str().as_bytes(),
+            suffix,
+        );
         self.core.lits.extend_from_slice(b"_attributes\":{");
         let wrote_any = self.attrs_object_body_plain(&element.attrs)?;
         self.core.lits.push(b'}');
         Ok(wrote_any)
+    }
+
+    /// `render_separate_attrs_plain`, finding out whether `element` has attributes to write.
+    fn separate_attrs_plain(&mut self, element: &Element<'a>, suffix: u32) -> Result<bool> {
+        let has_text = self.attr_flags_plain(&element.attrs).1;
+        self.render_separate_attrs_plain(element, suffix, has_text)
     }
 
     // --- element values ---
@@ -5468,54 +5649,177 @@ mod tests {
         assert_eq!(off, 100);
     }
 
-    /// The record iterators render a live record from its bytes only with a program that
-    /// decoding a record compiled. A miss leaves the record's budget, the chunk's budget and
-    /// the output as they were, and a hit spends no nodes either.
-    #[test]
-    fn cached_records_reuse_decoded_programs_and_miss_for_free() {
-        use crate::evtx_chunk::EvtxChunkData;
+    const PREFIX: &[u8] = b"earlier output";
+
+    fn security_chunk() -> crate::evtx_chunk::EvtxChunkData {
         use crate::evtx_parser::{EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE};
-
-        const PREFIX: &[u8] = b"earlier output";
-
-        /// Renders the chunk's first record as the record iterators do, with a fresh budget.
-        /// Returns whether it rendered, and what it added after `PREFIX`.
-        fn direct<'a>(chunk: &'a EvtxChunk<'a>, json: bool) -> (bool, Vec<u8>) {
-            let raw = chunk.iter_raw().next().unwrap().unwrap();
-            let chunk_budget = ChunkBudget::default();
-            let caches = &mut chunk.render_caches.borrow_mut();
-            let programs = caches.xml.programs.len() + caches.json.programs.len();
-            let mut out = PREFIX.to_vec();
-            let rendered = chunk_budget
-                .render(MAX_RENDER_NODES, &mut out, |budget, out| {
-                    let mut renderer = CompiledRenderer::default();
-                    let rendered =
-                        try_render_cached(&raw, chunk, caches, json, &mut renderer, budget, out);
-                    assert_eq!(budget.nodes.get(), MAX_RENDER_NODES);
-                    rendered
-                })
-                .unwrap();
-            assert_eq!(chunk_budget.nodes.get(), MAX_CHUNK_NODES);
-            let after = caches.xml.programs.len() + caches.json.programs.len();
-            assert_eq!(after, programs, "the direct path compiles nothing");
-            if !rendered {
-                assert_eq!(out, PREFIX);
-                assert_eq!(chunk_budget.out.get(), MAX_CHUNK_OUTPUT);
-            }
-            (rendered, out[PREFIX.len()..].to_vec())
-        }
-
         let file = include_bytes!("../../samples/security.evtx");
         let data = file[EVTX_FILE_HEADER_SIZE..][..EVTX_CHUNK_SIZE].to_vec();
-        let mut data = EvtxChunkData::new(data, false).unwrap();
+        crate::evtx_chunk::EvtxChunkData::new(data, false).unwrap()
+    }
+
+    /// Render the first record from its bytes as the record iterators do.
+    /// Return whether it rendered, the remaining nodes and the full output.
+    fn cached_output<'a>(
+        chunk: &'a EvtxChunk<'a>,
+        json: bool,
+        nodes: usize,
+    ) -> (bool, usize, Vec<u8>) {
+        let raw = chunk.iter_raw().next().unwrap().unwrap();
+        let chunk_budget = ChunkBudget::default();
+        let caches = &mut chunk.render_caches.borrow_mut();
+        let programs = caches.xml.programs.len() + caches.json.programs.len();
+        let (mut out, mut left) = (PREFIX.to_vec(), 0);
+        let rendered = chunk_budget
+            .render(nodes, &mut out, |budget, out| {
+                let mut renderer = CompiledRenderer::default();
+                let rendered =
+                    try_render_cached(&raw, chunk, caches, json, &mut renderer, budget, out);
+                left = budget.nodes.get();
+                rendered
+            })
+            .unwrap();
+        assert_eq!(MAX_CHUNK_NODES - chunk_budget.nodes.get(), nodes - left);
+        let after = caches.xml.programs.len() + caches.json.programs.len();
+        assert_eq!(after, programs, "the direct path compiles nothing");
+        if !rendered {
+            assert_eq!(left, nodes);
+            assert_eq!(out, PREFIX);
+            assert_eq!(chunk_budget.out.get(), MAX_CHUNK_OUTPUT);
+        }
+        (rendered, left, out)
+    }
+
+    #[test]
+    fn cached_records_reuse_decoded_programs_and_miss_for_free() {
+        let mut data = security_chunk();
         let mut chunk = data.parse(Arc::new(ParserSettings::default())).unwrap();
         for json in [false, true] {
-            // No record of this format was decoded yet, so it has no programs.
-            assert_eq!(direct(&chunk, json), (false, Vec::new()));
+            assert!(!cached_output(&chunk, json, MAX_RENDER_NODES).0);
             let record = chunk.iter().next().unwrap().unwrap();
             let decoded = record.render_bytes(json).unwrap().data;
-            // Decoding compiled them, and the record now renders the same from its bytes.
-            assert_eq!(direct(&chunk, json), (true, decoded));
+            // Rendering the decoded record filled the cache. A hit in the
+            // default format costs no nodes.
+            let (rendered, left, out) = cached_output(&chunk, json, MAX_RENDER_NODES);
+            assert!(rendered);
+            assert_eq!(left, MAX_RENDER_NODES);
+            assert_eq!(out, [PREFIX, &decoded].concat());
         }
+    }
+
+    /// Compare the three ways to run a separate-attributes program with
+    /// building the tree, including a rollback during a nested charge.
+    #[test]
+    fn separate_attribute_programs_charge_what_building_the_tree_does() {
+        use crate::binxml::ir::{RecordContent, build_tree_from_binxml_bytes_direct};
+
+        let mut data = security_chunk();
+        let settings = ParserSettings::default().separate_json_attributes(true);
+        let mut chunk = data.parse(Arc::new(settings)).unwrap();
+        let record = chunk.iter().next().unwrap().unwrap();
+        let chunk = record.chunk;
+        let raw = chunk.iter_raw().next().unwrap().unwrap();
+        let RecordContent::Template(content) = &record.content else {
+            panic!("a template record");
+        };
+        // An outer template and a nested one, so that a budget can fail between their charges.
+        assert_eq!(content.nested.len(), 1);
+
+        // What building the tree charges, and what its walk renders.
+        let tree_budget = ChunkBudget::default();
+        let tree_json = record
+            .with_tree(&tree_budget, |tree| {
+                let (budget, mut out) = (Budget::new(0), PREFIX.to_vec());
+                crate::evtx_record::render_tree(tree, &chunk.settings, true, &budget, &mut out)
+                    .unwrap();
+                assert_eq!(
+                    budget.nodes.get(),
+                    MAX_RENDER_NODES,
+                    "the walk itself is free"
+                );
+                out
+            })
+            .unwrap();
+        let cost = MAX_CHUNK_NODES - tree_budget.nodes.get();
+        let budget = |nodes| Budget {
+            nodes: Cell::new(nodes),
+            ..Budget::new(0)
+        };
+        let too_many = Err(too_many_nodes().to_string());
+
+        let cached = |nodes| cached_output(chunk, true, nodes);
+        assert!(!cached(MAX_RENDER_NODES).0, "nothing compiled yet");
+
+        // A decoded record.
+        let decoded = |nodes| {
+            let (budget, mut out) = (budget(nodes), PREFIX.to_vec());
+            let caches = &mut chunk.render_caches.borrow_mut();
+            let rendered =
+                try_render_validated(content, chunk, caches, true, &budget, &mut out).unwrap();
+            let left = budget.nodes.get();
+            let fallback = (!rendered).then(|| {
+                content
+                    .materialize(&chunk.arena, &budget)
+                    .map(drop)
+                    .map_err(|err| err.to_string())
+            });
+            (rendered, left, out, fallback)
+        };
+        assert_eq!(
+            decoded(MAX_RENDER_NODES),
+            (true, MAX_RENDER_NODES - cost, tree_json.clone(), None)
+        );
+        {
+            let caches = chunk.render_caches.borrow();
+            let programs = &caches.json.programs;
+            assert_eq!(programs.len(), 2);
+            assert!(programs.iter().all(|program| program.separate_attributes()));
+        }
+        assert_eq!(decoded(cost), (true, 0, tree_json.clone(), None));
+        // A node short, the nested template's charge fails after the outer one's, and after
+        // output: both roll back, and building the tree then fails from the same budget.
+        let short = (false, cost - 1, PREFIX.to_vec(), Some(too_many.clone()));
+        assert_eq!(decoded(cost - 1), short);
+
+        // The same from the record's bytes.
+        assert_eq!(cached(cost), (true, 0, tree_json.clone()));
+        assert_eq!(
+            cached(MAX_RENDER_NODES),
+            (true, MAX_RENDER_NODES - cost, tree_json.clone())
+        );
+        assert_eq!(cached(cost - 1), (false, cost - 1, PREFIX.to_vec()));
+
+        // The chunk renderer, with a template cache, falls back to building the tree from the
+        // record's bytes, which charges the same.
+        let lone = budget(MAX_RENDER_NODES);
+        let mut cache = IrTemplateCache::with_capacity(0, &chunk.arena);
+        build_tree_from_binxml_bytes_direct(raw.bytes, chunk, &mut cache, &lone).unwrap();
+        assert_eq!(MAX_RENDER_NODES - lone.nodes.get(), cost);
+        let chunk_lane = |nodes| {
+            let (budget, mut out) = (budget(nodes), PREFIX.to_vec());
+            let mut cache = IrTemplateCache::with_capacity(0, &chunk.arena);
+            let mut progs = ProgramCache::<JsonProgram>::default();
+            let mut renderer = CompiledRenderer::default();
+            let cache_ref = Some(&mut cache);
+            let rendered = try_render_compiled(
+                &raw,
+                chunk,
+                cache_ref,
+                &mut progs,
+                &mut renderer,
+                &budget,
+                &mut out,
+            )
+            .unwrap();
+            let left = budget.nodes.get();
+            let fallback = (!rendered).then(|| {
+                build_tree_from_binxml_bytes_direct(raw.bytes, chunk, &mut cache, &budget)
+                    .map(drop)
+                    .map_err(|err| err.to_string())
+            });
+            (rendered, left, out, fallback)
+        };
+        assert_eq!(chunk_lane(cost), (true, 0, tree_json, None));
+        assert_eq!(chunk_lane(cost - 1), short);
     }
 }

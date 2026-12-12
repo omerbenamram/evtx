@@ -335,18 +335,118 @@ fn a_data_named_as_the_attributes_key_keeps_the_attributes() {
     }
 }
 
-/// The record's JSON from the records API and the chunk renderer, which agree, and with
-/// attributes apart, which no template is compiled for.
+/// The record's JSON from the records API and the chunk renderer, which agree, then with
+/// attributes apart (see `separate_everywhere`).
 fn json_and_separate(evtx: &[u8]) -> [String; 2] {
     let [_, json, _, chunk_json] = render_everywhere(evtx).map(Result::unwrap);
     assert_eq!(chunk_json.trim_end(), json);
-    let settings = evtx::ParserSettings::new()
-        .num_threads(1)
-        .separate_json_attributes(true);
-    let mut parser = evtx::EvtxParser::from_buffer(evtx.to_vec())
-        .unwrap()
-        .with_configuration(settings);
-    [json, parser.records_json().next().unwrap().unwrap().data]
+    let [separate]: [String; 1] = separate_everywhere(evtx).try_into().unwrap();
+    [json, separate]
+}
+
+/// Each record's JSON with attributes apart from the records iterator, from a chunk's
+/// records and from the chunk renderer, which agree to the byte. The records iterator renders
+/// a record after the first from its bytes with the programs that decoding one compiled.
+fn separate_everywhere(evtx: &[u8]) -> Vec<String> {
+    let settings = || {
+        evtx::ParserSettings::new()
+            .num_threads(1)
+            .separate_json_attributes(true)
+    };
+    let parser = || {
+        evtx::EvtxParser::from_buffer(evtx.to_vec())
+            .unwrap()
+            .with_configuration(settings())
+    };
+    let iterated: Vec<String> = (parser().records_json())
+        .map(|record| record.unwrap().data)
+        .collect();
+    let mut data = parser().chunks().next().unwrap().unwrap();
+    let mut chunk = data.parse(std::sync::Arc::new(settings())).unwrap();
+    let records: Vec<String> = (chunk.iter())
+        .map(|record| record.unwrap().into_json().unwrap().data)
+        .collect();
+    let rendered = parser().chunks_json_bytes(false).next().unwrap();
+    let chunked: Vec<String> = (rendered.records())
+        .map(|(_, record)| String::from_utf8(record.to_vec()).unwrap())
+        .collect();
+    assert_eq!(records, iterated);
+    assert_eq!(chunked, iterated);
+    iterated
+}
+
+#[test]
+fn attributes_apart_render_alike_everywhere() {
+    // `<Event xmlns="e"><A k="a" s="%0">%1</A><B s="%2"/><C>%3</C><D k="x">%4</D>
+    // <D k="y">%5</D></Event>`, whose values 0 to 3 are optional.
+    let definition = |root: &mut BinXml| {
+        (root.open_with_attributes("Event", true))
+            .attribute("xmlns")
+            .text("e")
+            .close_start();
+        (root.open_with_attributes("A", true))
+            .attribute("k")
+            .text("a")
+            .attribute("s")
+            .optional_substitution(0, 0x01)
+            .close_start()
+            .optional_substitution(1, 0x01)
+            .end_element();
+        (root.open_with_attributes("B", true))
+            .attribute("s")
+            .optional_substitution(2, 0x01)
+            .close_empty();
+        (root.open("C", true).close_start())
+            .optional_substitution(3, 0x01)
+            .end_element();
+        for (k, id, value_type) in [("x", 4, 0x01), ("y", 5, 0x08)] {
+            (root.open_with_attributes("D", true))
+                .attribute("k")
+                .text(k)
+                .close_start()
+                .substitution(id, value_type)
+                .end_element();
+        }
+        root.end_element();
+    };
+    // Every value, or NULL for the first five.
+    let values = |all: bool| {
+        let mut values: Vec<Value> = ["s0", "v1", "s2", "c3", "d4"]
+            .into_iter()
+            .map(|text| {
+                if all {
+                    value(0x01, move |v| {
+                        v.utf16(text);
+                    })
+                } else {
+                    value(0x00, |_| {})
+                }
+            })
+            .collect();
+        values.push(value(0x08, |v| {
+            v.raw(&5u32.to_le_bytes());
+        }));
+        values
+    };
+    let evtx = synthetic_evtx_records(3, |i, record| {
+        record.fragment_header();
+        match i {
+            0 => record.template_instance(&definition, values(true)),
+            _ => record.template_ref(values(i == 2)),
+        };
+        record.eof();
+    });
+    let all = concat!(
+        r#"{"Event_attributes":{"xmlns":"e"},"Event":{"A_attributes":{"k":"a","s":"s0"},"A":"v1","#,
+        r#""B_attributes":{"s":"s2"},"C":"c3","D_attributes":{"k":"x"},"D":"d4","#,
+        r#""D_1_attributes":{"k":"y"},"D_1":5}}"#
+    );
+    // A member whose attributes are written and whose content is empty is its attributes.
+    let nulls = concat!(
+        r#"{"Event_attributes":{"xmlns":"e"},"Event":{"A_attributes":{"k":"a"},"B":null,"#,
+        r#""C":null,"D_attributes":{"k":"x"},"D_1_attributes":{"k":"y"},"D_1":5}}"#
+    );
+    assert_eq!(separate_everywhere(&evtx), [all, nulls, all]);
 }
 
 #[test]

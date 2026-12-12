@@ -403,8 +403,8 @@ mod validated_content_tests {
                 .iter_mut()
                 .find(|value| matches!(value, ValidatedValue::Scalar(BinXmlValue::StringType(_))))
                 .unwrap();
-            // Changing only the retained value proves that neither compiled
-            // rendering nor the separate-attributes fallback re-reads bytes.
+            // Both JSON formats must use the retained value even if the
+            // original record bytes still hold the old value.
             *value = ValidatedValue::Scalar(BinXmlValue::AnsiStringType("validated-substitution"));
             assert!(
                 record
