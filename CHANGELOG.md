@@ -10,6 +10,13 @@ and this project adheres to
 
 ### Added
 
+- `ParserSettings::recover_records(true)`, `Rebuild::recover_records(true)` and
+  `evtx_dump --recover-records` also look for records in a full EVTX chunk whose header
+  signature is damaged. They still report the chunk error. For example, overwriting
+  only the second chunk header of `security.evtx` leaves 86 records recoverable.
+  The rebuild counts them in `sources.slack`. With `--validate-checksums` these chunks
+  remain skipped.
+
 - `evtx_dump --overwrite` replaces the file named by `-f` without prompting. The original
   `--no-confirm-overwrite` spelling still works.
 - `EvtxParser::from_file` loads a log from a `File` that is already open, as

@@ -437,6 +437,33 @@ fn printed(log: &[u8], settings: &ParserSettings) -> (Vec<(u64, String)>, u64) {
 }
 
 #[test]
+fn a_damaged_chunk_header_is_one_chunk_error_even_when_its_records_are_rebuilt() {
+    let log = fixtures::log_with_damaged_chunk_header();
+    for (recover, validate, expected) in [(false, false, 0), (true, true, 0), (true, false, 86)] {
+        let rebuilt = rebuild_evtx(log.clone())
+            .recover_records(recover)
+            .validate_checksums(validate)
+            .write_to_memory()
+            .unwrap();
+        let report = &rebuilt.report;
+        check_balance(report);
+        assert_eq!(report.unreadable_chunks(), 1);
+        assert_eq!(report.records_lost(), 0);
+        assert!(report.is_incomplete());
+        assert_eq!(report.inputs[0].written, expected);
+        let recovered: u64 = report.files().map(|file| file.sources.slack).sum();
+        assert_eq!(recovered, expected);
+        if expected == 0 {
+            assert!(rebuilt.files.is_empty());
+        } else {
+            let files = parse_files(&rebuilt, encoding_rs::WINDOWS_1252);
+            let ids: Vec<_> = files.into_values().flatten().map(|(id, _)| id).collect();
+            assert_eq!(ids, (92..=177).collect::<Vec<_>>());
+        }
+    }
+}
+
+#[test]
 fn every_sample_log_rebuilds_record_by_record() {
     // Each record that the parser prints of a sample log, damaged ones too, is in the rebuilt
     // files once, and renders the same there; nothing else is. The parser's errors are the

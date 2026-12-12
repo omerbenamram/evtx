@@ -7,7 +7,7 @@ use crate::binxml::compiled::{
 };
 use crate::binxml::value_render::ValueRenderer;
 use crate::evtx_chunk::{
-    EVTX_CHUNK_HEADER_SIZE, EvtxChunk, EvtxChunkData, EvtxChunkHeader, RawRecord,
+    ChunkMode, EVTX_CHUNK_HEADER_SIZE, EvtxChunk, EvtxChunkData, EvtxChunkHeader, RawRecord,
 };
 use crate::evtx_file_header::EvtxFileHeader;
 use crate::evtx_record::SerializedEvtxRecord;
@@ -179,13 +179,13 @@ impl<T: Seek> Seek for Reader<T> {
 /// Read and validate a chunk, whether the caller seeks to it or a worker uses its offset.
 fn read_checked_chunk(
     chunk_number: u64,
-    validate_checksums: bool,
+    mode: ChunkMode,
     buffer: &mut Vec<u8>,
     read: impl FnOnce(&mut Vec<u8>) -> std::result::Result<(), ChunkError>,
 ) -> Result<Option<EvtxChunkData>> {
     trace!("Reading chunk number `{}`", chunk_number);
     read(buffer).map_err(|err| EvtxError::chunk(chunk_number, err))?;
-    chunk_from_bytes(buffer, chunk_number, validate_checksums)
+    chunk_from_bytes(buffer, chunk_number, mode)
 }
 
 /// Check chunk `chunk_number` in `buffer`. A nonempty chunk takes the buffer. Empty
@@ -194,7 +194,7 @@ fn read_checked_chunk(
 pub(crate) fn chunk_from_bytes(
     buffer: &mut Vec<u8>,
     chunk_number: u64,
-    validate_checksum: bool,
+    mode: ChunkMode,
 ) -> Result<Option<EvtxChunkData>> {
     let amount_read = buffer.len();
 
@@ -207,7 +207,7 @@ pub(crate) fn chunk_from_bytes(
         return Ok(None);
     }
 
-    let mut chunk = EvtxChunkData::new(std::mem::take(buffer), validate_checksum)
+    let mut chunk = EvtxChunkData::read(std::mem::take(buffer), mode)
         .map_err(|e| EvtxError::chunk(chunk_number, e))?;
     chunk.number = Some(chunk_number);
     if amount_read < EVTX_CHUNK_SIZE {
@@ -222,17 +222,23 @@ pub(crate) fn chunk_from_bytes(
 /// Finds the first chunk of `data`, an EVTX file with `whole_chunks` whole chunks after its
 /// header, whose number is in `numbers`: returns it, or the error reading it, with its number.
 /// Chunks of zeros are skipped. A chunk that can't be read or parsed is an error, unless it is
-/// past the whole chunks and is not a chunk: then the file ends. With `validate_checksums`, a
-/// chunk whose CRC32s do not match is an error.
+/// past the whole chunks and is not a chunk: then the file ends. In recovery mode a full
+/// chunk with bad magic defers the error to the record iterator.
 pub(crate) fn find_next_chunk<T: Read + Seek + ?Sized>(
     data: &mut T,
     numbers: std::ops::Range<u64>,
     whole_chunks: u64,
-    validate_checksums: bool,
+    mode: ChunkMode,
     buffer: &mut Vec<u8>,
 ) -> Option<(Result<EvtxChunkData>, u64)> {
     for chunk_number in numbers {
-        let chunk = read_checked_chunk(chunk_number, validate_checksums, buffer, |bytes| {
+        // Bytes past the last known whole chunk need a valid header to identify them.
+        let mode = if mode == ChunkMode::Recover && chunk_number >= whole_chunks {
+            ChunkMode::Read
+        } else {
+            mode
+        };
+        let chunk = read_checked_chunk(chunk_number, mode, buffer, |bytes| {
             read_chunk_into(data, chunk_number, bytes)
         });
         match chunk {
@@ -287,17 +293,15 @@ impl ChunkSource {
     fn into_chunk(
         self,
         chunk_number: u64,
-        validate_checksums: bool,
+        mode: ChunkMode,
         buffer: &mut Vec<u8>,
     ) -> Option<Result<EvtxChunkData>> {
         match self {
             ChunkSource::Read(chunk) => Some(chunk),
-            ChunkSource::File(file) => {
-                read_checked_chunk(chunk_number, validate_checksums, buffer, |bytes| {
-                    read_chunk_at(&file, chunk_number, bytes)
-                })
-                .transpose()
-            }
+            ChunkSource::File(file) => read_checked_chunk(chunk_number, mode, buffer, |bytes| {
+                read_chunk_at(&file, chunk_number, bytes)
+            })
+            .transpose(),
         }
     }
 }
@@ -355,7 +359,7 @@ where
     I: ChunkInput<T>,
 {
     let schedule = Arc::clone(&settings);
-    let validate_checksums = settings.validate_checksums;
+    let mode = settings.chunk_mode();
     let program_store = Arc::new(crate::binxml::compiled::ProgramStore::default());
     // Parse chunk `chunk_number` into the reused arena of `scratch` and build its payload.
     let work =
@@ -450,8 +454,7 @@ where
                 let work = work.clone();
                 spawn(move || {
                     let batch = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let chunk =
-                            source.into_chunk(chunk_number, validate_checksums, &mut scratch.data);
+                        let chunk = source.into_chunk(chunk_number, mode, &mut scratch.data);
                         let Some(chunk_res) = chunk else {
                             return ChunkBatch {
                                 payload: None,
@@ -987,6 +990,8 @@ impl ParserSettings {
         self
     }
 
+    /// Skip chunks with invalid checksums or unreadable headers, even when
+    /// [`recover_records`](Self::recover_records) is enabled.
     pub fn validate_checksums(mut self, validate_checksums: bool) -> Self {
         self.validate_checksums = validate_checksums;
 
@@ -1010,6 +1015,10 @@ impl ParserSettings {
     /// or render, that fails to convert to a string or JSON value, or whose
     /// [`EvtxParser::serialized_records`] callback returns an error, and look for other records
     /// inside the bytes it claimed. `evtx_dump --recover-records` marks them in its output.
+    ///
+    /// A full chunk with an unreadable header yields its error first, then the records
+    /// whose data and template definitions are intact. [`validate_checksums`](Self::validate_checksums)
+    /// skips such a chunk entirely.
     ///
     /// ```rust
     /// # use evtx::{EvtxParser, ParserSettings};
@@ -1089,6 +1098,10 @@ impl ParserSettings {
 
     pub(crate) fn get_num_threads(&self) -> usize {
         self.num_threads
+    }
+
+    pub(crate) fn chunk_mode(&self) -> ChunkMode {
+        ChunkMode::new(self.validate_checksums, self.recover_records)
     }
 
     pub(crate) fn should_recover_records(&self) -> bool {
@@ -1218,7 +1231,7 @@ impl<T: ReadSeek> EvtxParser<T> {
                 &mut self.data,
                 cursor.next..end,
                 self.calculated_chunk_count,
-                self.config.validate_checksums,
+                self.config.chunk_mode(),
                 buffer,
             ) {
                 cursor.next = chunk_number.checked_add(1)?;
@@ -1264,8 +1277,10 @@ impl<T: ReadSeek> EvtxParser<T> {
     /// Return an iterator over all the chunks, in record order: from the chunk that holds the
     /// oldest records to the end of the file, then from the start of the file, as Windows reads
     /// a log that has wrapped around.
-    /// Each chunk supports iterating over it's records in their un-serialized state
-    /// (before they are converted to XML or JSON).
+    /// Each chunk lets you iterate over its records before conversion to XML or JSON.
+    /// With [record recovery](ParserSettings::recover_records), a full chunk with a
+    /// damaged header has no live records. Its record iterator yields the header error
+    /// before any recovered records.
     pub fn chunks(&mut self) -> IterChunks<'_, T> {
         let cursor = ChunkCursor::at(self.oldest_chunk());
         IterChunks {
@@ -1276,8 +1291,6 @@ impl<T: ReadSeek> EvtxParser<T> {
 
     /// Consumes the parser, returning an iterator over all the chunks, in record order (see
     /// [`Self::chunks`]).
-    /// Each chunk supports iterating over it's records in their un-serialized state
-    /// (before they are converted to XML or JSON).
     pub fn into_chunks(mut self) -> IntoIterChunks<T> {
         let cursor = ChunkCursor::at(self.oldest_chunk());
         IntoIterChunks {

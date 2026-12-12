@@ -808,11 +808,11 @@ fn parser_args() -> [Arg; 5] {
         Arg::new("validate-checksums")
             .long("validate-checksums")
             .action(ArgAction::SetTrue)
-            .help("Skip chunks with invalid checksums. This can omit records from logs that were not closed cleanly."),
+            .help("Skip chunks with invalid checksums or unreadable headers, even with --recover-records. This can omit records from logs that were not closed cleanly."),
         Arg::new("recover-records")
             .long("recover-records")
             .action(ArgAction::SetTrue)
-            .help("Also read deleted or stale records in cleared chunks and chunk slack. Off by default."),
+            .help("Also read deleted or stale records from cleared chunks and slack, and intact records from full chunks with damaged headers. Off by default."),
         Arg::new("ansi-codec")
             .long("ansi-codec")
             .value_parser(parse_ansi_codec)
