@@ -380,11 +380,11 @@ impl ChunkRead {
     /// of lone records is never checked: the carve wrote its header and CRC32s, which say
     /// nothing of the source, and the records left out of it make its events CRC32 stale.
     pub(crate) fn parse(
-        self,
+        mut self,
         validate_checksums: bool,
     ) -> (crate::err::Result<Option<EvtxChunkData>>, LeftOutRecords) {
         let validate = validate_checksums && !self.lone;
-        let chunk = crate::evtx_parser::chunk_from_bytes(self.bytes, self.number, validate);
+        let chunk = crate::evtx_parser::chunk_from_bytes(&mut self.bytes, self.number, validate);
         (chunk, self.left_out)
     }
 }
@@ -631,7 +631,11 @@ impl<R: Read + Seek> CarvedEvtx<R> {
     /// file returns, and for a chunk of lone records, the records left out of it. A chunk of
     /// lone records is written again each time. An error reading the source is an error about
     /// the chunk.
-    pub(crate) fn read_chunk(&mut self, index: usize) -> crate::err::Result<ChunkRead> {
+    pub(crate) fn read_chunk(
+        &mut self,
+        index: usize,
+        buffer: &mut Vec<u8>,
+    ) -> crate::err::Result<ChunkRead> {
         let number = index as u64;
         if let Some(lone) = index.checked_sub(self.chunks.len()) {
             let (bytes, left_out) = self
@@ -644,12 +648,12 @@ impl<R: Read + Seek> CarvedEvtx<R> {
                 left_out: LeftOutRecords(left_out),
             });
         }
-        let mut bytes = vec![0u8; EVTX_CHUNK_SIZE];
-        self.read_carved(index, 0, &mut bytes)
+        buffer.resize(EVTX_CHUNK_SIZE, 0);
+        self.read_carved(index, 0, buffer)
             .map_err(|err| EvtxError::chunk(number, ChunkError::FailedToReadChunk(err)))?;
         Ok(ChunkRead {
             number,
-            bytes,
+            bytes: std::mem::take(buffer),
             lone: false,
             left_out: LeftOutRecords::default(),
         })
@@ -681,11 +685,11 @@ impl<R: Read + Seek> CarvedEvtx<R> {
         let validate = settings.validate_checksums;
         let count = self.chunk_count();
         let mut order = (oldest..count).chain(0..oldest);
-        let chunks = std::iter::from_fn(move || {
+        let chunks = move |buffer: &mut Vec<u8>| {
             loop {
                 let n = order.next()?;
                 let number = n as u64;
-                let (chunk, left_out) = match self.read_chunk(n) {
+                let (chunk, left_out) = match self.read_chunk(n, buffer) {
                     Ok(read) => read.parse(validate),
                     Err(err) => (Err(err), LeftOutRecords::default()),
                 };
@@ -695,7 +699,7 @@ impl<R: Read + Seek> CarvedEvtx<R> {
                     Err(err) => return Some((Err(err), number, left_out)),
                 }
             }
-        });
+        };
         Ok(crate::evtx_parser::rendered_chunks_over(
             Arc::new(settings),
             chunks,

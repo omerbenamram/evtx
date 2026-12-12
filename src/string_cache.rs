@@ -1,10 +1,63 @@
+use std::cell::OnceCell;
+use std::fmt;
+
+use ahash::AHashMap;
+use log::{trace, warn};
+
 use crate::ChunkOffset;
 use crate::binxml::name::{BinXmlName, read_name_link};
 use crate::err::DeserializationResult;
 use crate::utils::ByteCursor;
 
-use ahash::AHashMap;
-use log::{trace, warn};
+/// A chunk's string table, read the first time a record looks up a name in it. Records
+/// rendered from programs compiled in other chunks often never do.
+pub(crate) struct LazyStringCache<'chunk> {
+    data: &'chunk [u8],
+    offsets: &'chunk [ChunkOffset],
+    cache: OnceCell<StringCache>,
+}
+
+impl<'chunk> LazyStringCache<'chunk> {
+    /// The table of `data`, whose buckets are `offsets`. When a logger can show its warnings,
+    /// it is read now, so that they come when the chunk is opened, as they always did.
+    pub(crate) fn new(data: &'chunk [u8], offsets: &'chunk [ChunkOffset]) -> Self {
+        Self::with_eager(data, offsets, log::max_level() >= log::Level::Warn)
+    }
+
+    pub(crate) fn with_eager(
+        data: &'chunk [u8],
+        offsets: &'chunk [ChunkOffset],
+        eager: bool,
+    ) -> Self {
+        let table = LazyStringCache {
+            data,
+            offsets,
+            cache: OnceCell::new(),
+        };
+        if eager {
+            table
+                .cache
+                .get_or_init(|| StringCache::populate(data, offsets));
+        }
+        table
+    }
+
+    fn cache(&self) -> &StringCache {
+        // Keep a deferred read quiet even if logging has since been enabled.
+        self.cache
+            .get_or_init(|| StringCache::read(self.data, self.offsets, false))
+    }
+
+    pub(crate) fn get_cached_string(&self, offset: ChunkOffset) -> Option<&BinXmlName> {
+        self.cache().get_cached_string(offset)
+    }
+}
+
+impl fmt::Debug for LazyStringCache<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.cache(), f)
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct StringCache(AHashMap<ChunkOffset, BinXmlName>);
@@ -13,13 +66,23 @@ impl StringCache {
     /// Read the names of the chunk's string table: `offsets` are its buckets, each the offset
     /// of a chain of names.
     pub(crate) fn populate(data: &[u8], offsets: &[ChunkOffset]) -> Self {
-        let mut cache = AHashMap::new();
+        Self::read(data, offsets, true)
+    }
+
+    /// Like [`StringCache::populate`], with a switch for warnings and trace messages.
+    fn read(data: &[u8], offsets: &[ChunkOffset], log: bool) -> Self {
+        // Room for about two names in each used bucket, so that the map rarely grows. There
+        // are 64 buckets at most, which bounds the initial reservation at 128 entries.
+        let used = offsets.iter().filter(|&&offset| offset > 0).count();
+        let mut cache = AHashMap::with_capacity(used * 2);
 
         for &offset in offsets.iter().filter(|&&offset| offset > 0) {
             // The cache only saves decoding a name again: a name that isn't in it is read
             // from the chunk when a record uses it. So a damaged bucket ends its own chain
             // and nothing else, and the records that don't use its names are unaffected.
-            if let Err(err) = Self::read_chain(data, offset, &mut cache) {
+            if let Err(err) = Self::read_chain(data, offset, &mut cache, log)
+                && log
+            {
                 warn!("String table chain at offset {offset} is damaged: {err}");
             }
         }
@@ -33,6 +96,7 @@ impl StringCache {
         data: &[u8],
         offset: ChunkOffset,
         cache: &mut AHashMap<ChunkOffset, BinXmlName>,
+        log: bool,
     ) -> DeserializationResult<()> {
         let mut cursor = ByteCursor::with_pos(data, offset as usize)?;
 
@@ -43,7 +107,9 @@ impl StringCache {
 
             cache.insert(string_position, name);
 
-            trace!("\tNext string will be at {:?}", next_string);
+            if log {
+                trace!("\tNext string will be at {:?}", next_string);
+            }
 
             match next_string {
                 // A string read already ends the chain: the strings after it were read with
@@ -114,5 +180,29 @@ mod tests {
             assert_eq!(cache.get_cached_string(offset).unwrap().as_str(), name);
         }
         assert!(cache.get_cached_string(80).is_none());
+    }
+
+    #[test]
+    fn the_lazy_table_is_read_on_the_first_lookup_and_then_reused() {
+        let mut data = vec![0; 128];
+        write_entry(&mut data, 16, 48, "A");
+        write_entry(&mut data, 48, 0, "B");
+        let offsets = [16, 0];
+
+        let lazy = LazyStringCache::with_eager(&data, &offsets, false);
+        assert!(lazy.cache.get().is_none());
+        let first = lazy.get_cached_string(48).unwrap();
+        assert_eq!(first.as_str(), "B");
+        assert!(lazy.cache.get().is_some());
+        assert!(std::ptr::eq(first, lazy.get_cached_string(48).unwrap()));
+        assert_eq!(lazy.get_cached_string(16).unwrap().as_str(), "A");
+        assert!(lazy.get_cached_string(80).is_none());
+        assert_eq!(
+            format!("{lazy:?}"),
+            format!("{:?}", lazy.cache.get().unwrap())
+        );
+
+        let eager = LazyStringCache::with_eager(&data, &offsets, true);
+        assert_eq!(eager.cache.get().unwrap().0.len(), 2);
     }
 }

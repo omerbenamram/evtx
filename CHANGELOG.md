@@ -10,6 +10,10 @@ and this project adheres to
 
 ### Added
 
+- `EvtxParser::from_file` loads a log from a `File` that is already open, as
+  `EvtxParser::from_read_seek` does, and lets its worker threads read the file (see Changed).
+  It reads the file header at the file's position but every chunk at its offset from the start
+  of the file, so pass a file that is positioned at its start.
 - `evtx_dump --carve` and `CarvedEvtx` put together a chunk that is split across fragments of
   its file, raw or NTFS-compressed, when the join is proven. Before, such a chunk kept only its
   records up to the break, and the rest came out, if at all, as lone records without their
@@ -224,6 +228,50 @@ and this project adheres to
 
 ### Changed
 
+- A chunk reads the names of its string table the first time a record looks one up, instead of
+  when the chunk is opened, so a chunk whose records all render from programs compiled in other
+  chunks never reads it. While a logger shows warnings, the table is still read when the chunk
+  is opened, so its warnings come at the same time as before. Names in plain ASCII, the usual
+  case, also decode faster.
+- On Unix, with more than one thread, the worker threads read the whole chunks of a regular
+  file opened with `EvtxParser::from_path` or `EvtxParser::from_file` themselves, at their
+  offsets, instead of waiting for one thread to read each chunk. They read through the parser's
+  own handle to the file without moving its position, and the parser opens no other handle to
+  it. `evtx_dump` reads its input this way, also when it copies stdin to a temporary file.
+  Records and errors come in the same order as before. Other readers and platforms read
+  as before.
+- The XML and JSON record iterators now render repeated templates directly from the
+  record bytes when the same chunk already has a compiled template. The decoder also
+  checks the types of complete substitution descriptors together.
+
+- The parser does less work when rendering templates as XML and JSON. It skips the search
+  for nested elements when a template instance contains only scalar values. The chunk renderer
+  also reuses checks on repeated value descriptors while reading each record's own values.
+
+- The renderer formats single-digit integers and hexadecimal values faster.
+  It also finds the end of UTF-16 strings four code units at a time.
+
+- XML and JSON rendering is faster for records that start like the record before them,
+  such as the `System` element of most logs. When a record has the same template and value
+  types as the record before it, and only fixed-width values or SIDs before its event data, the
+  renderer copies the earlier record's text up to the event data and formats again only the
+  values that changed. The output is unchanged.
+
+- XML and JSON rendering can be faster when UTF-16 strings repeat within a chunk.
+  For strings of 9 to 96 code units, compiled templates can reuse up to 96 bytes of
+  rendered text per string. The output is unchanged.
+
+- XML and JSON rendering is faster for short ASCII values that need no escaping
+  and for templates with many short pieces of fixed text.
+
+- The record iterators and `evtx_dump` now reuse a 64 KiB input buffer alongside each
+  parse arena. After a full chunk passes validation, the next read can skip allocating
+  and zeroing a buffer. `chunks()` and `into_chunks()` still return independently owned chunks.
+
+- `evtx_dump --separate-json-attributes` and the matching library setting now render
+  simple templates directly in JSON. Records with ambiguous keys, arrays or complex
+  nesting still use the record tree. The output and resource limits stay the same.
+
 - The chunks that `evtx_dump --carve` builds for records outside every chunk now also fill the
   chunk's template table, pad each record to a multiple of 8 bytes, and leave the last 8 bytes of
   the chunk free, as Windows does. The records they hold do not change. libevtx read some of the
@@ -263,6 +311,11 @@ and this project adheres to
 - `Rebuild::new()` and `Rebuild::default()` now use the same automatic parallelism as
   `.threads(0)`. Inside a Rayon worker, a rebuild parses chunks on that worker so several
   rebuilds cannot leave the whole pool waiting for work queued on the same pool.
+- With `recover_records` enabled, the record iterators now look for records inside a
+  recovered record that failed to render, as `evtx_dump` and rebuild already do. They
+  also resume scanning after a failed string or JSON conversion or an error from a
+  `serialized_records` callback. The callback can now see records whose bytes overlap.
+  Any side effects of earlier calls remain.
 
 ## [0.16.1 - 2026-12-05]
 

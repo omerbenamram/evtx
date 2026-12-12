@@ -512,7 +512,8 @@ fn test_elements_depending_on_null_values_are_left_out() {
             .eof();
     });
 
-    // `--separate-json-attributes` renders through the tree walker, which must agree.
+    // `--separate-json-attributes` changes nothing for a template without attributes, whether
+    // a compiled program or the tree walker renders the record.
     let tree_json = |id| {
         let settings = ParserSettings::new()
             .num_threads(1)

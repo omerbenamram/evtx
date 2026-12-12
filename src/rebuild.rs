@@ -1023,7 +1023,7 @@ enum CarveSlot<'a> {
 
 /// What the rebuild needs of a carve.
 trait Carve {
-    fn read_chunk(&mut self, index: usize) -> EvtxResult<ChunkRead>;
+    fn read_chunk(&mut self, index: usize, buffer: &mut Vec<u8>) -> EvtxResult<ChunkRead>;
     /// Where the records of each chunk were found, unless they are in its slack.
     fn chunk_sources(&self) -> Vec<RecordSource>;
     fn unreadable_bytes(&self) -> u64;
@@ -1032,8 +1032,8 @@ trait Carve {
 }
 
 impl<R: Read + Seek> Carve for CarvedEvtx<R> {
-    fn read_chunk(&mut self, index: usize) -> EvtxResult<ChunkRead> {
-        CarvedEvtx::read_chunk(self, index)
+    fn read_chunk(&mut self, index: usize, buffer: &mut Vec<u8>) -> EvtxResult<ChunkRead> {
+        CarvedEvtx::read_chunk(self, index, buffer)
     }
 
     fn chunk_sources(&self) -> Vec<RecordSource> {
@@ -1058,8 +1058,8 @@ impl<R: Read + Seek> Carve for CarvedEvtx<R> {
 }
 
 impl<C: Carve + ?Sized> Carve for &mut C {
-    fn read_chunk(&mut self, index: usize) -> EvtxResult<ChunkRead> {
-        (**self).read_chunk(index)
+    fn read_chunk(&mut self, index: usize, buffer: &mut Vec<u8>) -> EvtxResult<ChunkRead> {
+        (**self).read_chunk(index, buffer)
     }
 
     fn chunk_sources(&self) -> Vec<RecordSource> {
@@ -1931,6 +1931,7 @@ impl FirstRead<'_, '_> {
         inputs: &mut [Input<'_>],
         reading: &mut EvtxReading,
         validate_checksums: bool,
+        buffer: &mut Vec<u8>,
     ) -> Option<ReadChunk> {
         let Input::Evtx(input) = &mut inputs[reading.input] else {
             return None;
@@ -1941,6 +1942,7 @@ impl FirstRead<'_, '_> {
             reading.next..u64::MAX,
             reading.whole_chunks,
             validate_checksums,
+            buffer,
         )?;
         reading.next = number.saturating_add(1);
         reading.found = true;
@@ -1955,7 +1957,11 @@ impl FirstRead<'_, '_> {
     /// The next chunk of the carve being read. A chunk of lone records is kept to be read
     /// again from memory, while there is room for it: a carve writes such a chunk anew each
     /// time it is read, which costs more than a copy.
-    fn next_carve(&mut self, reading: &mut CarveReading) -> Option<ReadChunk> {
+    fn next_carve(
+        &mut self,
+        reading: &mut CarveReading,
+        buffer: &mut Vec<u8>,
+    ) -> Option<ReadChunk> {
         let carved = self.inputs[reading.input].carve()?;
         loop {
             let &source = reading.sources.get(reading.next)?;
@@ -1965,7 +1971,7 @@ impl FirstRead<'_, '_> {
                 input: reading.input as u16,
                 chunk: number as u64,
             };
-            let (chunk, left_out) = match carved.read_chunk(number) {
+            let (chunk, left_out) = match carved.read_chunk(number, buffer) {
                 Ok(read) => {
                     if read.is_lone() && self.seeds.len() < self.max_seeds {
                         let (data, left_out) = (read.bytes().to_vec(), read.left_out().clone());
@@ -2027,6 +2033,31 @@ impl FirstRead<'_, '_> {
             });
         }
     }
+
+    fn next_chunk(&mut self, buffer: &mut Vec<u8>) -> Option<ReadChunk> {
+        loop {
+            let Some(mut reading) = self.reading.take() else {
+                let number = self.next_input;
+                if number == self.inputs.len() {
+                    return None;
+                }
+                self.next_input += 1;
+                self.reading = self.start(number);
+                continue;
+            };
+            let chunk = match &mut reading {
+                Reading::Evtx(evtx) => {
+                    Self::next_evtx(self.inputs, evtx, self.validate_checksums, buffer)
+                }
+                Reading::Carve(carve) => self.next_carve(carve, buffer),
+            };
+            if chunk.is_some() {
+                self.reading = Some(reading);
+                return chunk;
+            }
+            self.finish(reading);
+        }
+    }
 }
 
 /// Opens an EVTX input and reads its file header. Returns how many whole chunks follow the
@@ -2067,33 +2098,6 @@ fn start_evtx(input: &mut EvtxInput<'_>) -> EvtxResult<(u64, bool)> {
         }
     };
     Ok((chunk_data / EVTX_CHUNK_SIZE as u64, damaged))
-}
-
-impl Iterator for FirstRead<'_, '_> {
-    type Item = ReadChunk;
-
-    fn next(&mut self) -> Option<ReadChunk> {
-        loop {
-            let Some(mut reading) = self.reading.take() else {
-                let number = self.next_input;
-                if number == self.inputs.len() {
-                    return None;
-                }
-                self.next_input += 1;
-                self.reading = self.start(number);
-                continue;
-            };
-            let chunk = match &mut reading {
-                Reading::Evtx(evtx) => Self::next_evtx(self.inputs, evtx, self.validate_checksums),
-                Reading::Carve(carve) => self.next_carve(carve),
-            };
-            if chunk.is_some() {
-                self.reading = Some(reading);
-                return chunk;
-            }
-            self.finish(reading);
-        }
-    }
 }
 
 /// `err` and each error under it, joined with `: `.
@@ -2147,7 +2151,7 @@ fn index_inputs(
     let settings = rebuild_parallelism(settings);
     let chunks = chunk_pipeline_over(
         Arc::new(settings),
-        &mut read,
+        |buffer: &mut Vec<u8>| read.next_chunk(buffer),
         |err, tag: ChunkTag| Err((err, tag)),
         move |chunk, tag| Ok(index_chunk(chunk, &key, tag)),
     );
@@ -2783,7 +2787,9 @@ impl ChunkCache {
             input @ Input::Carve(_) => {
                 let chunk = usize::try_from(place.chunk).unwrap_or(usize::MAX);
                 let read = match input.carve() {
-                    Some(carved) => carved.read_chunk(chunk).map_err(read_error),
+                    Some(carved) => carved
+                        .read_chunk(chunk, &mut Vec::new())
+                        .map_err(read_error),
                     None => Err(io::Error::other("the carve was not created")),
                 };
                 return read

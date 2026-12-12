@@ -707,6 +707,10 @@ pub(crate) struct ValidatedInstance<'a> {
     pub(crate) template: Rc<IrTree<'a>>,
     pub(crate) stats: TemplateStats,
     pub(crate) has_arrays: bool,
+    /// Some value is a `ValidatedValue::Template`.
+    pub(crate) has_templates: bool,
+    /// Some value is a `ValidatedValue::Fragment`.
+    pub(crate) has_fragments: bool,
     pub(crate) values: Vec<ValidatedValue<'a>>,
 }
 
@@ -759,12 +763,8 @@ fn materialize_instance<'a>(
     if instance.stats.repeats_data_names {
         arena.mark_repeated_names();
     }
-    let has_templates = instance
-        .values
-        .iter()
-        .any(|v| matches!(v, ValidatedValue::Template(_)));
     let resolved;
-    let values: &[ValidatedValue<'a>] = if has_templates {
+    let values: &[ValidatedValue<'a>] = if instance.has_templates {
         let mut copy = IrVec::with_capacity_in(instance.values.len(), bump);
         for value in &instance.values {
             copy.push(match value {
@@ -854,6 +854,8 @@ fn validate_tpl_instance<'a>(
         .map(ValidatedValue::Scalar)
         .collect();
     let mut has_arrays = false;
+    let mut has_templates = false;
+    let mut has_fragments = false;
     for value in &mut values {
         let ValidatedValue::Scalar(scalar) = value else {
             unreachable!()
@@ -873,6 +875,7 @@ fn validate_tpl_instance<'a>(
             let child =
                 validate_tpl_instance(inner, chunk, cache, frags, Some(nested), depth + 1, budget)?;
             *value = ValidatedValue::Template(nested.len());
+            has_templates = true;
             nested.push(child);
             continue;
         }
@@ -892,6 +895,7 @@ fn validate_tpl_instance<'a>(
         *value = if roots.first.is_none() {
             ValidatedValue::Scalar(BinXmlValue::NullType)
         } else {
+            has_fragments = true;
             ValidatedValue::Fragment(roots.into_slice(src.bump))
         };
     }
@@ -900,6 +904,8 @@ fn validate_tpl_instance<'a>(
         template,
         stats,
         has_arrays,
+        has_templates,
+        has_fragments,
         values,
     })
 }
@@ -1029,6 +1035,18 @@ pub(crate) struct TemplateStats {
 }
 
 impl TemplateStats {
+    /// What [`materialize_instance`] charges for an instance of `tree` when that is all it
+    /// charges for the template: one with no BinXML values or shared elements, no value used
+    /// twice and no literal arrays. `None` for any other. The separate-attributes programs
+    /// charge this without building the tree.
+    pub(crate) fn simple_clone_cost(tree: &IrTree<'_>) -> Option<usize> {
+        if tree.arena().spliced() || tree.arena().shared() {
+            return None;
+        }
+        let stats = Self::of(tree).ok()?;
+        (!stats.reuses_value && !stats.has_literal_array).then_some(stats.nodes)
+    }
+
     /// Fails for a template with an element in more than [`MAX_ELEMENT_DEPTH`] others, as in one
     /// stream. One stream can't nest them deeper, but a BinXML value in a template is a stream of
     /// its own, which can hold instances, and compiling a template recurses once per level.

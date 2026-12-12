@@ -335,18 +335,118 @@ fn a_data_named_as_the_attributes_key_keeps_the_attributes() {
     }
 }
 
-/// The record's JSON from the records API and the chunk renderer, which agree, and with
-/// attributes apart, which no template is compiled for.
+/// The record's JSON from the records API and the chunk renderer, which agree, then with
+/// attributes apart (see `separate_everywhere`).
 fn json_and_separate(evtx: &[u8]) -> [String; 2] {
     let [_, json, _, chunk_json] = render_everywhere(evtx).map(Result::unwrap);
     assert_eq!(chunk_json.trim_end(), json);
-    let settings = evtx::ParserSettings::new()
-        .num_threads(1)
-        .separate_json_attributes(true);
-    let mut parser = evtx::EvtxParser::from_buffer(evtx.to_vec())
-        .unwrap()
-        .with_configuration(settings);
-    [json, parser.records_json().next().unwrap().unwrap().data]
+    let [separate]: [String; 1] = separate_everywhere(evtx).try_into().unwrap();
+    [json, separate]
+}
+
+/// Each record's JSON with attributes apart from the records iterator, from a chunk's
+/// records and from the chunk renderer, which agree to the byte. The records iterator renders
+/// a record after the first from its bytes with the programs that decoding one compiled.
+fn separate_everywhere(evtx: &[u8]) -> Vec<String> {
+    let settings = || {
+        evtx::ParserSettings::new()
+            .num_threads(1)
+            .separate_json_attributes(true)
+    };
+    let parser = || {
+        evtx::EvtxParser::from_buffer(evtx.to_vec())
+            .unwrap()
+            .with_configuration(settings())
+    };
+    let iterated: Vec<String> = (parser().records_json())
+        .map(|record| record.unwrap().data)
+        .collect();
+    let mut data = parser().chunks().next().unwrap().unwrap();
+    let mut chunk = data.parse(std::sync::Arc::new(settings())).unwrap();
+    let records: Vec<String> = (chunk.iter())
+        .map(|record| record.unwrap().into_json().unwrap().data)
+        .collect();
+    let rendered = parser().chunks_json_bytes(false).next().unwrap();
+    let chunked: Vec<String> = (rendered.records())
+        .map(|(_, record)| String::from_utf8(record.to_vec()).unwrap())
+        .collect();
+    assert_eq!(records, iterated);
+    assert_eq!(chunked, iterated);
+    iterated
+}
+
+#[test]
+fn attributes_apart_render_alike_everywhere() {
+    // `<Event xmlns="e"><A k="a" s="%0">%1</A><B s="%2"/><C>%3</C><D k="x">%4</D>
+    // <D k="y">%5</D></Event>`, whose values 0 to 3 are optional.
+    let definition = |root: &mut BinXml| {
+        (root.open_with_attributes("Event", true))
+            .attribute("xmlns")
+            .text("e")
+            .close_start();
+        (root.open_with_attributes("A", true))
+            .attribute("k")
+            .text("a")
+            .attribute("s")
+            .optional_substitution(0, 0x01)
+            .close_start()
+            .optional_substitution(1, 0x01)
+            .end_element();
+        (root.open_with_attributes("B", true))
+            .attribute("s")
+            .optional_substitution(2, 0x01)
+            .close_empty();
+        (root.open("C", true).close_start())
+            .optional_substitution(3, 0x01)
+            .end_element();
+        for (k, id, value_type) in [("x", 4, 0x01), ("y", 5, 0x08)] {
+            (root.open_with_attributes("D", true))
+                .attribute("k")
+                .text(k)
+                .close_start()
+                .substitution(id, value_type)
+                .end_element();
+        }
+        root.end_element();
+    };
+    // Every value, or NULL for the first five.
+    let values = |all: bool| {
+        let mut values: Vec<Value> = ["s0", "v1", "s2", "c3", "d4"]
+            .into_iter()
+            .map(|text| {
+                if all {
+                    value(0x01, move |v| {
+                        v.utf16(text);
+                    })
+                } else {
+                    value(0x00, |_| {})
+                }
+            })
+            .collect();
+        values.push(value(0x08, |v| {
+            v.raw(&5u32.to_le_bytes());
+        }));
+        values
+    };
+    let evtx = synthetic_evtx_records(3, |i, record| {
+        record.fragment_header();
+        match i {
+            0 => record.template_instance(&definition, values(true)),
+            _ => record.template_ref(values(i == 2)),
+        };
+        record.eof();
+    });
+    let all = concat!(
+        r#"{"Event_attributes":{"xmlns":"e"},"Event":{"A_attributes":{"k":"a","s":"s0"},"A":"v1","#,
+        r#""B_attributes":{"s":"s2"},"C":"c3","D_attributes":{"k":"x"},"D":"d4","#,
+        r#""D_1_attributes":{"k":"y"},"D_1":5}}"#
+    );
+    // A member whose attributes are written and whose content is empty is its attributes.
+    let nulls = concat!(
+        r#"{"Event_attributes":{"xmlns":"e"},"Event":{"A_attributes":{"k":"a"},"B":null,"#,
+        r#""C":null,"D_attributes":{"k":"x"},"D_1_attributes":{"k":"y"},"D_1":5}}"#
+    );
+    assert_eq!(separate_everywhere(&evtx), [all, nulls, all]);
 }
 
 #[test]
@@ -564,23 +664,26 @@ fn a_numeric_array_of_one_item_is_a_number_as_the_items_of_longer_ones_are() {
     assert_eq!(record(0x94, 4, 2), two(r#""0x1""#));
 }
 
+fn pair_template(root: &mut BinXml, first_type: u8, second_type: u8) {
+    root.open("Event", true).close_start();
+    for (id, (name, ty)) in [("A", first_type), ("B", second_type)]
+        .into_iter()
+        .enumerate()
+    {
+        root.open(name, true)
+            .close_start()
+            .substitution(id as u16, ty)
+            .end_element();
+    }
+    root.end_element();
+}
+
 /// `<Event><A>%0</A><B>%1</B></Event>` with a value of type `first_type` and bytes `first`,
 /// then the UInt32 7.
 fn value_then_uint32(first_type: u8, first: &[u8]) -> Vec<u8> {
     synthetic_evtx(|record| {
         record.fragment_header().template_instance(
-            |root| {
-                root.open("Event", true).close_start();
-                for (id, (name, value_type)) in
-                    [("A", first_type), ("B", 0x08)].into_iter().enumerate()
-                {
-                    root.open(name, true)
-                        .close_start()
-                        .substitution(id as u16, value_type)
-                        .end_element();
-                }
-                root.end_element();
-            },
+            |root| pair_template(root, first_type, 0x08),
             vec![
                 value(first_type, |v| {
                     v.raw(first);
@@ -601,6 +704,263 @@ fn xml_and_json(evtx: &[u8]) -> (String, String) {
     assert_eq!(chunk_json.trim_end(), json);
     let xml = xml.split_once('\n').unwrap().1;
     (xml.split_whitespace().collect(), json)
+}
+
+#[test]
+fn repeated_descriptors_still_read_and_check_each_record() {
+    // The first three records share both descriptors. The third SID claims a
+    // sub-authority beyond its eight bytes. A fourth record changes the first
+    // value's type at the same width, then the fifth changes its width.
+    let evtx = synthetic_evtx_records(5, |i, record| {
+        let first = match i {
+            3 | 4 => value(0x01, |v| {
+                v.utf16(if i == 3 { "xy" } else { "z" });
+            }),
+            _ => value(0x08, |v| {
+                v.raw(&(i as u32 + 1).to_le_bytes());
+            }),
+        };
+        let sid = value(0x13, |v| {
+            v.raw(&[1, u8::from(i == 2), 0, 0, 0, 0, 0, 5]);
+        });
+        record.fragment_header();
+        if i == 0 {
+            record.template_instance(|root| pair_template(root, 0x08, 0x13), vec![first, sid]);
+        } else {
+            record.template_ref(vec![first, sid]);
+        }
+        record.eof();
+    });
+    let mut parser = evtx::EvtxParser::from_buffer(evtx).unwrap();
+    let xml = parser.chunks_xml_bytes(false).next().unwrap();
+    let json = parser.chunks_json_bytes(false).next().unwrap();
+    for chunk in [&xml, &json] {
+        assert_eq!(chunk.items.len(), 5);
+        let evtx::RenderedChunkItem::Failed(err) = &chunk.items[2] else {
+            panic!("the short SID must fail its record");
+        };
+        assert!(causes(err).contains("need 12 bytes, have 8"), "{err}");
+    }
+    let records: Vec<_> = json
+        .records()
+        .map(|(id, bytes)| (id, std::str::from_utf8(bytes).unwrap()))
+        .collect();
+    assert_eq!(
+        records,
+        [
+            (1, r#"{"Event":{"A":1,"B":"S-1-5"}}"#),
+            (2, r#"{"Event":{"A":2,"B":"S-1-5"}}"#),
+            (4, r#"{"Event":{"A":"xy","B":"S-1-5"}}"#),
+            (5, r#"{"Event":{"A":"z","B":"S-1-5"}}"#),
+        ]
+    );
+    let expected: Vec<_> = parser.records().flatten().collect();
+    assert_eq!(expected.len(), 4);
+    assert!(
+        xml.records().eq(expected
+            .iter()
+            .map(|r| (r.event_record_id, r.data.as_bytes())))
+    );
+}
+
+#[test]
+fn record_iterators_match_full_decoding_after_the_template_is_cached() {
+    // The first instance compiles the template. Then a scalar can render
+    // directly, a fragment needs the decoder, a short value fails, and the
+    // next record can use the cached template again.
+    let evtx = synthetic_evtx_records(5, |i, record| {
+        let first = match i {
+            2 => value(0x21, |v| {
+                v.fragment_header().text_element("Nested", "text").eof();
+            }),
+            3 => value(0x08, |v| {
+                v.raw(&[1, 2]);
+            }),
+            _ => value(0x08, |v| {
+                v.raw(&(i as u32 + 1).to_le_bytes());
+            }),
+        };
+        let second = value(0x08, |v| {
+            v.raw(&42u32.to_le_bytes());
+        });
+        record.fragment_header();
+        if i == 0 {
+            record.template_instance(|root| pair_template(root, 0x08, 0x08), vec![first, second]);
+        } else {
+            record.template_ref(vec![first, second]);
+        }
+        record.eof();
+    });
+    fn comparable<T>(iter: impl Iterator<Item = evtx::err::Result<T>>) -> Vec<Result<T, String>> {
+        iter.map(|result| result.map_err(|error| format!("{error:?}")))
+            .collect()
+    }
+
+    let mut parser = evtx::EvtxParser::from_buffer(evtx).unwrap();
+    macro_rules! check {
+        ($records:ident, $render:ident) => {{
+            let decoded = comparable(parser.serialized_records(|r| r.and_then(|r| r.$render())));
+            assert_eq!(decoded.len(), 5);
+            assert!(decoded[2].is_ok());
+            assert!(decoded[3].is_err());
+            assert!(decoded[4].is_ok());
+            assert_eq!(comparable(parser.$records()), decoded);
+        }};
+    }
+    check!(records, into_xml);
+    check!(records_bytes, into_xml_bytes);
+    check!(records_json, into_json);
+    check!(records_json_bytes, into_json_bytes);
+    check!(records_json_value, into_json_value);
+}
+
+#[test]
+fn a_repeated_descriptor_with_no_bytes_left_in_the_chunk_fails_the_record() {
+    // Both records declare a UInt32 and a UInt64. The second record's UInt64 is written with
+    // no bytes, then its descriptor is patched to claim eight. The file ends with that record,
+    // so only its EOF token and size trailer, five bytes, follow the UInt32.
+    let evtx = synthetic_evtx_records(2, |i, record| {
+        let wide = value(0x0a, |v| {
+            if i == 0 {
+                v.raw(&2u64.to_le_bytes());
+            }
+        });
+        let values = vec![
+            value(0x08, |v| {
+                v.raw(&1u32.to_le_bytes());
+            }),
+            wide,
+        ];
+        record.fragment_header();
+        if i == 0 {
+            record.template_instance(|root| pair_template(root, 0x08, 0x0a), values);
+        } else {
+            record.template_ref(values);
+        }
+        record.eof();
+    });
+    let mut evtx = evtx;
+    let descriptors = [4, 0, 0x08, 0, 0, 0, 0x0a, 0];
+    let at = evtx
+        .windows(descriptors.len())
+        .position(|window| window == descriptors)
+        .expect("the second record's descriptors");
+    evtx[at + 4] = 8;
+    let chunk = EVTX_FILE_HEADER_SIZE;
+    let free_space = u32::from_le_bytes(evtx[chunk + 48..chunk + 52].try_into().unwrap());
+    evtx.truncate(chunk + free_space as usize);
+
+    let mut parser = evtx::EvtxParser::from_buffer(evtx).unwrap();
+    let xml = parser.chunks_xml_bytes(false).next().unwrap();
+    let json = parser.chunks_json_bytes(false).next().unwrap();
+    for chunk in [&xml, &json] {
+        assert_eq!(chunk.items.len(), 2);
+        let evtx::RenderedChunkItem::Failed(err) = &chunk.items[1] else {
+            panic!("the second record must fail");
+        };
+        assert!(causes(err).contains("need 8 bytes"), "{}", causes(err));
+    }
+    let records: Vec<_> = json
+        .records()
+        .map(|(id, bytes)| (id, std::str::from_utf8(bytes).unwrap()))
+        .collect();
+    assert_eq!(records, [(1, r#"{"Event":{"A":1,"B":2}}"#)]);
+    let expected: Vec<_> = parser.records().collect();
+    assert_eq!(expected.len(), 2);
+    assert!(expected[1].is_err());
+    assert!(
+        xml.records()
+            .eq([(1, expected[0].as_ref().unwrap().data.as_bytes())])
+    );
+}
+
+#[test]
+fn nested_values_render_wherever_the_template_puts_them() {
+    // `<Event><A>%3</A><B>%2</B><C>%4</C><D>%1</D><E>%0</E></Event>`: the BinXML values 1 and 3
+    // hold template instances and render in the other order from their descriptors, with a
+    // UInt32 and an empty BinXML value between them. Each record defines its own template,
+    // and the leading UInt32 of the second record is in a new place.
+    let evtx = synthetic_evtx_records(2, |i, record| {
+        let nested = |text: &'static str| {
+            value(0x21, move |fragment| {
+                fragment.fragment_header().template_instance(
+                    |inner| {
+                        inner
+                            .open("In", true)
+                            .close_start()
+                            .substitution(0, 0x01)
+                            .end_element();
+                    },
+                    vec![value(0x01, move |v| {
+                        v.utf16(text);
+                    })],
+                );
+                fragment.eof();
+            })
+        };
+        record.fragment_header().template_instance(
+            |root| {
+                root.open("Event", true).close_start();
+                for (name, id, ty) in [
+                    ("A", 3, 0x21),
+                    ("B", 2, 0x08),
+                    ("C", 4, 0x21),
+                    ("D", 1, 0x21),
+                    ("E", 0, 0x08),
+                ] {
+                    root.open(name, true)
+                        .close_start()
+                        .substitution(id, ty)
+                        .end_element();
+                }
+                root.end_element();
+            },
+            vec![
+                value(0x08, move |v| {
+                    v.raw(&(i as u32 + 1).to_le_bytes());
+                }),
+                nested(if i == 0 { "d" } else { "dd" }),
+                value(0x08, |v| {
+                    v.raw(&7u32.to_le_bytes());
+                }),
+                nested("a"),
+                value(0x21, |_| {}),
+            ],
+        );
+        record.eof();
+    });
+    let mut parser = evtx::EvtxParser::from_buffer(evtx).unwrap();
+    let xml = parser.chunks_xml_bytes(false).next().unwrap();
+    let json = parser.chunks_json_bytes(false).next().unwrap();
+    let records: Vec<_> = json
+        .records()
+        .map(|(id, bytes)| (id, std::str::from_utf8(bytes).unwrap()))
+        .collect();
+    assert_eq!(
+        records,
+        [
+            (
+                1,
+                r#"{"Event":{"A":{"In":"a"},"B":7,"C":null,"D":{"In":"d"},"E":1}}"#
+            ),
+            (
+                2,
+                r#"{"Event":{"A":{"In":"a"},"B":7,"C":null,"D":{"In":"dd"},"E":2}}"#
+            ),
+        ]
+    );
+    let expected_json: Vec<_> = parser.records_json().map(Result::unwrap).collect();
+    assert!(
+        json.records().eq(expected_json
+            .iter()
+            .map(|r| (r.event_record_id, r.data.as_bytes())))
+    );
+    let expected_xml: Vec<_> = parser.records().map(Result::unwrap).collect();
+    assert!(
+        xml.records().eq(expected_xml
+            .iter()
+            .map(|r| (r.event_record_id, r.data.as_bytes())))
+    );
 }
 
 #[test]
@@ -910,4 +1270,323 @@ fn a_binxml_value_the_template_does_not_use_is_still_read() {
     let (xml, json) = xml_and_json(&evtx);
     assert_eq!(xml, "<Event><A>ok</A></Event>");
     assert_eq!(json, r#"{"Event":{"A":"ok"}}"#);
+}
+
+/// `<Event><System><tag>%0</tag><B N="%1"/><C>%2</C><G>%3</G></System>%4</Event>`: a UInt32,
+/// a UInt8 attribute, a UInt64 element left out when its value is NULL and a GUID, then the
+/// event's payload. `tag` makes another template with the same values, and tag `W` wraps the
+/// payload in `<Payload>%4</Payload>`.
+fn system_template(root: &mut BinXml, tag: &str) {
+    root.open("Event", true).close_start();
+    root.open("System", true).close_start();
+    root.open(tag, true)
+        .close_start()
+        .substitution(0, 0x08)
+        .end_element();
+    (root.open_with_attributes("B", true).attribute("N"))
+        .substitution(1, 0x04)
+        .close_empty();
+    root.open_depending("C", 2)
+        .close_start()
+        .substitution(2, 0x0a)
+        .end_element();
+    root.open("G", true)
+        .close_start()
+        .substitution(3, 0x0f)
+        .end_element();
+    root.end_element();
+    if tag == "W" {
+        root.open("Payload", true).close_start();
+    }
+    root.optional_substitution(4, 0x21);
+    if tag == "W" {
+        root.end_element();
+    }
+    root.end_element();
+}
+
+#[derive(Clone, Copy)]
+enum Payload {
+    /// An instance of the record's own template, with this UInt32 and no payload.
+    Nested(u32),
+    Empty,
+    /// An element written without a template.
+    Plain,
+}
+
+/// The values of a `system_template` instance. `t: None` is a UInt32 of two bytes, which fails
+/// the record. `c: None` is NULL.
+fn system_values(
+    t: Option<u32>,
+    n: u8,
+    c: Option<u64>,
+    g: u8,
+    payload: Payload,
+) -> Vec<Value<'static>> {
+    vec![
+        value(0x08, move |v| {
+            match t {
+                Some(t) => v.raw(&t.to_le_bytes()),
+                None => v.raw(&[1, 2]),
+            };
+        }),
+        value(0x04, move |v| {
+            v.raw(&[n]);
+        }),
+        match c {
+            Some(c) => value(0x0a, move |v| {
+                v.raw(&c.to_le_bytes());
+            }),
+            None => value(0x00, |_| {}),
+        },
+        value(0x0f, move |v| {
+            v.raw(&[g; 16]);
+        }),
+        match payload {
+            Payload::Nested(t) => value(0x21, move |fragment| {
+                let values = system_values(Some(t), 1, Some(1), 0, Payload::Empty);
+                fragment.fragment_header().template_ref(values).eof();
+            }),
+            Payload::Empty => value(0x21, |_| {}),
+            Payload::Plain => value(0x21, |fragment| {
+                fragment
+                    .fragment_header()
+                    .text_element("Note", "text")
+                    .eof();
+            }),
+        },
+    ]
+}
+
+/// Each record of `evtx` under `settings`, in XML and in JSON, as the decoded records render
+/// it. The record iterators and the chunk renderer, which render a record's start from the
+/// record before when they can, must render the same.
+fn rendered_alike(
+    evtx: &[u8],
+    settings: fn() -> evtx::ParserSettings,
+) -> [Vec<Result<String, String>>; 2] {
+    let parser = || {
+        evtx::EvtxParser::from_buffer(evtx.to_vec())
+            .unwrap()
+            .with_configuration(settings().num_threads(1))
+    };
+    let text = |record: evtx::err::Result<evtx::SerializedEvtxRecord<String>>| {
+        record.map(|r| r.data).map_err(|err| causes(&err))
+    };
+    [false, true].map(|json| {
+        let decoded: Vec<_> = parser()
+            .serialized_records(move |r| {
+                r.and_then(|r| if json { r.into_json() } else { r.into_xml() })
+            })
+            .map(text)
+            .collect();
+        let mut records = parser();
+        let iterated: Vec<_> = if json {
+            records.records_json().map(text).collect()
+        } else {
+            records.records().map(text).collect()
+        };
+        assert_eq!(iterated, decoded, "json: {json}");
+
+        let mut chunks = parser();
+        let chunks: Vec<_> = if json {
+            chunks.chunks_json_bytes(false).collect()
+        } else {
+            chunks.chunks_xml_bytes(false).collect()
+        };
+        let mut rendered = Vec::new();
+        for chunk in &chunks {
+            // The bytes of each record that rendered, in order; a failed item takes none.
+            let mut records = chunk.records();
+            for item in &chunk.items {
+                rendered.push(match item {
+                    evtx::RenderedChunkItem::Record { .. } => {
+                        let (_, record) = records.next().unwrap();
+                        Some(String::from_utf8(record.to_vec()).unwrap())
+                    }
+                    evtx::RenderedChunkItem::Failed(_) => None,
+                });
+            }
+            assert!(records.next().is_none());
+        }
+        let expected: Vec<_> = decoded.iter().map(|r| r.as_ref().ok().cloned()).collect();
+        assert_eq!(rendered, expected, "json: {json}");
+        decoded
+    })
+}
+
+#[test]
+fn records_that_repeat_their_system_element_render_as_decoded() {
+    use Payload::*;
+    // (template, T, N, C, G, payload), each record after the one above. The renderers take a
+    // record's start from the record before when both have the same template and descriptors
+    // and a payload element.
+    let records = [
+        ("T", Some(1), 7, Some(100), 1, Nested(1)),
+        ("T", Some(2), 7, Some(100), 1, Nested(2)),
+        ("T", Some(3), 7, Some(100), 1, Nested(3)), // T changes at the same length
+        ("T", Some(12345), 200, Some(100), 1, Nested(4)), // T and N change length
+        ("T", Some(12345), 200, Some(101), 2, Nested(5)), // C and G change
+        ("T", Some(9), 0, None, 2, Nested(6)),      // C is NULL: other descriptors
+        ("T", Some(8), 0, None, 2, Nested(7)),
+        ("T", Some(7), 0, None, 2, Nested(8)),
+        ("T", Some(6), 0, Some(1), 2, Empty), // no payload
+        ("T", Some(5), 0, Some(1), 2, Nested(9)),
+        ("T", Some(5), 0, Some(1), 2, Nested(10)),
+        ("T", Some(5), 0, Some(1), 2, Nested(11)),
+        ("T", Some(5), 0, Some(1), 2, Plain), // a payload with no template
+        ("T", Some(5), 0, Some(1), 2, Nested(12)),
+        ("T", None, 0, Some(1), 2, Nested(13)), // fails
+        ("T", Some(4), 0, Some(1), 2, Nested(14)),
+        ("T", Some(4), 0, Some(1), 2, Nested(15)),
+        ("D", Some(4), 0, Some(1), 2, Nested(16)), // another template, the same descriptors
+        ("D", Some(4), 0, Some(1), 2, Nested(17)),
+        ("D", Some(1000000), 3, Some(1), 3, Nested(18)),
+        ("D", Some(2), 3, Some(1), 3, Nested(19)),
+        ("W", Some(4), 0, Some(1), 3, Nested(20)), // the payload in an element
+        ("W", Some(4), 0, Some(1), 3, Nested(21)),
+        ("W", Some(5), 0, Some(1), 3, Nested(22)),
+        ("W", Some(70000), 9, Some(1), 4, Nested(23)), // T and N change length, G changes
+        ("W", Some(70000), 9, Some(1), 4, Empty),
+        ("W", Some(6), 9, Some(1), 4, Nested(24)),
+        ("W", Some(7), 9, Some(1), 4, Nested(25)),
+        ("W", Some(8), 9, None, 4, Nested(26)),
+        ("W", Some(9), 9, None, 4, Nested(27)),
+        ("W", Some(10), 9, None, 4, Plain), // a payload with no template
+        ("W", Some(11), 9, None, 4, Nested(28)),
+        ("W", Some(12), 9, None, 4, Nested(29)),
+    ];
+    let evtx = synthetic_evtx_records(records.len(), |i, record| {
+        let (tag, t, n, c, g, payload) = records[i];
+        let values = system_values(t, n, c, g, payload);
+        record.fragment_header();
+        if i == 0 || records[i - 1].0 != tag {
+            record.template_instance(|root| system_template(root, tag), values);
+        } else {
+            record.template_ref(values);
+        }
+        record.eof();
+    });
+    let [[_, json], ..] = SETTINGS.map(|settings| {
+        let rendered = rendered_alike(&evtx, settings);
+        for rendered in &rendered {
+            let failed: Vec<_> = (rendered.iter().enumerate())
+                .filter_map(|(i, r)| r.is_err().then_some(i))
+                .collect();
+            assert_eq!(failed, [14]);
+        }
+        rendered
+    });
+    let json: Vec<_> = json.into_iter().map(Result::unwrap_or_default).collect();
+    assert!(json[3].contains(r#""T":12345"#), "{}", json[3]);
+    assert!(json[19].contains(r#""D":1000000"#), "{}", json[19]);
+    assert_eq!(json[8].matches("System").count(), 1, "{}", json[8]);
+    assert!(json[24].contains(r#""W":70000"#), "{}", json[24]);
+    assert!(json[24].contains(r#""Payload":{"Event""#), "{}", json[24]);
+}
+
+/// The settings that the crafted multi-record tests render under.
+const SETTINGS: [fn() -> evtx::ParserSettings; 3] = [
+    evtx::ParserSettings::new,
+    || evtx::ParserSettings::new().indent(false),
+    || evtx::ParserSettings::new().separate_json_attributes(true),
+];
+
+/// `<Event><System><S>%0</S><A>%1</A><C>%2</C><X N="%3"/></System>%4</Event>`: a SID, a
+/// UInt32, a UInt64 and a UInt8 that is the last value before the event's payload.
+fn sid_template(root: &mut BinXml) {
+    root.open("Event", true).close_start();
+    root.open("System", true).close_start();
+    for (i, (tag, ty)) in [("S", 0x13), ("A", 0x08), ("C", 0x0a)]
+        .into_iter()
+        .enumerate()
+    {
+        root.open(tag, true)
+            .close_start()
+            .substitution(i as u16, ty)
+            .end_element();
+    }
+    (root.open_with_attributes("X", true).attribute("N"))
+        .substitution(3, 0x04)
+        .close_empty();
+    root.end_element();
+    root.optional_substitution(4, 0x21);
+    root.end_element();
+}
+
+/// The values of a `sid_template` instance: a SID `S-1-5-` with sub-authorities `subs`, then
+/// `a`, `c` and `n`. With `nested`, the payload is another instance with no payload.
+fn sid_values(subs: &[u32], a: u32, c: u64, n: u8, nested: bool) -> Vec<Value<'static>> {
+    let mut sid = vec![1, subs.len() as u8, 0, 0, 0, 0, 0, 5];
+    sid.extend(subs.iter().flat_map(|s| s.to_le_bytes()));
+    vec![
+        value(0x13, move |v| {
+            v.raw(&sid);
+        }),
+        value(0x08, move |v| {
+            v.raw(&a.to_le_bytes());
+        }),
+        value(0x0a, move |v| {
+            v.raw(&c.to_le_bytes());
+        }),
+        value(0x04, move |v| {
+            v.raw(&[n]);
+        }),
+        if nested {
+            value(0x21, |fragment| {
+                let values = sid_values(&[18], 1, 1, 1, false);
+                fragment.fragment_header().template_ref(values).eof();
+            })
+        } else {
+            value(0x21, |_| {})
+        },
+    ]
+}
+
+/// SIDs and a short value at the end of the values change, change their text's length and stay
+/// after each change, and the records render as decoded.
+#[test]
+fn records_that_repeat_sids_and_trailing_values_render_as_decoded() {
+    // (SID sub-authorities, A, C, N), each record after the one above.
+    let records: [(&[u32], u32, u64, u8); 10] = [
+        (&[18], 1, 1, 7),
+        (&[18], 1, 1, 7),
+        (&[1000], 1, 1, 7),      // the SID changes and its text grows
+        (&[1000], 1, 1, 7),      // and stays
+        (&[18], 123456, 1, 200), // A and the last value change length
+        (&[18], 123456, 1, 200), // and stay
+        (&[18], 2, 5, 9),        // and change back
+        (&[21, 7, 8], 2, 5, 9),  // a wider SID: other descriptors
+        (&[21, 7, 9], 2, 5, 9),  // its last sub-authority changes
+        (&[21, 7, 9], 3, 5, 9),
+    ];
+    let evtx = synthetic_evtx_records(records.len(), |i, record| {
+        let (subs, a, c, n) = records[i];
+        let values = sid_values(subs, a, c, n, true);
+        record.fragment_header();
+        if i == 0 {
+            record.template_instance(sid_template, values);
+        } else {
+            record.template_ref(values);
+        }
+        record.eof();
+    });
+    let [[xml, _], ..] = SETTINGS.map(|settings| {
+        let rendered = rendered_alike(&evtx, settings);
+        for rendered in &rendered {
+            assert!(rendered.iter().all(Result::is_ok), "{rendered:?}");
+        }
+        rendered
+    });
+    let xml: Vec<_> = xml.into_iter().map(Result::unwrap).collect();
+    for (i, expected) in [
+        (3, "<S>S-1-5-1000</S>"),
+        (5, "<A>123456</A>"),
+        (5, r#"N="200""#),
+        (6, r#"N="9""#),
+        (8, "<S>S-1-5-21-7-9</S>"),
+        (9, "<A>3</A>"),
+    ] {
+        assert!(xml[i].contains(expected), "{i}: {}", xml[i]);
+    }
 }

@@ -14,7 +14,7 @@ use sonic_rs::format::{CompactFormatter, Formatter};
 use sonic_rs::writer::WriteExt;
 use zmij::Buffer as ZmijBuffer;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StringEscapeMode {
     /// Escape string content for embedding inside a JSON string literal
     /// (no surrounding quotes).
@@ -23,6 +23,18 @@ pub(crate) enum StringEscapeMode {
     Xml { in_attribute: bool },
     /// The string as it is, for text that isn't going into a document.
     Plain,
+}
+
+#[cfg(test)]
+impl StringEscapeMode {
+    pub(super) const ALL: [Self; 4] = [
+        Self::Json,
+        Self::Xml { in_attribute: true },
+        Self::Xml {
+            in_attribute: false,
+        },
+        Self::Plain,
+    ];
 }
 
 /// Stateful BinXmlValue formatter (owns reusable scratch buffers).
@@ -40,10 +52,16 @@ impl Default for ValueRenderer {
     }
 }
 
+/// Writes an integer, with the many values of a single digit written directly.
 macro_rules! write_int {
-    ($self:ident, $writer:ident, $m:ident, $v:expr) => {
-        $self.formatter.$m($writer, $v).map_err(EvtxError::from)
-    };
+    ($self:ident, $writer:ident, $m:ident, $v:expr) => {{
+        let n = $v;
+        if (0..10).contains(&n) {
+            $self.write_byte($writer, b'0' + n as u8)
+        } else {
+            $self.formatter.$m($writer, n).map_err(EvtxError::from)
+        }
+    }};
 }
 
 macro_rules! render_array_arms {
@@ -175,10 +193,12 @@ impl ValueRenderer {
             // BIN_XML is only reachable for empty payloads (non-empty BinXml
             // classifies as an element); mirrors the NullType conversion.
             value_ty::NULL | value_ty::BIN_XML => Ok(()),
-            // StringType: truncate at the first NUL unit (mirrors `utf16_by_char_count`).
-            value_ty::UTF16_STRING => {
-                self.write_utf16_escaped(writer, Utf16LeSlice::until_nul(bytes), mode)
-            }
+            // Only raw strings still need a NUL scan. Fold it into the
+            // ASCII check here to avoid reading short values twice.
+            value_ty::UTF16_STRING => match short_unescaped_ascii(bytes) {
+                Some((text, len)) => self.write_bytes(writer, &text[..len]),
+                None => self.write_utf16_escaped(writer, Utf16LeSlice::until_nul(bytes), mode),
+            },
             value_ty::ANSI_STRING => {
                 self.write_str_escaped(writer, decoded_ansi.unwrap_or(""), mode)
             }
@@ -403,28 +423,21 @@ impl ValueRenderer {
     fn write_hex_prefixed_u64_lower<W: WriteExt>(
         &mut self,
         writer: &mut W,
-        value: u64,
+        mut value: u64,
     ) -> Result<()> {
-        self.write_bytes(writer, b"0x")?;
-        self.write_hex_u64_lower(writer, value)
-    }
-
-    fn write_hex_u64_lower<W: WriteExt>(&mut self, writer: &mut W, mut value: u64) -> Result<()> {
-        let mut buf = [0_u8; 16];
-        let mut len = 0usize;
-        if value == 0 {
-            buf[0] = b'0';
-            len = 1;
-        } else {
-            while value != 0 {
-                let nib = (value & 0x0f) as u8;
-                buf[len] = to_hex_digit_lower(nib);
-                len += 1;
-                value >>= 4;
+        // Fill the digits from the right, then the prefix, and write them in one call.
+        let mut buf = [0_u8; 18];
+        let mut start = buf.len();
+        loop {
+            start -= 1;
+            buf[start] = to_hex_digit_lower((value & 15) as u8);
+            value >>= 4;
+            if value == 0 {
+                break;
             }
-            buf[..len].reverse();
         }
-        writer.write_all(&buf[..len]).map_err(EvtxError::from)
+        buf[start - 2..start].copy_from_slice(b"0x");
+        self.write_bytes(writer, &buf[start - 2..])
     }
 
     fn write_float<W: WriteExt, F: zmij::Float>(&mut self, writer: &mut W, value: F) -> Result<()> {
@@ -444,6 +457,44 @@ impl ValueRenderer {
         pack_digits(&mut buf[20..27], dt.ticks);
         writer.write_all(&buf).map_err(EvtxError::from)
     }
+}
+
+/// Maximum input size of the short ASCII path, in UTF-16LE bytes.
+pub(super) const SHORT_ASCII_BYTES: usize = 16;
+
+/// Return the text before the first NUL and its length for short UTF-16LE
+/// strings that need no escaping in either XML or JSON.
+#[inline(always)]
+fn short_unescaped_ascii(bytes: &[u8]) -> Option<([u8; SHORT_ASCII_BYTES / 2], usize)> {
+    // Reject bytes outside printable ASCII and any character that either format escapes.
+    const REJECT: [u8; 256] = {
+        let mut table = [1; 256];
+        let mut b = b' ';
+        while b <= b'~' {
+            table[b as usize] = matches!(b, b'"' | b'\'' | b'&' | b'<' | b'>' | b'\\') as u8;
+            b += 1;
+        }
+        table
+    };
+
+    if bytes.len() > SHORT_ASCII_BYTES {
+        return None;
+    }
+    let units = bytes.as_chunks::<2>().0;
+    let mut text = [0; SHORT_ASCII_BYTES / 2];
+    let mut len = units.len();
+    // Check the accumulated flag even when the loop stops at NUL. Any earlier
+    // nonzero high byte or rejected low byte still requires the escaping writer.
+    let mut rejected = 0;
+    for (i, &[lo, hi]) in units.iter().enumerate() {
+        if (lo | hi) == 0 {
+            len = i;
+            break;
+        }
+        rejected |= hi | REJECT[usize::from(lo)];
+        text[i] = lo;
+    }
+    (rejected == 0).then_some((text, len))
 }
 
 /// Fill `out` with the zero-padded decimal digits of `value` (lowest digit last).
@@ -495,5 +546,99 @@ mod tests {
             escape("x\u{fffe}\u{ffff}y \u{fffd}\u{ff01}\u{efbf} <'\0", true),
             "x__y \u{fffd}\u{ff01}\u{efbf} &lt;&apos;_"
         );
+    }
+
+    /// Check that the raw UTF-16 value path writes `units` as the escaping writer does in
+    /// every mode, up to the first NUL.
+    fn assert_raw_utf16_matches_escaped(units: &[u16]) {
+        let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let nul = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+        for mode in StringEscapeMode::ALL {
+            let (mut raw, mut escaped) = (Vec::new(), Vec::new());
+            let mut renderer = ValueRenderer::new();
+            renderer
+                .write_raw_value_text(&mut raw, value_ty::UTF16_STRING, &bytes, None, mode)
+                .unwrap();
+            let slice = Utf16LeSlice::new(&bytes, nul);
+            renderer
+                .write_utf16_escaped(&mut escaped, slice, mode)
+                .unwrap();
+            assert_eq!(raw, escaped, "{units:x?} in {mode:?}");
+        }
+    }
+
+    #[test]
+    fn raw_utf16_strings_render_as_the_escaping_writers_do() {
+        // Exercise every table entry. The low byte of 0x141 looks like 'A'
+        // and the low byte of 0x2000 looks like NUL.
+        let specials = (0..0x100).chain([0x100, 0x141, 0x2000, 0x4e2d, 0xd83d, 0xfffe]);
+        for special in specials {
+            // 8 units is the longest string of the short path, and 9 the shortest past it.
+            for len in 1..=10 {
+                for at in [0, len / 2, len - 1] {
+                    let mut units: Vec<u16> = (0..len).map(|i| u16::from(b'a') + i).collect();
+                    units[usize::from(at)] = special;
+                    assert_raw_utf16_matches_escaped(&units);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raw_utf16_strings_stop_at_nul_before_or_after_a_rejected_unit() {
+        // A rejected unit matters only if it precedes the first NUL.
+        let rejected = [
+            u16::from(b'"'),
+            u16::from(b'\''),
+            u16::from(b'&'),
+            u16::from(b'<'),
+            u16::from(b'>'),
+            u16::from(b'\\'),
+            0x1f,
+            0x7f,
+            0x80,
+            0x141,
+            0x2000,
+        ];
+        for unit in rejected {
+            for at in 0..8 {
+                for nul in (0..8).filter(|&nul| nul != at) {
+                    let mut units = [u16::from(b'a'); 8];
+                    units[at] = unit;
+                    units[nul] = 0;
+                    let bytes = units.map(u16::to_le_bytes);
+                    assert_eq!(
+                        short_unescaped_ascii(bytes.as_flattened()).is_some(),
+                        nul < at
+                    );
+                    assert_raw_utf16_matches_escaped(&units);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn integers_and_hex_render_as_std_does() {
+        let json = |value: BinXmlValue<'_>| {
+            let mut out = Vec::new();
+            ValueRenderer::new()
+                .write_json_value_text(&mut out, &value)
+                .unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        macro_rules! check {
+            ($($variant:ident: $ty:ty),*) => {$(
+                let edges = [0i64, 9, 10, 99, -1, -9, -10].map(|v| v as $ty);
+                for v in edges.into_iter().chain([<$ty>::MIN, <$ty>::MAX]) {
+                    assert_eq!(json(BinXmlValue::$variant(v)), v.to_string());
+                }
+            )*};
+        }
+        check!(Int8Type: i8, UInt8Type: u8, Int16Type: i16, UInt16Type: u16, Int32Type: i32,
+            UInt32Type: u32, Int64Type: i64, UInt64Type: u64);
+        for v in [0, 9, 10, 15, 16, 0xdead_beef, u64::MAX] {
+            assert_eq!(json(BinXmlValue::HexInt64Type(v)), format!("{v:#x}"));
+        }
+        assert_eq!(json(BinXmlValue::HexInt32Type(u32::MAX)), "0xffffffff");
     }
 }

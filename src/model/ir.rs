@@ -331,6 +331,7 @@ impl<'a> IrTree<'a> {
 }
 
 /// Returns true if the value should be considered "empty" for optional substitutions.
+#[inline(always)]
 pub(crate) fn is_optional_empty(value: &BinXmlValue<'_>) -> bool {
     match value {
         BinXmlValue::NullType => true,

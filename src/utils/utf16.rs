@@ -36,12 +36,21 @@ impl<'a> Utf16LeSlice<'a> {
 
     /// Borrow the code units preceding the first UTF-16 NUL, if present.
     pub(crate) fn until_nul(bytes: &'a [u8]) -> Self {
-        let units = bytes.as_chunks::<2>().0;
-        let count = units
-            .iter()
-            .position(|unit| *unit == [0, 0])
-            .unwrap_or(units.len());
-        Self::new(bytes, count)
+        // Subtracting one from a zero unit sets its high bit. Mask out high
+        // bits that were already set. A borrow can also mark a later unit,
+        // so only the lowest marked unit is guaranteed to be a NUL.
+        let (groups, tail) = bytes.as_chunks::<8>();
+        for (i, group) in groups.iter().enumerate() {
+            let word = u64::from_le_bytes(*group);
+            let zeros = word.wrapping_sub(0x0001_0001_0001_0001) & !word & 0x8000_8000_8000_8000;
+            if zeros != 0 {
+                return Self::new(bytes, i * 4 + zeros.trailing_zeros() as usize / 16);
+            }
+        }
+        // An odd final byte is not a code unit.
+        let units = tail.as_chunks::<2>().0;
+        let count = units.iter().position(|u| *u == [0, 0]);
+        Self::new(bytes, groups.len() * 4 + count.unwrap_or(units.len()))
     }
 
     /// Create an empty UTF-16LE slice.
@@ -70,10 +79,30 @@ impl<'a> Utf16LeSlice<'a> {
 
     /// Decode the UTF-16LE slice into a UTF-8 string.
     pub fn to_string(&self) -> Result<String, Utf16LeDecodeError> {
+        // Most names are ASCII: when every code unit is below 0x80, each low byte is the
+        // character. A NUL is kept, as the decoder below keeps it.
+        let (units, tail) = self.as_bytes().as_chunks::<2>();
+        if tail.is_empty()
+            && let Some(text) = ascii_string(units)
+        {
+            return Ok(text);
+        }
         let mut out = String::with_capacity(self.as_bytes().len() / 2);
         decode_utf16le(self.as_bytes(), false, |ch| out.push(ch))?;
         Ok(out)
     }
+}
+
+/// Keep NULs here. Each caller decides whether a NUL ends its string.
+#[inline]
+fn ascii_string(units: &[[u8; 2]]) -> Option<String> {
+    let bits = units
+        .iter()
+        .fold(0u16, |acc, unit| acc | u16::from_le_bytes(*unit));
+    if bits >= 0x80 {
+        return None;
+    }
+    String::from_utf8(units.iter().map(|&[low, _]| low).collect()).ok()
 }
 
 /// The one UTF-16LE decoder: push each char of `bytes` (stopping at the first
@@ -138,12 +167,7 @@ pub(crate) fn decode_utf16le_lossy_z(bytes: &[u8]) -> String {
     if units.is_empty() {
         return String::new();
     }
-    let bits = units
-        .iter()
-        .fold(0u16, |acc, unit| acc | u16::from_le_bytes(*unit));
-    if bits < 0x80 {
-        let mut text =
-            String::from_utf8(units.iter().map(|&[low, _]| low).collect()).expect("ASCII");
+    if let Some(mut text) = ascii_string(units) {
         if let Some(nul) = text.find('\0') {
             text.truncate(nul);
         }
@@ -217,6 +241,32 @@ mod tests {
     }
 
     #[test]
+    fn to_string_decodes_ascii_and_keeps_strict_errors() {
+        let le = |u: &[u16]| u.iter().flat_map(|u| u.to_le_bytes()).collect::<Vec<u8>>();
+        let owned = |u: &[u16]| Utf16LeSlice::new(&le(u), u.len()).to_string();
+        assert_eq!(owned(&[]).as_deref(), Ok(""));
+        assert_eq!(owned(&[0x41, 0x7f, 0, 0x42]).as_deref(), Ok("A\u{7f}\0B"));
+        // A high byte that is not zero under an ASCII low byte is another character.
+        assert_eq!(owned(&[0x41, 0x0141]).as_deref(), Ok("A\u{141}"));
+        assert_eq!(owned(&[0x80]).as_deref(), Ok("\u{80}"));
+        assert_eq!(owned(&[0xFEFF, 0x41]).as_deref(), Ok("\u{FEFF}A"));
+        assert_eq!(owned(&[0x41, 0xDC00]), Err(E::InvalidData));
+        // Only `num_chars` code units are decoded.
+        assert_eq!(
+            Utf16LeSlice::new(&le(&[0x41, 0x42, 0x43]), 2)
+                .to_string()
+                .as_deref(),
+            Ok("AB")
+        );
+        // An odd number of bytes is an error, ASCII or not.
+        assert_eq!(
+            Utf16LeSlice::new(&[0x41, 0, 0x42], 2).to_string(),
+            Err(E::OddLength)
+        );
+        assert_eq!(Utf16LeSlice::new(&[0x41], 1).to_string(), Err(E::OddLength));
+    }
+
+    #[test]
     fn nul_search_preserves_code_units_on_unaligned_input() {
         for fill in [1u16, 0x100, 0x7fff, 0x8000, 0xd800, 0xffff] {
             for len in 0..=33 {
@@ -234,6 +284,33 @@ mod tests {
                     );
                     assert_eq!(actual.as_bytes(), &bytes[..nul * 2]);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn nul_search_matches_a_scan_of_each_code_unit() {
+        // Mix zero bytes, high bits, surrogates and 1 just after a NUL,
+        // which can receive a borrow from the preceding unit.
+        const UNITS: [u16; 8] = [0, 1, 0x100, 0x41, 0x7fff, 0x8000, 0xd83d, 0xdc00];
+        for mut index in 0..UNITS.len().pow(4) {
+            // A nonzero group before the mixed one exercises the group
+            // offset. A NUL follows in the tail if neither group has one.
+            let mut bytes = [0; 19];
+            bytes[..8].fill(1);
+            for pair in bytes[8..16].chunks_exact_mut(2) {
+                pair.copy_from_slice(&UNITS[index % UNITS.len()].to_le_bytes());
+                index /= UNITS.len();
+            }
+            // Include every tail length and an odd last byte.
+            for end in 0..=bytes.len() {
+                let input = &bytes[..end];
+                let nul = input.chunks_exact(2).position(|u| u == [0, 0]);
+                assert_eq!(
+                    Utf16LeSlice::until_nul(input).num_chars(),
+                    nul.unwrap_or(end / 2),
+                    "{input:?}"
+                );
             }
         }
     }

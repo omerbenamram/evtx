@@ -14,30 +14,37 @@
 //! the CLI materializes its raw input. Failed execution rolls output back
 //! before falling back.
 
+use std::cell::{Cell, RefCell};
+use std::collections::hash_map::Entry;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::Arc;
+
+use ahash::AHashMap;
+
 use crate::ChunkOffset;
 use crate::ParserSettings;
 use crate::binxml::ir::{
     IrTemplateCache, MAX_ELEMENT_DEPTH, TEMPLATE_DEFINITION_HEADER_SIZE, TemplateContent,
-    ValidatedValue, binxml_slice_offset_in, build_fragment_from_binxml_bytes, element_in_attr,
-    read_template_definition_header_at, template_body_at,
+    TemplateStats, ValidatedValue, binxml_slice_offset_in, build_fragment_from_binxml_bytes,
+    element_in_attr, read_template_definition_header_at, template_body_at,
 };
 use crate::binxml::name::read_name_link;
 use crate::binxml::tokens::{
     Stream, TokenSink, ends_stream, read_template_instance_header, single_instance_offset,
     starts_with_element, walk_tokens,
 };
-use crate::binxml::value_render::{StringEscapeMode, ValueRenderer};
+use crate::binxml::value_render::{SHORT_ASCII_BYTES, StringEscapeMode, ValueRenderer};
 use crate::binxml::value_variant::{BinXmlValue, BinXmlValueType, decode_ansi_value, value_ty};
 use crate::err::{EvtxError, Result};
-use crate::evtx_chunk::EvtxChunk;
+use crate::evtx_chunk::{EvtxChunk, RawRecord};
 use crate::model::ir::{Attr, Element, ElementId, IrArena, IrTree, Node, Placeholder, Text};
 use crate::mta::{self, RenderingInfo, SystemFields};
 use crate::utils::{ByteCursor, Utf16LeSlice, heap_size};
-use ahash::AHashMap;
-use std::cell::Cell;
-use std::collections::hash_map::Entry;
-use std::hash::{BuildHasher, Hasher};
-use std::sync::Arc;
+use prefix::{Plan, Start};
+use text::TextCache;
+
+mod prefix;
+mod text;
 
 const INDENT_WIDTH: u16 = 2;
 const XML_DECL: &[u8] = b"<?xml version=\"1.0\" encoding=\"utf-8\"?>\n";
@@ -65,6 +72,8 @@ pub(crate) const MAX_RECORD_OUTPUT: usize = 16 << 20;
 /// value renders nothing. On any other tree they visit each node once, and building paid for
 /// it. The compiled lanes count only the templates and fragments they build: they render each
 /// value once, from programs of bounded size, so their output bounds the rest of their work.
+/// In `--separate-json-attributes` mode, which built a tree for every record before, they also
+/// charge the nodes of that tree (see `JsonProgram::clone_cost`), so that the same records fail.
 pub(crate) const MAX_RENDER_NODES: usize = 1 << 18;
 
 /// Output one pass over a chunk's records may render, failed records' included. Records share
@@ -190,12 +199,12 @@ impl ChunkBudget {
     /// that much left, and charges the chunk what it took: the bytes it left in `out`, a failed
     /// record's partial output included, and the nodes it built and visited. Callers discard a
     /// failed record's output.
-    pub(crate) fn render(
+    pub(crate) fn render<T>(
         &self,
         nodes: usize,
         out: &mut Vec<u8>,
-        render: impl FnOnce(&Budget, &mut Vec<u8>) -> Result<()>,
-    ) -> Result<()> {
+        render: impl FnOnce(&Budget, &mut Vec<u8>) -> Result<T>,
+    ) -> Result<T> {
         self.admit(nodes)?;
         let start = out.len();
         let budget = Budget {
@@ -231,6 +240,25 @@ fn visit_cost(element: &Element<'_>) -> usize {
 struct LitRange(u32, u32);
 
 impl LitRange {
+    /// A fixed-size copy avoids a call to memcpy for most short literals.
+    /// Only copy ahead within the literal pool and already reserved output
+    /// space. Truncate immediately so only the requested bytes are visible.
+    #[inline(always)]
+    fn write(self, lits: &[u8], out: &mut Vec<u8>) {
+        const SHORT: usize = 32;
+        let len = self.1 as usize - self.0 as usize;
+        if len <= SHORT
+            && out.capacity() - out.len() >= SHORT
+            && let Some(chunk) = lits[self.0 as usize..].first_chunk::<SHORT>()
+        {
+            let end = out.len() + len;
+            out.extend_from_slice(chunk);
+            out.truncate(end);
+        } else {
+            out.extend_from_slice(self.of(lits));
+        }
+    }
+
     /// The literal bytes (or dependencies) this range denotes.
     fn of<T>(self, items: &[T]) -> &[T] {
         &items[self.0 as usize..self.1 as usize]
@@ -396,6 +424,13 @@ fn suffix_digits(mut suffix: u32, buf: &mut [u8; 10]) -> &[u8] {
     }
 }
 
+#[inline(always)]
+fn write_suffix(out: &mut Vec<u8>, suffix: u32) {
+    if suffix > 0 {
+        push_suffix_digits(out, suffix);
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn push_suffix_digits(out: &mut Vec<u8>, suffix: u32) {
@@ -407,18 +442,24 @@ fn push_suffix_digits(out: &mut Vec<u8>, suffix: u32) {
 /// Write `[_<suffix>]":` after an already-written `"<name>`.
 #[inline(always)]
 fn finish_json_key(out: &mut Vec<u8>, suffix: u32) {
-    if suffix > 0 {
-        push_suffix_digits(out, suffix);
-    }
+    write_suffix(out, suffix);
     out.extend_from_slice(b"\":");
+}
+
+/// Write `"<name>[_<suffix>]` to `out`: a member's key without its closing quote, which a
+/// separate-attributes member follows with `_attributes"`.
+#[inline(always)]
+fn write_member_stem(out: &mut Vec<u8>, name: &[u8], suffix: u32) {
+    out.push(b'"');
+    out.extend_from_slice(name);
+    write_suffix(out, suffix);
 }
 
 /// Write `"<name>[_<suffix>]":` to `out`.
 #[inline(always)]
 fn write_json_key(out: &mut Vec<u8>, name: &[u8], suffix: u32) {
-    out.push(b'"');
-    out.extend_from_slice(name);
-    finish_json_key(out, suffix);
+    write_member_stem(out, name, suffix);
+    out.extend_from_slice(b"\":");
 }
 
 impl KeptKeys {
@@ -752,6 +793,8 @@ pub(crate) struct ProgramCache<P> {
     programs: Vec<Arc<P>>,
     /// Bytes this chunk's compilations may still write (see [`MAX_CHUNK_PROGRAMS`]).
     budget: usize,
+    /// The start of the last record these programs rendered from its bytes, for the next.
+    plan: RefCell<Plan>,
 }
 
 impl<P> Default for ProgramCache<P> {
@@ -760,6 +803,7 @@ impl<P> Default for ProgramCache<P> {
             by_key: AHashMap::default(),
             programs: Vec::new(),
             budget: MAX_CHUNK_PROGRAMS,
+            plan: RefCell::default(),
         }
     }
 }
@@ -1105,10 +1149,10 @@ impl SlotConstraint {
         }
     }
 
-    fn violated(self, is_elem: bool, empty: bool) -> bool {
+    fn violated(self, is_elem: bool, empty: impl FnOnce() -> bool) -> bool {
         match self {
             Self::ForbidElem(_) => is_elem,
-            Self::ElemOrEmpty(_) => !is_elem && !empty,
+            Self::ElemOrEmpty(_) => !is_elem && !empty(),
         }
     }
 }
@@ -1118,6 +1162,11 @@ pub(crate) trait TemplateProgram: Sized {
     /// Whether the executor can render non-instance BinXml fragments in
     /// element position (via a materialized fallback).
     const ALLOW_GENERIC_FRAGS: bool;
+    /// Whether the program renders `--separate-json-attributes` and so charges the nodes of
+    /// the tree it replaces (see `JsonProgram::clone_cost`), which a rollback refunds.
+    fn separate_attributes(&self) -> bool {
+        false
+    }
     /// `(slot, child_indent)` pairs rendered in element position.
     fn elem_slots(&self) -> &[(u16, u16)];
     fn constraints(&self) -> &[SlotConstraint] {
@@ -1699,11 +1748,7 @@ impl<'t, 'a> XmlCompiler<'t, 'a> {
             && !expand
             && children_all_depend(self.arena, element).map_err(|Bail| bail_err())?
         {
-            if element
-                .attrs
-                .iter()
-                .any(|attr| attr.value.iter().any(is_placeholder))
-            {
+            if has_placeholder_attr(element) {
                 return Err(bail_err());
             }
             Some((self.core.open_guard(), self.core.lits.len()))
@@ -2223,13 +2268,18 @@ fn is_placeholder(node: &Node<'_>) -> bool {
     matches!(node, Node::Placeholder(_))
 }
 
+fn has_placeholder_attr(element: &Element<'_>) -> bool {
+    element
+        .attrs
+        .iter()
+        .any(|attr| attr.value.iter().any(is_placeholder))
+}
+
 /// Whether what `element` renders to varies by instance: it holds a placeholder, or an element
 /// below it depends on a value.
 fn subtree_varies(tree: &IrTree<'_>, element: &Element<'_>) -> bool {
-    for attr in &element.attrs {
-        if attr.value.iter().any(is_placeholder) {
-            return true;
-        }
+    if has_placeholder_attr(element) {
+        return true;
     }
     for node in &element.children {
         match node {
@@ -2298,7 +2348,12 @@ pub(crate) struct Instance<S = SlotRange> {
 
 /// Reusable per-chunk pre-flight scratch.
 #[derive(Default)]
-pub(crate) struct Preflight {
+struct Preflight<'a> {
+    /// The initial descriptors of the preceding outer instance that need
+    /// no payload checks or side tables. Their slots can be rebased.
+    prefix: &'a [[u8; 4]],
+    /// The descriptors of the record's outer instance.
+    root: &'a [[u8; 4]],
     slots: Vec<RawSlot>,
     nested: Vec<Instance>,
     /// Decoded ANSI values, concatenated; `ansi_spans[i]` is value `i`.
@@ -2310,25 +2365,28 @@ pub(crate) struct Preflight {
     arrays: Vec<(u32, u32)>,
     /// Flat `(offset, byte len)` spans of string-array items (NUL-free).
     array_items: Vec<(u32, u16)>,
+    /// The text of the chunk's recent UTF-16 values (see `text`).
+    text: TextCache<'a>,
 }
 
-/// Whether the fast lane can't take a record for the stream of its BinXML value `slot`.
-/// Kept out of the scan's loop, which is the hot one.
+/// The `elem_slots` index of the one place a nonempty BinXML value renders as
+/// an element (`each_slot_once`). The event payload is usually the last
+/// child, so search from that end. Bail for a stream the program never
+/// renders, which must still be read, and for one that may build nothing,
+/// which makes it NULL.
 #[inline(never)]
-fn needs_the_slow_lane(stream: &[u8], slot: usize, elem_slots: &[(u16, u16)]) -> bool {
-    if stream.is_empty() {
-        return false;
+fn element_index(
+    stream: &[u8],
+    slot: usize,
+    elem_slots: &[(u16, u16)],
+) -> std::result::Result<usize, PreflightBail> {
+    if single_instance_offset(stream).is_none() && !starts_with_element(stream) {
+        return Err(PreflightBail);
     }
-    // A stream that opens neither a template nor an element first may build nothing, which
-    // makes the value NULL and not an element: only building it tells.
-    let may_build_nothing =
-        single_instance_offset(stream).is_none() && !starts_with_element(stream);
-    // A stream the program doesn't render as an element is one the fast lane never reads,
-    // and a record with a stream that can't be read fails.
-    may_build_nothing
-        || !elem_slots
-            .iter()
-            .any(|&(rendered, _)| usize::from(rendered) == slot)
+    elem_slots
+        .iter()
+        .rposition(|&(rendered, _)| usize::from(rendered) == slot)
+        .ok_or(PreflightBail)
 }
 
 /// How the pre-flight validates a descriptor of a given type.
@@ -2353,6 +2411,29 @@ enum TyClass {
     /// UTF-16 string array: even-length payload of NUL-terminated strings;
     /// admitted only on slots the program compiled as expandable.
     StrArray,
+}
+
+impl TyClass {
+    /// The descriptor's width and type alone decide the scan's checks, and
+    /// the slot it builds holds no side table entry or nested instance. Such
+    /// a slot is the same for any payload and any program, so a later record
+    /// with the same descriptor can reuse it at a new offset.
+    /// SIDs read their payload, ANSI strings fill a side table, string arrays
+    /// fill one and are checked against the program, and BinXML values are
+    /// checked against the program and resolve nested instances.
+    const fn checked_by_descriptor(self) -> bool {
+        matches!(
+            self,
+            Self::Fixed(_) | Self::Utf16 | Self::Sized | Self::SizeT
+        )
+    }
+
+    /// The preflight checked the value's width against its type (a SID's against its
+    /// sub-authority count), and its text never needs escaping. A plan in `prefix` covers
+    /// only such values, and NULLs.
+    const fn plain_fixed_width(self) -> bool {
+        matches!(self, Self::Fixed(_) | Self::SizeT | Self::Sid)
+    }
 }
 
 /// The declarative wire-facts table the descriptor scan runs on.
@@ -2409,19 +2490,49 @@ impl From<EvtxError> for PreflightBail {
     }
 }
 
-impl Preflight {
+impl<'a> Preflight<'a> {
     fn ansi(&self, i: usize) -> &str {
         let (start, end) = self.ansi_spans[i];
         &self.ansi[start as usize..end as usize]
     }
 
-    fn clear(&mut self) {
-        self.slots.clear();
+    /// Start the outer instance. Logs often repeat the same descriptors up
+    /// to the final BinXML value. Keep the prefix's slots (see
+    /// `remember_prefix`) and point them at the new values. Nested instances
+    /// append their own slots after these and never change the prefix.
+    fn begin_record(&mut self, descriptors: &'a [[u8; 4]], off: &mut usize) {
+        self.root = descriptors;
         self.nested.clear();
         self.ansi.clear();
         self.ansi_spans.clear();
         self.arrays.clear();
         self.array_items.clear();
+
+        if !descriptors.starts_with(self.prefix) {
+            self.prefix = &[];
+        }
+        self.slots.truncate(self.prefix.len());
+        for slot in &mut self.slots {
+            slot.off = *off as u32;
+            *off += usize::from(slot.len);
+        }
+    }
+
+    /// Remember the leading descriptors that are `checked_by_descriptor`,
+    /// once every descriptor of the record passed. Their checks would pass
+    /// again for the same descriptors, so the prefix stays valid even when
+    /// this record later falls back for a nested instance or a constraint:
+    /// those checks, and every slot after the prefix, run again each record.
+    ///
+    /// Only an outer instance that missed the prefix needs this second pass.
+    /// Counting during validation would add work to every nested instance.
+    fn remember_prefix(&mut self, descriptors: &'a [[u8; 4]]) {
+        let count = self
+            .slots
+            .iter()
+            .take_while(|s| TY_CLASS[usize::from(s.ty)].checked_by_descriptor())
+            .count();
+        self.prefix = &descriptors[..count];
     }
 
     /// Item spans of a string-array slot (validated by the pre-flight).
@@ -2450,12 +2561,12 @@ impl Preflight {
     /// byte after the 0x0c token). Appends slots/nested entries and returns
     /// `(instance, end_pos)`. Templates it parses charge the record's `budget`.
     #[allow(clippy::too_many_arguments)]
-    fn scan_instance<'a, P: StoredProgram>(
+    fn scan_instance<P: StoredProgram>(
         &mut self,
         chunk: &'a EvtxChunk<'a>,
         pos: usize,
         depth: usize,
-        cache: &mut IrTemplateCache<'a>,
+        mut cache: Option<&mut IrTemplateCache<'a>>,
         budget: &Budget,
         progs: &mut ProgramCache<P>,
         base_indent: u16,
@@ -2475,27 +2586,46 @@ impl Preflight {
             return Err(PreflightBail);
         }
 
-        let prog = get_or_compile(
-            chunk,
-            (def_offset, base_indent, is_root),
-            progs,
-            TemplateSource::Bytes(cache, budget),
-        )
+        let key = (def_offset, base_indent, is_root);
+        // Without a template cache the caller wants a speculative render.
+        // Only use programs prepared by a previous fully decoded record.
+        let prog = match cache.as_deref_mut() {
+            Some(cache) => get_or_compile(chunk, key, progs, TemplateSource::Bytes(cache, budget)),
+            None => progs.by_key.get(&key).copied().flatten(),
+        }
         .ok_or(PreflightBail)?;
 
         // Descriptor table: n x (u16 size, u8 type, u8 pad), then the values.
-        let descriptors = cur.take_bytes(n * 4, "descriptor table")?;
+        let table = cur.take_bytes(n * 4, "descriptor table")?;
+        let descriptors = table.as_chunks::<4>().0;
         let mut off = cur.pos();
-        let slot_start = self.slots.len() as u32;
-        for (i, desc) in descriptors.chunks_exact(4).enumerate() {
-            let &[len_lo, len_hi, ty, _pad] = desc else {
-                unreachable!("chunks_exact(4)");
-            };
+        let (slot_start, first) = if is_root {
+            self.begin_record(descriptors, &mut off);
+            // The matching prefix has the same widths, but the new record
+            // can be closer to the end of the chunk.
+            if off > data.len() {
+                return Err(PreflightBail);
+            }
+            (0, self.slots.len())
+        } else {
+            (self.slots.len() as u32, 0)
+        };
+        // The `elem_slots` entries that render nonempty BinXML values, in
+        // program order. Empty until one is found; most records have one.
+        let mut elements = usize::MAX..0;
+        for (i, &[len_lo, len_hi, ty, _]) in descriptors.iter().enumerate().skip(first) {
             let len = u16::from_le_bytes([len_lo, len_hi]);
             let end = off + usize::from(len);
             if end > data.len() {
                 return Err(PreflightBail);
             }
+            let mut slot = RawSlot {
+                off: off as u32,
+                len,
+                ty,
+                nested: NO_NESTED,
+                aux: NO_AUX,
+            };
             match TY_CLASS[usize::from(ty)] {
                 TyClass::Reject => return Err(PreflightBail),
                 TyClass::Fixed(width) => {
@@ -2529,62 +2659,58 @@ impl Preflight {
                     if len % 2 != 0 || !progs.programs[prog].expand_slots().contains(&(i as u16)) {
                         return Err(PreflightBail);
                     }
-                }
-                TyClass::BinXml => {
-                    let elem_slots = progs.programs[prog].elem_slots();
-                    if needs_the_slow_lane(&data[off..end], i, elem_slots) {
+
+                    // Split the payload into NUL-terminated item spans now so the
+                    // executor stays infallible. Mirrors the deserializer: every
+                    // NUL ends an item; the payload must end exactly on one (the
+                    // deserializer makes an item of an unterminated tail too, and
+                    // its lane renders such a value).
+                    let items_start = self.array_items.len() as u32;
+                    let mut item_off = off;
+                    for (pi, pair) in data[off..end].chunks_exact(2).enumerate() {
+                        if let &[0, 0] = pair {
+                            let nul_at = off + pi * 2;
+                            self.array_items
+                                .push((item_off as u32, (nul_at - item_off) as u16));
+                            item_off = nul_at + 2;
+                        }
+                    }
+                    let count = self.array_items.len() as u32 - items_start;
+                    if item_off != end || count == 0 {
                         return Err(PreflightBail);
                     }
+                    slot.aux = self.arrays.len() as u32;
+                    self.arrays.push((items_start, count));
                 }
-                TyClass::Sized | TyClass::Ansi => {}
-            }
-            let mut slot = RawSlot {
-                off: off as u32,
-                len,
-                ty,
-                nested: NO_NESTED,
-                aux: NO_AUX,
-            };
-            if ty == value_ty::ANSI_STRING && len > 0 {
-                // Decode ANSI now so the executor stays infallible.
-                let codec = chunk.settings.get_ansi_codec();
-                self.ansi_scratch.reset();
-                let decoded = decode_ansi_value(codec, &data[off..end], &self.ansi_scratch)?;
-                slot.aux = self.ansi_spans.len() as u32;
-                let start = self.ansi.len() as u32;
-                self.ansi.push_str(&decoded);
-                self.ansi_spans.push((start, self.ansi.len() as u32));
-            } else if ty == value_ty::STR_ARRAY {
-                // Split the payload into NUL-terminated item spans now so the
-                // executor stays infallible. Mirrors the deserializer: every
-                // NUL ends an item; the payload must end exactly on one (the
-                // deserializer makes an item of an unterminated tail too, and
-                // its lane renders such a value).
-                let items_start = self.array_items.len() as u32;
-                let mut item_off = off;
-                for (pi, pair) in data[off..end].chunks_exact(2).enumerate() {
-                    if let &[0, 0] = pair {
-                        let nul_at = off + pi * 2;
-                        self.array_items
-                            .push((item_off as u32, (nul_at - item_off) as u16));
-                        item_off = nul_at + 2;
-                    }
+                TyClass::BinXml if len > 0 => {
+                    let index =
+                        element_index(&data[off..end], i, progs.programs[prog].elem_slots())?;
+                    elements.start = elements.start.min(index);
+                    elements.end = elements.end.max(index + 1);
                 }
-                let count = self.array_items.len() as u32 - items_start;
-                if item_off != end || count == 0 {
-                    return Err(PreflightBail);
+                TyClass::Ansi if len > 0 => {
+                    // Decode ANSI now so the executor stays infallible.
+                    let codec = chunk.settings.get_ansi_codec();
+                    self.ansi_scratch.reset();
+                    let decoded = decode_ansi_value(codec, &data[off..end], &self.ansi_scratch)?;
+                    slot.aux = self.ansi_spans.len() as u32;
+                    let start = self.ansi.len() as u32;
+                    self.ansi.push_str(&decoded);
+                    self.ansi_spans.push((start, self.ansi.len() as u32));
                 }
-                slot.aux = self.arrays.len() as u32;
-                self.arrays.push((items_start, count));
+                TyClass::Sized | TyClass::Ansi | TyClass::BinXml => {}
             }
             self.slots.push(slot);
             off = end;
+        }
+        if is_root && first == 0 {
+            self.remember_prefix(descriptors);
         }
         let slot_range = (slot_start, self.slots.len() as u32);
 
         // Resolve nested instances for slots this program renders as elements.
         // Recursive scans may append programs; keep indices, not a borrow of the cache.
-        for element in 0..progs.programs[prog].elem_slots().len() {
+        for element in elements {
             let (slot_id, child_indent) = progs.programs[prog].elem_slots()[element];
             if u32::from(slot_id) >= slot_range.1 - slot_range.0 {
                 continue; // out-of-range -> Skip at exec
@@ -2600,7 +2726,10 @@ impl Preflight {
                 // where the executor supports it; otherwise fall back.
                 // Not one the executor may pass over: the stream would go unread, and a
                 // record with a stream that can't be read fails.
-                if P::ALLOW_GENERIC_FRAGS && !progs.programs[prog].may_skip(slot_id) {
+                if cache.is_some()
+                    && P::ALLOW_GENERIC_FRAGS
+                    && !progs.programs[prog].may_skip(slot_id)
+                {
                     continue;
                 }
                 return Err(PreflightBail);
@@ -2609,7 +2738,7 @@ impl Preflight {
                 chunk,
                 s.off as usize + inst_off,
                 depth + 1,
-                cache,
+                cache.as_deref_mut(),
                 budget,
                 progs,
                 child_indent,
@@ -2632,7 +2761,7 @@ impl Preflight {
                 continue; // out-of-range resolves to Skip everywhere
             }
             let s = &self.slots[slot_start as usize + c.slot() as usize];
-            if c.violated(s.is_binxml_payload(), self.slot_empty(s, data)) {
+            if c.violated(s.is_binxml_payload(), || self.slot_empty(s, data)) {
                 return Err(PreflightBail);
             }
         }
@@ -2723,27 +2852,64 @@ fn get_or_compile<'a, P: StoredProgram>(
 // Per-record entry + executor
 // ---------------------------------------------------------------------------
 
+/// The two raw renderers reuse this scratch for one chunk. Values and
+/// descriptors may borrow that chunk, never a previous chunk.
+#[derive(Default)]
+pub(crate) struct CompiledRenderer<'a> {
+    preflight: Preflight<'a>,
+    values: ValueRenderer,
+}
+
 /// Try to render one record's BinXML via the compiled-template path, within `budget`.
+///
+/// The chunk API supplies the template cache. The record API passes `None`
+/// to use only programs that it already prepared by decoding another record.
+/// In that mode nothing compiles and no fragment is built, so the render
+/// builds no tree and changes no cache. It spends none of `budget`'s nodes,
+/// except that a separate-attributes program charges for the tree it replaces
+/// (see `JsonProgram::clone_cost`), as the decoder's render would. A miss,
+/// rolled back or not, leaves the record's whole budget to the normal decoder.
 ///
 /// Returns `Ok(false)` with `out` untouched when the record isn't covered (the
 /// caller then uses the regular path). On `Ok(true)` the record was rendered
 /// byte-identically to `P::render_tree` over the materialized record, with
 /// `mta::add_rendering_info` applied when an `.MTA` file is set, except that only
-/// the walkers count nodes (see `MAX_RENDER_NODES`): a record that visits too many
-/// there can render here. A record that renders past `MAX_RECORD_OUTPUT` fails
-/// here, as it would there, and leaves its partial output in `out`.
-#[allow(clippy::too_many_arguments)]
+/// the walkers count the nodes they visit (see `MAX_RENDER_NODES`): a record that
+/// visits too many there can render here. A record that renders past
+/// `MAX_RECORD_OUTPUT` fails here, as it would there, and leaves its partial
+/// output in `out`.
 pub(crate) fn try_render_compiled<'a, P: StoredProgram>(
-    bytes: &[u8],
-    record_number: u64,
+    raw: &RawRecord<'_>,
     chunk: &'a EvtxChunk<'a>,
-    cache: &mut IrTemplateCache<'a>,
+    cache: Option<&mut IrTemplateCache<'a>>,
     progs: &mut ProgramCache<P>,
-    pf: &mut Preflight,
-    vr: &mut ValueRenderer,
+    renderer: &mut CompiledRenderer<'a>,
     budget: &Budget,
     out: &mut Vec<u8>,
 ) -> Result<bool> {
+    let rendered = render_compiled(raw, chunk, cache, progs, renderer, budget, out);
+    // A record that this lane didn't render leaves no plan for the next.
+    if !matches!(rendered, Ok(true)) {
+        progs.plan.get_mut().clear();
+    }
+    rendered
+}
+
+/// `try_render_compiled`, which drops the program cache's plan unless this renders the record.
+fn render_compiled<'a, P: StoredProgram>(
+    raw: &RawRecord<'_>,
+    chunk: &'a EvtxChunk<'a>,
+    mut cache: Option<&mut IrTemplateCache<'a>>,
+    progs: &mut ProgramCache<P>,
+    renderer: &mut CompiledRenderer<'a>,
+    budget: &Budget,
+    out: &mut Vec<u8>,
+) -> Result<bool> {
+    let CompiledRenderer {
+        preflight: pf,
+        values: vr,
+    } = renderer;
+    let bytes = raw.bytes;
     // Single-instance stream shape (mirrors `read_single_instance_stream`).
     let Some(inst_off) = single_instance_offset(bytes) else {
         return Ok(false);
@@ -2752,12 +2918,11 @@ pub(crate) fn try_render_compiled<'a, P: StoredProgram>(
         return Ok(false);
     };
     let stream_offset = stream_offset as usize;
-    pf.clear();
     let Ok((instance, end)) = pf.scan_instance(
         chunk,
         stream_offset + inst_off,
         0,
-        cache,
+        cache.as_deref_mut(),
         budget,
         progs,
         0,
@@ -2774,6 +2939,8 @@ pub(crate) fn try_render_compiled<'a, P: StoredProgram>(
         pf,
         data: chunk.data,
         budget: budget.clone(),
+        plan: &progs.plan,
+        recording: Cell::new(false),
     };
     let rendering_info = match chunk.settings.get_mta() {
         None => None,
@@ -2786,16 +2953,36 @@ pub(crate) fn try_render_compiled<'a, P: StoredProgram>(
             if fields.needs_tree(value) {
                 return Ok(false);
             }
-            fields.rendering_info(mta, record_number, value)
+            fields.rendering_info(mta, raw.event_record_id, value)
         }
     };
+    let speculative = cache.is_none();
+    if speculative {
+        // The record API renders each record into a buffer of its own.
+        // Reserve it only now that the preflight accepted the record, so a
+        // miss there allocates nothing. The executor can still roll back
+        // after this, and then the space goes unused. A referenced template
+        // can fill four times the input size with markup. Cap that extra
+        // space at 1 KiB so large payloads don't pay the multiplier.
+        out.reserve((4 * bytes.len()).min(bytes.len() + 1024));
+    }
     let start = out.len();
-    let rendered = exec_or_rollback(instance, progs, &values, chunk, Some(cache), vr, out);
+    let program = instance.prog;
+    let rendered = exec_or_rollback(instance, progs, &values, chunk, cache, vr, out);
+    // Fragments are built only with a template cache, so without one only a
+    // separate-attributes program spends nodes, which a rollback refunded.
+    debug_assert!(
+        !speculative
+            || progs.programs[program].separate_attributes()
+            || values.budget.nodes.get() == budget.nodes.get()
+    );
     budget.nodes.set(values.budget.nodes.get());
     if !rendered? {
         return Ok(false);
     }
     if let Some(info) = rendering_info {
+        // With an MTA file, separate attributes always use the tree walker.
+        debug_assert!(!progs.programs[program].separate_attributes());
         let appended = append_rendering_info::<P>(&info, chunk, start, out);
         values.budget().check(out.len())?;
         if !appended {
@@ -2844,10 +3031,16 @@ fn exec_or_rollback<'a, P: TemplateProgram, V: ValueSource<'a>>(
     out: &mut Vec<u8>,
 ) -> Result<bool> {
     let start = out.len();
+    let nodes = values.budget().nodes.get();
     let ok = P::exec(instance, progs, values, chunk, cache, vr, out).is_ok();
     values.budget().check(out.len())?;
     if !ok {
         out.truncate(start);
+        // The fallback builds the tree that a separate-attributes program charged for, and
+        // pays for it then. Those programs build nothing, so this refunds only that charge.
+        if progs.programs[instance.prog].separate_attributes() {
+            values.budget().nodes.set(nodes);
+        }
     }
     Ok(ok)
 }
@@ -2895,11 +3088,6 @@ fn exec<'a, V: ValueSource<'a>>(
         }
     };
 
-    macro_rules! write_lit {
-        ($r:expr) => {
-            out.extend_from_slice($r.of(lits))
-        };
-    }
     macro_rules! write_val {
         ($s:expr, $in_attr:expr) => {{
             let s = $s;
@@ -2915,15 +3103,16 @@ fn exec<'a, V: ValueSource<'a>>(
     }
 
     let null = |slot: u16| slot_at(slot).is_some_and(|s| pf.null(s));
-    let mut ops = prog.ops.iter();
+    let replayed = pf.replay_prefix(instance, vr, out)?;
+    let mut ops = prog.ops.get(replayed..).ok_or_else(prefix::stale)?.iter();
     while let Some(op) = ops.next() {
         match op {
-            XOp::Lit(r) => write_lit!(*r),
+            XOp::Lit(r) => r.write(lits, out),
             XOp::Depends { slot, len, open } => {
                 if null(*slot) {
                     skip(&mut ops, *len);
                 } else {
-                    write_lit!(*open);
+                    open.write(lits, out);
                 }
             }
             XOp::LeftOut {
@@ -2933,10 +3122,10 @@ fn exec<'a, V: ValueSource<'a>>(
                 open,
             } => {
                 if deps.of(&prog.deps).iter().all(|&slot| null(slot)) {
-                    write_lit!(*empty);
+                    empty.write(lits, out);
                     skip(&mut ops, *len);
                 } else {
-                    write_lit!(*open);
+                    open.write(lits, out);
                 }
             }
             XOp::Val { slot, in_attr } => {
@@ -2954,7 +3143,7 @@ fn exec<'a, V: ValueSource<'a>>(
                     if pf.element(s) {
                         return Err(element_in_attr());
                     }
-                    write_lit!(*pre);
+                    pre.write(lits, out);
                     write_val!(s, true);
                     out.push(b'"');
                 }
@@ -2975,7 +3164,7 @@ fn exec<'a, V: ValueSource<'a>>(
                     for item in items {
                         // Each item repeats the element's indentation.
                         pf.budget().check(out.len())?;
-                        write_lit!(*prefix);
+                        prefix.write(lits, out);
                         vr.write_value_text(
                             out,
                             &BinXmlValue::StringType(item),
@@ -2983,24 +3172,25 @@ fn exec<'a, V: ValueSource<'a>>(
                                 in_attribute: false,
                             },
                         )?;
-                        write_lit!(*tail_text);
+                        tail_text.write(lits, out);
                     }
                 } else {
                     match classify(*slot, *optional, *dependent) {
                         SlotClass::LeftOut => {}
                         SlotClass::Skip => {
-                            write_lit!(*prefix);
-                            write_lit!(*tail_text);
+                            prefix.write(lits, out);
+                            tail_text.write(lits, out);
                         }
                         SlotClass::TextLike => {
-                            write_lit!(*prefix);
+                            prefix.write(lits, out);
                             if let Some(s) = slot_at(*slot) {
                                 write_val!(s, false);
                             }
-                            write_lit!(*tail_text);
+                            tail_text.write(lits, out);
                         }
                         SlotClass::Element => {
-                            write_lit!(*prefix);
+                            pf.reached_payload(prog.ops.len() - ops.len() - 1, out);
+                            prefix.write(lits, out);
                             let s = slot_at(*slot).expect("element class implies present");
                             if prog.indent_on {
                                 out.push(b'\n');
@@ -3016,7 +3206,7 @@ fn exec<'a, V: ValueSource<'a>>(
                                 prog.indent_on,
                                 out,
                             )?;
-                            write_lit!(*tail_elem);
+                            tail_elem.write(lits, out);
                         }
                     }
                 }
@@ -3029,7 +3219,7 @@ fn exec<'a, V: ValueSource<'a>>(
             } => match classify(*slot, *optional, false) {
                 SlotClass::LeftOut | SlotClass::Skip => {}
                 SlotClass::TextLike => {
-                    write_lit!(*ind);
+                    ind.write(lits, out);
                     if let Some(s) = slot_at(*slot) {
                         write_val!(s, false);
                     }
@@ -3038,6 +3228,7 @@ fn exec<'a, V: ValueSource<'a>>(
                     }
                 }
                 SlotClass::Element => {
+                    pf.reached_payload(prog.ops.len() - ops.len() - 1, out);
                     let s = slot_at(*slot).expect("element class implies present");
                     render_element_slot(
                         s,
@@ -3132,11 +3323,15 @@ enum JOp {
     },
     /// `write_element_value` for an element with placeholder attributes and
     /// at most one placeholder content child (no element children possible).
+    /// In separate mode, the whole member as `member_key_plain` writes it: the
+    /// attributes' member when it has one, then the value's unless only the
+    /// attributes have something to write.
     Elem {
         attrs: Box<[JAttrPart]>,
         content: Option<u16>,
-        /// `null` / `""` for the all-empty case.
-        empty: LitRange,
+        /// In separate mode the member's key without its closing quote (see
+        /// `write_member_stem`). Empty otherwise, for the `#attributes` form.
+        key: LitRange,
     },
     /// A placeholder in element-child position inside an object: emits
     /// `,"<NestedRootName>[_N]": { ... }` when the slot is a nested instance,
@@ -3203,6 +3398,13 @@ impl CompiledOp for JOp {
 
 /// A compiled JSON template program.
 pub(crate) struct JsonProgram {
+    /// What running the program charges the record's nodes (see [`MAX_RENDER_NODES`]). In
+    /// separate-attributes mode, where these programs replace building the record's tree,
+    /// they charge what building it does (`materialize_instance`), so that a record fails or
+    /// renders as it did there: the template's nodes, and one more for placing a nested root
+    /// (`separate_clone_cost`). A template has at least its root, so this is zero only in the
+    /// default format, where programs charge nothing.
+    clone_cost: usize,
     lits: Vec<u8>,
     ops: Vec<JOp>,
     /// The values that `JOp::LeftOut` ops test.
@@ -3219,6 +3421,9 @@ pub(crate) struct JsonProgram {
 
 impl TemplateProgram for JsonProgram {
     const ALLOW_GENERIC_FRAGS: bool = false;
+    fn separate_attributes(&self) -> bool {
+        self.clone_cost != 0
+    }
     fn elem_slots(&self) -> &[(u16, u16)] {
         &self.elem_slots
     }
@@ -3300,7 +3505,7 @@ struct JsonCompiler<'t, 'a> {
     tree: Option<&'t IrTree<'a>>,
     core: CompilerCore<JOp>,
     constraints: Vec<SlotConstraint>,
-    /// `--separate-json-attributes` (slow lane only; such templates bail).
+    /// Emit attribute objects as siblings of the corresponding member.
     separate: bool,
     /// Whether to number the `Data` names that repeat in a container, and put runs of one in an
     /// array: when compiling, and for trees whose names may repeat.
@@ -3330,25 +3535,49 @@ fn compile_json_template(
     settings: &ParserSettings,
     budget: &mut usize,
 ) -> Option<JsonProgram> {
-    if has_literal_array || settings.should_separate_json_attributes() {
+    if has_literal_array {
         return None;
     }
+    let separate = settings.should_separate_json_attributes();
+    let clone_cost = if separate {
+        separate_clone_cost(tree, is_root, settings)?
+    } else {
+        0
+    };
     let root = tree.root_element();
     let root_container = is_data_container_name(root.name.as_str());
     let mut c = JsonCompiler::new(
         Some(tree),
         Vec::with_capacity(512),
-        false,
+        separate,
         Budget::program(),
     );
     // Template stats aren't at hand, and compiling happens once.
     c.data_names = true;
     c.core.ops.reserve(32);
-    if is_root {
-        c.core.lits.push(b'{');
-        c.key_with_suffix_plain(root.name.as_str(), 0);
-    }
-    let compiled = c.compile_element_value(tree.root(), root_container);
+    let compiled = (|| {
+        if is_root {
+            c.core.lits.push(b'{');
+            c.root_key_plain(root).map_err(|_| Bail)?;
+        }
+        c.compile_element_value(tree.root(), root_container)?;
+        // A dependency must never skip the nested instance whose nodes we
+        // charge. Permit just one direct child of the outer root.
+        if separate && !c.core.elem_slots.is_empty() {
+            let &[(slot, _)] = c.core.elem_slots.as_slice() else {
+                return Err(Bail);
+            };
+            if !is_root
+                || !root
+                    .children
+                    .iter()
+                    .any(|n| matches!(n, Node::Placeholder(ph) if ph.id == slot))
+            {
+                return Err(Bail);
+            }
+        }
+        Ok(())
+    })();
     let written = c.core.lits.len() + std::mem::size_of_val(c.core.ops.as_slice());
     let program = match compiled {
         Ok(()) if c.core.check_size().is_ok() && each_slot_once(JOp::slots(&c.core.ops)) => {
@@ -3358,6 +3587,7 @@ fn compile_json_template(
             c.core.shrink_to_fit();
             c.constraints.shrink_to_fit();
             Some(JsonProgram {
+                clone_cost,
                 lits: c.core.lits,
                 ops: c.core.ops,
                 deps: c.core.deps,
@@ -3372,6 +3602,32 @@ fn compile_json_template(
     };
     *budget = budget.saturating_sub(program.as_ref().map_or(written, JsonProgram::size));
     program
+}
+
+/// Return the node count the tree builder would charge for a template.
+/// Leave layouts where the count could vary to the tree builder.
+fn separate_clone_cost(
+    tree: &IrTree<'_>,
+    is_root: bool,
+    settings: &ParserSettings,
+) -> Option<usize> {
+    let root = tree.root_element();
+    let declines = settings.record_needs_tree()
+        // Bound the combined depth of the outer and nested templates.
+        || tree.arena().count() > MAX_ELEMENT_DEPTH / 2
+        // The tree walker never flattens `Data` at the outer root.
+        || (is_root && is_data_container_name(root.name.as_str()))
+        || has_placeholder_attr(root)
+        // The parent's `JOp::SlotChild` writes a nested root's key, and no attributes member.
+        || (!is_root
+            && (!root.attrs.is_empty() || ends_as_a_made_key(root.name.as_str().as_bytes())));
+    if declines {
+        return None;
+    }
+    // Placing a nested root in its parent costs one more (`resolve_placeholder_into`).
+    let nodes = TemplateStats::simple_clone_cost(tree)? + usize::from(!is_root);
+    // The outer and the nested charge then fit one record's budget together.
+    (nodes <= MAX_RENDER_NODES / 2).then_some(nodes)
 }
 
 /// Whether `name` ends as a numbered key does, in `_` and digits.
@@ -3417,35 +3673,34 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         // same implementation the slow lane uses).
         if !subtree_varies(self.tree(), element) {
             return self
-                .write_element_value_with(element, container, false, false)
+                .write_element_value_with(element, container, self.separate, false)
                 .map_err(|_| Bail);
         }
 
-        let ph_attrs = element
+        let ph_attrs = has_placeholder_attr(element);
+        let static_attr_text = element
             .attrs
             .iter()
-            .any(|a| a.value.iter().any(|n| matches!(n, Node::Placeholder(_))));
-        let static_attr_text = element.attrs.iter().any(|a| {
-            !a.value.iter().any(|n| matches!(n, Node::Placeholder(_)))
-                && a.value.iter().any(literal_nonempty)
-        });
+            .any(|a| !a.value.iter().any(is_placeholder) && a.value.iter().any(literal_nonempty));
 
         match classify_children(element) {
             ChildrenKind::SinglePlaceholder(ph) => {
-                if !ph_attrs && !static_attr_text {
+                // In separate mode the caller writes the attributes apart.
+                if self.separate || (!ph_attrs && !static_attr_text) {
                     // Leaf shape: `null` when empty, primitive otherwise.
                     self.compile_leaf_val(ph.id, b"null", container)
                 } else {
-                    self.compile_elem_op(element, Some(ph.id))
+                    self.compile_elem_op(element, Some(ph.id), None)
                 }
             }
             ChildrenKind::Empty => {
-                if !ph_attrs {
+                if !ph_attrs || self.separate {
                     // Statically resolvable: `null` or attrs-only object.
-                    // (subtree_varies was true, so this can't happen.)
+                    // (subtree_varies was true, so this can't happen.) In separate mode
+                    // `compile_separate_member` takes these.
                     Err(Bail)
                 } else {
-                    self.compile_elem_op(element, None)
+                    self.compile_elem_op(element, None, None)
                 }
             }
             ChildrenKind::StaticInline => Err(Bail), // literal text + ph attrs: rare
@@ -3471,6 +3726,41 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         });
     }
 
+    /// Compile a member with attributes in separate mode: its attributes' member, then its
+    /// value's, which the tree walker leaves out when the attributes have one and the element
+    /// has no content (`member_key_plain`). A leaf or empty element decides that per instance,
+    /// in `JOp::Elem`. Any other must decide it here: literal attributes, and an element child
+    /// that no dependency can leave out.
+    fn compile_separate_member(
+        &mut self,
+        id: ElementId,
+        suffix: u32,
+    ) -> std::result::Result<(), Bail> {
+        let child = self.element_ref(id);
+        if subtree_varies(self.tree(), child) {
+            match classify_children(child) {
+                ChildrenKind::SinglePlaceholder(ph) => {
+                    return self.compile_elem_op(child, Some(ph.id), Some(suffix));
+                }
+                ChildrenKind::Empty => return self.compile_elem_op(child, None, Some(suffix)),
+                ChildrenKind::StaticLines
+                    if child.children.iter().any(|node| {
+                        matches!(node, Node::Element(id)
+                            if self.element_ref(*id).dependency.is_none())
+                    }) && !has_placeholder_attr(child) => {}
+                _ => return Err(Bail),
+            }
+        }
+        let attributes = self.attr_flags_plain(&child.attrs).1;
+        if !self
+            .separate_member_key_plain(child, suffix, attributes)
+            .map_err(|_| Bail)?
+        {
+            return Ok(());
+        }
+        self.compile_element_value(id, is_data_container_name(child.name.as_str()))
+    }
+
     /// Leaf value op (single placeholder content, no attribute text).
     fn compile_leaf_val(
         &mut self,
@@ -3487,9 +3777,21 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         let empty = self
             .core
             .side_range(|lits| lits.extend_from_slice(empty_form));
-        self.core.elem_slots.push((slot, 0));
+        self.leaf_slot(slot, false);
         self.push_leaf_val(slot, empty);
         Ok(())
+    }
+
+    /// Lets the value of a leaf at `slot` be a nested instance and, when `expandable`, an
+    /// array. Separate mode takes neither: it renders nested instances only as
+    /// `JOp::SlotChild` (see `separate_clone_cost`).
+    fn leaf_slot(&mut self, slot: u16, expandable: bool) {
+        if !self.separate {
+            self.core.elem_slots.push((slot, 0));
+            if expandable {
+                self.core.expand_slots.push(slot);
+            }
+        }
     }
 
     /// `JOp::Elem` for `<Tag attr=%a ...>%c?</Tag>` shapes.
@@ -3501,6 +3803,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         &mut self,
         element: &'t Element<'a>,
         content: Option<u16>,
+        separate_suffix: Option<u32>,
     ) -> std::result::Result<(), Bail> {
         let mut parts: Vec<JAttrPart> = Vec::with_capacity(element.attrs.len());
         self.core.flush_lit_run();
@@ -3545,11 +3848,16 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         if let Some(slot) = content {
             self.constraints.push(SlotConstraint::ForbidElem(slot));
         }
-        let empty = self.core.side_range(|lits| lits.extend_from_slice(b"null"));
+        let key = match separate_suffix {
+            None => LitRange(0, 0),
+            Some(suffix) => self.core.side_range(|lits| {
+                write_member_stem(lits, element.name.as_str().as_bytes(), suffix);
+            }),
+        };
         self.core.ops.push(JOp::Elem {
             attrs: parts.into_boxed_slice(),
             content,
-            empty,
+            key,
         });
         Ok(())
     }
@@ -3572,14 +3880,15 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         }
         // Members that each depend on a value can all be left out, which leaves an element
         // without attributes `null`: `JOp::LeftOut` writes that then.
-        let attrs_text = self.attr_flags_plain(&element.attrs).1;
+        let attrs_text = !self.separate && self.attr_flags_plain(&element.attrs).1;
         let left_out = (children_all_depend(self.tree().arena(), element)? && !attrs_text)
             .then(|| self.core.open_guard());
         self.core.lits.push(b'{');
         let mut members = Members::default();
 
         // `#attributes` for literal attrs (static decision + static bytes).
-        let has_attributes = !element.attrs.is_empty()
+        let has_attributes = !self.separate
+            && !element.attrs.is_empty()
             && self.attrs_object_plain(&element.attrs).map_err(|_| Bail)?;
         members.certain |= has_attributes;
 
@@ -3707,6 +4016,12 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
                     }
                     // Normal member. Leaving one out mustn't change another's `_N` suffix, so
                     // no member whose name repeats may be one an instance can leave out.
+                    // In separate mode a name that ends as an attributes key or a numbered key
+                    // does, or one beside `Data` names, can make `Keys` number a key that the
+                    // count here doesn't: such templates keep the tree walker.
+                    if self.separate && (flatten_named || ends_as_a_made_key(cname.as_bytes())) {
+                        return Err(Bail);
+                    }
                     let suffix = static_names.next_suffix(cname.as_bytes());
                     if keys.suffix(cname.as_bytes(), false) != suffix {
                         return Err(Bail);
@@ -3722,6 +4037,9 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
                         return Err(Bail);
                     }
                     self.compile_member(&mut members, dependency, |c| {
+                        if c.separate && !child.attrs.is_empty() {
+                            return c.compile_separate_member(*id, suffix);
+                        }
                         write_json_key(&mut c.core.lits, cname.as_bytes(), suffix);
                         c.compile_element_value(*id, is_data_container_name(cname))
                     })?;
@@ -3837,10 +4155,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         {
             self.core.flush_lit_run();
             let empty = self.core.side_range(|lits| lits.extend_from_slice(b"\"\""));
-            self.core.elem_slots.push((ph.id, 0));
-            if expandable {
-                self.core.expand_slots.push(ph.id);
-            }
+            self.leaf_slot(ph.id, expandable);
             self.push_leaf_val(ph.id, empty);
             return Ok(());
         }
@@ -3885,17 +4200,42 @@ pub(crate) trait ValueSource<'a> {
     }
     /// What rendering this record may still spend.
     fn budget(&self) -> &Budget;
+    /// An executor starts `instance`: writes its output up to the payload's op from the
+    /// previous record's, when that fits, and returns how many ops that covered (see `prefix`).
+    fn replay_prefix(
+        &self,
+        _instance: Instance<Self::Scope>,
+        _vr: &mut ValueRenderer,
+        _out: &mut Vec<u8>,
+    ) -> Result<usize> {
+        Ok(0)
+    }
+    /// The executor reached op `op`, which renders a nonempty payload in element position
+    /// after `out`.
+    fn reached_payload(&self, _op: usize, _out: &[u8]) {}
 }
 
 struct RawValues<'s, 'a> {
-    pf: &'s Preflight,
+    pf: &'s Preflight<'a>,
     data: &'a [u8],
     /// A copy of the record's budget: the executors run faster with one of their own (0.8% of
     /// the instructions on `security_big_sample.evtx`).
     budget: Budget,
+    /// The program cache's plan (see `prefix`), and whether the outer instance records it.
+    plan: &'s RefCell<Plan>,
+    recording: Cell<bool>,
 }
 
 impl<'a> RawValues<'_, 'a> {
+    /// While recording, value `s` wrote `out[from..to]`.
+    #[cold]
+    #[inline(never)]
+    fn record(&self, s: &RawSlot, from: usize, to: usize, mode: StringEscapeMode) {
+        if !self.plan.borrow_mut().record(s, from, to, mode) {
+            self.recording.set(false);
+        }
+    }
+
     /// Substitution `id` of an instance, as `mta::SystemFields` reads it: decoded the way the
     /// record's tree holds it.
     fn mta_value<'s, P: TemplateProgram>(
@@ -3976,16 +4316,29 @@ impl<'a> ValueSource<'a> for RawValues<'_, 'a> {
         out: &mut Vec<u8>,
         mode: StringEscapeMode,
     ) -> Result<()> {
-        vr.write_raw_value_text(
-            out,
-            s.ty,
-            s.bytes(self.data),
-            s.ansi_idx().map(|i| self.pf.ansi(i)),
-            mode,
-        )
+        let from = out.len();
+        // Leave short strings to the formatter's ASCII path.
+        if s.ty == value_ty::UTF16_STRING && usize::from(s.len) > SHORT_ASCII_BYTES {
+            self.pf.text.write(s.bytes(self.data), vr, out, mode)?;
+        } else {
+            vr.write_raw_value_text(
+                out,
+                s.ty,
+                s.bytes(self.data),
+                s.ansi_idx().map(|i| self.pf.ansi(i)),
+                mode,
+            )?;
+        }
+        if self.recording.get() {
+            self.record(s, from, out.len(), mode);
+        }
+        Ok(())
     }
     #[inline(always)]
     fn nested(&self, s: &RawSlot) -> Option<Instance> {
+        // Every caller calls `reached_payload` first, which ends any recording, so no plan
+        // covers an element.
+        debug_assert!(!self.recording.get());
         s.nested_idx().map(|i| self.pf.nested[i])
     }
     #[inline(always)]
@@ -3995,6 +4348,37 @@ impl<'a> ValueSource<'a> for RawValues<'_, 'a> {
     #[inline(always)]
     fn budget(&self) -> &Budget {
         &self.budget
+    }
+    #[inline(always)]
+    fn replay_prefix(
+        &self,
+        instance: Instance,
+        vr: &mut ValueRenderer,
+        out: &mut Vec<u8>,
+    ) -> Result<usize> {
+        // Only the outer instance: nested ones start after its slots.
+        if instance.slots.0 != 0 {
+            return Ok(0);
+        }
+        let slots = self.slots(instance.slots);
+        let start =
+            self.plan
+                .borrow_mut()
+                .start(instance.prog, slots, self.pf.root, self.data, vr, out)?;
+        Ok(match start {
+            Start::Replayed(ops) => ops,
+            Start::Recording => {
+                self.recording.set(true);
+                0
+            }
+            Start::Skipped => 0,
+        })
+    }
+    #[inline(always)]
+    fn reached_payload(&self, op: usize, out: &[u8]) {
+        if self.recording.replace(false) {
+            self.plan.borrow_mut().finish(op, out);
+        }
     }
 }
 
@@ -4125,6 +4509,22 @@ impl<'a> DecodedValues<'_, 'a> {
             progs,
             TemplateSource::Validated(&input.template, input.stats.has_literal_array),
         )?;
+        if (input.has_templates || input.has_fragments)
+            && progs.programs[prog].separate_attributes()
+        {
+            // Building the tree builds every nested template, used or not, and a JSON program
+            // renders no fragment. So a separate-attributes program takes only the nested
+            // instance it renders, for its charge to be what building would charge.
+            let rendered =
+                (progs.programs[prog].elem_slots().first()).map(|&(id, _)| usize::from(id));
+            if input.values.iter().enumerate().any(|(i, v)| match v {
+                ValidatedValue::Scalar(_) => false,
+                ValidatedValue::Template(_) => Some(i) != rendered,
+                ValidatedValue::Fragment(_) => true,
+            }) {
+                return None;
+            }
+        }
         if input.has_arrays {
             for (i, value) in input.values.iter().enumerate() {
                 if let ValidatedValue::Scalar(value) = value
@@ -4141,20 +4541,23 @@ impl<'a> DecodedValues<'_, 'a> {
                 }
             }
         }
-        for item in 0..progs.programs[prog].elem_slots().len() {
-            let (id, child_indent) = progs.programs[prog].elem_slots()[item];
-            match input.values.get(usize::from(id)) {
-                Some(ValidatedValue::Template(id)) => {
-                    let child = self.prepare(*id, depth + 1, child_indent, false, chunk, progs)?;
-                    self.nested[*id] = Some(child);
+        if input.has_templates || input.has_fragments {
+            for item in 0..progs.programs[prog].elem_slots().len() {
+                let (id, child_indent) = progs.programs[prog].elem_slots()[item];
+                match input.values.get(usize::from(id)) {
+                    Some(ValidatedValue::Template(id)) => {
+                        let child =
+                            self.prepare(*id, depth + 1, child_indent, false, chunk, progs)?;
+                        self.nested[*id] = Some(child);
+                    }
+                    Some(ValidatedValue::Fragment(_)) if !P::ALLOW_GENERIC_FRAGS => return None,
+                    _ => {}
                 }
-                Some(ValidatedValue::Fragment(_)) if !P::ALLOW_GENERIC_FRAGS => return None,
-                _ => {}
             }
         }
         for &constraint in progs.programs[prog].constraints() {
             if let Some(slot) = input.values.get(usize::from(constraint.slot()))
-                && constraint.violated(self.element(slot), self.empty(slot))
+                && constraint.violated(self.element(slot), || self.empty(slot))
             {
                 return None;
             }
@@ -4185,6 +4588,26 @@ pub(crate) fn try_render_validated<'a>(
     };
     budget.nodes.set(values.budget.nodes.get());
     rendered
+}
+
+/// Renders a live record straight from its bytes with the programs that
+/// `caches` already holds, as `try_render_validated` renders a decoded one.
+/// This is `try_render_compiled` with no template cache: a miss returns
+/// `Ok(false)` and spends nothing.
+pub(crate) fn try_render_cached<'a>(
+    raw: &RawRecord<'_>,
+    chunk: &'a EvtxChunk<'a>,
+    caches: &mut RenderCaches,
+    json: bool,
+    renderer: &mut CompiledRenderer<'a>,
+    budget: &Budget,
+    out: &mut Vec<u8>,
+) -> Result<bool> {
+    if json {
+        try_render_compiled(raw, chunk, None, &mut caches.json, renderer, budget, out)
+    } else {
+        try_render_compiled(raw, chunk, None, &mut caches.xml, renderer, budget, out)
+    }
 }
 
 /// Whether `ty` renders as a bare JSON number/bool (`write_value_as_number`).
@@ -4218,15 +4641,13 @@ fn exec_json<'a, V: ValueSource<'a>>(
     // Instances can share a program.
     pf.budget().check(out.len())?;
     let prog = &progs.programs[instance.prog];
+    if prog.clone_cost != 0 {
+        pf.budget().build(prog.clone_cost)?;
+    }
     let lits = &prog.lits;
     let slots = pf.slots(instance.slots);
     let slot_at = |id: u16| slots.get(usize::from(id));
 
-    macro_rules! write_lit {
-        ($r:expr) => {
-            out.extend_from_slice($r.of(lits))
-        };
-    }
     macro_rules! write_scalar {
         ($s:expr) => {{
             let s = $s;
@@ -4241,15 +4662,16 @@ fn exec_json<'a, V: ValueSource<'a>>(
     }
 
     let null = |slot: u16| slot_at(slot).is_some_and(|s| pf.null(s));
-    let mut ops = prog.ops.iter();
+    let replayed = pf.replay_prefix(instance, vr, out)?;
+    let mut ops = prog.ops.get(replayed..).ok_or_else(prefix::stale)?.iter();
     while let Some(op) = ops.next() {
         match op {
-            JOp::Lit(r) => write_lit!(*r),
+            JOp::Lit(r) => r.write(lits, out),
             JOp::Depends { slot, len, open } => {
                 if null(*slot) {
                     skip(&mut ops, *len);
                 } else {
-                    write_lit!(*open);
+                    open.write(lits, out);
                 }
             }
             JOp::LeftOut {
@@ -4259,10 +4681,10 @@ fn exec_json<'a, V: ValueSource<'a>>(
                 open,
             } => {
                 if deps.of(&prog.deps).iter().all(|&slot| null(slot)) {
-                    write_lit!(*empty);
+                    empty.write(lits, out);
                     skip(&mut ops, *len);
                 } else {
-                    write_lit!(*open);
+                    open.write(lits, out);
                 }
             }
             JOp::Comma => {
@@ -4279,9 +4701,10 @@ fn exec_json<'a, V: ValueSource<'a>>(
                 if *dependent && null(*slot) {
                     continue;
                 }
-                write_lit!(*prefix);
+                let before = out.len();
+                prefix.write(lits, out);
                 match slot_at(*slot) {
-                    None => write_lit!(*empty),
+                    None => empty.write(lits, out),
                     Some(s) => {
                         if let Some(items) = pf.array(s) {
                             // Positional-Data aggregation: one item renders bare
@@ -4307,8 +4730,10 @@ fn exec_json<'a, V: ValueSource<'a>>(
                                 out.push(b']');
                             }
                         } else if pf.empty(s) {
-                            write_lit!(*empty);
+                            empty.write(lits, out);
                         } else if pf.element(s) {
+                            // A plan ends before this op's key.
+                            pf.reached_payload(prog.ops.len() - ops.len() - 1, &out[..before]);
                             let Some(inst) = pf.nested(s) else {
                                 return Err(unresolved_nested_json());
                             };
@@ -4327,52 +4752,58 @@ fn exec_json<'a, V: ValueSource<'a>>(
             JOp::Elem {
                 attrs,
                 content,
-                empty,
+                key,
             } => {
-                // Evaluate attribute member presence.
-                let attr_present = attrs.iter().any(|part| match *part {
-                    JAttrPart::Literal(_) => true,
-                    JAttrPart::Placeholder { slot, .. } => {
-                        slot_at(slot).is_some_and(|s| !pf.empty(s))
-                    }
-                });
-                let content_slot = content.and_then(|c| slot_at(c).filter(|s| !pf.empty(*s)));
-                match (attr_present, content_slot) {
-                    (false, None) => write_lit!(*empty),
-                    (false, Some(s)) => write_scalar!(s),
-                    (true, content_slot) => {
+                // The attributes with a value, in `{"#attributes":{…}` or `"K_attributes":{…}`,
+                // then the value as `"#text":…` or `"K":…`, which is `null` when neither has one.
+                let separate = key.0 != key.1;
+                let mut wrote = false;
+                for part in attrs.iter() {
+                    let (member, value) = match *part {
+                        JAttrPart::Literal(member) => (member, None),
+                        JAttrPart::Placeholder { key, slot } => {
+                            let Some(s) = slot_at(slot).filter(|s| !pf.empty(*s)) else {
+                                continue;
+                            };
+                            (key, Some(s))
+                        }
+                    };
+                    if wrote {
+                        out.push(b',');
+                    } else if separate {
+                        key.write(lits, out);
+                        out.extend_from_slice(b"_attributes\":{");
+                    } else {
                         out.extend_from_slice(b"{\"#attributes\":{");
-                        let mut first = true;
-                        for part in attrs.iter() {
-                            match *part {
-                                JAttrPart::Literal(member) => {
-                                    if !first {
-                                        out.push(b',');
-                                    }
-                                    first = false;
-                                    write_lit!(member);
-                                }
-                                JAttrPart::Placeholder { key, slot } => {
-                                    if let Some(s) = slot_at(slot)
-                                        && !pf.empty(s)
-                                    {
-                                        if !first {
-                                            out.push(b',');
-                                        }
-                                        first = false;
-                                        write_lit!(key);
-                                        write_scalar!(s);
-                                    }
-                                }
-                            }
-                        }
-                        out.push(b'}');
-                        if let Some(s) = content_slot {
-                            out.extend_from_slice(b",\"#text\":");
-                            write_scalar!(s);
-                        }
-                        out.push(b'}');
                     }
+                    wrote = true;
+                    member.write(lits, out);
+                    if let Some(s) = value {
+                        write_scalar!(s);
+                    }
+                }
+                if wrote {
+                    out.push(b'}');
+                }
+                let value = content.and_then(|c| slot_at(c).filter(|s| !pf.empty(*s)));
+                if !wrote || value.is_some() {
+                    if separate {
+                        if wrote {
+                            out.push(b',');
+                        }
+                        key.write(lits, out);
+                        out.extend_from_slice(b"\":");
+                    } else if wrote {
+                        out.extend_from_slice(b",\"#text\":");
+                    }
+                    if let Some(s) = value {
+                        write_scalar!(s);
+                    } else {
+                        out.extend_from_slice(b"null");
+                    }
+                }
+                if !separate && wrote {
+                    out.push(b'}');
                 }
             }
             JOp::SlotChild {
@@ -4384,6 +4815,7 @@ fn exec_json<'a, V: ValueSource<'a>>(
                 if pf.empty(s) || !pf.element(s) {
                     continue; // constraint guarantees elem-or-empty
                 }
+                pf.reached_payload(prog.ops.len() - ops.len() - 1, out);
                 let Some(inst) = pf.nested(s) else {
                     return Err(unresolved_nested_json());
                 };
@@ -4449,19 +4881,20 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         let root = self.tree().root_element();
         self.core.visit(root)?;
         self.core.lits.push(b'{');
-        if self.separate {
-            let has_text = self.attr_flags_plain(&root.attrs).1;
-            if self.render_separate_attrs_plain(root, 0, has_text)? {
-                self.core.lits.push(b',');
-            }
-            self.key_with_suffix_plain(root.name.as_str(), 0);
-            self.write_element_value_with(root, false, true, false)?;
-        } else {
-            self.key_with_suffix_plain(root.name.as_str(), 0);
-            self.write_element_value_with(root, false, false, false)?;
-        }
+        self.root_key_plain(root)?;
+        self.write_element_value_with(root, false, self.separate, false)?;
         self.core.lits.push(b'}');
         self.core.check_size()
+    }
+
+    /// The root's key, after its attributes' member in separate-attributes mode. Shared with
+    /// the compiler, which writes it the same way.
+    fn root_key_plain(&mut self, root: &Element<'a>) -> Result<()> {
+        if self.separate && self.separate_attrs_plain(root, 0)? {
+            self.core.lits.push(b',');
+        }
+        self.key_with_suffix_plain(root.name.as_str(), 0);
+        Ok(())
     }
 
     fn element_ref(&self, id: ElementId) -> &'t Element<'a> {
@@ -4779,20 +5212,39 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         if !has_text {
             return Ok(false);
         }
-        self.core.lits.push(b'"');
-        self.core
-            .lits
-            .extend_from_slice(element.name.as_str().as_bytes());
-        if suffix > 0 {
-            self.core.lits.push(b'_');
-            self.core
-                .vr
-                .write_u64(&mut self.core.lits, u64::from(suffix))?;
-        }
+        write_member_stem(
+            &mut self.core.lits,
+            element.name.as_str().as_bytes(),
+            suffix,
+        );
         self.core.lits.extend_from_slice(b"_attributes\":{");
         let wrote_any = self.attrs_object_body_plain(&element.attrs)?;
         self.core.lits.push(b'}');
         Ok(wrote_any)
+    }
+
+    /// Write a child's attributes member, if present, and return whether
+    /// the value key was written. An attribute-only child has no value key.
+    fn separate_member_key_plain(
+        &mut self,
+        child: &Element<'a>,
+        suffix: u32,
+        attributes: bool,
+    ) -> Result<bool> {
+        if self.render_separate_attrs_plain(child, suffix, attributes)? {
+            if Self::content_layout_plain(child) == (false, false) {
+                return Ok(false);
+            }
+            self.core.lits.push(b',');
+        }
+        self.key_with_suffix_plain(child.name.as_str(), suffix);
+        Ok(true)
+    }
+
+    /// `render_separate_attrs_plain`, finding out whether `element` has attributes to write.
+    fn separate_attrs_plain(&mut self, element: &Element<'a>, suffix: u32) -> Result<bool> {
+        let has_text = self.attr_flags_plain(&element.attrs).1;
+        self.render_separate_attrs_plain(element, suffix, has_text)
     }
 
     // --- element values ---
@@ -5057,17 +5509,9 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
 
         let container = is_data_container_name(cname);
         if self.separate {
-            let wrote_attrs = self.render_separate_attrs_plain(child, suffix, attributes)?;
-            let (child_text, child_elem) = Self::content_layout_plain(child);
-            let child_has_value = child_elem || child_text;
-            let write_value = child_has_value || !wrote_attrs;
-            if wrote_attrs && write_value {
-                self.core.lits.push(b',');
-            }
-            if !write_value {
+            if !self.separate_member_key_plain(child, suffix, attributes)? {
                 return Ok(MemberPlain::None);
             }
-            self.key_with_suffix_plain(cname, suffix);
             Ok(MemberPlain::ElementNoAttrs { container })
         } else {
             self.key_with_suffix_plain(cname, suffix);
@@ -5164,6 +5608,35 @@ mod tests {
     fn chunk_remains_send() {
         fn assert_send<T: Send>() {}
         assert_send::<EvtxChunk<'static>>();
+    }
+
+    /// `LitRange::write` appends exactly what `extend_from_slice` does, on either side of its
+    /// 32-byte fast copy, and never reallocates when `out` has room for the wanted bytes.
+    #[test]
+    fn lit_range_write_matches_extend_from_slice() {
+        // Every range around the 32-byte threshold, including those at
+        // the end of the source. A following write must see only the range.
+        let lits: Vec<u8> = (0..=65).map(|i| i ^ 0xa5).collect();
+        for start in 0..=lits.len() {
+            for end in start..=lits.len() {
+                for spare in [0, 1, 16, 31, 32, 33, 64, 100, end - start] {
+                    for prefix in [&b""[..], b"<a>"] {
+                        let mut out = Vec::with_capacity(prefix.len() + spare);
+                        out.extend_from_slice(prefix);
+                        let mut expected = prefix.to_vec();
+                        for (a, b) in [(start, end), (end, lits.len())] {
+                            let (ptr, cap) = (out.as_ptr(), out.capacity());
+                            LitRange(a as u32, b as u32).write(&lits, &mut out);
+                            expected.extend_from_slice(&lits[a..b]);
+                            assert_eq!(out, expected, "{a}..{b} with capacity {cap}");
+                            if expected.len() <= cap {
+                                assert_eq!((out.as_ptr(), out.capacity()), (ptr, cap));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn binxml_placeholder(id: u16) -> Node<'static> {
@@ -5296,5 +5769,515 @@ mod tests {
         assert_eq!(refs(true).key(&data, 200, &hasher), None);
         // The outside name lands inside the moved body (24..40).
         assert_eq!(refs(false).key(&data, 0, &hasher), None);
+    }
+
+    #[test]
+    fn a_prefix_keeps_the_slots_its_descriptors_check_and_moves_them() {
+        use value_ty::*;
+        for ty in [SID, ANSI_STRING, STR_ARRAY, BIN_XML] {
+            assert!(!TY_CLASS[usize::from(ty)].checked_by_descriptor(), "{ty}");
+        }
+        let slot = |len, ty| RawSlot {
+            off: 0,
+            len,
+            ty,
+            nested: NO_NESTED,
+            aux: NO_AUX,
+        };
+        let first = &[
+            [4, 0, UINT32, 0],
+            [2, 0, UTF16_STRING, 0],
+            [12, 0, SID, 0],
+            [8, 0, UINT64, 0],
+        ];
+        let mut pf = Preflight {
+            slots: vec![
+                slot(4, UINT32),
+                slot(2, UTF16_STRING),
+                slot(12, SID),
+                slot(8, UINT64),
+            ],
+            ..Preflight::default()
+        };
+        pf.remember_prefix(first);
+        // The SID reads its payload, so the prefix stops before it.
+        assert_eq!(pf.prefix, &first[..2]);
+
+        // The same leading descriptors: their slots point at the new values.
+        let mut off = 100;
+        pf.begin_record(
+            &[[4, 0, UINT32, 0], [2, 0, UTF16_STRING, 0], [0, 0, NULL, 0]],
+            &mut off,
+        );
+        assert_eq!(off, 106);
+        let slots: Vec<_> = pf.slots.iter().map(|s| (s.off, s.len, s.ty)).collect();
+        assert_eq!(slots, [(100, 4, UINT32), (104, 2, UTF16_STRING)]);
+
+        // A different width starts over.
+        let mut off = 100;
+        pf.begin_record(&[[8, 0, UINT32, 0], [2, 0, UTF16_STRING, 0]], &mut off);
+        assert!(pf.prefix.is_empty() && pf.slots.is_empty());
+        assert_eq!(off, 100);
+    }
+
+    /// Only UTF-16 strings beyond the formatter's short path use the text cache.
+    #[test]
+    fn raw_values_write_long_strings_through_the_text_cache() {
+        use super::text::utf16_str;
+        use value_ty::*;
+
+        let mut data = Vec::new();
+        let mut slots = Vec::new();
+        for (ty, bytes) in [
+            (UTF16_STRING, utf16_str("abcdefgh")),
+            (UTF16_STRING, utf16_str("abcd<f\"h")),
+            (UTF16_STRING, utf16_str("abcdefghi")),
+            (UTF16_STRING, utf16_str("a<c\0defghi")),
+            (UINT32, 7u32.to_le_bytes().to_vec()),
+        ] {
+            slots.push(RawSlot {
+                off: data.len() as u32,
+                len: bytes.len() as u16,
+                ty,
+                nested: NO_NESTED,
+                aux: NO_AUX,
+            });
+            data.extend_from_slice(&bytes);
+        }
+        let pf = Preflight {
+            slots,
+            ..Preflight::default()
+        };
+        let plan = RefCell::new(Plan::default());
+        let values = RawValues {
+            pf: &pf,
+            data: &data,
+            budget: Budget::new(0),
+            plan: &plan,
+            recording: Cell::new(false),
+        };
+        let mut vr = ValueRenderer::new();
+        for mode in StringEscapeMode::ALL {
+            for round in 0..2 {
+                for s in &pf.slots {
+                    let before = pf.text.misses();
+                    let (mut out, mut expected) = (Vec::new(), Vec::new());
+                    values.write(s, &mut vr, &mut out, mode).unwrap();
+                    vr.write_raw_value_text(&mut expected, s.ty, s.bytes(&data), None, mode)
+                        .unwrap();
+                    assert_eq!(out, expected, "{mode:?}");
+                    let misses = pf.text.misses();
+                    if s.ty != UTF16_STRING || usize::from(s.len) <= SHORT_ASCII_BYTES {
+                        assert_eq!(misses, before, "the cache is not looked up");
+                    } else if round == 1 {
+                        assert_eq!(misses, 0, "a repeat hits");
+                    } else {
+                        assert_eq!(misses, before + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    const PREFIX: &[u8] = b"earlier output";
+
+    /// The first chunk of `samples/{sample}`.
+    fn first_chunk(sample: &str) -> crate::evtx_chunk::EvtxChunkData {
+        let path = format!("{}/samples/{sample}", env!("CARGO_MANIFEST_DIR"));
+        let mut file = std::fs::File::open(path).unwrap();
+        let data = crate::evtx_parser::read_chunk_bytes(&mut file, 0).unwrap();
+        crate::evtx_chunk::EvtxChunkData::new(data, false).unwrap()
+    }
+
+    /// Render the first record from its bytes as the record iterators do.
+    /// Return whether it rendered, the remaining nodes and the full output.
+    fn cached_output<'a>(
+        chunk: &'a EvtxChunk<'a>,
+        json: bool,
+        nodes: usize,
+    ) -> (bool, usize, Vec<u8>) {
+        let raw = chunk.iter_raw().next().unwrap().unwrap();
+        let chunk_budget = ChunkBudget::default();
+        let caches = &mut chunk.render_caches.borrow_mut();
+        let programs = caches.xml.programs.len() + caches.json.programs.len();
+        let (mut out, mut left) = (PREFIX.to_vec(), 0);
+        let rendered = chunk_budget
+            .render(nodes, &mut out, |budget, out| {
+                let mut renderer = CompiledRenderer::default();
+                let rendered =
+                    try_render_cached(&raw, chunk, caches, json, &mut renderer, budget, out);
+                left = budget.nodes.get();
+                rendered
+            })
+            .unwrap();
+        assert_eq!(MAX_CHUNK_NODES - chunk_budget.nodes.get(), nodes - left);
+        let after = caches.xml.programs.len() + caches.json.programs.len();
+        assert_eq!(after, programs, "the direct path compiles nothing");
+        if !rendered {
+            assert_eq!(left, nodes);
+            assert_eq!(out, PREFIX);
+            assert_eq!(chunk_budget.out.get(), MAX_CHUNK_OUTPUT);
+        }
+        (rendered, left, out)
+    }
+
+    #[test]
+    fn cached_records_reuse_decoded_programs_and_miss_for_free() {
+        let mut data = first_chunk("security.evtx");
+        let mut chunk = data.parse(Arc::new(ParserSettings::default())).unwrap();
+        for json in [false, true] {
+            assert!(!cached_output(&chunk, json, MAX_RENDER_NODES).0);
+            let record = chunk.iter().next().unwrap().unwrap();
+            let decoded = record.render_bytes(json).unwrap().data;
+            // Rendering the decoded record filled the cache. A hit in the
+            // default format costs no nodes.
+            let (rendered, left, out) = cached_output(&chunk, json, MAX_RENDER_NODES);
+            assert!(rendered);
+            assert_eq!(left, MAX_RENDER_NODES);
+            assert_eq!(out, [PREFIX, &decoded].concat());
+        }
+    }
+
+    /// Compare the three ways to run a separate-attributes program with
+    /// building the tree, including a rollback during a nested charge.
+    #[test]
+    fn separate_attribute_programs_charge_what_building_the_tree_does() {
+        use crate::binxml::ir::{RecordContent, build_tree_from_binxml_bytes_direct};
+
+        let mut data = first_chunk("security.evtx");
+        let settings = ParserSettings::default().separate_json_attributes(true);
+        let mut chunk = data.parse(Arc::new(settings)).unwrap();
+        let record = chunk.iter().next().unwrap().unwrap();
+        let chunk = record.chunk;
+        let raw = chunk.iter_raw().next().unwrap().unwrap();
+        let RecordContent::Template(content) = &record.content else {
+            panic!("a template record");
+        };
+        // An outer template and a nested one, so that a budget can fail between their charges.
+        assert_eq!(content.nested.len(), 1);
+
+        // What building the tree charges, and what its walk renders.
+        let tree_budget = ChunkBudget::default();
+        let tree_json = record
+            .with_tree(&tree_budget, |tree| {
+                let (budget, mut out) = (Budget::new(0), PREFIX.to_vec());
+                crate::evtx_record::render_tree(tree, &chunk.settings, true, &budget, &mut out)
+                    .unwrap();
+                assert_eq!(
+                    budget.nodes.get(),
+                    MAX_RENDER_NODES,
+                    "the walk itself is free"
+                );
+                out
+            })
+            .unwrap();
+        let cost = MAX_CHUNK_NODES - tree_budget.nodes.get();
+        let budget = |nodes| Budget {
+            nodes: Cell::new(nodes),
+            ..Budget::new(0)
+        };
+        let too_many = Err(too_many_nodes().to_string());
+
+        let cached = |nodes| cached_output(chunk, true, nodes);
+        assert!(!cached(MAX_RENDER_NODES).0, "nothing compiled yet");
+
+        // A decoded record.
+        let decoded = |nodes| {
+            let (budget, mut out) = (budget(nodes), PREFIX.to_vec());
+            let caches = &mut chunk.render_caches.borrow_mut();
+            let rendered =
+                try_render_validated(content, chunk, caches, true, &budget, &mut out).unwrap();
+            let left = budget.nodes.get();
+            let fallback = (!rendered).then(|| {
+                content
+                    .materialize(&chunk.arena, &budget)
+                    .map(drop)
+                    .map_err(|err| err.to_string())
+            });
+            (rendered, left, out, fallback)
+        };
+        assert_eq!(
+            decoded(MAX_RENDER_NODES),
+            (true, MAX_RENDER_NODES - cost, tree_json.clone(), None)
+        );
+        {
+            let caches = chunk.render_caches.borrow();
+            let programs = &caches.json.programs;
+            assert_eq!(programs.len(), 2);
+            assert!(programs.iter().all(|program| program.separate_attributes()));
+        }
+        assert_eq!(decoded(cost), (true, 0, tree_json.clone(), None));
+        // A node short, the nested template's charge fails after the outer one's, and after
+        // output: both roll back, and building the tree then fails from the same budget.
+        let short = (false, cost - 1, PREFIX.to_vec(), Some(too_many.clone()));
+        assert_eq!(decoded(cost - 1), short);
+
+        // The same from the record's bytes.
+        assert_eq!(cached(cost), (true, 0, tree_json.clone()));
+        assert_eq!(
+            cached(MAX_RENDER_NODES),
+            (true, MAX_RENDER_NODES - cost, tree_json.clone())
+        );
+        assert_eq!(cached(cost - 1), (false, cost - 1, PREFIX.to_vec()));
+
+        // The chunk renderer, with a template cache, falls back to building the tree from the
+        // record's bytes, which charges the same.
+        let lone = budget(MAX_RENDER_NODES);
+        let mut cache = IrTemplateCache::with_capacity(0, &chunk.arena);
+        build_tree_from_binxml_bytes_direct(raw.bytes, chunk, &mut cache, &lone).unwrap();
+        assert_eq!(MAX_RENDER_NODES - lone.nodes.get(), cost);
+        let chunk_lane = |nodes| {
+            let (budget, mut out) = (budget(nodes), PREFIX.to_vec());
+            let mut cache = IrTemplateCache::with_capacity(0, &chunk.arena);
+            let mut progs = ProgramCache::<JsonProgram>::default();
+            let mut renderer = CompiledRenderer::default();
+            let cache_ref = Some(&mut cache);
+            let rendered = try_render_compiled(
+                &raw,
+                chunk,
+                cache_ref,
+                &mut progs,
+                &mut renderer,
+                &budget,
+                &mut out,
+            )
+            .unwrap();
+            let left = budget.nodes.get();
+            let fallback = (!rendered).then(|| {
+                build_tree_from_binxml_bytes_direct(raw.bytes, chunk, &mut cache, &budget)
+                    .map(drop)
+                    .map_err(|err| err.to_string())
+            });
+            (rendered, left, out, fallback)
+        };
+        assert_eq!(chunk_lane(cost), (true, 0, tree_json, None));
+        assert_eq!(chunk_lane(cost - 1), short);
+    }
+
+    /// The records of `chunk` that `steps` names, by index and format, rendered from their
+    /// bytes as the chunk renderer renders them: with programs, plans and preflight scratch that
+    /// every step shares, or with new ones for each step, which never use a plan.
+    fn render_steps<'a>(
+        chunk: &'a EvtxChunk<'a>,
+        steps: &[(usize, bool)],
+        shared: bool,
+    ) -> Vec<(std::result::Result<bool, String>, Vec<u8>)> {
+        let raws: Vec<_> = chunk.iter_raw().map(Result::unwrap).collect();
+        let mut cache = IrTemplateCache::with_capacity(0, &chunk.arena);
+        let (mut xml, mut json) = (XmlProgramCache::default(), JsonProgramCache::default());
+        let mut renderer = CompiledRenderer::default();
+        let mut results = Vec::new();
+        for &(i, as_json) in steps {
+            if !shared {
+                (xml, json, renderer) = Default::default();
+            }
+            let mut out = PREFIX.to_vec();
+            let budget = Budget::new(out.len());
+            let (raw, cache) = (&raws[i], Some(&mut cache));
+            let rendered = if as_json {
+                try_render_compiled(
+                    raw,
+                    chunk,
+                    cache,
+                    &mut json,
+                    &mut renderer,
+                    &budget,
+                    &mut out,
+                )
+            } else {
+                try_render_compiled(
+                    raw,
+                    chunk,
+                    cache,
+                    &mut xml,
+                    &mut renderer,
+                    &budget,
+                    &mut out,
+                )
+            };
+            results.push((rendered.map_err(|err| err.to_string()), out));
+        }
+        results
+    }
+
+    /// `security.evtx` has strings before the payload, unlike `security_big_sample.evtx`, whose
+    /// values there are fixed-width.
+    #[test]
+    fn records_with_strings_before_the_payload_run_the_whole_program() {
+        let mut data = first_chunk("security.evtx");
+        let chunk = data.parse(Arc::new(ParserSettings::default())).unwrap();
+        let steps = [
+            (0, false),
+            (1, false),
+            (2, false),
+            (0, true),
+            (1, true),
+            (2, true),
+        ];
+        let before = prefix::REPLAYS.with(Cell::get);
+        let shared = render_steps(&chunk, &steps, true);
+        assert_eq!(before, prefix::REPLAYS.with(Cell::get));
+        assert!(shared.iter().all(|(r, _)| *r == Ok(true)));
+        assert_eq!(shared, render_steps(&chunk, &steps, false));
+    }
+
+    /// The first chunk of `security_big_sample.evtx` with each record's values changed by `patch`, given
+    /// the record's index, the slots of its outer instance and the chunk's bytes.
+    fn patched_security_chunk(
+        patch: fn(usize, &[RawSlot], &mut [u8]),
+    ) -> crate::evtx_chunk::EvtxChunkData {
+        let mut data = first_chunk("security_big_sample.evtx");
+        let mut slots = Vec::new();
+        {
+            let chunk = data.parse(Arc::new(ParserSettings::default())).unwrap();
+            let mut cache = IrTemplateCache::with_capacity(0, &chunk.arena);
+            let mut progs = XmlProgramCache::default();
+            let mut renderer = CompiledRenderer::default();
+            for raw in chunk.iter_raw() {
+                let raw = raw.unwrap();
+                let budget = Budget::new(0);
+                let rendered = try_render_compiled(
+                    &raw,
+                    &chunk,
+                    Some(&mut cache),
+                    &mut progs,
+                    &mut renderer,
+                    &budget,
+                    &mut Vec::new(),
+                );
+                let pf = &renderer.preflight;
+                slots
+                    .push(matches!(rendered, Ok(true)).then(|| pf.slots[..pf.root.len()].to_vec()));
+            }
+        }
+        let mut bytes = std::mem::take(&mut data.data);
+        for (i, slots) in slots.iter().enumerate() {
+            if let Some(slots) = slots {
+                patch(i, slots, &mut bytes);
+            }
+        }
+        crate::evtx_chunk::EvtxChunkData::new(bytes, false).unwrap()
+    }
+
+    /// Where the type of value `j` is in the descriptors before `slots`, which is not empty.
+    fn type_byte(slots: &[RawSlot], j: usize) -> usize {
+        slots[0].off as usize - 4 * slots.len() + 4 * j + 2
+    }
+
+    /// Integer values that stay, change at the same length or change length from one record to
+    /// the next. Some records change a descriptor: an integer's type at the same width, an
+    /// integer to NULL, or the payload to binary data, which isn't an element.
+    fn vary_values(i: usize, slots: &[RawSlot], bytes: &mut [u8]) {
+        use value_ty::*;
+        let Some((_, values)) = slots.split_last() else {
+            return;
+        };
+        let type_at = |j| type_byte(slots, j);
+        let mut retyped = false;
+        for (j, s) in values.iter().enumerate() {
+            if !matches!(s.ty, INT8..=UINT64 | HEX_INT32 | HEX_INT64) {
+                continue;
+            }
+            let v: u64 = match (i / 2 + j) % 4 {
+                0 => continue,
+                1 => 0,
+                2 => u64::MAX,
+                _ => i as u64 * 7919,
+            };
+            let at = s.off as usize..s.off as usize + usize::from(s.len);
+            bytes[at].copy_from_slice(&v.to_le_bytes()[..usize::from(s.len)]);
+            if !retyped && i % 5 == 4 && matches!(s.ty, UINT32 | UINT64) {
+                bytes[type_at(j)] = if s.ty == UINT32 { HEX_INT32 } else { HEX_INT64 };
+                retyped = true;
+            } else if !retyped && i % 11 == 10 {
+                bytes[type_at(j)] = NULL;
+                retyped = true;
+            }
+        }
+        if i % 7 == 6 {
+            bytes[type_at(values.len())] = BINARY;
+        }
+    }
+
+    /// A record whose start matches the record before renders as it does on its own, in every
+    /// format, through one program cache per format or both through one renderer, and with
+    /// values that stay, change, change length or change type, and payloads that stop being
+    /// elements.
+    #[test]
+    fn records_render_from_the_previous_records_start_as_they_do_on_their_own() {
+        let settings: [fn() -> ParserSettings; 3] = [
+            ParserSettings::default,
+            || ParserSettings::default().indent(false),
+            || ParserSettings::default().separate_json_attributes(true),
+        ];
+        for patched in [false, true] {
+            for settings in settings {
+                let mut data = if patched {
+                    patched_security_chunk(vary_values)
+                } else {
+                    first_chunk("security_big_sample.evtx")
+                };
+                let chunk = data.parse(Arc::new(settings())).unwrap();
+                let n = chunk.iter_raw().count();
+                let each = |json| (0..n).map(|i| (i, json)).collect::<Vec<_>>();
+                let both: Vec<_> = (0..n).flat_map(|i| [(i, false), (i, true)]).collect();
+                for steps in [each(false), each(true), both] {
+                    let before = prefix::REPLAYS.with(Cell::get);
+                    let shared = render_steps(&chunk, &steps, true);
+                    let after = prefix::REPLAYS.with(Cell::get);
+                    assert_eq!(shared, render_steps(&chunk, &steps, false));
+                    let rendered = shared.iter().filter(|(r, _)| *r == Ok(true)).count();
+                    assert!(rendered > steps.len() / 2, "{rendered} of {}", steps.len());
+                    let [replays, rewrites, moves]: [usize; 3] =
+                        std::array::from_fn(|k| after[k] - before[k]);
+                    assert!(
+                        replays > 0 && rewrites > 0,
+                        "{replays} replays, {rewrites} rewrites"
+                    );
+                    assert!(!patched || moves > 0, "no value changed length");
+                }
+            }
+        }
+    }
+
+    /// A plan never outlives a record that this lane didn't render, nor covers a record whose
+    /// payload is empty or not an element.
+    #[test]
+    fn a_plan_ends_with_its_record_shape() {
+        let mut data = patched_security_chunk(|i, slots, bytes| {
+            // Every third record's payload becomes binary data of the same length.
+            if i % 3 == 2 && !slots.is_empty() {
+                bytes[type_byte(slots, slots.len() - 1)] = value_ty::BINARY;
+            }
+        });
+        let chunk = data.parse(Arc::new(ParserSettings::default())).unwrap();
+        let mut cache = IrTemplateCache::with_capacity(0, &chunk.arena);
+        let mut progs = JsonProgramCache::default();
+        let mut renderer = CompiledRenderer::default();
+        let (mut covered, mut missed) = (0, 0);
+        for (i, raw) in chunk.iter_raw().enumerate() {
+            let budget = Budget::new(0);
+            let rendered = try_render_compiled(
+                &raw.unwrap(),
+                &chunk,
+                Some(&mut cache),
+                &mut progs,
+                &mut renderer,
+                &budget,
+                &mut Vec::new(),
+            );
+            // JSON takes a payload only as an element: the lane misses the binary ones.
+            let plan = progs.plan.get_mut().covers();
+            if matches!(rendered, Ok(true)) {
+                covered += usize::from(plan.is_some());
+            } else {
+                assert_eq!(plan, None, "record {i}");
+                missed += 1;
+            }
+        }
+        assert!(
+            covered > 0 && missed > 0,
+            "{covered} covered, {missed} missed"
+        );
     }
 }

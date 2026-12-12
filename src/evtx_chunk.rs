@@ -1,20 +1,18 @@
-use crate::err::{
-    ChunkError, DeserializationError, DeserializationResult, EvtxChunkResult, EvtxError,
-};
+use std::sync::Arc;
 
-use crate::evtx_record::{
-    EVTX_RECORD_HEADER_SIZE, EVTX_RECORD_MAGIC, EvtxRecord, EvtxRecordHeader, whole_record_end,
-};
-use crate::utils::bytes;
-
+use bumpalo::Bump;
 use log::{debug, info, trace};
 
 use crate::binxml::ir::{IrTemplateCache, build_record_content};
-use crate::string_cache::StringCache;
+use crate::err::{
+    ChunkError, DeserializationError, DeserializationResult, EvtxChunkResult, EvtxError,
+};
+use crate::evtx_record::{
+    EVTX_RECORD_HEADER_SIZE, EVTX_RECORD_MAGIC, EvtxRecord, EvtxRecordHeader, whole_record_end,
+};
+use crate::string_cache::LazyStringCache;
+use crate::utils::bytes;
 use crate::{ParserSettings, checksum_ieee};
-
-use bumpalo::Bump;
-use std::sync::Arc;
 
 /// Size in bytes of an EVTX chunk header.
 pub const EVTX_CHUNK_HEADER_SIZE: usize = 512;
@@ -138,7 +136,7 @@ impl EvtxChunkData {
 pub struct EvtxChunk<'chunk> {
     pub data: &'chunk [u8],
     pub header: &'chunk EvtxChunkHeader,
-    pub(crate) string_cache: StringCache,
+    pub(crate) string_cache: LazyStringCache<'chunk>,
     #[doc(hidden)]
     pub arena: Bump,
 
@@ -188,7 +186,7 @@ impl<'chunk> EvtxChunk<'chunk> {
         arena.reset();
 
         info!("Initializing string cache");
-        let string_cache = StringCache::populate(data, &header.strings_offsets);
+        let string_cache = LazyStringCache::new(data, &header.strings_offsets);
 
         EvtxChunk {
             header,
@@ -279,38 +277,71 @@ impl<'a> Iterator for IterChunkRecords<'a> {
     type Item = std::result::Result<EvtxRecord<'a>, EvtxError>;
 
     fn next(&mut self) -> Option<<Self as Iterator>::Item> {
+        self.next_with(|_, _| None, std::convert::identity)
+    }
+}
+
+impl<'a> IterChunkRecords<'a> {
+    /// The next result of `Iterator::next`, passed through `finish`, unless
+    /// `direct` renders the record first.
+    ///
+    /// The built-in iterators use `direct` to render a live record straight
+    /// from its bytes when they already know its template. When `direct`
+    /// returns `None`, the record goes through the same decoder, error
+    /// wrapping and recovery rules as `Iterator::next`. When it returns an
+    /// error, that error is the record's result: the decoder does not try the
+    /// record again. Recovered records always go through the decoder.
+    ///
+    /// `finish` gets every result that `Iterator::next` would yield, including
+    /// errors. When a recovered record fails to parse or `finish` rejects it,
+    /// scanning resumes one byte after its start. The callback can therefore
+    /// see records that overlap a rejected one.
+    pub(crate) fn next_with<T>(
+        &mut self,
+        mut direct: impl FnMut(&'a EvtxChunk<'a>, &RawRecord<'a>) -> Option<crate::err::Result<T>>,
+        mut finish: impl FnMut(crate::err::Result<EvtxRecord<'a>>) -> crate::err::Result<T>,
+    ) -> Option<crate::err::Result<T>> {
         let chunk = self.raw.chunk;
         loop {
             let raw = match self.raw.next()? {
                 Ok(raw) => raw,
-                Err(err) => return Some(Err(err)),
+                Err(err) => return Some(finish(Err(err))),
             };
+
+            if !raw.recovered
+                && let Some(result) = direct(chunk, &raw)
+            {
+                return Some(result);
+            }
 
             let cache = &mut self.ir_template_cache;
             let built = chunk
                 .render_budget
                 .build(|budget| build_record_content(raw.bytes, chunk, cache, budget));
-            let (content, nodes) = match built {
-                Ok(built) => built,
-                // Carved hits that don't parse are noise, not errors.
-                Err(err) if raw.recovered => {
-                    debug!("Skipping carved record {}: {err:?}", raw.event_record_id);
-                    self.raw.rescan_after(&raw);
-                    continue;
-                }
-                Err(err) => return Some(Err(EvtxError::record(raw.event_record_id, err))),
+            let result = match built {
+                Ok((content, nodes)) => finish(Ok(EvtxRecord {
+                    chunk,
+                    event_record_id: raw.event_record_id,
+                    timestamp: raw.timestamp,
+                    content,
+                    nodes,
+                    binxml_offset: raw.binxml_offset,
+                    binxml_size: raw.bytes.len() as u32,
+                    recovered: raw.recovered,
+                })),
+                // A hit that failed to parse never reaches the callback.
+                Err(err) if raw.recovered => Err(err),
+                Err(err) => return Some(finish(Err(EvtxError::record(raw.event_record_id, err)))),
             };
-
-            return Some(Ok(EvtxRecord {
-                chunk,
-                event_record_id: raw.event_record_id,
-                timestamp: raw.timestamp,
-                content,
-                nodes,
-                binxml_offset: raw.binxml_offset,
-                binxml_size: raw.bytes.len() as u32,
-                recovered: raw.recovered,
-            }));
+            if raw.recovered
+                && let Err(err) = &result
+            {
+                debug!("Skipping carved record {}: {err:?}", raw.event_record_id);
+                // The rejected hit may claim the bytes of another record.
+                self.raw.rescan_after(&raw);
+                continue;
+            }
+            return Some(result);
         }
     }
 }
@@ -932,6 +963,32 @@ mod tests {
             assert!(buckets > 0);
             assert_eq!(render(&data), expected);
         }
+    }
+
+    #[test]
+    fn the_string_table_is_read_from_the_data_the_chunk_was_made_with() {
+        let (data, _) = security_chunk();
+        let header = EvtxChunkHeader::from_bytes(&data[..EVTX_CHUNK_HEADER_SIZE]).unwrap();
+        let bucket = *header.strings_offsets.iter().find(|&&o| o > 0).unwrap();
+        let mut chunk = EvtxChunk::new(&data, &header, Arc::new(ParserSettings::new())).unwrap();
+        chunk.string_cache = LazyStringCache::with_eager(&data, &header.strings_offsets, false);
+
+        // The public fields can point elsewhere before the table is first read.
+        let zeros = vec![0; data.len()];
+        let mut other = EvtxChunkHeader::from_bytes(&data[..EVTX_CHUNK_HEADER_SIZE]).unwrap();
+        other.strings_offsets = [0; 64];
+        chunk.data = &zeros;
+        chunk.header = &other;
+
+        let expected = crate::string_cache::StringCache::populate(&data, &header.strings_offsets);
+        assert_eq!(
+            chunk
+                .string_cache
+                .get_cached_string(bucket)
+                .unwrap()
+                .as_str(),
+            expected.get_cached_string(bucket).unwrap().as_str()
+        );
     }
 
     /// Chunk 0 of security.evtx (records 1 to 91), and the offset of each record by ID.
