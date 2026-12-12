@@ -149,8 +149,8 @@ and this project adheres to
   faster. It also finds the end of UTF-16 strings four code units at a time.
 
 - The record iterators and `evtx_dump` now reuse a 64 KiB input buffer alongside each
-  parse arena. This saves an allocation and a zero fill on subsequent chunks.
-  `chunks()` and `into_chunks()` still return independently owned chunks.
+  parse arena. After a full chunk passes validation, the next read can skip allocating
+  and zeroing a buffer. `chunks()` and `into_chunks()` still return independently owned chunks.
 
 - `evtx_dump --separate-json-attributes` and the matching library setting now render
   simple templates directly in JSON. Records with ambiguous keys, arrays or complex

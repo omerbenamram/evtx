@@ -711,7 +711,8 @@ impl<T: ReadSeek> EvtxParser<T> {
     /// If it is invalid (bad magic, bad checksum when `validate_checksum` is set to true), if
     /// it can't be read, or if the file ends before the end of its header, an `Err` is returned.
     /// If the chunk is empty, `Ok(None)` is returned.
-    /// A nonempty chunk takes `buffer` for validation. An empty chunk leaves it for the next read.
+    /// An empty chunk leaves `buffer` for the next read. Validation takes
+    /// ownership of a nonempty chunk's buffer and drops it on failure.
     fn allocate_chunk(
         data: &mut T,
         chunk_number: u64,
@@ -926,7 +927,7 @@ impl<T: ReadSeek> EvtxParser<T> {
         // at most one pair per chunk in flight. Allocate an arena only after the
         // reader finds a chunk.
         let mut pool: Vec<Scratch> = Vec::new();
-        let mut next_chunk = move |pool: &mut Vec<Scratch>| {
+        let mut read_next = move |pool: &mut Vec<Scratch>| {
             let (mut data, arena) = match pool.pop() {
                 Some(scratch) => (scratch.data, Some(scratch.arena)),
                 None => (Vec::new(), None),
@@ -952,7 +953,7 @@ impl<T: ReadSeek> EvtxParser<T> {
             if num_threads == 1 {
                 // Single-threaded: process inline; a cross-thread round-trip per
                 // chunk costs ~3% wall time for no benefit.
-                let (chunk_res, chunk_number, scratch) = next_chunk(&mut pool)?;
+                let (chunk_res, chunk_number, scratch) = read_next(&mut pool)?;
                 let batch = work(chunk_res, chunk_number, scratch);
                 pool.push(batch.scratch);
                 return Some(batch.payload);
@@ -964,7 +965,7 @@ impl<T: ReadSeek> EvtxParser<T> {
                 // Keep the pipeline full. Chunk allocation (I/O) stays on the
                 // consumer thread; parsing + serialization go to the rayon pool.
                 while !exhausted && in_flight < max_in_flight {
-                    let Some((chunk_res, chunk_number, scratch)) = next_chunk(&mut pool) else {
+                    let Some((chunk_res, chunk_number, scratch)) = read_next(&mut pool) else {
                         exhausted = true;
                         break;
                     };
@@ -1518,14 +1519,24 @@ mod tests {
                 ParserSettings::new().validate_checksums(true),
                 ParserSettings::new().recover_records(true),
             ] {
-                let read = |threads| {
-                    let (ids, errors) =
-                        records_of_cut_off_log(cut, settings.clone().num_threads(threads));
-                    (ids, format!("{errors:?}"))
-                };
-                let single = read(1);
-                assert!(single.0.is_sorted(), "{:?}", single.0);
-                assert_eq!(single, read(4), "cut {cut}, {settings:?}");
+                let read =
+                    |threads| records_of_cut_off_log(cut, settings.clone().num_threads(threads));
+                let (ids, errors) = read(1);
+                assert!(ids.is_sorted(), "{ids:?}");
+                // Both walks reuse buffers, so also check the sample's known IDs.
+                if cut == 1000 || (cut == 0 && !settings.recover_records) {
+                    assert_eq!(ids, (1..=2261).collect::<Vec<_>>());
+                    assert!(errors.is_empty(), "{errors:?}");
+                } else if cut == 40_000 && settings.validate_checksums {
+                    assert_eq!(ids, (1..=2201).collect::<Vec<_>>());
+                }
+                let (parallel_ids, parallel_errors) = read(4);
+                assert_eq!(ids, parallel_ids, "cut {cut}, {settings:?}");
+                assert_eq!(
+                    format!("{errors:?}"),
+                    format!("{parallel_errors:?}"),
+                    "cut {cut}, {settings:?}"
+                );
             }
         }
     }
