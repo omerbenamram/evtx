@@ -707,8 +707,10 @@ pub(crate) struct ValidatedInstance<'a> {
     pub(crate) template: Rc<IrTree<'a>>,
     pub(crate) stats: TemplateStats,
     pub(crate) has_arrays: bool,
-    /// A non-empty BinXML payload was present. It may resolve to no elements.
-    pub(crate) has_binxml: bool,
+    /// Some value is a `ValidatedValue::Template`.
+    pub(crate) has_templates: bool,
+    /// Some value is a `ValidatedValue::Fragment`.
+    pub(crate) has_fragments: bool,
     pub(crate) values: Vec<ValidatedValue<'a>>,
 }
 
@@ -761,13 +763,8 @@ fn materialize_instance<'a>(
     if instance.stats.repeats_data_names {
         arena.mark_repeated_names();
     }
-    let has_templates = instance.has_binxml
-        && instance
-            .values
-            .iter()
-            .any(|v| matches!(v, ValidatedValue::Template(_)));
     let resolved;
-    let values: &[ValidatedValue<'a>] = if has_templates {
+    let values: &[ValidatedValue<'a>] = if instance.has_templates {
         let mut copy = IrVec::with_capacity_in(instance.values.len(), bump);
         for value in &instance.values {
             copy.push(match value {
@@ -857,7 +854,8 @@ fn validate_tpl_instance<'a>(
         .map(ValidatedValue::Scalar)
         .collect();
     let mut has_arrays = false;
-    let mut has_binxml = false;
+    let mut has_templates = false;
+    let mut has_fragments = false;
     for value in &mut values {
         let ValidatedValue::Scalar(scalar) = value else {
             unreachable!()
@@ -870,7 +868,6 @@ fn validate_tpl_instance<'a>(
             *value = ValidatedValue::Scalar(BinXmlValue::NullType);
             continue;
         }
-        has_binxml = true;
         if let Some(nested) = nested.as_deref_mut()
             && depth < MAX_BINXML_NESTING
             && let Some(inner) = read_single_instance_stream(bytes, chunk)?
@@ -878,6 +875,7 @@ fn validate_tpl_instance<'a>(
             let child =
                 validate_tpl_instance(inner, chunk, cache, frags, Some(nested), depth + 1, budget)?;
             *value = ValidatedValue::Template(nested.len());
+            has_templates = true;
             nested.push(child);
             continue;
         }
@@ -897,6 +895,7 @@ fn validate_tpl_instance<'a>(
         *value = if roots.first.is_none() {
             ValidatedValue::Scalar(BinXmlValue::NullType)
         } else {
+            has_fragments = true;
             ValidatedValue::Fragment(roots.into_slice(src.bump))
         };
     }
@@ -905,7 +904,8 @@ fn validate_tpl_instance<'a>(
         template,
         stats,
         has_arrays,
-        has_binxml,
+        has_templates,
+        has_fragments,
         values,
     })
 }
