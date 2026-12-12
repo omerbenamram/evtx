@@ -112,6 +112,12 @@ fn info_shows_the_header_and_each_chunk() {
 }
 
 #[test]
+fn info_reports_a_single_record() {
+    let info = evtx_dump_info(&samples_dir().join("MSExchange_Management_wec.evtx"));
+    assert!(info.contains("1 record by the chunk headers."), "{info}");
+}
+
+#[test]
 fn info_shows_what_is_damaged() {
     let mut evtx = std::fs::read(samples_dir().join("sample_with_a_bad_chunk_magic.evtx")).unwrap();
     // The next record ID, which the header's CRC32 covers.
@@ -348,6 +354,40 @@ fn it_carves_chunks_from_raw_data() {
 }
 
 #[test]
+fn carve_reports_a_single_fragmented_chunk_and_a_single_lone_record() {
+    let log = std::fs::read(regular_sample()).unwrap();
+    let chunk = chunk_of(&log, 1);
+    let records = records_in(chunk);
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("image.raw");
+    let carve = || dump_jsonl(&["--carve".as_ref(), path.as_os_str()]);
+
+    // Split the chunk as in the recovery guide, with a 1 MiB gap after 20 KiB.
+    let mut image = chunk.to_vec();
+    let split = 20 * 1024;
+    image.splice(split..split, std::iter::repeat_n(0, 1024 * 1024));
+    std::fs::write(&path, image).unwrap();
+    let (status, output, stderr) = carve();
+    assert_eq!(status, Some(0), "{stderr}");
+    assert_eq!(output.lines().count(), records.len());
+    assert!(stderr.contains("Carved 1 chunk from "), "{stderr}");
+    assert!(stderr.contains("Reassembled 1 chunk from "), "{stderr}");
+
+    std::fs::write(&path, &chunk[records[1].clone()]).unwrap();
+    let (status, output, stderr) = carve();
+    assert_eq!(status, Some(0), "{stderr}");
+    assert_eq!(output.lines().count(), 1);
+    assert!(
+        stderr.contains("Found 1 record outside the carved chunks"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("Missing templates left 1 isolated record with unnamed values"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn it_carves_records_whose_chunk_header_is_gone() {
     let evtx = std::fs::read(regular_sample()).unwrap();
     // The log's chunk 3, whose header sector is overwritten, in noise.
@@ -404,10 +444,13 @@ fn a_lone_record_too_large_to_write_is_counted_as_missing() {
     assert_eq!(carved.status.code(), Some(3), "{stderr}");
     assert!(!stderr.contains("Found "), "{stderr}");
     assert!(
-        stderr.contains("Left out 1 records outside the carved chunks"),
+        stderr.contains("Left out 1 record outside the carved chunks"),
         "{stderr}"
     );
-    assert!(stderr.contains("could not read 1 record(s)"), "{stderr}");
+    assert!(
+        stderr.contains("could not read 1 record, 0 chunks and 0 bytes"),
+        "{stderr}"
+    );
     assert!(carved.stdout.is_empty());
 }
 
@@ -607,7 +650,7 @@ fn a_run_that_could_not_read_everything_says_so_in_its_exit_status() {
     let (status, stdout, stderr) = dump_jsonl(&[sample.as_os_str()]);
     assert_eq!(status, Some(3), "{stderr}");
     assert!(
-        stderr.contains("Error: could not read 0 record(s), 8 chunk(s)"),
+        stderr.contains("Error: could not read 0 records, 8 chunks and 0 bytes"),
         "{stderr}"
     );
     // What could be read was all written.
@@ -635,7 +678,7 @@ fn events_leaves_out_the_errors_of_the_records_it_leaves_out() {
     let (status, stdout, stderr) = events("1-3");
     assert_eq!(status, Some(3), "{stderr}");
     assert!(
-        stderr.contains("could not read 1 record(s), 0 chunk(s)"),
+        stderr.contains("could not read 1 record, 0 chunks and 0 bytes"),
         "{stderr}"
     );
     assert_eq!(stdout.lines().count(), 2);
@@ -1359,7 +1402,7 @@ fn dump_and_rebuild_report_a_damaged_chunk_even_after_recovery() {
         assert_eq!(status, Some(3), "{stderr}");
         assert_eq!(stdout.lines().count(), expected);
         assert!(
-            stderr.contains("could not read 0 record(s), 1 chunk(s)"),
+            stderr.contains("could not read 0 records, 1 chunk and 0 bytes"),
             "{stderr}"
         );
 

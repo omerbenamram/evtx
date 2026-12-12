@@ -233,9 +233,10 @@ impl EvtxDump {
             let left_out = losses.total() - losses.too_large;
             if left_out > 0 {
                 eprintln!(
-                    "Left out {left_out} records outside the carved chunks: {} could not be read \
-                     again from {}, {} changed there since the scan, and {} have BinXML that \
-                     could not be read to be written into a chunk (see the warnings above)",
+                    "Left out {left_out} {} outside the carved chunks. Of those, {} could not be \
+                     read again from {}, {} changed since the scan and {} had unreadable BinXML. \
+                     See the warnings above.",
+                    plural(left_out, "record", "records"),
                     losses.unreadable,
                     self.input.display(),
                     losses.changed,
@@ -265,9 +266,13 @@ impl EvtxDump {
                 unread_bytes,
             } = self.missing;
             return Err(Incomplete(format!(
-                "could not read {records} record(s), {chunks} chunk(s) and {unread_bytes} byte(s) of the input: \
-                 they are missing from the output (see the errors above)"
-            )).into());
+                "could not read {records} {}, {chunks} {} and {unread_bytes} {} of the input. \
+                 See the errors above for what is missing from the output.",
+                plural(records, "record", "records"),
+                plural(chunks, "chunk", "chunks"),
+                plural(unread_bytes, "byte", "bytes"),
+            ))
+            .into());
         }
         Ok(())
     }
@@ -505,9 +510,10 @@ fn carve_options(
 /// lone record is. Returns whether it found any chunk or record.
 fn describe_carve<R: Read + Seek>(input: &Path, carved: &CarvedEvtx<R>) -> bool {
     let input = input.display();
+    let chunks = carved.chunk_offsets().len() as u64;
     eprintln!(
-        "Carved {} chunks from {input}",
-        carved.chunk_offsets().len()
+        "Carved {chunks} {} from {input}",
+        plural(chunks, "chunk", "chunks")
     );
     let carved_chunks = || {
         carved
@@ -520,53 +526,57 @@ fn describe_carve<R: Read + Seek>(input: &Path, carved: &CarvedEvtx<R>) -> bool 
     };
     let reassembled = carved_chunks()
         .filter(|(_, chunk)| chunk.is_reassembled())
-        .count();
+        .count() as u64;
     if reassembled > 0 {
         eprintln!(
-            "Put together {reassembled} chunks from pieces of the input: their file is \
-             fragmented where they are (see -v for where the pieces are)"
+            "Reassembled {reassembled} {} from fragments. Use -v for the offsets.",
+            plural(reassembled, "chunk", "chunks")
         );
     }
     let manifests = carved.template_manifests();
     if !manifests.is_empty() {
+        let count = manifests.len() as u64;
         let templates: usize = manifests
             .iter()
             .map(|manifest| manifest.template_count)
             .sum();
         eprintln!(
-            "Found {} template manifests ({templates} templates) of event providers in {input}",
-            manifests.len(),
+            "Found {count} template {} ({templates} {}) of event providers in {input}",
+            plural(count, "manifest", "manifests"),
+            plural(templates as u64, "template", "templates"),
         );
     }
     let lone = carved.lone_records();
     let in_chunks = lone.iter().filter(|record| record.chunk.is_some());
-    let found = in_chunks.clone().count();
+    let found = in_chunks.clone().count() as u64;
     if found > 0 {
+        eprintln!(
+            "Found {found} {} outside the carved chunks",
+            plural(found, "record", "records"),
+        );
         let synthetic = in_chunks
             .filter(|record| record.has_synthetic_template())
-            .count();
-        eprintln!(
-            "Found {found} records outside the carved chunks{}",
-            match synthetic {
-                0 => String::new(),
-                n => format!(
-                    "; {n} of them have a template that was not found, and come out \
-                     with their values without names"
-                ),
-            }
-        );
+            .count() as u64;
+        if synthetic > 0 {
+            eprintln!(
+                "Missing templates left {synthetic} {} with unnamed values",
+                plural(synthetic, "isolated record", "isolated records")
+            );
+        }
     }
     let too_large = carved.lone_record_losses().too_large;
     if too_large > 0 {
         eprintln!(
-            "Left out {too_large} records outside the carved chunks: they are too large \
-             to write with their templates (see -v for where they are)"
+            "Left out {too_large} {} outside the carved chunks because the data and template \
+             would exceed the chunk size. Use -v for the offsets.",
+            plural(too_large, "record", "records")
         );
     }
-    if carved.unreadable_bytes() > 0 {
+    let unreadable = carved.unreadable_bytes();
+    if unreadable > 0 {
         eprintln!(
-            "{} bytes of {input} could not be read and were skipped",
-            carved.unreadable_bytes(),
+            "Skipped {unreadable} unreadable {} in {input}",
+            plural(unreadable, "byte", "bytes")
         );
     }
     let pieces = |extents: &[std::ops::Range<u64>]| {
@@ -611,10 +621,10 @@ fn describe_carve<R: Read + Seek>(input: &Path, carved: &CarvedEvtx<R>) -> bool 
     for manifest in manifests {
         let offset = manifest.offset;
         log::info!(
-            "template manifest: offset {offset} ({offset:#x}), {} bytes declared, {} \
-             templates listed",
+            "template manifest: offset {offset} ({offset:#x}), {} bytes declared, {} {} listed",
             manifest.size,
-            manifest.template_count
+            manifest.template_count,
+            plural(manifest.template_count as u64, "template", "templates")
         );
     }
     for record in lone {
