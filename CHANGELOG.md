@@ -201,9 +201,9 @@ and this project adheres to
   does not give: too large for a chunk, unreadable or changed when read again from the source,
   or with BinXML that could not be read. A BinXML value whose tokens can't be read counts as
   BinXML that can't be read: its bytes name things by where they were in the record's lost
-  chunk, so written as they are into a new chunk they could render as something else. The
-  count is complete once the virtual file has been read: such a record's chunk keeps its
-  layout, with zeros for the record, so the parser gives one error for it.
+  chunk, so written as they are into a new chunk they could render as something else.
+  The count includes losses both when planning the chunks and when writing them, once
+  per record. It is complete once the virtual file has been read.
 - `evtx_dump --carve` prints `Found N records outside the carved chunks` on standard error
   when it writes any, and how many of them have a template that was not found. With `-v` it
   prints one line for each, with its offset and the origin of its templates.

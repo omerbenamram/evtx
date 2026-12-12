@@ -289,7 +289,8 @@ impl LoneRecord {
 }
 
 /// The number of lone records that the carve found but lost: the virtual file does not
-/// contain them. Each record is counted once, by the reason it was lost.
+/// contain them. Each record is counted once, by the reason it was lost, whether the carve
+/// left it out when planning its chunk or when writing it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct LoneRecordLosses {
@@ -309,12 +310,6 @@ impl LoneRecordLosses {
     /// Returns the number of records lost, for all reasons.
     pub fn total(&self) -> u64 {
         self.too_large + self.unreadable + self.changed + self.unparsable
-    }
-
-    /// Returns the number of records lost when their chunks were written: all but
-    /// [`too_large`](Self::too_large).
-    pub fn when_written(&self) -> u64 {
-        self.total() - self.too_large
     }
 
     /// Counts `count` records lost for `loss`.

@@ -996,8 +996,7 @@ fn the_slack_past_a_bad_sector_in_a_carved_chunk_is_not_searched() {
     assert_eq!(lone, after);
 }
 
-#[test]
-fn a_record_with_a_nested_value_that_cannot_be_read_is_left_out() {
+fn record_with_an_unreadable_nested_value() -> Vec<u8> {
     // A BinXML value that holds a template instance, then a token that is none. Its bytes
     // name things where they were in the record's lost chunk: written as they are into a
     // chunk of lone records, they could render as something else. The record is left out,
@@ -1005,15 +1004,50 @@ fn a_record_with_a_nested_value_that_cannot_be_read_is_left_out() {
     let mut value = crafted_instance(0x77, 600, &[], &[]);
     value.pop();
     value.push(0xff);
-    let record = crafted_record(
+    crafted_record(
         5,
         &crafted_instance(0x1234, 600, &[], &[(0x21, value), (0x08, vec![1, 0, 0, 0])]),
-    );
-    let (lone, xml, left_out) = carve_crafted(&[record]);
+    )
+}
+
+#[test]
+fn a_record_with_a_nested_value_that_cannot_be_read_is_left_out() {
+    let (lone, xml, left_out) = carve_crafted(&[record_with_an_unreadable_nested_value()]);
     assert!(lone.is_empty(), "{lone:?}");
     assert!(xml.is_empty(), "{xml:?}");
     assert_eq!(left_out.unparsable, 1, "{left_out:?}");
     assert_eq!(left_out.total(), 1, "{left_out:?}");
+}
+
+#[test]
+fn planning_and_writing_losses_are_each_counted_once() {
+    use evtx::rebuild::{CarveInput, Rebuild};
+
+    let (mut image, ends) = ten_lone_records();
+    image.extend(record_with_an_unreadable_nested_value());
+    let source = Shared::new(image);
+    let data = source.data.clone();
+    let mut carved = CarvedEvtx::new(source).unwrap();
+    let planned = carved.lone_record_losses();
+    assert_eq!(planned.total(), 1);
+    assert_eq!(planned.unparsable, 1);
+
+    // A different record changes between planning its chunk and writing it.
+    data.borrow_mut()[ends[3] - 6] ^= 0xff;
+    let rebuilt = Rebuild::new()
+        .carve(CarveInput::new("image", &mut carved))
+        .write_to_memory()
+        .unwrap();
+    let input = &rebuilt.report.inputs[0];
+    let losses = carved.lone_record_losses();
+    assert_eq!(losses.total(), 2);
+    assert_eq!(losses.changed, 1);
+    assert_eq!(losses.unparsable, 1);
+    assert_eq!(input.losses.lone_records, losses);
+    assert_eq!(
+        (input.records, input.written, input.losses.total()),
+        (11, 9, 2)
+    );
 }
 
 /// The provider binaries of `samples/dlls`, whose template manifests define the event data of
