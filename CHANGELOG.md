@@ -258,8 +258,10 @@ and this project adheres to
 - `evtx_dump` rejects inputs and options before `rebuild` instead of silently ignoring
   them. `--chunk-provenance` requires a `--carve` source. Both errors exit with status 2
   before creating the output directory.
-- A fatal error now marks the saved `rebuild-report.json` as incomplete even when
-  the rebuild stopped before it could count any losses. The command still exits with 1.
+- A fatal error now marks both `RebuildError::report` and the saved `rebuild-report.json`
+  as incomplete even when the rebuild stopped before it could count any losses.
+  `RebuildReport::error` includes the cause, even for a rebuild into memory or a failure
+  to write the report. The command still exits with 1.
 - `Rebuild::new()` and `Rebuild::default()` now use the same automatic parallelism as
   `.threads(0)`. Inside a Rayon worker, a rebuild parses chunks on that worker so several
   rebuilds cannot leave the whole pool waiting for work queued on the same pool.

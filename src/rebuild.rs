@@ -54,7 +54,7 @@
 //! the losses also count the lone records that the carve left out, and
 //! [`InputKind::Carve`] counts the source bytes that could not be read. An input that cannot
 //! be opened is lost alone ([`InputReport::error`]): the rebuild goes on with the others.
-//! [`RebuildReport::is_incomplete`] returns whether anything was lost.
+//! [`RebuildReport::is_incomplete`] returns whether anything was lost or the rebuild stopped.
 //!
 //! [`RebuiltFile::missing`] lists the record IDs that a file does not contain. Each range of
 //! missing IDs comes with the records on either side of it. Their timestamps are what the
@@ -589,9 +589,8 @@ impl InputReport {
 
 /// What a rebuild wrote, and what it lost.
 ///
-/// The JSON includes `records_lost` and `incomplete`. If [`Rebuild::write_to`] stops on an
-/// error, the report it writes also includes `error` and sets `incomplete` to true, even
-/// when no individual input has a recorded loss.
+/// The JSON includes `records_lost` and `incomplete`. If the rebuild stops on an error,
+/// it also includes `error` and sets `incomplete` to true, even when no input has a recorded loss.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RebuildReport {
@@ -599,6 +598,9 @@ pub struct RebuildReport {
     pub logs: Vec<RebuiltLog>,
     /// Each input, in the order given.
     pub inputs: Vec<InputReport>,
+    /// The error that stopped the rebuild, including its causes. An error confined to one
+    /// input appears only in [`InputReport::error`].
+    pub error: Option<String>,
 }
 
 impl RebuildReport {
@@ -639,42 +641,40 @@ impl RebuildReport {
             .count()
     }
 
-    /// Returns `true` if an input contained something that no file contains (see
-    /// [`InputReport::is_incomplete`]).
+    /// Returns `true` if the rebuild stopped or any [input was incomplete](InputReport::is_incomplete).
     pub fn is_incomplete(&self) -> bool {
-        self.inputs.iter().any(InputReport::is_incomplete)
+        self.error.is_some() || self.inputs.iter().any(InputReport::is_incomplete)
     }
 
-    /// The report as `write_to` writes it: with the error that stopped the rebuild, if one did.
-    fn to_json(&self, error: Option<&RebuildError>) -> ReportJson<'_> {
-        // Destructured in full, so that a new field can't be left out.
-        let RebuildReport { logs, inputs } = self;
-        ReportJson {
-            logs,
-            inputs,
-            records_lost: self.records_lost(),
-            incomplete: error.is_some() || self.is_incomplete(),
-            error: error.map(|error| error_chain(&error.kind)),
+    fn failed(mut self, kind: RebuildErrorKind) -> RebuildError {
+        self.error = Some(error_chain(&kind));
+        RebuildError {
+            kind,
+            report: Box::new(self),
+            files: Vec::new(),
         }
     }
 }
 
-/// [`RebuildReport`] as it serializes. The report does not derive `Serialize`, because the
-/// JSON also has fields that are computed (`records_lost`, `incomplete`), and the error that
-/// stopped the rebuild, which is not part of the report.
-#[derive(Serialize)]
-struct ReportJson<'a> {
-    logs: &'a [RebuiltLog],
-    inputs: &'a [InputReport],
-    records_lost: u64,
-    incomplete: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-}
-
 impl Serialize for RebuildReport {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.to_json(None).serialize(serializer)
+        use serde::ser::SerializeStruct;
+
+        let Self {
+            logs,
+            inputs,
+            error,
+        } = self;
+        let mut report =
+            serializer.serialize_struct("RebuildReport", 4 + usize::from(error.is_some()))?;
+        report.serialize_field("logs", logs)?;
+        report.serialize_field("inputs", inputs)?;
+        report.serialize_field("records_lost", &self.records_lost())?;
+        report.serialize_field("incomplete", &self.is_incomplete())?;
+        if let Some(error) = error {
+            report.serialize_field("error", error)?;
+        }
+        report.end()
     }
 }
 
@@ -1242,11 +1242,7 @@ impl<'a> Rebuild<'a> {
     /// cannot be read again. The error contains the report of the files that are complete.
     /// That report is also written into the directory when that is possible.
     pub fn write_to(self, dir: &OutputDir) -> Result<RebuildReport, RebuildError> {
-        let fail = |kind| RebuildError {
-            kind,
-            report: Box::default(),
-            files: Vec::new(),
-        };
+        let fail = |kind| RebuildReport::default().failed(kind);
         if let Err(source) = std::fs::create_dir_all(&dir.path) {
             return Err(fail(RebuildErrorKind::CreateDir {
                 path: dir.path.clone(),
@@ -1270,23 +1266,17 @@ impl<'a> Rebuild<'a> {
             })
         })?;
         let result = self.run(&mut publisher, LIMITS);
-        let (report, error) = match &result {
-            Ok(report) => (report, None),
-            Err(error) => (&*error.report, Some(error)),
-        };
-        let written = publisher.write_json(report_file, &report.to_json(error));
-        match (result, written) {
-            (Ok(report), Ok(_)) => Ok(report),
-            (Ok(report), Err(source)) => Err(RebuildError {
-                kind: RebuildErrorKind::Write {
-                    path: report_path,
-                    source,
-                },
-                report: Box::new(report),
-                files: Vec::new(),
-            }),
-            (Err(error), _) => Err(error),
+        let report = result.as_ref().unwrap_or_else(|err| &err.report);
+        let written = publisher.write_json(report_file, report);
+        // Keep the original failure if writing the partial report failed too.
+        let report = result?;
+        if let Err(source) = written {
+            return Err(report.failed(RebuildErrorKind::Write {
+                path: report_path,
+                source,
+            }));
         }
+        Ok(report)
     }
 
     /// Writes the files into memory. Returns them with the report.
@@ -1341,11 +1331,7 @@ impl<'a> Rebuild<'a> {
                 report
                     .logs
                     .retain(|log| !log.files.is_empty() || log.generations_not_written > 0);
-                Err(RebuildError {
-                    kind,
-                    report: Box::new(report),
-                    files: Vec::new(),
-                })
+                Err(report.failed(kind))
             }
         }
     }
