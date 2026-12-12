@@ -79,6 +79,18 @@ impl<'a> Utf16LeSlice<'a> {
 
     /// Decode the UTF-16LE slice into a UTF-8 string.
     pub fn to_string(&self) -> Result<String, Utf16LeDecodeError> {
+        // Most names are ASCII: when every code unit is below 0x80, each low byte is the
+        // character. A NUL is kept, as the decoder below keeps it.
+        let (units, tail) = self.as_bytes().as_chunks::<2>();
+        if tail.is_empty()
+            && units
+                .iter()
+                .fold(0u16, |acc, unit| acc | u16::from_le_bytes(*unit))
+                < 0x80
+        {
+            return String::from_utf8(units.iter().map(|&[low, _]| low).collect())
+                .map_err(|_| Utf16LeDecodeError::InvalidData);
+        }
         let mut out = String::with_capacity(self.as_bytes().len() / 2);
         decode_utf16le(self.as_bytes(), false, |ch| out.push(ch))?;
         Ok(out)
@@ -223,6 +235,32 @@ mod tests {
             decode_utf16le_bytes_to_bump_str(&[0x61, 0, 0x62], 1, &bump),
             Err(E::OddLength)
         );
+    }
+
+    #[test]
+    fn to_string_decodes_ascii_and_keeps_strict_errors() {
+        let le = |u: &[u16]| u.iter().flat_map(|u| u.to_le_bytes()).collect::<Vec<u8>>();
+        let owned = |u: &[u16]| Utf16LeSlice::new(&le(u), u.len()).to_string();
+        assert_eq!(owned(&[]).as_deref(), Ok(""));
+        assert_eq!(owned(&[0x41, 0x7f, 0, 0x42]).as_deref(), Ok("A\u{7f}\0B"));
+        // A high byte that is not zero under an ASCII low byte is another character.
+        assert_eq!(owned(&[0x41, 0x0141]).as_deref(), Ok("A\u{141}"));
+        assert_eq!(owned(&[0x80]).as_deref(), Ok("\u{80}"));
+        assert_eq!(owned(&[0xFEFF, 0x41]).as_deref(), Ok("\u{FEFF}A"));
+        assert_eq!(owned(&[0x41, 0xDC00]), Err(E::InvalidData));
+        // Only `num_chars` code units are decoded.
+        assert_eq!(
+            Utf16LeSlice::new(&le(&[0x41, 0x42, 0x43]), 2)
+                .to_string()
+                .as_deref(),
+            Ok("AB")
+        );
+        // An odd number of bytes is an error, ASCII or not.
+        assert_eq!(
+            Utf16LeSlice::new(&[0x41, 0, 0x42], 2).to_string(),
+            Err(E::OddLength)
+        );
+        assert_eq!(Utf16LeSlice::new(&[0x41], 1).to_string(), Err(E::OddLength));
     }
 
     #[test]
