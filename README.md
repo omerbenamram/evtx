@@ -42,7 +42,7 @@ evtx_dump -o jsonl -f out.jsonl Security.evtx  # asks before replacing the file
 evtx_dump --overwrite -f out.xml Security.evtx # replaces the file without prompting
 zcat Security.evtx.gz | evtx_dump -o jsonl -   # from stdin
 evtx_dump --events 100-200,950 Security.evtx   # only these EventRecordIDs
-evtx_dump info -i Security.evtx                # the file and chunk headers, without parsing records
+evtx_dump info Security.evtx                   # the file and chunk headers, without parsing records
 ```
 
 `evtx_dump --help` lists every option. A few things worth knowing:
@@ -72,18 +72,23 @@ Clearing a log resets its chunks but leaves the old records in them. `--recover-
 
 A record can survive the loss of its chunk header. `--carve` looks for these lone records too and recovers the ones it can match to the templates and strings they need. In the library, `evtx::carve::CarvedEvtx` turns a source into a virtual EVTX file for `EvtxParser::from_read_seek`.
 
-`evtx_dump rebuild` writes the records of EVTX files and carves back out as `.evtx` files, a set for each log, that Event Viewer and other tools can open. A log is the records of one computer and channel. When the same record IDs turn up twice with different contents (the log was cleared, or the computer was set up again), each run of IDs becomes a file of its own: the first keeps the log's name, and later ones get `_gen2`, `_gen3` and on. Each record renders as it did where it was found, and a record found in several inputs is written once. Next to the files, `rebuild-report.json` lists for each log and file its records, its first and last record, the IDs missing between them with the records on either side, where the records came from, and whether they were found in the EVTX files, the carves or both. For each input it counts what was written, dropped as a copy, and lost. A completed run exits with 3 if it skipped an input or lost records, chunks or source bytes. A fatal error stops the run with exit status 1. In either case, the report marks the result as `"incomplete": true` if it can be written. The summary and warnings go to stderr.
+### Rebuild event logs
 
-- `evtx_dump rebuild --carve disk.raw -o logs/`
-- `evtx_dump rebuild damaged.evtx -o logs/` does the same for a damaged log file, even one whose file header is gone.
-- `evtx_dump rebuild Security.evtx System.evtx --carve unallocated.bin -o logs/` combines all three inputs.
-- `evtx_dump rebuild --json damaged.evtx -o logs/ > report.json` also writes the same JSON report to stdout. If the rebuild fails before it can save the report, stdout still carries this run's error report.
+Combine an intact log with records recovered from raw data, or give `rebuild` just the sources you have.
 
-Put all inputs and options after `rebuild`. Repeat `--carve SOURCE` to scan several raw sources for chunks, lone records and template manifests. Use `-v` to see their byte offsets and the extents of each reassembled chunk. Both dumping and rebuilding leave chunk slack alone unless you add `--recover-records`.
+```bash
+evtx_dump rebuild Security.evtx --carve disk.raw -o logs
+```
 
-Rebuilding leaves unrelated files alone. If an output log or `rebuild-report.json` already exists, the command stops without prompting. Use `--overwrite` to replace matching outputs. Inputs, their hard links and the template cache stay protected.
+Put inputs and options after `rebuild`. List any number of EVTX files, including damaged logs. Repeat `--carve SOURCE` for each raw source. Each scan looks for chunks, isolated records and template manifests. Use `-` once to read either kind of input from stdin.
 
-In the library, this is the `evtx::rebuild` module: `Rebuild::new().evtx(EvtxInput::from_path("Security.evtx")).carve(CarveInput::from_path("disk.raw"))`, then `.write_to(&OutputDir::new("logs"))` or `.write_to_memory()`.
+The command writes one log per computer and channel. Different events that reuse record IDs start new generations (`_gen2`, `_gen3`). It drops verified duplicates. Events with no reliable channel or computer go to `unknown-log.evtx`. Use `-v` for byte offsets and the extents of reassembled chunks. Add `--recover-records` to search cleared chunks and slack.
+
+`logs/rebuild-report.json` lists the files, gaps in record IDs and the counts for each input. `--json` also prints this run's report to stdout, including on failure. Diagnostics go to stderr. Exit 0 means the run completed, 3 means some input or data was lost, 1 means the run stopped and 2 means invalid arguments.
+
+Use a fresh output directory. Existing logs with matching names and an existing report stop the rebuild unless you pass `--overwrite`. Inputs, their hard links and the template cache stay protected. Other files stay untouched.
+
+In Rust, pass `EvtxInput::from_path` and `CarveInput::from_path` to `Rebuild::new().evtx(…).carve(…)`. Use `write_to(&OutputDir)` for files or `write_to_memory()` for bytes.
 
 ### Message text from `.MTA` files
 
