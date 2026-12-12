@@ -937,21 +937,27 @@ fn a_record_that_would_render_otherwise_is_left_out() {
     assert!(records.is_empty());
 }
 
-/// Records that `evtx_dump` prints of `log` as XML, by ID: those of the chunk renderer.
-fn printed_by_chunks(log: &[u8], settings: &ParserSettings) -> Vec<u64> {
+/// The `Record N` banners that `evtx_dump` prints of `log` in XML or JSON: those of the chunk
+/// renderer.
+fn chunk_banners(log: &[u8], settings: &ParserSettings, json: bool) -> Vec<String> {
     let mut parser = EvtxParser::from_buffer(log.to_vec())
         .unwrap()
         .with_configuration(settings.clone().num_threads(1));
-    let mut ids = Vec::new();
-    for chunk in parser.chunks_xml_bytes(true) {
+    let mut banners = Vec::new();
+    let mut collect = |chunk: evtx::RenderedChunk| {
         let text = String::from_utf8(chunk.data).unwrap();
-        for line in text.lines() {
-            if let Some(banner) = line.strip_prefix("Record ") {
-                ids.push(banner.split(' ').next().unwrap().parse().unwrap());
-            }
-        }
+        banners.extend(
+            text.lines()
+                .filter(|line| line.starts_with("Record "))
+                .map(str::to_owned),
+        );
+    };
+    if json {
+        parser.chunks_json_bytes(true).for_each(&mut collect);
+    } else {
+        parser.chunks_xml_bytes(true).for_each(&mut collect);
     }
-    ids
+    banners
 }
 
 /// A record naming its log, with an `<x>` element whose attribute holds an element when
@@ -1022,7 +1028,10 @@ fn records_inside_slack_noise_are_rebuilt_as_they_are_printed() {
     chunk[124..128].copy_from_slice(&header.to_le_bytes());
 
     let settings = ParserSettings::new().recover_records(true);
-    assert_eq!(printed_by_chunks(&log, &settings), [1, 3]);
+    for json in [false, true] {
+        let banners = chunk_banners(&log, &settings, json);
+        assert_eq!(banners, ["Record 1", "Record 3 (recovered)"], "json {json}");
+    }
     let mut parser = EvtxParser::from_buffer(log.clone())
         .unwrap()
         .with_configuration(settings.clone());
@@ -1086,17 +1095,17 @@ fn finding_log_names_does_not_take_from_what_a_chunk_may_render() {
         binxml.eof();
     });
     let settings = ParserSettings::new();
-    let printed = printed_by_chunks(&log, &settings);
+    let printed = chunk_banners(&log, &settings, false);
     let mut sink = MemorySink::default();
     let report = rebuild(Cursor::new(log), &settings, &mut sink).unwrap();
     let files = parse_files(&sink, &report, encoding_rs::WINDOWS_1252);
     assert_eq!(files.keys().collect::<Vec<_>>(), ["Security_pc.evtx"]);
-    let ids: Vec<u64> = files["Security_pc.evtx"]
+    let rebuilt: Vec<_> = files["Security_pc.evtx"]
         .iter()
-        .map(|(id, _)| *id)
+        .map(|(id, _)| format!("Record {id}"))
         .collect();
     assert!(printed.len() > 150);
-    assert_eq!(ids, printed);
+    assert_eq!(rebuilt, printed);
 }
 
 /// `chunk` with its records numbered from `first_id`, and its CRC32s computed again.

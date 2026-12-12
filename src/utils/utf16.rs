@@ -36,12 +36,21 @@ impl<'a> Utf16LeSlice<'a> {
 
     /// Borrow the code units preceding the first UTF-16 NUL, if present.
     pub(crate) fn until_nul(bytes: &'a [u8]) -> Self {
-        let units = bytes.as_chunks::<2>().0;
-        let count = units
-            .iter()
-            .position(|unit| *unit == [0, 0])
-            .unwrap_or(units.len());
-        Self::new(bytes, count)
+        // Subtracting one from a zero unit sets its high bit. Mask out high
+        // bits that were already set. A borrow can also mark a later unit,
+        // so only the lowest marked unit is guaranteed to be a NUL.
+        let (groups, tail) = bytes.as_chunks::<8>();
+        for (i, group) in groups.iter().enumerate() {
+            let word = u64::from_le_bytes(*group);
+            let zeros = word.wrapping_sub(0x0001_0001_0001_0001) & !word & 0x8000_8000_8000_8000;
+            if zeros != 0 {
+                return Self::new(bytes, i * 4 + zeros.trailing_zeros() as usize / 16);
+            }
+        }
+        // An odd final byte is not a code unit.
+        let units = tail.as_chunks::<2>().0;
+        let count = units.iter().position(|u| *u == [0, 0]);
+        Self::new(bytes, groups.len() * 4 + count.unwrap_or(units.len()))
     }
 
     /// Create an empty UTF-16LE slice.
@@ -234,6 +243,30 @@ mod tests {
                     );
                     assert_eq!(actual.as_bytes(), &bytes[..nul * 2]);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn nul_search_matches_a_scan_of_each_code_unit() {
+        // Mix zero bytes, high bits, surrogates and 1 just after a NUL,
+        // which can receive a borrow from the preceding unit.
+        const UNITS: [u16; 8] = [0, 1, 0x100, 0x41, 0x7fff, 0x8000, 0xd83d, 0xdc00];
+        for mut index in 0..UNITS.len().pow(4) {
+            let mut bytes = [0; 9];
+            for pair in bytes.chunks_exact_mut(2) {
+                pair.copy_from_slice(&UNITS[index % UNITS.len()].to_le_bytes());
+                index /= UNITS.len();
+            }
+            // Include every tail length and an odd last byte.
+            for end in 0..=bytes.len() {
+                let input = &bytes[..end];
+                let nul = input.chunks_exact(2).position(|u| u == [0, 0]);
+                assert_eq!(
+                    Utf16LeSlice::until_nul(input).num_chars(),
+                    nul.unwrap_or(end / 2),
+                    "{input:?}"
+                );
             }
         }
     }

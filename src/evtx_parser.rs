@@ -5,6 +5,7 @@ use crate::binxml::compiled::{
     ChunkBudget, CompiledRenderer, JsonProgram, MAX_RENDER_NODES, ProgramCache, StoredProgram,
     XmlProgram, try_render_cached, try_render_compiled,
 };
+use crate::binxml::value_render::ValueRenderer;
 use crate::evtx_chunk::{
     EVTX_CHUNK_HEADER_SIZE, EvtxChunk, EvtxChunkData, EvtxChunkHeader, RawRecord,
 };
@@ -171,6 +172,7 @@ fn render_chunk<P: StoredProgram>(
         IrTemplateCache::with_capacity(chunk_ref.estimated_template_buckets(), &chunk_ref.arena);
     let mut progs = ProgramCache::<P>::default();
     let mut renderer = CompiledRenderer::default();
+    let mut values = ValueRenderer::new();
     let budget = ChunkBudget::default();
 
     let mut raw_records = chunk_ref.iter_raw();
@@ -185,11 +187,13 @@ fn render_chunk<P: StoredProgram>(
         let record_start = data.len();
         let event_record_id = raw.event_record_id;
         if record_numbers {
-            use std::io::Write;
-            // Matches the CLI's legacy `Record N` banner; baked in
-            // here so a chunk stays a single consumer-side write.
-            let suffix = if raw.recovered { " (recovered)" } else { "" };
-            let _ = writeln!(&mut data, "Record {}{}", event_record_id, suffix);
+            // The CLI's banner, here so that the consumer writes the chunk at once.
+            data.extend_from_slice(b"Record ");
+            let _ = values.write_u64(&mut data, event_record_id);
+            if raw.recovered {
+                data.extend_from_slice(b" (recovered)");
+            }
+            data.push(b'\n');
         }
         let body_start = data.len();
         let rendered = budget
