@@ -279,12 +279,33 @@ impl<'a> Iterator for IterChunkRecords<'a> {
     type Item = std::result::Result<EvtxRecord<'a>, EvtxError>;
 
     fn next(&mut self) -> Option<<Self as Iterator>::Item> {
+        self.next_with(|_, _| None, Ok)
+    }
+}
+
+impl<'a> IterChunkRecords<'a> {
+    /// Let the built-in iterators render a live record directly when
+    /// they already know the template. A miss uses the exact same decoder,
+    /// error wrapping and recovery rules as `Iterator::next`. Recovered
+    /// records always go through that decoder so it can resume carving
+    /// after an invalid hit. A render failure just discards the hit.
+    pub(crate) fn next_with<T>(
+        &mut self,
+        mut direct: impl FnMut(&'a EvtxChunk<'a>, &RawRecord<'a>) -> Option<crate::err::Result<T>>,
+        mut finish: impl FnMut(EvtxRecord<'a>) -> crate::err::Result<T>,
+    ) -> Option<crate::err::Result<T>> {
         let chunk = self.raw.chunk;
         loop {
             let raw = match self.raw.next()? {
                 Ok(raw) => raw,
                 Err(err) => return Some(Err(err)),
             };
+
+            if !raw.recovered
+                && let Some(result) = direct(chunk, &raw)
+            {
+                return Some(result);
+            }
 
             let cache = &mut self.ir_template_cache;
             let built = chunk
@@ -301,7 +322,7 @@ impl<'a> Iterator for IterChunkRecords<'a> {
                 Err(err) => return Some(Err(EvtxError::record(raw.event_record_id, err))),
             };
 
-            return Some(Ok(EvtxRecord {
+            let result = finish(EvtxRecord {
                 chunk,
                 event_record_id: raw.event_record_id,
                 timestamp: raw.timestamp,
@@ -310,7 +331,10 @@ impl<'a> Iterator for IterChunkRecords<'a> {
                 binxml_offset: raw.binxml_offset,
                 binxml_size: raw.bytes.len() as u32,
                 recovered: raw.recovered,
-            }));
+            });
+            if !raw.recovered || result.is_ok() {
+                return Some(result);
+            }
         }
     }
 }

@@ -326,16 +326,23 @@ pub(crate) fn read_template_values_cursor<'a>(
 
     let header = read_template_instance_header(cursor)?;
     let descriptor_start = cursor.pos();
-    // Validate the entire table before reading values, preserving both error
-    // precedence and cursor positions for truncated/unknown descriptors.
-    for _ in 0..header.num_substitutions {
+    // Validate complete entries in place. Stopping at the first invalid
+    // or partial entry preserves the order and offsets of field errors.
+    let count = header.num_substitutions as usize;
+    let table = cursor.buf()[descriptor_start..].as_chunks::<4>().0;
+    let available = &table[..table.len().min(count)];
+    let checked = available
+        .iter()
+        .position(|d| BinXmlValueType::from_u8(d[2]).is_none())
+        .unwrap_or(available.len());
+    cursor.set_pos(descriptor_start + checked * 4, "descriptor table")?;
+    for _ in checked..count {
         let _ = cursor.u16()?;
         BinXmlValueType::from_cursor(cursor)?;
         let _ = cursor.u8()?;
     }
-    let descriptors = &cursor.buf()[descriptor_start..cursor.pos()];
-    let mut values = Vec::with_capacity(descriptors.len() / 4);
-    for &[lo, hi, ty, _] in descriptors.as_chunks::<4>().0 {
+    let mut values = Vec::with_capacity(available.len());
+    for &[lo, hi, ty, _] in available {
         let descriptor = TemplateValueDescriptor {
             size: u16::from_le_bytes([lo, hi]),
             value_type: BinXmlValueType::from_u8(ty).expect("validated descriptor type"),
@@ -347,6 +354,16 @@ pub(crate) fn read_template_values_cursor<'a>(
             substitution = descriptor.value_type,
         );
 
+        // A deleted substitution can occupy bytes even though it has no value.
+        if descriptor.value_type == BinXmlValueType::NullType {
+            trace!("\t Skipping `NullType` descriptor");
+            cursor.set_pos_u64(
+                position_before_reading_value + u64::from(descriptor.size),
+                "NullType Descriptor",
+            )?;
+            values.push(BinXmlValue::NullType);
+            continue;
+        }
         let mut value = BinXmlValue::deserialize_value_type_cursor_in(
             &descriptor.value_type,
             cursor,
@@ -356,15 +373,6 @@ pub(crate) fn read_template_values_cursor<'a>(
         )?;
 
         trace!("\t {:?}", value);
-        // NullType can mean deleted substitution (and data need to be skipped)
-        if matches!(value, BinXmlValue::NullType) {
-            trace!("\t Skipping `NullType` descriptor");
-            cursor.set_pos_u64(
-                cursor.position() + u64::from(descriptor.size),
-                "NullType Descriptor",
-            )?;
-        }
-
         let current_position = cursor.position();
         let expected_position = position_before_reading_value + u64::from(descriptor.size);
 
@@ -540,11 +548,16 @@ mod tests {
 
     #[test]
     fn descriptor_errors_precede_value_errors() {
-        for ty in [0xff, 0x04] {
+        // No padding, or a complete descriptor with an unknown type. On
+        // either path the error must precede the first value's truncation.
+        for (ty, padding) in [(0xff, false), (0xff, true), (0x04, false)] {
             let mut bytes = vec![0; 9];
             bytes.extend_from_slice(&2u32.to_le_bytes());
-            bytes.extend_from_slice(&[8, 0, 0x11, 0]); // first value would be truncated
-            bytes.extend_from_slice(&[1, 0, ty]); // second descriptor lacks padding
+            bytes.extend_from_slice(&[8, 0, 0x11, 0]);
+            bytes.extend_from_slice(&[1, 0, ty]);
+            if padding {
+                bytes.push(0);
+            }
             let bump = Bump::new();
             let mut cursor = ByteCursor::with_pos(&bytes, 0).unwrap();
             let error = read_template_values_cursor(&mut cursor, WINDOWS_1252, &bump).unwrap_err();
@@ -569,5 +582,33 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn deleted_value_skips_its_own_bytes() {
+        let mut bytes = vec![0; 9];
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&[2, 0, 0, 0, 1, 0, 4, 0]);
+        bytes.extend_from_slice(&[0xaa, 0xbb, 42]);
+        let bump = Bump::new();
+        let mut cursor = ByteCursor::with_pos(&bytes, 0).unwrap();
+        let instance = read_template_values_cursor(&mut cursor, WINDOWS_1252, &bump).unwrap();
+        assert!(matches!(
+            instance.values.as_slice(),
+            [BinXmlValue::NullType, BinXmlValue::UInt8Type(42)]
+        ));
+        assert_eq!(cursor.pos(), bytes.len());
+
+        let mut short = ByteCursor::with_pos(&bytes[..22], 0).unwrap();
+        let error = read_template_values_cursor(&mut short, WINDOWS_1252, &bump).unwrap_err();
+        assert!(matches!(
+            error,
+            DeserializationError::OutOfBounds {
+                what: "NullType Descriptor",
+                offset: 23,
+                len: 22
+            }
+        ));
+        assert_eq!(short.pos(), 21);
     }
 }

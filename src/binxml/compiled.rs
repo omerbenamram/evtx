@@ -29,7 +29,7 @@ use crate::binxml::tokens::{
 use crate::binxml::value_render::{StringEscapeMode, ValueRenderer};
 use crate::binxml::value_variant::{BinXmlValue, BinXmlValueType, decode_ansi_value, value_ty};
 use crate::err::{EvtxError, Result};
-use crate::evtx_chunk::EvtxChunk;
+use crate::evtx_chunk::{EvtxChunk, RawRecord};
 use crate::model::ir::{Attr, Element, ElementId, IrArena, IrTree, Node, Placeholder, Text};
 use crate::mta::{self, RenderingInfo, SystemFields};
 use crate::utils::{ByteCursor, Utf16LeSlice, heap_size};
@@ -190,12 +190,12 @@ impl ChunkBudget {
     /// that much left, and charges the chunk what it took: the bytes it left in `out`, a failed
     /// record's partial output included, and the nodes it built and visited. Callers discard a
     /// failed record's output.
-    pub(crate) fn render(
+    pub(crate) fn render<T>(
         &self,
         nodes: usize,
         out: &mut Vec<u8>,
-        render: impl FnOnce(&Budget, &mut Vec<u8>) -> Result<()>,
-    ) -> Result<()> {
+        render: impl FnOnce(&Budget, &mut Vec<u8>) -> Result<T>,
+    ) -> Result<T> {
         self.admit(nodes)?;
         let start = out.len();
         let budget = Budget {
@@ -2298,7 +2298,7 @@ pub(crate) struct Instance<S = SlotRange> {
 
 /// Reusable per-chunk pre-flight scratch.
 #[derive(Default)]
-pub(crate) struct Preflight<'a> {
+struct Preflight<'a> {
     /// The initial descriptors of the preceding outer instance that need
     /// no payload checks or side tables. Their slots can be rebased.
     prefix: &'a [[u8; 4]],
@@ -2488,7 +2488,7 @@ impl<'a> Preflight<'a> {
         chunk: &'a EvtxChunk<'a>,
         pos: usize,
         depth: usize,
-        cache: &mut IrTemplateCache<'a>,
+        mut cache: Option<&mut IrTemplateCache<'a>>,
         budget: &Budget,
         progs: &mut ProgramCache<P>,
         base_indent: u16,
@@ -2508,12 +2508,13 @@ impl<'a> Preflight<'a> {
             return Err(PreflightBail);
         }
 
-        let prog = get_or_compile(
-            chunk,
-            (def_offset, base_indent, is_root),
-            progs,
-            TemplateSource::Bytes(cache, budget),
-        )
+        let key = (def_offset, base_indent, is_root);
+        // Without a template cache the caller wants a speculative render.
+        // Only use programs prepared by a previous fully decoded record.
+        let prog = match cache.as_deref_mut() {
+            Some(cache) => get_or_compile(chunk, key, progs, TemplateSource::Bytes(cache, budget)),
+            None => progs.by_key.get(&key).copied().flatten(),
+        }
         .ok_or(PreflightBail)?;
 
         // Descriptor table: n x (u16 size, u8 type, u8 pad), then the values.
@@ -2647,7 +2648,10 @@ impl<'a> Preflight<'a> {
                 // where the executor supports it; otherwise fall back.
                 // Not one the executor may pass over: the stream would go unread, and a
                 // record with a stream that can't be read fails.
-                if P::ALLOW_GENERIC_FRAGS && !progs.programs[prog].may_skip(slot_id) {
+                if cache.is_some()
+                    && P::ALLOW_GENERIC_FRAGS
+                    && !progs.programs[prog].may_skip(slot_id)
+                {
                     continue;
                 }
                 return Err(PreflightBail);
@@ -2656,7 +2660,7 @@ impl<'a> Preflight<'a> {
                 chunk,
                 s.off as usize + inst_off,
                 depth + 1,
-                cache,
+                cache.as_deref_mut(),
                 budget,
                 progs,
                 child_indent,
@@ -2770,7 +2774,20 @@ fn get_or_compile<'a, P: StoredProgram>(
 // Per-record entry + executor
 // ---------------------------------------------------------------------------
 
+/// The two raw renderers reuse this scratch for one chunk. Values and
+/// descriptors may borrow that chunk, never a previous chunk.
+#[derive(Default)]
+pub(crate) struct CompiledRenderer<'a> {
+    preflight: Preflight<'a>,
+    values: ValueRenderer,
+}
+
 /// Try to render one record's BinXML via the compiled-template path, within `budget`.
+///
+/// The chunk API supplies the template cache. The record API passes `None`
+/// to use only programs that it already prepared by decoding another record.
+/// In that mode a miss must not build a tree, change a cache or spend nodes:
+/// the record still has to go through the normal decoder with its full budget.
 ///
 /// Returns `Ok(false)` with `out` untouched when the record isn't covered (the
 /// caller then uses the regular path). On `Ok(true)` the record was rendered
@@ -2779,18 +2796,20 @@ fn get_or_compile<'a, P: StoredProgram>(
 /// the walkers count nodes (see `MAX_RENDER_NODES`): a record that visits too many
 /// there can render here. A record that renders past `MAX_RECORD_OUTPUT` fails
 /// here, as it would there, and leaves its partial output in `out`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn try_render_compiled<'a, P: StoredProgram>(
-    bytes: &[u8],
-    record_number: u64,
+    raw: &RawRecord<'_>,
     chunk: &'a EvtxChunk<'a>,
-    cache: &mut IrTemplateCache<'a>,
+    mut cache: Option<&mut IrTemplateCache<'a>>,
     progs: &mut ProgramCache<P>,
-    pf: &mut Preflight<'a>,
-    vr: &mut ValueRenderer,
+    renderer: &mut CompiledRenderer<'a>,
     budget: &Budget,
     out: &mut Vec<u8>,
 ) -> Result<bool> {
+    let CompiledRenderer {
+        preflight: pf,
+        values: vr,
+    } = renderer;
+    let bytes = raw.bytes;
     // Single-instance stream shape (mirrors `read_single_instance_stream`).
     let Some(inst_off) = single_instance_offset(bytes) else {
         return Ok(false);
@@ -2803,7 +2822,7 @@ pub(crate) fn try_render_compiled<'a, P: StoredProgram>(
         chunk,
         stream_offset + inst_off,
         0,
-        cache,
+        cache.as_deref_mut(),
         budget,
         progs,
         0,
@@ -2832,11 +2851,17 @@ pub(crate) fn try_render_compiled<'a, P: StoredProgram>(
             if fields.needs_tree(value) {
                 return Ok(false);
             }
-            fields.rendering_info(mta, record_number, value)
+            fields.rendering_info(mta, raw.event_record_id, value)
         }
     };
+    if cache.is_none() {
+        // Allocate a per-record buffer only on a hit. A referenced template
+        // can fill four times the input size with markup. Cap that extra
+        // space at 1 KiB so large payloads don't pay the multiplier.
+        out.reserve((4 * bytes.len()).min(bytes.len() + 1024));
+    }
     let start = out.len();
-    let rendered = exec_or_rollback(instance, progs, &values, chunk, Some(cache), vr, out);
+    let rendered = exec_or_rollback(instance, progs, &values, chunk, cache, vr, out);
     budget.nodes.set(values.budget.nodes.get());
     if !rendered? {
         return Ok(false);
