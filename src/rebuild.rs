@@ -1478,21 +1478,13 @@ struct ChunkIndex {
     lost: Vec<(Loss, String)>,
 }
 
-/// A chunk of an input, read in the first read to be read again in the second: the bytes of a
-/// chunk of lone records, which a carve writes anew on each read.
-struct Seed {
-    place: ChunkPlace,
-    data: Vec<u8>,
-    left_out: LeftOutRecords,
-}
-
 /// The chunks of the inputs, one input after the other, read on the caller's thread for the
 /// first read. Carves are opened up front. An EVTX file given by its path or a closure is
 /// opened when its turn comes and closed after.
 struct FirstRead<'i, 'a> {
     inputs: &'i mut [Input<'a>],
     index: &'i mut Index,
-    seeds: Vec<Seed>,
+    seeds: Vec<CachedChunk>,
     /// How many chunks may be kept in `seeds`.
     max_seeds: usize,
     next_input: usize,
@@ -1668,11 +1660,12 @@ impl FirstRead<'_, '_> {
             let (chunk, left_out) = match carved.read_chunk(number, buffer) {
                 Ok(read) => {
                     if read.is_lone() && self.seeds.len() < self.max_seeds {
-                        let (data, left_out) = (read.bytes().to_vec(), read.left_out().clone());
-                        self.seeds.push(Seed {
+                        self.seeds.push(CachedChunk {
                             place,
-                            data,
-                            left_out,
+                            data: read.bytes().to_vec(),
+                            left_out: read.left_out().clone(),
+                            crc: None,
+                            used: 0,
                         });
                     }
                     read.parse(self.mode == ChunkMode::Validate)
@@ -1802,7 +1795,7 @@ fn index_inputs(
     settings: ParserSettings,
     max_seeds: usize,
     index: &mut Index,
-) -> Vec<Seed> {
+) -> Vec<CachedChunk> {
     // One key for every thread and input, so that copies hash the same. Another for each run.
     let key = std::hash::RandomState::new();
     let mut read = FirstRead {
@@ -1810,7 +1803,7 @@ fn index_inputs(
         inputs,
         index,
         seeds: Vec::new(),
-        max_seeds,
+        max_seeds: max_seeds.min(CHUNK_CACHE),
         next_input: 0,
         reading: None,
     };
@@ -2331,7 +2324,8 @@ impl ChunkPlace {
 
 struct CachedChunk {
     place: ChunkPlace,
-    crc: u32,
+    /// Only a second read needs a checksum. Seeds still hold the first read.
+    crc: Option<u32>,
     data: Vec<u8>,
     /// The lone records that a carve left out of it on this read.
     left_out: LeftOutRecords,
@@ -2351,24 +2345,18 @@ fn read_error(err: EvtxError) -> io::Error {
 
 impl ChunkCache {
     /// A cache that holds the chunks `seeds` until they are replaced.
-    fn new(seeds: Vec<Seed>) -> Self {
-        let mut cache = ChunkCache {
-            slots: Vec::new(),
-            by_place: HashMap::new(),
+    fn new(slots: Vec<CachedChunk>) -> Self {
+        let by_place = slots
+            .iter()
+            .enumerate()
+            .map(|(i, chunk)| (chunk.place, i))
+            .collect();
+        Self {
+            slots,
+            by_place,
             clock: 0,
             open: Vec::new(),
-        };
-        for seed in seeds.into_iter().take(CHUNK_CACHE) {
-            cache.by_place.insert(seed.place, cache.slots.len());
-            cache.slots.push(CachedChunk {
-                place: seed.place,
-                crc: crate::checksum_ieee(&seed.data),
-                data: seed.data,
-                left_out: seed.left_out,
-                used: 0,
-            });
         }
-        cache
     }
 
     fn get(
@@ -2384,7 +2372,7 @@ impl ChunkCache {
         let (data, left_out) = self.read(inputs, place)?;
         let chunk = CachedChunk {
             place,
-            crc: crate::checksum_ieee(&data),
+            crc: Some(crate::checksum_ieee(&data)),
             data,
             left_out,
             used: self.clock,
@@ -2572,7 +2560,7 @@ struct Limits {
     /// What the templates and names read for the chunks being written may take (see
     /// [`ChunkContext::size`]).
     context: usize,
-    /// How many chunks of lone records the first read keeps for the second (see [`Seed`]): at
+    /// How many chunks of lone records the first read keeps for the second: at
     /// most as many as the second read's cache holds.
     seeds: usize,
 }
@@ -2588,7 +2576,7 @@ const LIMITS: Limits = Limits {
 fn write_logs<S: Sink>(
     inputs: &mut [Input<'_>],
     index: &mut Index,
-    seeds: Vec<Seed>,
+    seeds: Vec<CachedChunk>,
     sink: &mut S,
     limits: Limits,
 ) -> Result<(), RebuildErrorKind> {
@@ -2869,7 +2857,8 @@ impl LogWriter<'_, '_> {
             }
             // A body or its template can change while the record header stays
             // identical. Regenerated lone records have their own per-record checks.
-            if (entry.source != RecordSource::LoneRecord && chunk.crc != entry.chunk_crc)
+            if (entry.source != RecordSource::LoneRecord
+                && chunk.crc.is_some_and(|crc| crc != entry.chunk_crc))
                 || !record_header_matches(&chunk.data, entry)
             {
                 self.report.inputs[input].lose(
