@@ -10,6 +10,31 @@ and this project adheres to
 
 ### Added
 
+- `evtx_dump --carve` and `CarvedEvtx` put together a chunk that is split across fragments of
+  its file, raw or NTFS-compressed, when the join is proven. Before, such a chunk kept only its
+  records up to the break, and the rest came out, if at all, as lone records without their
+  chunk. The rest of a cut chunk is looked for anywhere in the source: by the record ID and
+  place of the record after the break (among the lone records for a raw chunk, among the
+  compression units that start at a 512-byte sector for a compressed one, with the break
+  between units or inside one), or before the next chunk of the log. A chunk put together is
+  kept only when its events CRC32 matches, or, for a chunk flagged as having no CRC32, when
+  its records follow each other to its free space with record IDs one apart; a chunk whose
+  CRC32 is stale is not put together. It is kept up to its free space, without its slack, and
+  its cut copies and the lone records that it holds are dropped, so its records come out once.
+  A copy of a chunk cut short in its records is now dropped too when the chunk is found whole
+  elsewhere in the source, before or after the copy: its records up to the cut are the whole
+  chunk's.
+  `CarvedChunk::reassembled` says which chunks were put together, and
+  `CarvedEvtx::chunk_extents(n)` where the bytes of each chunk are in the source: one range for
+  a chunk in one place, more for one put together. `evtx_dump --carve` prints how many on
+  stderr, and `-v` where. On test NTFS volumes that hold 28 sample logs compressed and
+  fragmented, a carve with 512-byte clusters missed 1,660 of 100,025 records before and 1
+  after (35 chunks put together), and one with 1 KiB clusters 327 before and 1 after; the
+  record still missed was missed before as well.
+  The search uses what the decoding budget leaves and a few dozen joins for each cut chunk, so
+  a carve still takes time linear in the source. A raw chunk is put together from the lone
+  record after each break, so only with lone records on, or, when the break cuts its last
+  record, from the next chunk of the log, which needs no lone records.
 - `evtx_dump --rebuild <DIR>` writes the records that a run reads back as `.evtx` files in
   `DIR`, one for each log, in place of printing them. With `--carve`, these are the logs found in
   a disk image or other raw data; without it, the logs mixed in one damaged `.evtx` file. The
@@ -51,8 +76,7 @@ and this project adheres to
   as fast as before. `evtx_dump --carve -v` says which chunks were compressed, and
   `CarvedEvtx::chunks()` lists each carved chunk: where it was found and, for a compressed one,
   how many compressed bytes it took and the cluster size (`CarvedEvtx::compressed_chunk(n)`
-  gives the same for chunk `n`). A chunk whose file is fragmented where the chunk is keeps its
-  records up to the fragment's end. A chunk whose records end in the first compression unit of
+  gives the same for chunk `n`). A chunk whose records end in the first compression unit of
   more than one cluster size keeps only what those decode the same (its first 4, 12 or 28 KiB),
   and its cluster size is `None`: nothing shows which is right. When the bytes before a raw
   chunk look like the start of compressed data, the chunk whose CRC32 matches is kept, then the
@@ -100,6 +124,8 @@ and this project adheres to
   when it writes any, and how many of them have a template that was not found. With `-v` it
   prints one line for each, with its offset and the origin of its templates.
   `--wevt-cache` is used to find their templates too.
+- `EvtxChunkHeader` derives `Clone`, and `ChunkFlags` derives `Clone`, `Copy`, `PartialEq` and
+  `Eq`.
 - `evtx_dump --carve` and `CarvedEvtx` also find the template manifests that the source holds
   (the `WEVT_TEMPLATE` resource, which starts with `CRIM`, of each event provider's DLL or
   EXE), and take the templates of records outside the carved chunks from them, after

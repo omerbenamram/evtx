@@ -247,6 +247,13 @@ impl EvtxDump {
                 carved.chunk_offsets().len(),
                 self.input.display()
             );
+            let reassembled = carved.chunks().filter(|chunk| chunk.reassembled).count();
+            if reassembled > 0 {
+                eprintln!(
+                    "Put together {reassembled} chunks from pieces of the input: their file is \
+                     fragmented where they are (see -v for where the pieces are)"
+                );
+            }
             let manifests = carved.template_manifests();
             if !manifests.is_empty() {
                 let templates: usize = manifests.iter().map(|manifest| manifest.templates).sum();
@@ -311,6 +318,23 @@ impl EvtxDump {
                         )
                     ),
                     None => log::info!("chunk {number}: offset {offset} ({offset:#x})"),
+                }
+                if chunk.reassembled {
+                    let pieces = carved.chunk_extents(number).unwrap_or_default();
+                    let pieces: Vec<String> = pieces
+                        .iter()
+                        .map(|piece| {
+                            format!(
+                                "{}..{} ({:#x}..{:#x})",
+                                piece.start, piece.end, piece.start, piece.end
+                            )
+                        })
+                        .collect();
+                    log::info!(
+                        "chunk {number}: put together from {} pieces of the input: {}",
+                        pieces.len(),
+                        pieces.join(", ")
+                    );
                 }
             }
             for manifest in manifests {
@@ -1009,6 +1033,10 @@ fn run_cli() -> Result<()> {
                 parses the EVTX chunks found anywhere in it, skipping copies of a chunk already found. Also finds the chunks of logs
                 that NTFS compressed (LZNT1), with any cluster size. Prints how many it found; with -v, where
                 each one is, and which were compressed. Combine with --recover-records to also carve their slack.
+                A chunk split across fragments of its file is put together from its pieces when its events CRC32
+                proves the join (or, without a CRC32, its records follow each other to its free space); it prints
+                how many were, and with -v where their pieces are. A chunk whose join can't be proven keeps its
+                records up to the break.
                 It also finds records outside every chunk (their chunk header is gone) and finds their
                 templates: in the record itself, in the rest of its lost chunk, in the carved chunks and
                 other such records (by template GUID, or by template ID and value types), or in the

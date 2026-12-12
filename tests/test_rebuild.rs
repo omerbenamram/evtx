@@ -521,6 +521,50 @@ fn the_report_names_the_records_of_the_chunks_lost() {
     );
 }
 
+#[test]
+fn a_chunk_put_together_from_pieces_is_rebuilt_whole() {
+    // Chunk 3 of the log is split in two, its second piece far after the rest of the log: the
+    // carve puts it together, and its records go into the rebuilt log from the chunk.
+    let log = sample("security.evtx");
+    let chunks = chunks_of(&log);
+    let split = chunks[3];
+    let free = u32_at(split, 48) as usize;
+    let at_break = 5 * CLUSTER;
+    let mut image = noise(CLUSTER, 5);
+    for (n, chunk) in chunks.iter().enumerate() {
+        image.extend_from_slice(if n == 3 { &split[..at_break] } else { chunk });
+    }
+    image.extend(noise(3 * CLUSTER, 6));
+    image.extend_from_slice(&split[at_break..free]);
+    image.extend(noise(CLUSTER, 7));
+    let carved = CarvedEvtx::new(Cursor::new(image.clone())).unwrap();
+    assert_eq!(carved.chunks().filter(|chunk| chunk.reassembled).count(), 1);
+    let rebuilt = carve_and_rebuild(image, CarveOptions::new(), ParserSettings::new());
+    let (first, last) = chunk_ids(split);
+    let ids: BTreeSet<u64> = rebuilt
+        .files
+        .values()
+        .flatten()
+        .map(|(id, _)| *id)
+        .collect();
+    assert!((first..=last).all(|id| ids.contains(&id)));
+    for log in &rebuilt.report.logs {
+        assert!(log.missing.is_empty(), "{}", log.file_name);
+        assert_eq!(log.sources.lone_record, 0, "{}", log.file_name);
+    }
+    assert_eq!(
+        rendered_set(&rebuilt.printed),
+        rendered_set(
+            &rebuilt
+                .files
+                .values()
+                .flatten()
+                .cloned()
+                .collect::<Vec<_>>()
+        )
+    );
+}
+
 /// `chunk` with each record's timestamp moved by `delta` (in FILETIME units) and its CRC32s
 /// computed again: another generation of the same log, with the same record IDs.
 fn later_generation(chunk: &[u8], delta: u64) -> Vec<u8> {
@@ -540,15 +584,41 @@ fn later_generation(chunk: &[u8], delta: u64) -> Vec<u8> {
     chunk
 }
 
+/// `chunk` as it was when it held only its records that end within `len` bytes: the rest of it
+/// zeros, and its header and CRC32s to match.
+fn older_copy(chunk: &[u8], len: usize) -> Vec<u8> {
+    let mut chunk = chunk.to_vec();
+    let mut at = EVTX_CHUNK_HEADER_SIZE;
+    let mut last = at;
+    while chunk[at..].starts_with(EVTX_RECORD_MAGIC) && at + u32_at(&chunk, at + 4) as usize <= len
+    {
+        last = at;
+        at += u32_at(&chunk, at + 4) as usize;
+    }
+    let last_id = u64_at(&chunk, last + 8);
+    let first_id = u64_at(&chunk, 24);
+    let first_number = u64_at(&chunk, 8);
+    chunk[at..].fill(0);
+    chunk[16..24].copy_from_slice(&(first_number + last_id - first_id).to_le_bytes());
+    chunk[32..40].copy_from_slice(&last_id.to_le_bytes());
+    chunk[44..48].copy_from_slice(&(last as u32).to_le_bytes());
+    chunk[48..52].copy_from_slice(&(at as u32).to_le_bytes());
+    let events = crc32fast::hash(&chunk[EVTX_CHUNK_HEADER_SIZE..at]);
+    chunk[52..56].copy_from_slice(&events.to_le_bytes());
+    let header = crc32fast::hash(&[&chunk[..120], &chunk[128..512]].concat());
+    chunk[124..128].copy_from_slice(&header.to_le_bytes());
+    chunk
+}
+
 #[test]
 fn generations_of_a_log_come_out_as_files_of_their_own() {
     const DAY: u64 = 24 * 3600 * 10_000_000;
     let log = sample("security.evtx");
     let chunks = chunks_of(&log);
     let mut image = noise(1000, 7);
-    // A copy of chunk 3 cut short in its records, where the next chunk starts: its records
-    // are copies.
-    image.extend_from_slice(&chunks[3][..20_000]);
+    // An older copy of chunk 3, from when it held fewer records: its records are copies. (A
+    // copy cut short in its records is a copy of the chunk to the carve, which drops it.)
+    image.extend(older_copy(chunks[3], 20_000));
     // A later generation of the log's first two chunks (cleared, then written again), before
     // the log itself.
     image.extend(later_generation(chunks[0], 30 * DAY));

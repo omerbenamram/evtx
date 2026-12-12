@@ -188,10 +188,45 @@ jq -r '.Event.System.Channel' carved.jsonl | sort | uniq -c
 
 - `-v` says which chunks were compressed, and how: `chunk 0: offset 2527599 (0x26916f), NTFS-compressed: 25163 bytes of LZNT1 data, 4096-byte clusters`. The offset is where the chunk's compressed data starts.
 - Any cluster size that NTFS compresses with works: 512 bytes to 4 KiB. A chunk is checked with its CRC32, so a decoded chunk is the log's chunk.
-- NTFS stores a growing file in pieces. A chunk that is cut by the end of a piece keeps its records up to there: the rest is in another piece, which carving can't find. On a 256 MB test volume with 512-byte clusters, holding six copies of all the sample logs, 72 of the 168 logs were in pieces, and 1,663 of 100,025 distinct records were lost this way. With 4 KiB clusters, 14 logs were in pieces and 5 records were lost.
-- Such a chunk, and a damaged one, fails its CRC32, and its records are then checked one by one: each must be whole and have a record ID in the chunk's range. On the same test volume, 29 records passed that check with some values from another copy of the same log stored after the piece. Records of a chunk whose CRC32 matches are the log's.
+- NTFS stores a growing file in pieces, and a chunk can be cut by the end of a piece. `--carve` looks for the rest of such a chunk: see [Chunks in pieces](#chunks-in-pieces). On a 256 MB test volume with 512-byte clusters, holding six copies of all the sample logs, 72 of the 168 logs were in pieces. Before that search, 1,663 of 100,025 distinct records were lost or wrong; with it, 35 chunks are put together and 1 record is missing, which was missing before too. With 4 KiB clusters, 14 logs were in pieces: 5 records were lost before, 1 now.
+- A cut chunk whose rest is not found, and a damaged one, fails its CRC32, and its records are then checked one by one: each must be whole and have a record ID in the chunk's range. Before the search for the rest of cut chunks, 29 records on the same test volume passed that check with some values from another copy of the same log stored after the piece. Records of a chunk whose CRC32 matches are the log's.
 - Of the slack after a chunk's records, only the part in the same 16-cluster compression unit comes back, so `--recover-records` finds fewer old records in a compressed log than in the same log uncompressed. When the same chunk is also on the disk uncompressed, the uncompressed copy is kept.
 - A chunk whose records all end in the first compression unit of more than one cluster size keeps only what those cluster sizes decode the same, since nothing shows which is right for the rest: its first 4 KiB when its records end there, and its first 12 or 28 KiB when they end within those. `-v` then says `cluster size unknown, only what decodes the same with each`.
+
+### Chunks in pieces
+
+<Callout title="Not in a release yet" type="warn">
+Putting chunks together from pieces is merged but not released: it ships with the next release of `evtx`.
+</Callout>
+
+A log file on a volume is often in pieces, and a chunk can start at the end of one piece and go on in another, anywhere on the disk. `--carve` finds the rest of such a chunk, compressed or not, and prints how many chunks it put together:
+
+```bash
+L=samples/security.evtx
+{ head -c $((4096 + 65536 + 20480)) $L; head -c 1048576 /dev/zero; tail -c +$((4096 + 65536 + 20480 + 1)) $L; } > split.raw
+evtx_dump --carve -o jsonl split.raw > carved.jsonl
+```
+
+```text
+Carved 26 chunks from split.raw
+Put together 1 chunks from pieces of the input: their file is fragmented where they are (see -v for where the pieces are)
+```
+
+`split.raw` is `samples/security.evtx` with 1 MiB of zeros put in 20 KiB into its second chunk, as if the file went on elsewhere there. All 2,261 records come out, the same as `evtx_dump -o jsonl samples/security.evtx` prints. Before this, the chunk stopped at the break, the records after it came out as [records outside every chunk](#records-without-their-chunk), and 5 lines of the output differed from the log's: 4 records whose template was in the lost part came out with their values without names.
+
+```bash
+jq -r '.Event.System.Channel' carved.jsonl | sort | uniq -c
+```
+
+```text
+   2261 Security
+```
+
+- `-v` says where the pieces are: `chunk 1: put together from 2 pieces of the input: 69632..90112 (0x11000..0x16000), 1138688..1183600 (0x116000..0x120f70)`. In Rust, `CarvedChunk::reassembled` and `CarvedEvtx::chunk_extents(n)` say the same: `chunk_extents(n)` gives one range for a chunk in one place, and one for each piece of a chunk put together.
+- The rest of a chunk is found by its next record: the record after the break, which has the next record ID and starts where the record that the break cut ends. In a chunk stored as it is, that record is one found outside every chunk, so this needs those records (they are on unless `CarveOptions::lone_records(false)` turns them off). In a compressed chunk, it is in a compression unit that starts at a 512-byte sector; the break can be between units or inside one. When the break cuts the chunk's last record, the next chunk of the log, whose first record ID follows the chunk's last, shows where the file goes on: that needs no records found outside every chunk.
+- A chunk is put together only when that is proven: the CRC32 of its records matches, or, for a chunk whose header says it has no CRC32, its records follow each other to its free space with record IDs one apart. A chunk whose CRC32 does not match for another reason, as in a log that was not closed, is not put together, since a piece that fits its records could be another chunk's. When nothing proves a join, the chunk is carved up to the break as before.
+- A chunk put together comes out up to its free space, without its slack, so `--recover-records` finds no old records after its records. Its records come out once: its cut copies, wherever they are, and the records found outside every chunk that are in its pieces are dropped.
+- The search has a budget that grows with the input, so a carve of a crafted input still takes time in proportion to its size. On a 2 GiB test image without compressed logs, `--carve` took 0.62 s before and after, with the same output; on a 256 MB one, it ran 2% more instructions.
 
 ### Logs back as files: `--rebuild`
 
