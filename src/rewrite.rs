@@ -24,10 +24,11 @@ use crate::binxml::value_variant::value_ty::{
 };
 use crate::binxml::value_variant::{BinXmlValue, BinXmlValueType};
 use crate::checksum_ieee;
+use crate::err::DeserializationError;
 use crate::evtx_chunk::EVTX_CHUNK_HEADER_SIZE;
 use crate::evtx_parser::{EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE};
 use crate::evtx_record::EVTX_RECORD_MAGIC;
-use crate::utils::{bytes, utf16le_units};
+use crate::utils::{ByteCursor, bytes, utf16le_units};
 
 /// Why BinXML could not be read. Only logged: the caller tries the next source.
 pub(crate) type Fail = &'static str;
@@ -287,6 +288,12 @@ impl<'a> Space<'a> {
             Space::Chunk(bytes) | Space::Loose(bytes) | Space::Wevt(bytes) => bytes,
         }
     }
+
+    /// Keep offsets relative to the chunk, but bound all reads to the stream.
+    fn cursor(self, start: usize, end: usize) -> Result<ByteCursor<'a>, Fail> {
+        let bytes = self.bytes().get(..end).ok_or("BinXML out of bounds")?;
+        ByteCursor::with_pos(bytes, start).map_err(|_| "BinXML out of bounds")
+    }
 }
 
 /// A template, by its index in the list of templates that a chunk is written with.
@@ -312,103 +319,67 @@ pub(crate) struct Request<'a> {
     pub(crate) value_types: &'a [u8],
 }
 
-/// A little-endian reader that fails instead of reading past its end.
-struct Reader<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    end: usize,
+fn truncated(_: DeserializationError) -> Fail {
+    "BinXML ends early"
 }
 
-impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], Fail> {
-        let end = self.pos.checked_add(n).filter(|&end| end <= self.end);
-        let end = end.ok_or("BinXML ends early")?;
-        let bytes = &self.bytes[self.pos..end];
-        self.pos = end;
-        Ok(bytes)
-    }
-    fn u8(&mut self) -> Result<u8, Fail> {
-        Ok(self.take(1)?[0])
-    }
-    fn u16(&mut self) -> Result<u16, Fail> {
-        Ok(u16::from_le_bytes(bytes::le(self.take(2)?)))
-    }
-    fn u32(&mut self) -> Result<u32, Fail> {
-        Ok(u32::from_le_bytes(bytes::le(self.take(4)?)))
-    }
-
-    /// Reads a template definition's header (link, GUID and size) and steps over its body.
-    /// Gives its GUID and where its body is.
-    fn template_definition(&mut self) -> Result<([u8; 16], std::ops::Range<usize>), Fail> {
-        let mut cursor = crate::utils::ByteCursor::with_pos(&self.bytes[..self.end], self.pos)
-            .map_err(|_| "template definition out of bounds")?;
-        let header = read_template_header(&mut cursor).map_err(|_| "BinXML ends early")?;
-        self.pos = cursor.pos();
-        let start = self.pos;
-        self.take(header.data_size as usize)?;
-        Ok((header.guid, start..self.pos))
-    }
+/// Read a template definition's header and step over its body.
+fn template_definition(
+    reader: &mut ByteCursor<'_>,
+) -> Result<([u8; 16], std::ops::Range<usize>), Fail> {
+    let header = read_template_header(reader).map_err(truncated)?;
+    let start = reader.pos();
+    reader
+        .take_bytes(header.data_size as usize, "template body")
+        .map_err(truncated)?;
+    Ok((header.guid, start..reader.pos()))
 }
 
-/// The name in the string table entry at `at` (its link, hash, count, characters and NUL),
-/// and where the entry ends, if it checks out as `names` check names.
-fn chunk_name_entry(bytes: &[u8], at: usize, names: &mut Names) -> Result<(Name, usize), Fail> {
-    let mut reader = Reader {
-        bytes,
-        pos: at,
-        end: bytes.len(),
-    };
-    let _next = reader.u32()?;
-    let hash = reader.u16()?;
-    finish_name(&mut reader, hash, names)
-}
-
-/// The count, characters and NUL of a name whose hash has been read: see [`chunk_name_entry`].
-fn finish_name(
-    reader: &mut Reader<'_>,
-    hash: u16,
+/// A WEVT name starts at its hash. A chunk or loose name has a reference and a
+/// string-table link before the hash. Only a non-inline reference can leave the stream.
+fn read_name(
+    space: Space<'_>,
+    reader: &mut ByteCursor<'_>,
     names: &mut Names,
-) -> Result<(Name, usize), Fail> {
-    let count = reader.u16()?;
-    let units = reader.take(usize::from(count) * 2)?;
+) -> Result<Name, Fail> {
+    let (mut entry, inline) = match space {
+        Space::Wevt(_) => (*reader, true),
+        Space::Chunk(bytes) | Space::Loose(bytes) => {
+            let offset = reader.u32().map_err(truncated)? as usize;
+            // A loose record has lost the chunk that its offsets refer to.
+            let at = if matches!(space, Space::Loose(_)) {
+                reader.pos()
+            } else {
+                offset
+            };
+            let mut entry = ByteCursor::with_pos(bytes, at).map_err(truncated)?;
+            let _next = entry.u32().map_err(truncated)?;
+            (entry, at == reader.pos())
+        }
+    };
+    let hash = entry.u16().map_err(truncated)?;
+    let count = entry.u16().map_err(truncated)?;
+    let units = entry
+        .take_bytes(usize::from(count) * 2, "name")
+        .map_err(truncated)?;
     names.scratch.clear();
     names.scratch.extend(utf16le_units(units));
-    let nul = reader.u16()?;
-    if names.strict && nul != 0 {
-        return Err("name without its NUL");
-    }
-    if names.strict && name_hash(names.scratch.iter().copied()) != hash {
-        return Err("name hash mismatch");
-    }
-    Ok((names.intern()?, reader.pos))
-}
-
-/// Reads a name reference and the name it refers to.
-fn read_name(space: Space<'_>, reader: &mut Reader<'_>, names: &mut Names) -> Result<Name, Fail> {
-    if let Space::Wevt(_) = space {
-        // Its names are all checked.
-        let hash = reader.u16()?;
-        let strict = std::mem::replace(&mut names.strict, true);
-        let name = finish_name(reader, hash, names);
-        names.strict = strict;
-        return name.map(|(name, _)| name);
-    }
-    let offset = reader.u32()? as usize;
-    let here = reader.pos;
-    let inline = match space {
-        Space::Chunk(_) => offset == here,
-        // Without the chunk, a name that follows its reference is all there is to read.
-        _ => true,
-    };
-    if inline {
-        let (name, end) = chunk_name_entry(reader.bytes, here, names)?;
-        if end > reader.end {
-            return Err("name past the end of its stream");
+    let nul = entry.u16().map_err(truncated)?;
+    if names.strict || matches!(space, Space::Wevt(_)) {
+        if nul != 0 {
+            return Err("name without its NUL");
         }
-        reader.pos = end;
-        return Ok(name);
+        if name_hash(names.scratch.iter().copied()) != hash {
+            return Err("name hash mismatch");
+        }
     }
-    chunk_name_entry(reader.bytes, offset, names).map(|(name, _)| name)
+    let name = names.intern()?;
+    if inline {
+        reader
+            .set_pos(entry.pos(), "name")
+            .map_err(|_| "name past the end of its stream")?;
+    }
+    Ok(name)
 }
 
 /// Whether a template instance's definition follows it: where `def_offset` says, in a chunk;
@@ -435,19 +406,12 @@ pub(crate) fn read_stream(
         return Err("BinXML nested too deep");
     }
     let bytes = space.bytes();
-    if start > end || end > bytes.len() {
-        return Err("BinXML out of bounds");
-    }
-    let mut reader = Reader {
-        bytes,
-        pos: start,
-        end,
-    };
     let bump = Bump::new();
+    let mut reader = space.cursor(start, end)?;
     let mut toks = Vec::new();
-    while reader.pos < end {
-        let token_at = reader.pos;
-        let token = reader.u8()?;
+    while reader.pos() < end {
+        let token_at = reader.pos();
+        let token = reader.u8().map_err(truncated)?;
         // The tokens that may carry `MORE` (the element start does as
         // `OPEN_START_ELEMENT_WITH_ATTRIBUTES`) are matched without it.
         let more = token & MORE != 0;
@@ -459,14 +423,14 @@ pub(crate) fn read_stream(
                 }
                 OPEN_START_ELEMENT => {
                     let dependency = if definition {
-                        Some(bytes::le(reader.take(2)?))
+                        Some(reader.array("dependency").map_err(truncated)?)
                     } else {
                         None
                     };
-                    let _data_size = reader.u32()?;
+                    let _data_size = reader.u32().map_err(truncated)?;
                     let name = read_name(space, &mut reader, templates.names())?;
                     if token == OPEN_START_ELEMENT_WITH_ATTRIBUTES {
-                        let _attribute_list_size = reader.u32()?;
+                        let _attribute_list_size = reader.u32().map_err(truncated)?;
                     }
                     Tok::Open {
                         token,
@@ -478,24 +442,20 @@ pub(crate) fn read_stream(
                 CLOSE_EMPTY_ELEMENT if !more => Tok::CloseEmpty,
                 CLOSE_ELEMENT if !more => Tok::CloseElement,
                 VALUE => {
-                    let value_type = reader.u8()?;
+                    let value_type = *reader.buf().get(reader.pos()).ok_or("BinXML ends early")?;
                     // A BinXML value in a value token would need its own reading; Windows writes
                     // none.
                     if value_type == BIN_XML || value_type & 0x80 != 0 && value_type != STR_ARRAY {
                         return Err("unsupported value token");
                     }
-                    let mut cursor =
-                        crate::utils::ByteCursor::with_pos(&bytes[..end], token_at + 1)
-                            .map_err(|_| "value out of bounds")?;
                     BinXmlValue::from_binxml_cursor_in(
-                        &mut cursor,
+                        &mut reader,
                         None,
                         encoding_rs::WINDOWS_1252,
                         &bump,
                     )
                     .map_err(|_| "unreadable value")?;
-                    reader.pos = cursor.pos();
-                    Tok::Raw(bytes[token_at..reader.pos].to_vec())
+                    Tok::Raw(bytes[token_at..reader.pos()].to_vec())
                 }
                 ATTRIBUTE | ENTITY_REF | PI_TARGET if !more || token & !MORE != PI_TARGET => {
                     Tok::Named {
@@ -511,14 +471,14 @@ pub(crate) fn read_stream(
                         FRAGMENT_HEADER => 3,
                         CHAR_REF => 2,
                         // A count of UTF-16 code units, then the text.
-                        _ => usize::from(reader.u16()?) * 2,
+                        _ => usize::from(reader.u16().map_err(truncated)?) * 2,
                     };
-                    reader.take(len)?;
-                    Tok::Raw(bytes[token_at..reader.pos].to_vec())
+                    reader.take_bytes(len, "token").map_err(truncated)?;
+                    Tok::Raw(bytes[token_at..reader.pos()].to_vec())
                 }
                 NORMAL_SUBSTITUTION | OPTIONAL_SUBSTITUTION if !more => {
-                    let index = reader.u16()?;
-                    let value_type = reader.u8()?;
+                    let index = reader.u16().map_err(truncated)?;
+                    let value_type = reader.u8().map_err(truncated)?;
                     if BinXmlValueType::from_u8(value_type).is_none() {
                         return Err("unknown substitution type");
                     }
@@ -562,34 +522,30 @@ pub(crate) fn instance_layout(
     pos: usize,
     end: usize,
 ) -> Result<InstanceLayout, Fail> {
-    let mut reader = Reader {
-        bytes: space.bytes(),
-        pos,
-        end,
-    };
-    let unknown = reader.u8()?;
-    let template_id = reader.u32()?;
-    let def_offset = reader.u32()?;
-    let at = reader.pos;
-    let mut inline = None;
-    if has_inline_definition(space, at, template_id, def_offset) {
-        inline = Some(reader.template_definition()?);
-    }
-    let count = reader.u32()? as usize;
-    if count.saturating_mul(4) > end.saturating_sub(reader.pos) {
-        return Err("more values than bytes");
-    }
+    read_layout(space, &mut space.cursor(pos, end)?)
+}
+
+fn read_layout(space: Space<'_>, reader: &mut ByteCursor<'_>) -> Result<InstanceLayout, Fail> {
+    let unknown = reader.u8().map_err(truncated)?;
+    let template_id = reader.u32().map_err(truncated)?;
+    let def_offset = reader.u32().map_err(truncated)?;
+    let at = reader.pos();
+    let inline = has_inline_definition(space, at, template_id, def_offset)
+        .then(|| template_definition(reader))
+        .transpose()?;
+    let count = reader.u32().map_err(truncated)? as usize;
+    let table = reader
+        .take_bytes(count.saturating_mul(4), "descriptors")
+        .map_err(|_| "more values than bytes")?;
+    let values_at = reader.pos();
     let mut descriptors = Vec::with_capacity(count);
-    let mut total = 0usize;
-    for _ in 0..count {
-        let size = reader.u16()?;
-        let value_type = reader.u8()?;
-        let padding = reader.u8()?;
-        total += usize::from(size);
+    for &[lo, hi, value_type, padding] in table.as_chunks::<4>().0 {
+        let size = u16::from_le_bytes([lo, hi]);
+        reader
+            .take_bytes(usize::from(size), "value")
+            .map_err(truncated)?;
         descriptors.push((size, value_type, padding));
     }
-    let values_at = reader.pos;
-    reader.take(total)?;
     Ok(InstanceLayout {
         unknown,
         template_id,
@@ -598,25 +554,24 @@ pub(crate) fn instance_layout(
         inline,
         descriptors,
         values_at,
-        end: reader.pos,
+        end: reader.pos(),
     })
 }
 
 fn read_instance(
     space: Space<'_>,
-    reader: &mut Reader<'_>,
+    reader: &mut ByteCursor<'_>,
     templates: &mut dyn Templates,
     depth: usize,
 ) -> Result<Instance, Fail> {
-    let layout = instance_layout(space, reader.pos, reader.end)?;
-    reader.pos = layout.end;
+    let layout = read_layout(space, reader)?;
     let bytes = space.bytes();
     let value_types: Vec<u8> = layout.descriptors.iter().map(|d| d.1).collect();
     let template = templates.find(&Request {
         space,
         template_id: layout.template_id,
         def_offset: layout.def_offset,
-        inline: layout.inline.clone(),
+        inline: layout.inline,
         value_types: &value_types,
     })?;
     let mut values = Vec::with_capacity(layout.descriptors.len());
@@ -663,12 +618,9 @@ pub(crate) fn read_chunk_template(
     if at < EVTX_CHUNK_HEADER_SIZE {
         return Err("definition inside the chunk header");
     }
-    let mut reader = Reader {
-        bytes: chunk,
-        pos: at,
-        end: chunk.len(),
-    };
-    let (guid, body) = reader.template_definition()?;
+    let mut reader =
+        ByteCursor::with_pos(chunk, at).map_err(|_| "template definition out of bounds")?;
+    let (guid, body) = template_definition(&mut reader)?;
     let body = read_definition_body(Space::Chunk(chunk), body.start, body.end, names)?;
     Ok(Template { guid, body })
 }
@@ -1383,6 +1335,42 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn only_referenced_chunk_names_can_be_outside_the_stream() {
+        let mut bytes = vec![OPEN_START_ELEMENT, 0xff, 0xff, 0, 0, 0, 0, 12, 0, 0, 0, EOF];
+        bytes.extend([0, 0, 0, 0, b'X', 0, 1, 0, b'X', 0, 0, 0]);
+        let mut names = Names::checked();
+        read_definition_body(Space::Chunk(&bytes), 0, 12, &mut names).unwrap();
+        // Move the name inline. Its bytes still fit in the chunk, but not this definition.
+        bytes[7] = 11;
+        bytes.remove(11);
+        assert_eq!(
+            read_definition_body(Space::Chunk(&bytes), 0, 12, &mut names).unwrap_err(),
+            "name past the end of its stream"
+        );
+    }
+
+    #[test]
+    fn an_inline_instance_must_fit_its_stream_including_values() {
+        let mut bytes = vec![0x73, 1, 2, 3, 4, 9, 0, 0, 0];
+        let mut guid = [0; 16];
+        guid[..4].copy_from_slice(&[1, 2, 3, 4]);
+        bytes.extend([0; 4]);
+        bytes.extend(guid);
+        bytes.extend([1, 0, 0, 0, EOF]);
+        bytes.extend([1, 0, 0, 0, 2, 0, UTF16_STRING, 0x7a, b'X', 0]);
+        for space in [Space::Chunk(&bytes), Space::Loose(&bytes)] {
+            for end in 0..bytes.len() {
+                assert!(instance_layout(space, 0, end).is_err(), "end {end}");
+            }
+            let layout = instance_layout(space, 0, bytes.len()).unwrap();
+            assert_eq!(layout.inline, Some((guid, 33..34)));
+            assert_eq!(layout.unknown, 0x73);
+            assert_eq!(layout.descriptors, [(2, UTF16_STRING, 0x7a)]);
+            assert_eq!(layout.end, bytes.len());
+        }
     }
 
     #[test]
