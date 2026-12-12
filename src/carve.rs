@@ -2150,6 +2150,39 @@ mod tests {
     }
 
     #[test]
+    fn a_temporary_read_failure_does_not_prove_two_chunks_differ() {
+        struct FailOnce(Cursor<Vec<u8>>, Option<u64>);
+        impl Seek for FailOnce {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.0.seek(pos)
+            }
+        }
+        impl Read for FailOnce {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.1 == Some(self.0.position()) {
+                    self.1 = None;
+                    return Err(io::Error::other("temporary read error"));
+                }
+                self.0.read(buf)
+            }
+        }
+
+        let log = include_bytes!("../samples/security.evtx");
+        let chunk = &log[EVTX_FILE_HEADER_SIZE..][..EVTX_CHUNK_SIZE];
+        let image = [chunk, &chunk[..8192]].concat();
+        let len = image.len() as u64;
+        for offset in [0, EVTX_CHUNK_SIZE as u64] {
+            let mut cursor = Cursor::new(image.clone());
+            let (mut found, after) = find_chunks(&mut cursor, len, None).unwrap();
+            let mut source = FailOnce(cursor, Some(offset));
+            let outcome = fragments::reassemble(&mut source, len, &mut found, after, &[]);
+            assert_eq!(source.1, None);
+            assert_eq!(outcome.copies, 1, "{offset}");
+            assert_eq!(outcome.limited, 0);
+        }
+    }
+
+    #[test]
     fn comparing_a_cut_chunk_with_a_whole_one_obeys_the_read_budget() {
         let log = include_bytes!("../samples/security.evtx");
         let chunk = &log[EVTX_FILE_HEADER_SIZE..][..EVTX_CHUNK_SIZE];

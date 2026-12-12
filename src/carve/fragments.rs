@@ -331,12 +331,12 @@ fn copy_of_proven<R: Read + Seek>(
     let Some(candidates) = proven.get(&entry.head_crc) else {
         return false;
     };
-    let fresh = &candidates[cut.compared..];
-    cut.compared = candidates.len();
-    let mut twins = fresh
+    let mut twins = candidates
         .iter()
-        .map(|&n| &found.entries[n])
-        .filter(|twin| !twin.dropped && twin.verdict.proven)
+        .enumerate()
+        .skip(cut.compared)
+        .map(|(i, &n)| (i, &found.entries[n]))
+        .filter(|(_, twin)| !twin.dropped && twin.verdict.proven)
         .peekable();
     if twins.peek().is_none() || !search.read_chunk(&entry.carved.stored, entry.carved.held) {
         return false;
@@ -344,9 +344,12 @@ fn copy_of_proven<R: Read + Seek>(
     // Both buffers are resized before reuse. Keep the cut in the spare one.
     std::mem::swap(&mut search.scratch.chunk, &mut search.scratch.window);
     let end = entry.verdict.chain.end;
-    twins.any(|twin| {
+    cut.compared = candidates.len();
+    twins.any(|(i, twin)| {
         search.copies_looked += 1;
         if !search.read_chunk(&twin.carved.stored, twin.carved.held) {
+            // The last pass can retry from the first unread candidate.
+            cut.compared = cut.compared.min(i);
             return false;
         }
         let cut = &search.scratch.window;
