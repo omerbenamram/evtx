@@ -15,9 +15,9 @@
 //! log.
 //!
 //! - A chunk is carved where the source contains `ElfChnk\0` followed by a plausible chunk
-//!   header. For matching headers and live records, the carver keeps the fuller copy.
-//!   It also keeps distinct slack from complete copies and from shorter copies that
-//!   still hold a whole deleted record.
+//!   header. When the header and live records match, the carver keeps each distinct
+//!   version of the slack from complete copies and from shorter copies that still hold
+//!   a whole deleted record. Otherwise it keeps the fullest copy.
 //! - A chunk of a log that NTFS compressed is decoded from its LZNT1 data (see
 //!   [Logs that NTFS compressed](#logs-that-ntfs-compressed)).
 //! - A chunk whose file is fragmented is reassembled from its pieces when the bytes prove the

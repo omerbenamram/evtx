@@ -1539,9 +1539,14 @@ fn copies_with_different_slack_keep_deleted_records() {
         ([chunk, short, short].concat(), vec![0, chunk.len() as u64]),
         ([short, &longer].concat(), vec![0]),
         ([&longer, short].concat(), vec![longer.len() as u64]),
+        (
+            [&longer[..], short, chunk].concat(),
+            vec![longer.len() as u64, (longer.len() + short.len()) as u64],
+        ),
     ] {
         let carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
         let offsets = carved.chunk_offsets().to_vec();
+        assert!(carved.lone_records().is_empty(), "{expected:?}");
         let mut parser = EvtxParser::from_read_seek(carved)
             .unwrap()
             .with_configuration(ParserSettings::new().recover_records(true));
