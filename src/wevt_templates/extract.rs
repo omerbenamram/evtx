@@ -8,13 +8,33 @@
 //! - `docs/wevt_templates.md` (project notes + curated links)
 //! - Microsoft PE/COFF specification (resource directory layout)
 
-use super::error::WevtTemplateExtractError;
-use super::types::{PeResource, ResourceIdentifier, WevtTemplateResource};
-use crate::utils::{Utf16LeSlice, bytes};
-
 use goblin::pe::options::{ParseMode, ParseOptions};
 use goblin::pe::resource::{ImageResourceDirectory, ResourceDataEntry, ResourceEntry};
 use goblin::pe::section_table::SectionTable;
+
+use super::error::WevtTemplateExtractError;
+use crate::utils::{Utf16LeSlice, bytes};
+
+/// A numeric ID or a name in a PE resource directory.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ResourceIdentifier {
+    Id(u32),
+    Name(String),
+}
+
+/// A resource of a PE file, of any type (see [`super::extract_resources`]).
+pub type PeResource = WevtTemplateResource;
+
+/// The data and language of one resource extracted from a PE file.
+#[derive(Debug, Clone)]
+pub struct WevtTemplateResource {
+    /// The second-level entry under the `WEVT_TEMPLATE` resource type (often `1`).
+    pub resource: ResourceIdentifier,
+    /// Language ID associated with this resource data.
+    pub lang_id: u32,
+    /// Raw resource bytes (typically starts with `CRIM|K\0\0`).
+    pub data: Vec<u8>,
+}
 
 const IMAGE_RESOURCE_DIRECTORY_HEADER_SIZE: usize = 16;
 const RESOURCE_DATA_ENTRY_SIZE: usize = 16;

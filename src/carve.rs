@@ -141,7 +141,6 @@ use crate::evtx_chunk::{
 use crate::evtx_parser::{EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE};
 use crate::evtx_record::{EVTX_RECORD_HEADER_SIZE, EVTX_RECORD_MAGIC};
 use crate::utils::bytes;
-#[cfg(feature = "wevt_templates")]
 use crate::wevt_templates::WevtCache;
 
 mod compressed;
@@ -316,7 +315,6 @@ pub enum Scan {
 #[derive(Debug, Clone, Default)]
 pub struct CarveOptions {
     scan: Scan,
-    #[cfg(feature = "wevt_templates")]
     wevt_cache: Option<Arc<WevtCache>>,
 }
 
@@ -337,7 +335,6 @@ impl CarveOptions {
     /// Only [`CarvedEvtx::with_options`] uses it, and only for lone records: to render the
     /// records of carved chunks with it, pass it to the parser too
     /// (`ParserSettings::wevt_cache`).
-    #[cfg(feature = "wevt_templates")]
     pub fn wevt_cache(mut self, cache: Arc<WevtCache>) -> Self {
         self.wevt_cache = Some(cache);
         self
@@ -484,7 +481,6 @@ impl<R: Read + Seek> CarvedEvtx<R> {
         carved.sort_by_key(|chunk| chunk.carved.stored.offset());
         let sources = lone::Sources {
             carved: &carved,
-            #[cfg(feature = "wevt_templates")]
             wevt_cache: options.wevt_cache.as_deref(),
             manifests: &manifests.templates,
         };

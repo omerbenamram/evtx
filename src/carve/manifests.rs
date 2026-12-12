@@ -644,16 +644,12 @@ pub(super) mod tests {
                     let fragment = &temp[TEMP_HEADER_SIZE..];
                     read_wevt_template(guid, fragment, &mut Names::checked()).unwrap();
                 }
-                #[cfg(feature = "wevt_templates")]
-                {
-                    let manifest =
-                        crate::wevt_templates::manifest::CrimManifest::parse(blob).unwrap();
-                    let strict: Vec<_> = manifest
-                        .templates()
-                        .map(|t| (t.offset, t.size, t.guid.to_bytes()))
-                        .collect();
-                    assert_eq!(found, strict);
-                }
+                let manifest = crate::wevt_templates::manifest::CrimManifest::parse(blob).unwrap();
+                let strict: Vec<_> = manifest
+                    .templates()
+                    .map(|t| (t.offset, t.size, t.guid.to_bytes()))
+                    .collect();
+                assert_eq!(found, strict);
                 checked += found.len();
             }
         }

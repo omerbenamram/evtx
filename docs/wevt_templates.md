@@ -32,9 +32,18 @@ This repo adds:
   - **strict MS-EVEN6 NameHash validation**
 - An `evtx_dump` subcommand that can extract templates from many binaries:
   - supports `--input` (multi), `--glob` (multi), `--recursive`
-  - emits JSONL for downstream processing (“cache without committing to a DB”)
+  - writes the raw manifest blobs to one portable `.wevtcache` file
 
-All of this ships under the optional Cargo feature **`wevt_templates`** to keep default builds lean.
+### Cargo features
+
+With `default-features = false`, the library still reads and writes `.wevtcache` files,
+parses manifests, and renders templates. Use `evtx::wevt_templates::WevtCache::load` to
+load a cache. Pass it to `ParserSettings::wevt_cache` for records in chunks and to
+`CarveOptions::wevt_cache` for lone records. Both accept a shared `Arc<WevtCache>`.
+
+Enable `wevt_templates` to extract resources from PE files and load provider message
+catalogs. This adds `goblin`. The default `evtx_dump` feature includes extraction and
+adds `glob` to expand command-line paths.
 
 ## Where templates live: PE resources → WEVT_TEMPLATE → CRIM
 
@@ -100,33 +109,33 @@ If `stored_hash` doesn’t match, parsing fails (by design; “no best-effort”
 
 There are two practical joins:
 
-1. **Template GUID** (strong, stable):\n
-   - EVTX template definitions carry a GUID\n
-   - WEVT `TEMP` templates carry the same GUID\n
+1. **Template GUID** (strong, stable):
+   - EVTX template definitions carry a GUID
+   - WEVT `TEMP` templates carry the same GUID
    - If you have an EVTX record that exposes the template GUID (e.g. from a `TemplateInstance`), this is the cleanest join.
 
-2. **Provider event → template_offset → template GUID**:\n
-   - `EVNT` event definition includes `template_offset`.\n
-   - Resolve it to a `TEMP` at that offset.\n
+2. **Provider event → template_offset → template GUID**:
+   - `EVNT` event definition includes `template_offset`.
+   - Resolve it to a `TEMP` at that offset.
    - You now have the template GUID (and the full template definition).
 
-The CLI emits these joins so you can build a simple offline cache index without inventing a database format.
+The cache stores the manifests. The parser builds its GUID index when it loads the cache.
 
 ## End-to-end: build a cache and use it
 
 ### 1) Build the cache (extract templates from binaries)
 
-Build/run the CLI with the feature enabled:
+The default build includes the extraction command.
 
 ```bash
-cargo run --release --features wevt_templates --bin evtx_dump -- \
+cargo run --release --bin evtx_dump -- \
   extract-wevt-templates --help
 ```
 
 Example using the committed `services.exe` fixture (tracked via git-lfs):
 
 ```bash
-cargo run --release --features wevt_templates --bin evtx_dump -- \
+cargo run --release --bin evtx_dump -- \
   extract-wevt-templates \
   --input samples/dlls/services.exe \
   --output /tmp/wevt_cache.wevtcache \
@@ -171,21 +180,22 @@ picks another one, and `evtx_dump dump-template-instances` lists them.
 
 ## Implementation map (where to read the code)
 
-- Template extraction + CLI wiring:\n
-  - `src/bin/evtx_dump.rs` (subcommand `extract-wevt-templates`)\n
-  - `src/wevt_templates/mod.rs` (public API + re-exports)\n
-  - `src/wevt_templates/extract.rs` (PE resource extraction)\n
-  - `src/wevt_templates/binxml.rs` (WEVT inline-name BinXML parsing helpers)\n
-  - `src/wevt_templates/render.rs` (XML rendering helpers)\n
-  - `src/wevt_templates/temp.rs` (TTBL/TEMP discovery helpers)\n
-- Spec-backed manifest parsing:\n
-  - `src/wevt_templates/manifest/mod.rs` (module entrypoint)\n
-  - `src/wevt_templates/manifest/types.rs` (CRIM/WEVT/EVNT/TTBL/TEMP types)\n
-  - `src/wevt_templates/manifest/parse.rs` (spec-backed parsing)\n
-  - `src/wevt_templates/manifest/error.rs` (parse error types)\n
-- BinXML dialect support:\n
-  - `src/binxml/name.rs` (WEVT inline-name parsing + strict NameHash)\n
-  - `src/binxml/tokens.rs` (threading `BinXmlNameEncoding` through token parsing)\n
+- Template extraction + CLI wiring:
+  - `src/bin/evtx_dump.rs` (subcommand `extract-wevt-templates`)
+  - `src/wevt_templates/mod.rs` (public API + re-exports)
+  - `src/wevt_templates/extract.rs` (PE resource extraction)
+  - `src/wevt_templates/cache.rs` (in-memory lookup by template GUID)
+  - `src/wevt_templates/wevtcache.rs` (cache file reader and writer)
+  - `src/wevt_templates/render.rs` (XML rendering helpers)
+  - `src/wevt_templates/temp.rs` (TTBL/TEMP discovery helpers)
+- Spec-backed manifest parsing:
+  - `src/wevt_templates/manifest/mod.rs` (module entrypoint)
+  - `src/wevt_templates/manifest/types.rs` (CRIM/WEVT/EVNT/TTBL/TEMP types)
+  - `src/wevt_templates/manifest/parse.rs` (spec-backed parsing)
+  - `src/wevt_templates/manifest/error.rs` (parse error types)
+- BinXML dialect support:
+  - `src/binxml/name.rs` (WEVT inline-name parsing + strict NameHash)
+  - `src/binxml/tokens.rs` (threading `BinXmlNameEncoding` through token parsing)
 
 ## Testing strategy
 
@@ -207,10 +217,10 @@ There’s also room to expand parsing of `MAPS` (e.g. `BMAP`) if/when the format
 
 ## References (primary sources)
 
-- Issue #103 (original feature gap / motivation): `https://github.com/omerbenamram/evtx/issues/103`\n
-- MS-EVEN6 BinXml (inline name format + NameHash algorithm): `https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-even6/c73573ae-1c90-43a2-a65f-ad7501155956`\n
-- libfwevt (manifest format + reference implementation): `https://github.com/libyal/libfwevt`\n
-- libfwevt manifest spec doc (CRIM/WEVT/EVNT/TTBL/TEMP tables): `https://github.com/libyal/libfwevt/blob/main/documentation/Windows%20Event%20manifest%20binary%20format.asciidoc`\n
+- Issue #103 (original feature gap / motivation): `https://github.com/omerbenamram/evtx/issues/103`
+- MS-EVEN6 BinXml (inline name format + NameHash algorithm): `https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-even6/c73573ae-1c90-43a2-a65f-ad7501155956`
+- libfwevt (manifest format + reference implementation): `https://github.com/libyal/libfwevt`
+- libfwevt manifest spec doc (CRIM/WEVT/EVNT/TTBL/TEMP tables): `https://github.com/libyal/libfwevt/blob/main/documentation/Windows%20Event%20manifest%20binary%20format.asciidoc`
 - libevtx (EVTX format reference): `https://github.com/libyal/libevtx/blob/main/documentation/Windows%20XML%20Event%20Log%20(EVTX).asciidoc`
 
 

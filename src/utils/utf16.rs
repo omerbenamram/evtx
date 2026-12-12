@@ -150,7 +150,6 @@ pub(crate) fn decode_utf16le_bytes_to_bump_str<'a>(
 }
 
 /// Decode a UTF-16LE byte slice until the first NUL (0x0000), if present.
-#[cfg(feature = "wevt_templates")]
 pub(crate) fn decode_utf16le_bytes_z(bytes: &[u8]) -> Result<String, Utf16LeDecodeError> {
     let mut out = String::with_capacity(bytes.len() / 2);
     decode_utf16le(bytes, true, |ch| out.push(ch))?;

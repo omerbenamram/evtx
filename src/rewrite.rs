@@ -277,7 +277,6 @@ pub(crate) enum Space<'a> {
     Loose(&'a [u8]),
     /// A WEVT template (provider resources), whose names are all inline, without the string
     /// table's link.
-    #[cfg_attr(not(feature = "wevt_templates"), allow(dead_code))]
     Wevt(&'a [u8]),
 }
 

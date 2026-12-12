@@ -64,12 +64,12 @@ rpmalloc = { version = "0.2.2", optional = true }
 [features]
 default = ["multithreading", "evtx_dump"]
 fast-alloc = ["tikv-jemallocator", "rpmalloc"]
-evtx_dump = ["simplelog", "clap", "dialoguer", "indoc", "anyhow", "wevt_templates"]
+evtx_dump = ["simplelog", "clap", "dialoguer", "indoc", "anyhow", "glob", "wevt_templates"]
 # Preserve the former optional dependency's feature for existing callers.
 tempfile = []
 multithreading = ["rayon"]
-# Enable WEVT_TEMPLATE extraction helpers (used by `evtx_dump extract-wevt-templates`).
-wevt_templates = ["glob", "goblin"]
+# Extract templates and message tables from PE files. Existing caches need no feature.
+wevt_templates = ["goblin"]
 bench = []
 
 [dev-dependencies]

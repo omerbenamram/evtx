@@ -1,6 +1,5 @@
 mod fixtures;
 
-#[cfg(feature = "wevt_templates")]
 mod wevt_cache_fallback {
     use std::sync::Arc;
 
@@ -144,6 +143,39 @@ mod wevt_cache_fallback {
         *b = 0xFF;
     }
 
+    fn cache_with_template(guid: &str) -> Arc<WevtCache> {
+        let mut temp = vec![0; 40];
+        temp.extend_from_slice(&build_minimal_wevt_template_binxml());
+        let mut cache = WevtCache::new();
+        cache.insert_temp_bytes(guid, temp);
+        Arc::new(cache)
+    }
+
+    #[test]
+    fn a_lone_record_can_use_a_cache_without_extracting_a_pe() {
+        use std::io::Cursor;
+
+        use evtx::carve::{CarveOptions, CarvedEvtx, LoneTemplate, TemplateOrigin};
+
+        use super::fixtures::{crafted_instance, crafted_record};
+
+        let cache = cache_with_template("12345678-1111-1111-1111-111111111111");
+        let instance = crafted_instance(0x12345678, 600, &[], &[(1, b"a\0b\0".to_vec())]);
+        let source = Cursor::new(crafted_record(3, &instance));
+        let carved =
+            CarvedEvtx::with_options(source, CarveOptions::new().wevt_cache(cache)).unwrap();
+        assert!(matches!(
+            carved.lone_records()[0].template,
+            LoneTemplate::Matched {
+                origin: TemplateOrigin::WevtCache { .. },
+                ..
+            }
+        ));
+        let mut parser = EvtxParser::from_read_seek(carved).unwrap();
+        let record = parser.records().next().unwrap().unwrap();
+        assert!(record.data.contains("<Data>ab</Data>"), "{}", record.data);
+    }
+
     #[test]
     fn wevt_cache_fallback_recovers_corrupt_chunk_template_for_xml_and_json() {
         let sample = include_bytes!("../samples/security.evtx");
@@ -151,11 +183,7 @@ mod wevt_cache_fallback {
             find_first_template_instance_guid_and_offset(sample);
 
         // Build a minimal in-memory WEVT cache that can serve this GUID.
-        let mut temp_bytes = vec![0u8; 40];
-        temp_bytes.extend_from_slice(&build_minimal_wevt_template_binxml());
-        let mut cache = WevtCache::new();
-        cache.insert_temp_bytes(&guid.to_string(), temp_bytes);
-        let cache = Arc::new(cache);
+        let cache = cache_with_template(&guid.to_string());
 
         // Corrupt the EVTX buffer so chunk-template parsing fails.
         let mut corrupted = sample.to_vec();

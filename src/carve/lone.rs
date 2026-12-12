@@ -815,7 +815,6 @@ enum Candidate {
     /// In the lost chunk that started at `base`.
     Lost { base: u64, def_offset: u32 },
     /// In the WEVT cache, under this key.
-    #[cfg_attr(not(feature = "wevt_templates"), allow(dead_code))]
     Wevt { key: String, guid: Guid },
     /// In a template manifest that the source holds: this one of [`Sources::manifests`].
     Manifest(usize),
@@ -853,7 +852,6 @@ pub(super) struct KnownChunk {
 pub(super) struct Sources<'o> {
     /// Each carved chunk, in the order of their starts.
     pub(super) carved: &'o [KnownChunk],
-    #[cfg(feature = "wevt_templates")]
     pub(super) wevt_cache: Option<&'o crate::wevt_templates::WevtCache>,
     /// The templates of the template manifests that the source holds.
     pub(super) manifests: &'o [ManifestTemplate],
@@ -1213,7 +1211,6 @@ pub(super) fn build<R: Read + Seek>(
         windows: Vec::new(),
         lone_definitions: HashMap::new(),
         lost_templates: HashMap::new(),
-        #[cfg(feature = "wevt_templates")]
         wevt_cache: sources.wevt_cache,
         manifests: sources.manifests,
         origins: Vec::new(),
@@ -1224,7 +1221,6 @@ pub(super) fn build<R: Read + Seek>(
     let (records, lost) = resolver.index_lone_records(found);
     let records = resolver.index_carved_chunks(records);
     resolver.index_lost_candidates(lost);
-    #[cfg(feature = "wevt_templates")]
     resolver.index_wevt_cache();
     resolver.index_manifests();
 
@@ -1331,7 +1327,6 @@ struct Resolver<'s, R> {
     /// The templates read in lost chunks, by where the chunk started and the definition
     /// offset, or `None` when the definition there could not be read.
     lost_templates: HashMap<(u64, u32), Option<usize>>,
-    #[cfg(feature = "wevt_templates")]
     wevt_cache: Option<&'s crate::wevt_templates::WevtCache>,
     manifests: &'s [ManifestTemplate],
     /// Where the templates of the record being read came from, in order.
@@ -1487,7 +1482,6 @@ impl<R: Read + Seek> Resolver<'_, R> {
         records
     }
 
-    #[cfg(feature = "wevt_templates")]
     fn index_wevt_cache(&mut self) {
         let Some(cache) = self.wevt_cache else {
             return;
@@ -1574,16 +1568,10 @@ impl<R: Read + Seek> Resolver<'_, R> {
         }
     }
 
-    #[cfg(feature = "wevt_templates")]
     fn wevt_template(&mut self, key: &str, guid: Guid) -> Result<Template, Fail> {
         let cache = self.wevt_cache.ok_or("no WEVT cache")?;
         let fragment = cache.binxml_fragment(key).ok_or("not in the WEVT cache")?;
         read_wevt_template(guid.to_bytes(), fragment, &mut self.names)
-    }
-
-    #[cfg(not(feature = "wevt_templates"))]
-    fn wevt_template(&mut self, _key: &str, _guid: Guid) -> Result<Template, Fail> {
-        Err("no WEVT cache")
     }
 
     fn manifest_template(&mut self, index: usize) -> Result<Template, Fail> {

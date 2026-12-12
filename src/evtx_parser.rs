@@ -832,7 +832,6 @@ pub struct ParserSettings {
     recover_records: bool,
     /// Optional offline WEVT template cache used as a fallback when embedded EVTX templates
     /// are missing/corrupt (common in carved/dirty logs).
-    #[cfg(feature = "wevt_templates")]
     wevt_cache: Option<Arc<crate::wevt_templates::WevtCache>>,
     /// Optional `.MTA` file whose localized strings are added to records as `RenderingInfo`.
     mta: Option<Arc<MtaFile>>,
@@ -849,12 +848,9 @@ impl Debug for ParserSettings {
             .field("separate_json_attributes", &self.separate_json_attributes)
             .field("indent", &self.indent)
             .field("ansi_codec", &self.ansi_codec.name())
-            .field("recover_records", &self.recover_records);
-
-        #[cfg(feature = "wevt_templates")]
-        ds.field("wevt_cache", &self.wevt_cache.is_some());
-
-        ds.field("mta", &self.mta.is_some());
+            .field("recover_records", &self.recover_records)
+            .field("wevt_cache", &self.wevt_cache.is_some())
+            .field("mta", &self.mta.is_some());
         #[cfg(feature = "wevt_templates")]
         ds.field("messages", &self.messages.is_some());
 
@@ -866,9 +862,7 @@ impl PartialEq for ParserSettings {
     fn eq(&self, other: &ParserSettings) -> bool {
         // Caches and MTA files compare by identity.
         #[cfg(feature = "wevt_templates")]
-        if self.wevt_cache.as_ref().map(Arc::as_ptr) != other.wevt_cache.as_ref().map(Arc::as_ptr)
-            || self.messages.as_ref().map(Arc::as_ptr) != other.messages.as_ref().map(Arc::as_ptr)
-        {
+        if self.messages.as_ref().map(Arc::as_ptr) != other.messages.as_ref().map(Arc::as_ptr) {
             return false;
         }
         self.ansi_codec.name() == other.ansi_codec.name()
@@ -877,6 +871,8 @@ impl PartialEq for ParserSettings {
             && self.separate_json_attributes == other.separate_json_attributes
             && self.indent == other.indent
             && self.recover_records == other.recover_records
+            && self.wevt_cache.as_ref().map(Arc::as_ptr)
+                == other.wevt_cache.as_ref().map(Arc::as_ptr)
             && self.mta.as_ref().map(Arc::as_ptr) == other.mta.as_ref().map(Arc::as_ptr)
     }
 }
@@ -890,7 +886,6 @@ impl Default for ParserSettings {
             indent: true,
             ansi_codec: WINDOWS_1252,
             recover_records: false,
-            #[cfg(feature = "wevt_templates")]
             wevt_cache: None,
             mta: None,
             #[cfg(feature = "wevt_templates")]
@@ -942,7 +937,6 @@ impl ParserSettings {
     }
 
     /// Attach an offline WEVT template cache used as a fallback during parsing.
-    #[cfg(feature = "wevt_templates")]
     pub fn wevt_cache(mut self, cache: Option<Arc<crate::wevt_templates::WevtCache>>) -> Self {
         self.wevt_cache = cache;
         self
@@ -1022,7 +1016,6 @@ impl ParserSettings {
         self.ansi_codec
     }
 
-    #[cfg(feature = "wevt_templates")]
     pub(crate) fn get_wevt_cache(&self) -> Option<&Arc<crate::wevt_templates::WevtCache>> {
         self.wevt_cache.as_ref()
     }
@@ -2023,7 +2016,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "wevt_templates")]
     fn settings_compare_wevt_caches_by_identity() {
         use crate::wevt_templates::WevtCache;
 
