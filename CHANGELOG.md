@@ -164,6 +164,12 @@ and this project adheres to
 - The renderer formats single-digit integers and hexadecimal values faster.
   It also finds the end of UTF-16 strings four code units at a time.
 
+- XML and JSON rendering is faster for records that start like the record before them,
+  such as the `System` element of most logs. When a record has the same template and value
+  types as the record before it, and only fixed-width values or SIDs before its event data, the
+  renderer copies the earlier record's text up to the event data and formats again only the
+  values that changed. The output is unchanged.
+
 - XML and JSON rendering is faster for short ASCII values that need no escaping
   and for templates with many short pieces of fixed text.
 
