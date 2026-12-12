@@ -937,8 +937,7 @@ fn a_record_that_would_render_otherwise_is_left_out() {
     assert!(records.is_empty());
 }
 
-/// The `Record N` banners that `evtx_dump` prints of `log` in XML or JSON: those of the chunk
-/// renderer.
+/// The record headers the chunk renderer writes for the CLI in XML or JSON.
 fn chunk_banners(log: &[u8], settings: &ParserSettings, json: bool) -> Vec<String> {
     let mut parser = EvtxParser::from_buffer(log.to_vec())
         .unwrap()

@@ -181,7 +181,8 @@ impl ValueRenderer {
             // BIN_XML is only reachable for empty payloads (non-empty BinXml
             // classifies as an element); mirrors the NullType conversion.
             value_ty::NULL | value_ty::BIN_XML => Ok(()),
-            // StringType: truncate at the first NUL unit (mirrors `utf16_by_char_count`).
+            // Only raw strings still need a NUL scan. Fold it into the
+            // ASCII check here to avoid reading short values twice.
             value_ty::UTF16_STRING => match short_unescaped_ascii(bytes) {
                 Some((text, len)) => self.write_bytes(writer, &text[..len]),
                 None => self.write_utf16_escaped(writer, Utf16LeSlice::until_nul(bytes), mode),
