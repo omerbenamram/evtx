@@ -371,9 +371,9 @@ impl EvtxDump {
             return self.finish();
         }
         let parser = if Self::is_stdin_input(&self.input) {
-            EvtxParser::from_read_seek(input).context("Failed to parse EVTX data from stdin")
+            EvtxParser::from_file(input).context("Failed to parse EVTX data from stdin")
         } else {
-            EvtxParser::from_read_seek(input)
+            EvtxParser::from_file(input)
                 .with_context(|| format!("Failed to open evtx file at: {}", self.input.display()))
         }?;
         self.dump(parser)?;
