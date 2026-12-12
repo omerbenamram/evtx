@@ -112,8 +112,10 @@ and this project adheres to
   rendering that tells copies apart is fixed). `.write_to(&OutputDir)` writes the files and
   `REPORT_FILE_NAME` into a directory (`OnExisting::Fail` by default, or `Replace`;
   `OutputDir::protect` names more files never to replace, and `OutputDir::write_json` writes
-  another JSON file the same way), and `.write_to_memory()` returns the files as
-  `MemoryFile { file_name, bytes }` with the report. Both return a `RebuildReport`, or a
+  another JSON file the same way). Applications that include the report in their own JSON
+  can check their report name with `OutputDir::check_destination` and use `.write_logs_to(&OutputDir)`
+  to write just the logs. `.write_to_memory()` returns the files as
+  `MemoryFile { file_name, bytes }` with the report. All three return a `RebuildReport`, or a
   `RebuildError` with its `kind` (`RebuildErrorKind`), the report of what was done, and, from
   `write_to_memory`, the files that are complete (`files`). `RebuildReport` sums its inputs
   with `records_lost()`, `duplicates()`, `unreadable_chunks()`, `unreadable_bytes()` and
