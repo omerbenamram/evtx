@@ -11,7 +11,7 @@ use evtx::{
 };
 use log::Level;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, Write};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -127,7 +127,7 @@ impl EvtxDump {
             .get_one::<String>("output-target")
             .map(PathBuf::from);
         if let Some(output_file) = &output_file {
-            let read = (!Self::is_stdin_input(&input)).then_some(input.as_path());
+            let read = (!is_stdin_input(&input)).then_some(input.as_path());
             Self::check_output_file(
                 output_file,
                 !matches.get_flag("overwrite"),
@@ -207,7 +207,8 @@ impl EvtxDump {
     pub fn run(&mut self) -> Result<()> {
         init_logging(self.verbosity_level);
 
-        let input = self.open_input()?;
+        let input = open_input(&self.input)
+            .with_context(|| format!("Failed to open {}", self.input.display()))?;
         if self.carve {
             let options = carve_options(self.wevt_cache.as_ref());
             let mut carved = CarvedEvtx::with_options(input, options)
@@ -218,7 +219,6 @@ impl EvtxDump {
                     self.input.display()
                 );
             }
-            self.open_output()?;
             let chunks = carved
                 .rendered_chunks(self.parser_settings.clone(), self.render)
                 .with_context(|| {
@@ -227,6 +227,7 @@ impl EvtxDump {
                         self.input.display()
                     )
                 })?;
+            self.open_output()?;
             self.dump_chunks(chunks)?;
             // describe_carve already reported records that were too large.
             let losses = carved.lone_record_losses();
@@ -246,7 +247,7 @@ impl EvtxDump {
             self.missing.unread_bytes = carved.unreadable_bytes();
             return self.finish();
         }
-        let parser = if Self::is_stdin_input(&self.input) {
+        let parser = if is_stdin_input(&self.input) {
             EvtxParser::from_file(input).context("Failed to parse EVTX data from stdin")
         } else {
             EvtxParser::from_file(input)
@@ -311,42 +312,6 @@ impl EvtxDump {
         // Dropping the buffer flushes it too, but ignores a failed write.
         self.output.flush()?;
         Ok(())
-    }
-
-    /// The input file, or a copy of stdin.
-    fn open_input(&self) -> Result<File> {
-        if Self::is_stdin_input(&self.input) {
-            let mut tmp =
-                tempfile().context("Failed to create temporary file for stdin buffering")?;
-
-            let mut stdin = io::stdin().lock();
-            let bytes_copied =
-                io::copy(&mut stdin, &mut tmp).context("Failed to read EVTX data from stdin")?;
-
-            if bytes_copied == 0 {
-                bail!("No input received on stdin");
-            }
-
-            tmp.seek(SeekFrom::Start(0))
-                .context("Failed to rewind stdin buffer")?;
-            Ok(tmp)
-        } else {
-            File::open(&self.input)
-                .with_context(|| format!("Failed to open evtx file at: {}", &self.input.display()))
-        }
-    }
-
-    fn is_stdin_input(path: &Path) -> bool {
-        if path.as_os_str() == "-" {
-            return true;
-        }
-
-        // Common Unix aliases for stdin.
-        // Note: we intentionally accept these even if stdin is seekable (e.g. redirected from a file),
-        // since the intent is explicit and buffering is still correct.
-        path == Path::new("/dev/stdin")
-            || path == Path::new("/dev/fd/0")
-            || path == Path::new("/proc/self/fd/0")
     }
 
     /// Refuse an output file that this run can't or mustn't write, without touching it.
@@ -492,13 +457,39 @@ fn init_logging(level: Option<Level>) {
     }
 }
 
+fn is_stdin_input(path: &Path) -> bool {
+    path == Path::new("-")
+        || path == Path::new("/dev/stdin")
+        || path == Path::new("/dev/fd/0")
+        || path == Path::new("/proc/self/fd/0")
+}
+
+/// Both the parser and carver seek. Spool stdin to disk once.
+fn open_input(path: &Path) -> io::Result<File> {
+    if !is_stdin_input(path) {
+        return File::open(path);
+    }
+    let mut file = tempfile()?;
+    if io::copy(&mut io::stdin().lock(), &mut file)? == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "No input received on stdin",
+        ));
+    }
+    file.rewind()?;
+    Ok(file)
+}
+
 /// Loads the WEVT template cache at `path`, if one is given.
 fn load_wevt_cache(
     path: Option<&Path>,
 ) -> Result<Option<std::sync::Arc<evtx::wevt_templates::WevtCache>>> {
-    path.map(|path| evtx::wevt_templates::WevtCache::load(path).map(std::sync::Arc::new))
-        .transpose()
-        .map_err(Into::into)
+    path.map(|path| {
+        evtx::wevt_templates::WevtCache::load(path)
+            .map(std::sync::Arc::new)
+            .with_context(|| format!("Failed to load the template cache {}", path.display()))
+    })
+    .transpose()
 }
 
 /// The options of a carve that finds the templates of lone records in `wevt_cache` too.
@@ -549,18 +540,14 @@ fn describe_carve<R: Read + Seek>(input: &Path, carved: &CarvedEvtx<R>) -> bool 
         );
     }
     let lone = carved.lone_records();
-    let in_chunks: Vec<_> = lone
-        .iter()
-        .filter(|record| record.chunk.is_some())
-        .collect();
-    if !in_chunks.is_empty() {
+    let in_chunks = lone.iter().filter(|record| record.chunk.is_some());
+    let found = in_chunks.clone().count();
+    if found > 0 {
         let synthetic = in_chunks
-            .iter()
             .filter(|record| record.has_synthetic_template())
             .count();
         eprintln!(
-            "Found {} records outside the carved chunks{}",
-            in_chunks.len(),
+            "Found {found} records outside the carved chunks{}",
             match synthetic {
                 0 => String::new(),
                 n => format!(

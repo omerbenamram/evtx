@@ -16,8 +16,8 @@ use evtx::rebuild::{
 };
 
 use crate::{
-    Incomplete, carve_options, describe_carve, init_logging, load_wevt_cache, parser_args, plural,
-    verbosity,
+    Incomplete, carve_options, describe_carve, init_logging, is_stdin_input, load_wevt_cache,
+    open_input, parser_args, plural, verbosity,
 };
 
 pub fn command() -> Command {
@@ -28,6 +28,7 @@ pub fn command() -> Command {
             Rebuild Windows event logs from EVTX files and raw data. Give EVTX files as
             inputs and use --carve for each raw source. The rebuild reads chunks even if
             the EVTX file header is damaged. If an input cannot be read, the others continue.
+            Use - once for stdin, as an EVTX input or as a raw source after --carve.
 
             Each computer and channel gets its own log, such as Security_PC1.evtx.
             Repeated IDs with different contents start new generations (_gen2, _gen3, ...).
@@ -91,13 +92,41 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
     let carve_paths = matches.get_many::<PathBuf>("carve").into_iter().flatten();
     let wevt_cache_path = matches.get_one::<PathBuf>("wevt-cache");
     let dir = matches.get_one::<PathBuf>("output").expect("required");
-    // EvtxInput::from_path protects EVTX inputs. Protect the paths opened by closures too.
-    let mut dir = OutputDir::new(dir).protect(carve_paths.clone().chain(wevt_cache_path));
+    if evtx_paths
+        .clone()
+        .chain(carve_paths.clone())
+        .filter(|path| is_stdin_input(path))
+        .nth(1)
+        .is_some()
+    {
+        clap::Error::raw(
+            clap::error::ErrorKind::ArgumentConflict,
+            "Use stdin only once, as an EVTX input or with --carve.\n",
+        )
+        .exit();
+    }
+    // EvtxInput::from_path protects EVTX inputs. Protect files opened by closures too.
+    let mut dir = OutputDir::new(dir).protect(
+        carve_paths
+            .clone()
+            .filter(|p| !is_stdin_input(p))
+            .chain(wevt_cache_path),
+    );
     if matches.get_flag("overwrite") {
         dir = dir.on_existing(OnExisting::Replace);
     }
 
-    let wevt_cache = load_wevt_cache(wevt_cache_path.map(PathBuf::as_path))?;
+    let json = matches.get_flag("json");
+    let wevt_cache =
+        load_wevt_cache(wevt_cache_path.map(PathBuf::as_path)).inspect_err(|error| {
+            if json {
+                let mut report = RebuildReport::default();
+                report.error = Some(format!("{error:#}"));
+                if let Err(write) = write_report(&report) {
+                    eprintln!("warning: Failed to write the report to stdout: {write}");
+                }
+            }
+        })?;
     let threads: u32 = *matches.get_one("num-threads").expect("has default");
     let mut rebuild = Rebuild::new()
         .threads(threads as usize)
@@ -105,13 +134,23 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
         .validate_checksums(matches.get_flag("validate-checksums"))
         .ansi_codec(*matches.get_one("ansi-codec").expect("has default"));
     for path in evtx_paths {
-        rebuild = rebuild.evtx(EvtxInput::from_path(path));
+        let input = if is_stdin_input(path) {
+            // Reopen the spool for the second pass without consuming stdin again.
+            let mut spool: Option<File> = None;
+            EvtxInput::open_with(path.display().to_string(), move || match &spool {
+                Some(file) => file.try_clone(),
+                None => spool.insert(open_input(path)?).try_clone(),
+            })
+        } else {
+            EvtxInput::from_path(path)
+        };
+        rebuild = rebuild.evtx(input);
     }
     // A source that can't be opened or carved is reported as an input that can't be read.
     for path in carve_paths {
         let options = carve_options(wevt_cache.as_ref());
         rebuild = rebuild.carve(CarveInput::from_fn(path.display().to_string(), move || {
-            let carved = CarvedEvtx::with_options(File::open(path)?, options)?;
+            let carved = CarvedEvtx::with_options(open_input(path)?, options)?;
             if !describe_carve(path, &carved) {
                 eprintln!(
                     "warning: no EVTX chunks or records were found in {}",
@@ -122,15 +161,17 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
         }));
     }
     let result = rebuild.write_to(&dir);
-    if matches.get_flag("json") {
+    if json {
         // Use this run's report even if we could not replace an older one on disk.
         let report = result.as_ref().unwrap_or_else(|error| &error.report);
-        if let Err(error) = write_report(report).context("Failed to write the report to stdout") {
+        if let Err(error) = write_report(report) {
             // A closed pipe must not turn a failed or incomplete rebuild into a success.
-            if !report.is_incomplete() {
-                return Err(error);
+            if result.is_ok()
+                && !(report.is_incomplete() && error.kind() == io::ErrorKind::BrokenPipe)
+            {
+                return Err(error).context("Failed to write the report to stdout");
             }
-            eprintln!("warning: {error:#}");
+            eprintln!("warning: Failed to write the report to stdout: {error}");
         }
     }
     let report = match result {

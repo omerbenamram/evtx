@@ -797,6 +797,82 @@ fn rebuild_json_reports_the_current_error_when_the_disk_report_cannot_be_replace
 }
 
 #[test]
+fn rebuild_json_reports_a_bad_cache_before_changing_the_output() {
+    let d = tempdir().unwrap();
+    let cache = d.path().join("broken.wevtcache");
+    std::fs::write(&cache, b"not a cache").unwrap();
+    let out = d.path().join("out");
+    let log = samples_dir().join("new-user-security.evtx");
+    let run = run_rebuild(
+        &out,
+        &[
+            "--json".as_ref(),
+            "--carve".as_ref(),
+            log.as_os_str(),
+            "--wevt-cache".as_ref(),
+            cache.as_os_str(),
+        ],
+    );
+    assert_eq!(run.status, Some(1), "{}", run.stderr);
+    let report: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(report["incomplete"], true);
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("broken.wevtcache")
+    );
+    assert!(!out.exists());
+}
+
+#[test]
+fn rebuild_reads_stdin_only_once_as_a_log_or_a_raw_source() {
+    let log = samples_dir().join("new-user-security.evtx");
+    for args in [&["-"][..], &["--carve", "-"]] {
+        let d = tempdir().unwrap();
+        let run = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+            .args(["rebuild", "--json", "-o"])
+            .arg(d.path())
+            .args(args)
+            .stdin(File::open(&log).unwrap())
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+        assert_eq!(report["inputs"][0]["label"], "-");
+        assert!(d.path().join("Security_IE8Win7.evtx").is_file());
+    }
+    let d = tempdir().unwrap();
+    let repeated = run_rebuild(d.path(), &["-", "--carve", "-"]);
+    assert_eq!(repeated.status, Some(2));
+    assert!(repeated.stderr.contains("stdin"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rebuild_fails_on_full_stdout_even_for_a_partial_run() {
+    let d = tempdir().unwrap();
+    let result = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+        .args(["rebuild", "--json", "-o"])
+        .arg(d.path())
+        .arg(d.path().join("missing.evtx"))
+        .stdout(File::options().write(true).open("/dev/full").unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(
+        result.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(d.path().join("rebuild-report.json").is_file());
+}
+
+#[test]
 fn it_rebuilds_the_logs_of_a_carve_into_a_directory() {
     // Two copies of the Security log of the same computer, one of them NTFS compressed, with
     // record IDs that start again at 1: they come out as two generations.
