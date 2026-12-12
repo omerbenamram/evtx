@@ -219,8 +219,9 @@ fn write_info(file: &mut (impl Read + Seek), out: &mut impl Write) -> Result<()>
     writeln!(
         out,
         "{chunks} {}: {used} with records, {empty} empty, {unreadable} unreadable. \
-         {records} records by the chunk headers. {failing} {} a CRC32 check.",
+         {records} {} by the chunk headers. {failing} {} a CRC32 check.",
         plural(chunks, "chunk", "chunks"),
+        plural(records, "record", "records"),
         plural(failing, "chunk fails", "chunks fail"),
     )?;
     Ok(())

@@ -112,6 +112,12 @@ fn info_shows_the_header_and_each_chunk() {
 }
 
 #[test]
+fn info_reports_a_single_record() {
+    let info = evtx_dump_info(&samples_dir().join("MSExchange_Management_wec.evtx"));
+    assert!(info.contains("1 record by the chunk headers."), "{info}");
+}
+
+#[test]
 fn info_shows_what_is_damaged() {
     let mut evtx = std::fs::read(samples_dir().join("sample_with_a_bad_chunk_magic.evtx")).unwrap();
     // The next record ID, which the header's CRC32 covers.
