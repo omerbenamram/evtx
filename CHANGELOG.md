@@ -114,8 +114,10 @@ and this project adheres to
   is fixed. `.write_to(&OutputDir)` writes the files and
   `REPORT_FILE_NAME` into a directory (`OnExisting::Fail` by default, or `Replace`;
   `OutputDir::protect` names more files never to replace, and `OutputDir::write_json` writes
-  another JSON file the same way), and `.write_to_memory()` returns the files as
-  `MemoryFile { file_name, bytes }` with the report. Both return a `RebuildReport`, or a
+  another JSON file the same way). Applications that include the report in their own JSON
+  can check their report name with `OutputDir::check_destination` and use `.write_logs_to(&OutputDir)`
+  to write just the logs. `.write_to_memory()` returns the files as
+  `MemoryFile { file_name, bytes }` with the report. All three return a `RebuildReport`, or a
   `RebuildError` with its `kind` (`RebuildErrorKind`), the report of what was done, and, from
   `write_to_memory`, the files that are complete (`files`). `RebuildReport` sums its inputs
   with `records_lost()`, `duplicates()`, `unreadable_chunks()`, `unreadable_bytes()` and
@@ -303,8 +305,10 @@ and this project adheres to
 
 - `evtx_dump` rejects inputs and options before `rebuild` instead of silently ignoring
   them. The command exits with status 2 before creating the output directory.
-- A fatal error now marks the saved `rebuild-report.json` as incomplete even when
-  the rebuild stopped before it could count any losses. The command still exits with 1.
+- A fatal error now marks both `RebuildError::report` and the saved `rebuild-report.json`
+  as incomplete even when the rebuild stopped before it could count any losses.
+  `RebuildReport::error` includes the cause, even for a rebuild into memory or a failure
+  to write the report. The command still exits with 1.
 - `Rebuild::new()` and `Rebuild::default()` now use the same automatic parallelism as
   `.threads(0)`. `EvtxParser` still defaults to one thread. Explicitly setting
   `.num_threads(0)` selects automatic parallelism when iteration starts.

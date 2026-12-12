@@ -54,7 +54,7 @@
 //! the losses also count the lone records that the carve left out, and
 //! [`InputKind::Carve`] counts the source bytes that could not be read. An input that cannot
 //! be opened is lost alone ([`InputReport::error`]): the rebuild goes on with the others.
-//! [`RebuildReport::is_incomplete`] returns whether anything was lost.
+//! [`RebuildReport::is_incomplete`] returns whether anything was lost or the rebuild stopped.
 //!
 //! [`RebuiltFile::missing`] lists the record IDs that a file does not contain. Each range of
 //! missing IDs comes with the records on either side of it. Their timestamps are what the
@@ -67,7 +67,8 @@
 //! name in the same directory, `<name>.<random>.partial`, and renames it over the reserved
 //! name once it is complete (see [`OutputDir`]). It writes a report, [`REPORT_FILE_NAME`],
 //! whether the rebuild succeeds or fails. After a failure, the report contains the error and
-//! lists only the files that are complete.
+//! lists only the files that are complete. Use [`Rebuild::write_logs_to`] to include that
+//! report in an application's own report instead.
 //!
 //! # Example
 //!
@@ -568,9 +569,8 @@ impl InputReport {
 
 /// What a rebuild wrote, and what it lost.
 ///
-/// The JSON includes `records_lost` and `incomplete`. If [`Rebuild::write_to`] stops on an
-/// error, the report it writes also includes `error` and sets `incomplete` to true, even
-/// when no individual input has a recorded loss.
+/// The JSON includes `records_lost` and `incomplete`. If the rebuild stops on an error,
+/// it also includes `error` and sets `incomplete` to true, even when no input has a recorded loss.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RebuildReport {
@@ -578,6 +578,9 @@ pub struct RebuildReport {
     pub logs: Vec<RebuiltLog>,
     /// Each input, in the order given.
     pub inputs: Vec<InputReport>,
+    /// The error that stopped the rebuild, including its causes. An error confined to one
+    /// input appears only in [`InputReport::error`].
+    pub error: Option<String>,
 }
 
 impl RebuildReport {
@@ -618,42 +621,40 @@ impl RebuildReport {
             .count()
     }
 
-    /// Returns `true` if an input contained something that no file contains (see
-    /// [`InputReport::is_incomplete`]).
+    /// Returns `true` if the rebuild stopped or any [input was incomplete](InputReport::is_incomplete).
     pub fn is_incomplete(&self) -> bool {
-        self.inputs.iter().any(InputReport::is_incomplete)
+        self.error.is_some() || self.inputs.iter().any(InputReport::is_incomplete)
     }
 
-    /// The report as `write_to` writes it: with the error that stopped the rebuild, if one did.
-    fn to_json(&self, error: Option<&RebuildError>) -> ReportJson<'_> {
-        // Destructured in full, so that a new field can't be left out.
-        let RebuildReport { logs, inputs } = self;
-        ReportJson {
-            logs,
-            inputs,
-            records_lost: self.records_lost(),
-            incomplete: error.is_some() || self.is_incomplete(),
-            error: error.map(|error| error_chain(&error.kind)),
+    fn failed(mut self, kind: RebuildErrorKind) -> RebuildError {
+        self.error = Some(error_chain(&kind));
+        RebuildError {
+            kind,
+            report: Box::new(self),
+            files: Vec::new(),
         }
     }
 }
 
-/// [`RebuildReport`] as it serializes. The report does not derive `Serialize`, because the
-/// JSON also has fields that are computed (`records_lost`, `incomplete`), and the error that
-/// stopped the rebuild, which is not part of the report.
-#[derive(Serialize)]
-struct ReportJson<'a> {
-    logs: &'a [RebuiltLog],
-    inputs: &'a [InputReport],
-    records_lost: u64,
-    incomplete: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-}
-
 impl Serialize for RebuildReport {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.to_json(None).serialize(serializer)
+        use serde::ser::SerializeStruct;
+
+        let Self {
+            logs,
+            inputs,
+            error,
+        } = self;
+        let mut report =
+            serializer.serialize_struct("RebuildReport", 4 + usize::from(error.is_some()))?;
+        report.serialize_field("logs", logs)?;
+        report.serialize_field("inputs", inputs)?;
+        report.serialize_field("records_lost", &self.records_lost())?;
+        report.serialize_field("incomplete", &self.is_incomplete())?;
+        if let Some(error) = error {
+            report.serialize_field("error", error)?;
+        }
+        report.end()
     }
 }
 
@@ -669,7 +670,7 @@ pub struct RebuildError {
     /// complete.
     pub report: Box<RebuildReport>,
     /// For [`Rebuild::write_to_memory`]: the files that are complete, in the order written.
-    /// Empty for [`Rebuild::write_to`], whose complete files are in the directory.
+    /// Empty for a rebuild into a directory, whose complete files are there.
     pub files: Vec<MemoryFile>,
 }
 
@@ -775,6 +776,18 @@ impl OutputDir {
     /// Returns the directory's path.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Checks for a name conflict before reading inputs for [`Rebuild::write_logs_to`].
+    /// This neither creates the directory nor reserves the name. [`Self::write_json`]
+    /// checks again when writing the file.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `name` is not a single file name, the destination cannot be checked, or
+    /// an existing file may not be replaced.
+    pub fn check_destination(&self, name: &str) -> io::Result<()> {
+        Publisher::new(self, &[]).check_destination(name).map(drop)
     }
 
     /// Writes `value` as JSON into the file `name` in the directory, as the rebuilt files are
@@ -1221,17 +1234,65 @@ impl<'a> Rebuild<'a> {
     /// cannot be read again. The error contains the report of the files that are complete.
     /// That report is also written into the directory when that is possible.
     pub fn write_to(self, dir: &OutputDir) -> Result<RebuildReport, RebuildError> {
-        let fail = |kind| RebuildError {
-            kind,
-            report: Box::default(),
-            files: Vec::new(),
-        };
-        if let Err(source) = std::fs::create_dir_all(&dir.path) {
-            return Err(fail(RebuildErrorKind::CreateDir {
-                path: dir.path.clone(),
+        let mut publisher = self.publisher(dir)?;
+        let report_path = dir.path.join(REPORT_FILE_NAME);
+        let report_file = publisher.begin(REPORT_FILE_NAME).map_err(|source| {
+            RebuildReport::default().failed(RebuildErrorKind::Write {
+                path: report_path.clone(),
+                source,
+            })
+        })?;
+        let result = self.run(&mut publisher, LIMITS);
+        let report = result.as_ref().unwrap_or_else(|err| &err.report);
+        let written = publisher.write_json(report_file, report);
+        // Keep the original failure if writing the partial report failed too.
+        let report = result?;
+        if let Err(source) = written {
+            return Err(report.failed(RebuildErrorKind::Write {
+                path: report_path,
                 source,
             }));
         }
+        Ok(report)
+    }
+
+    /// Writes the same logs as [`Self::write_to`] and returns the report without writing
+    /// [`REPORT_FILE_NAME`]. Use this when including the report in your own JSON file.
+    ///
+    /// Check your report name with [`OutputDir::check_destination`] before reading inputs.
+    /// Pass any source paths to [`OutputDir::protect`] for the separate JSON write.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the directory or a log cannot be written, or an input cannot be read again.
+    /// [`RebuildError::report`] contains the error and the files that are complete.
+    ///
+    /// ```no_run
+    /// use evtx::rebuild::{EvtxInput, OutputDir, Rebuild};
+    ///
+    /// let dir = OutputDir::new("out").protect(["input.evtx"]);
+    /// dir.check_destination("summary.json")?;
+    /// let result = Rebuild::new()
+    ///     .evtx(EvtxInput::from_path("input.evtx"))
+    ///     .write_logs_to(&dir);
+    /// let report = result.as_ref().unwrap_or_else(|err| &err.report);
+    /// let saved = dir.write_json("summary.json", &serde_json::json!({"rebuild": report}));
+    /// result?;
+    /// saved?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn write_logs_to(self, dir: &OutputDir) -> Result<RebuildReport, RebuildError> {
+        let mut publisher = self.publisher(dir)?;
+        self.run(&mut publisher, LIMITS)
+    }
+
+    fn publisher<'d>(&self, dir: &'d OutputDir) -> Result<Publisher<'d>, RebuildError> {
+        std::fs::create_dir_all(&dir.path).map_err(|source| {
+            RebuildReport::default().failed(RebuildErrorKind::CreateDir {
+                path: dir.path.clone(),
+                source,
+            })
+        })?;
         let paths: Vec<&Path> = self
             .inputs
             .iter()
@@ -1240,32 +1301,7 @@ impl<'a> Rebuild<'a> {
                 Input::Carve(_) => None,
             })
             .collect();
-        let mut publisher = Publisher::new(dir, &paths);
-        let report_path = dir.path.join(REPORT_FILE_NAME);
-        let report_file = publisher.begin(REPORT_FILE_NAME).map_err(|source| {
-            fail(RebuildErrorKind::Write {
-                path: report_path.clone(),
-                source,
-            })
-        })?;
-        let result = self.run(&mut publisher, LIMITS);
-        let (report, error) = match &result {
-            Ok(report) => (report, None),
-            Err(error) => (&*error.report, Some(error)),
-        };
-        let written = publisher.write_json(report_file, &report.to_json(error));
-        match (result, written) {
-            (Ok(report), Ok(_)) => Ok(report),
-            (Ok(report), Err(source)) => Err(RebuildError {
-                kind: RebuildErrorKind::Write {
-                    path: report_path,
-                    source,
-                },
-                report: Box::new(report),
-                files: Vec::new(),
-            }),
-            (Err(error), _) => Err(error),
-        }
+        Ok(Publisher::new(dir, &paths))
     }
 
     /// Writes the files into memory. Returns them with the report.
@@ -1319,11 +1355,7 @@ impl<'a> Rebuild<'a> {
                 report
                     .logs
                     .retain(|log| !log.files.is_empty() || log.generations_not_written > 0);
-                Err(RebuildError {
-                    kind,
-                    report: Box::new(report),
-                    files: Vec::new(),
-                })
+                Err(report.failed(kind))
             }
         }
     }
@@ -1422,6 +1454,28 @@ impl<'d> Publisher<'d> {
         }
     }
 
+    fn check_destination(&self, name: &str) -> io::Result<PathBuf> {
+        if !is_safe_file_name(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("`{name}` is not a safe file name"),
+            ));
+        }
+        let target = self.dir.path.join(name);
+        match std::fs::symlink_metadata(&target) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+            Ok(meta) if self.dir.on_existing == OnExisting::Fail || meta.is_dir() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} exists already", target.display()),
+                ));
+            }
+            Ok(_) => self.check_protected(&target)?,
+        }
+        Ok(target)
+    }
+
     /// Fails if the file at `target` is a protected file.
     fn check_protected(&self, target: &Path) -> io::Result<()> {
         let Ok(id) = FileId::of(target) else {
@@ -1474,21 +1528,7 @@ impl Sink for Publisher<'_> {
     type Pending = StagedFile;
 
     fn begin(&mut self, name: &str) -> io::Result<StagedFile> {
-        // The names come from `FileNames`: this is a second check that one can't leave the
-        // directory.
-        if !is_safe_file_name(name) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("`{name}` is not a safe file name"),
-            ));
-        }
-        let target = self.dir.path.join(name);
-        let exists = || {
-            io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("{} exists already", target.display()),
-            )
-        };
+        let target = self.check_destination(name)?;
         // The reservation: a new, empty file, or the one to replace.
         let reserved = match File::options().write(true).create_new(true).open(&target) {
             Ok(file) => {
@@ -1502,10 +1542,10 @@ impl Sink for Publisher<'_> {
                     }
                 }
             }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                if self.dir.on_existing == OnExisting::Fail {
-                    return Err(exists());
-                }
+            Err(err)
+                if err.kind() == io::ErrorKind::AlreadyExists
+                    && self.dir.on_existing == OnExisting::Replace =>
+            {
                 self.check_protected(&target)?;
                 None
             }

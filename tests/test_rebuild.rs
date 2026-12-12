@@ -1348,17 +1348,17 @@ fn templates_read_for_records_that_could_not_be_written_are_not_kept() {
 fn a_rebuild_that_stops_leaves_no_file_that_looks_like_a_log() {
     // The source can be read once, and 8 chunks more: the rebuild stops while it writes the
     // log of `WIN-03DLIIOFRRA`.
-    let log = sample("security.evtx");
-    let source = FailsAfter {
-        limit: log.len() + 8 * EVTX_CHUNK_SIZE,
-        inner: Cursor::new(log),
-        read: 0,
+    let rebuild = || {
+        let log = sample("security.evtx");
+        let source = FailsAfter {
+            limit: log.len() + 8 * EVTX_CHUNK_SIZE,
+            inner: Cursor::new(log),
+            read: 0,
+        };
+        Rebuild::new().evtx(EvtxInput::from_reader("failing disk", source))
     };
     let dir = tempfile::tempdir().unwrap();
-    let failure = Rebuild::new()
-        .evtx(EvtxInput::from_reader("failing disk", source))
-        .write_to(&OutputDir::new(dir.path()))
-        .unwrap_err();
+    let failure = rebuild().write_to(&OutputDir::new(dir.path())).unwrap_err();
     assert!(
         matches!(&failure.kind, RebuildErrorKind::ReadInput { input, .. } if input == "failing disk"),
         "{failure:?}"
@@ -1386,13 +1386,20 @@ fn a_rebuild_that_stops_leaves_no_file_that_looks_like_a_log() {
     );
     let json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.path().join(&left[1])).unwrap()).unwrap();
-    assert!(
-        json["error"].as_str().unwrap().contains("failing disk"),
-        "{json}"
-    );
+    let error = json["error"].as_str().unwrap();
+    assert!(error.contains("failing disk"), "{error}");
+    assert!(error.contains("the disk is gone"), "{error}");
+    assert_eq!(json["incomplete"], true, "{json}");
+    assert_eq!(serde_json::to_value(&failure.report).unwrap(), json);
     assert_eq!(json["logs"].as_array().unwrap().len(), 1, "{json}");
     let file = std::fs::read(dir.path().join(&left[0])).unwrap();
     check_evtx_file(&left[0], &file);
+
+    let memory = rebuild().write_to_memory().unwrap_err();
+    assert!(memory.report.is_incomplete());
+    assert_eq!(memory.report, failure.report);
+    assert_eq!(memory.files.len(), 1);
+    assert_eq!(memory.files[0].bytes, file);
 }
 
 #[test]
@@ -1648,6 +1655,8 @@ fn an_input_that_cannot_be_opened_is_lost_alone() {
     );
     assert_eq!(report.inputs[0].records, 0);
     assert!(report.inputs[1].error.is_none());
+    assert!(report.error.is_none());
+    assert!(serde_json::to_value(report).unwrap().get("error").is_none());
     assert!(report.is_incomplete());
     assert_eq!(report.records_lost(), 0);
     let alone = rebuild_evtx(log).write_to_memory().unwrap();
@@ -1735,14 +1744,49 @@ fn a_rebuild_into_a_directory_with_a_report_fails_before_it_reads_anything() {
         "{failure:?}"
     );
     assert!(!opened.get());
+    assert!(failure.report.is_incomplete());
+    assert!(failure.report.inputs.is_empty());
     assert_eq!(std::fs::read(&report_path).unwrap(), b"an earlier report");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn an_application_can_write_one_combined_report_even_after_a_failure() {
+    for conflict in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = OutputDir::new(dir.path());
+        out.check_destination("summary.json").unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        if conflict {
+            std::fs::write(dir.path().join("Security_John-PC.evtx"), b"other").unwrap();
+        }
+        let result = rebuild_evtx(sample("post-Security.evtx")).write_logs_to(&out);
+        assert_eq!(result.is_err(), conflict);
+        let report = result.as_ref().unwrap_or_else(|err| &err.report);
+        assert_eq!(report.is_incomplete(), conflict);
+        assert_eq!(report.error.is_some(), conflict);
+        assert!(report.files().next().is_some());
+        for file in report.files() {
+            check_evtx_file(
+                &file.file_name,
+                &std::fs::read(dir.path().join(&file.file_name)).unwrap(),
+            );
+        }
+        let combined = serde_json::json!({"recover": {}, "rebuild": report});
+        let path = out.write_json("summary.json", &combined).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved, combined);
+        assert!(!dir.path().join(evtx::rebuild::REPORT_FILE_NAME).exists());
+    }
 }
 
 #[test]
 fn an_output_directory_writes_json_as_it_writes_logs() {
     let dir = tempfile::tempdir().unwrap();
     let out = OutputDir::new(dir.path().join("out"));
+    out.check_destination("notes.json").unwrap();
+    assert!(!out.path().exists());
     let path = out
         .write_json("notes.json", &serde_json::json!({"a": 1}))
         .unwrap();
@@ -1751,9 +1795,19 @@ fn an_output_directory_writes_json_as_it_writes_logs() {
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(written["a"], 1);
     // Not over a file, unless told to; never out of the directory.
+    let err = out.check_destination("notes.json").unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
     let err = out.write_json("notes.json", &2).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
     let out = out.on_existing(OnExisting::Replace);
+    out.check_destination("notes.json").unwrap();
+    assert!(out.check_destination("../escape.json").is_err());
+    assert!(
+        out.clone()
+            .protect([&path])
+            .check_destination("notes.json")
+            .is_err()
+    );
     out.write_json("notes.json", &2).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), b"2\n");
     assert!(out.write_json("../escape.json", &3).is_err());
@@ -1931,23 +1985,52 @@ fn an_input_that_is_not_an_evtx_file_is_an_error() {
 }
 
 #[test]
-fn the_report_of_a_rebuild_that_stopped_says_why_in_full() {
-    let log = sample("security.evtx");
-    let source = FailsAfter {
-        limit: log.len() + 8 * EVTX_CHUNK_SIZE,
-        inner: Cursor::new(log),
-        read: 0,
-    };
+fn a_report_with_no_counted_losses_still_records_a_fatal_error() {
     let dir = tempfile::tempdir().unwrap();
-    Rebuild::new()
-        .evtx(EvtxInput::from_reader("failing disk", source))
+    let target = dir.path().join("Security_IE8Win7.evtx");
+    std::fs::create_dir(&target).unwrap();
+    let failure = rebuild_evtx(sample("new-user-security.evtx"))
         .write_to(&OutputDir::new(dir.path()))
         .unwrap_err();
+    assert!(matches!(&failure.kind, RebuildErrorKind::Write { path, .. } if path == &target));
+    assert_eq!(failure.report.records_lost(), 0);
+    assert!(failure.report.is_incomplete());
     let json: serde_json::Value = serde_json::from_slice(
         &std::fs::read(dir.path().join(evtx::rebuild::REPORT_FILE_NAME)).unwrap(),
     )
     .unwrap();
-    let error = json["error"].as_str().unwrap();
-    assert!(error.contains("the disk is gone"), "{error}");
+    assert_eq!(serde_json::to_value(&failure.report).unwrap(), json);
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap()
+            .contains("Security_IE8Win7.evtx")
+    );
     assert_eq!(json["incomplete"], true, "{json}");
+}
+
+#[test]
+fn a_report_write_failure_keeps_the_completed_logs_and_the_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join(evtx::rebuild::REPORT_FILE_NAME);
+    let failure = Rebuild::new()
+        .evtx(EvtxInput::open_with("log", || {
+            std::fs::write(&report, b"another report")?;
+            Ok(Cursor::new(sample("new-user-security.evtx")))
+        }))
+        .write_to(&OutputDir::new(dir.path()))
+        .unwrap_err();
+    assert!(matches!(&failure.kind, RebuildErrorKind::Write { path, .. } if path == &report));
+    assert_eq!(std::fs::read(&report).unwrap(), b"another report");
+    assert_eq!(failure.report.files().count(), 1);
+    assert!(failure.report.is_incomplete());
+    let json = serde_json::to_value(&failure.report).unwrap();
+    assert_eq!(failure.report.error.as_deref(), json["error"].as_str());
+    assert_eq!(json["incomplete"], true);
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap()
+            .contains(evtx::rebuild::REPORT_FILE_NAME)
+    );
 }
