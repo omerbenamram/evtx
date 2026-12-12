@@ -1881,11 +1881,7 @@ fn a_report_hard_link_to_an_input_is_never_replaced() {
     assert!(matches!(&failure.kind, RebuildErrorKind::Write { path, .. } if path == &report_path));
     assert!(failure.report.inputs.is_empty());
     let out = out.protect([input]);
-    assert!(
-        out.check_destination(evtx::rebuild::REPORT_FILE_NAME)
-            .is_err()
-    );
-    assert!(out.write_json(evtx::rebuild::REPORT_FILE_NAME, &1).is_err());
+    assert!(out.prepare_report(evtx::rebuild::REPORT_FILE_NAME).is_err());
     assert_eq!(std::fs::read(report_path).unwrap(), log);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 }
@@ -1895,8 +1891,9 @@ fn an_application_can_write_one_combined_report_even_after_a_failure() {
     for conflict in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let out = OutputDir::new(dir.path());
-        out.check_destination("summary.json").unwrap();
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        let save = out.prepare_report("summary.json").unwrap();
+        assert!(!dir.path().join("summary.json").exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         if conflict {
             std::fs::write(dir.path().join("Security_John-PC.evtx"), b"other").unwrap();
         }
@@ -1913,7 +1910,7 @@ fn an_application_can_write_one_combined_report_even_after_a_failure() {
             );
         }
         let combined = serde_json::json!({"recover": {}, "rebuild": report});
-        let path = out.write_json("summary.json", &combined).unwrap();
+        let path = save.write_json(&combined).unwrap();
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(saved, combined);
@@ -1922,41 +1919,72 @@ fn an_application_can_write_one_combined_report_even_after_a_failure() {
 }
 
 #[test]
+fn a_report_that_arrives_during_recovery_is_not_replaced() {
+    for policy in [OnExisting::Fail, OnExisting::Replace] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = OutputDir::new(dir.path()).on_existing(policy);
+        let path = dir.path().join("summary.json");
+        let save = out.prepare_report("summary.json").unwrap();
+        std::fs::write(&path, b"other run").unwrap();
+        let err = save.write_json(&1).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(path).unwrap(), b"other run");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn host_reports_keep_input_indices_if_the_output_directory_disappears() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out");
+    let out = OutputDir::new(&path);
+    std::fs::write(&path, b"not a directory").unwrap();
+    let err = Rebuild::new()
+        .evtx(EvtxInput::from_path("file.evtx"))
+        .carve(CarveInput::from_path("disk.img"))
+        .write_logs_to(&out)
+        .unwrap_err();
+    assert!(err.report.is_incomplete());
+    assert_eq!(err.report.inputs.len(), 2);
+    assert_eq!(err.report.inputs[0].label, "file.evtx");
+    assert_eq!(err.report.inputs[1].label, "disk.img");
+    assert_eq!(std::fs::read(path).unwrap(), b"not a directory");
+}
+
+#[test]
 fn an_output_directory_writes_json_as_it_writes_logs() {
     let dir = tempfile::tempdir().unwrap();
     let out = OutputDir::new(dir.path().join("out"));
-    out.check_destination("notes.json").unwrap();
-    assert!(!out.path().exists());
-    let path = out
-        .write_json("notes.json", &serde_json::json!({"a": 1}))
-        .unwrap();
+    let save = out.prepare_report("notes.json").unwrap();
+    assert!(out.path().is_dir());
+    assert!(!out.path().join("notes.json").exists());
+    let path = save.write_json(&serde_json::json!({"a": 1})).unwrap();
     assert_eq!(path, dir.path().join("out").join("notes.json"));
     let written: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(written["a"], 1);
     // Not over a file, unless told to; never out of the directory.
-    let err = out.check_destination("notes.json").unwrap_err();
+    let err = out.prepare_report("notes.json").unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
-    let err = out.write_json("notes.json", &2).unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
     let out = out.on_existing(OnExisting::Replace);
-    out.check_destination("notes.json").unwrap();
-    assert!(out.check_destination("../escape.json").is_err());
+    let save = out.prepare_report("notes.json").unwrap();
+    assert!(out.prepare_report("../escape.json").is_err());
     assert!(
         out.clone()
             .protect([&path])
-            .check_destination("notes.json")
+            .prepare_report("notes.json")
             .is_err()
     );
-    out.write_json("notes.json", &2).unwrap();
+    save.write_json(&2).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), b"2\n");
     // JSON object keys cannot be pairs. Keep the old file when serialization fails.
     assert!(
-        out.write_json("notes.json", &BTreeMap::from([((1, 2), 3)]))
+        out.prepare_report("notes.json")
+            .unwrap()
+            .write_json(&BTreeMap::from([((1, 2), 3)]))
             .is_err()
     );
     assert_eq!(std::fs::read(&path).unwrap(), b"2\n");
-    assert!(out.write_json("../escape.json", &3).is_err());
     assert!(!dir.path().join("escape.json").exists());
     // No temporary file is left.
     assert_eq!(

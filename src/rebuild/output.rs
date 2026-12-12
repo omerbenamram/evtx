@@ -23,7 +23,9 @@ pub enum OnExisting {
     #[default]
     Fail,
     /// Replace a regular file, unless it is one that [`OutputDir::protect`] names.
-    /// Symbolic links and special files are never replaced.
+    /// Symbolic links and special files are never replaced. The target must be readable
+    /// so the writer can confirm its identity. A protected path whose identity cannot
+    /// be checked also prevents replacement, unless that path is missing.
     Replace,
 }
 
@@ -76,31 +78,51 @@ impl OutputDir {
         &self.path
     }
 
-    /// Checks for a name conflict before reading inputs for [`Rebuild::write_logs_to`].
-    /// This neither creates the directory nor reserves the name. [`Self::write_json`]
-    /// checks again when writing the file.
+    /// Start a host application's report before reading its inputs.
+    /// This checks the destination and creates a temporary file in the output directory.
+    /// The final name appears only when [`PendingReport::write_json`] succeeds.
     ///
     /// # Errors
     ///
-    /// Fails if `name` is not a single file name, the destination cannot be checked, or
-    /// an existing file may not be replaced.
-    pub fn check_destination(&self, name: &str) -> io::Result<()> {
-        Publisher::new(self, &[]).check_destination(name).map(drop)
-    }
-
-    /// Writes `value` as JSON into the file `name` in the directory, as the rebuilt files are
-    /// written: under the same policy for existing files, never over a protected file, and
-    /// renamed into place once complete. Returns the file's path.
-    ///
-    /// # Errors
-    ///
-    /// Fails if `name` is not a single file name, if the file exists and may not be replaced,
-    /// or if it cannot be written.
-    pub fn write_json(&self, name: &str, value: &impl Serialize) -> io::Result<PathBuf> {
+    /// Fails for an unsafe name, a conflict or an unwritable directory.
+    pub fn prepare_report(&self, name: &str) -> io::Result<PendingReport<'_>> {
         std::fs::create_dir_all(&self.path)?;
-        let mut publisher = Publisher::new(self, &[]);
-        let file = publisher.begin(name)?;
-        publisher.write_json(file, value)
+        Publisher::new(self, &[]).prepare_report(name)
+    }
+}
+
+/// A report staged by [`OutputDir::prepare_report`]. Dropping it discards the temporary file.
+#[must_use = "call write_json to publish the report"]
+pub struct PendingReport<'d> {
+    publisher: Publisher<'d>,
+    file: Pending<Publisher<'d>>,
+}
+
+impl std::fmt::Debug for PendingReport<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PendingReport")
+            .field(&self.file.target.path)
+            .finish()
+    }
+}
+
+impl PendingReport<'_> {
+    /// Write pretty-printed JSON and return the path of the complete report.
+    ///
+    /// # Errors
+    ///
+    /// Fails if serialization or publication fails, including when another file
+    /// has taken the report's name since it was prepared.
+    pub fn write_json(mut self, value: &impl Serialize) -> io::Result<PathBuf> {
+        {
+            let mut writer = BufWriter::new(&mut self.file.writer);
+            serde_json::to_writer_pretty(&mut writer, value)?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+        }
+        let path = self.file.target.path.clone();
+        self.publisher.commit(self.file)?;
+        Ok(path)
     }
 }
 
@@ -117,18 +139,23 @@ impl Rebuild<'_> {
     /// cannot be read again. The error contains the report of the files that are complete.
     /// That report is also written into the directory when that is possible.
     pub fn write_to(self, dir: &OutputDir) -> Result<RebuildReport, RebuildError> {
-        let mut publisher = self.publisher(dir)?;
         let report_path = dir.path.join(REPORT_FILE_NAME);
-        let report_file = publisher.begin(REPORT_FILE_NAME).map_err(|source| {
-            RebuildReport::default().failed(RebuildErrorKind::Write {
-                path: report_path.clone(),
-                source,
-            })
-        })?;
-        let result = self.run(&mut publisher, LIMITS);
+        let mut save = self
+            .publisher(dir)?
+            .prepare_report(REPORT_FILE_NAME)
+            .map_err(|source| {
+                RebuildReport::default().failed(RebuildErrorKind::Write {
+                    path: report_path.clone(),
+                    source,
+                })
+            })?;
+        let result = self.run(&mut save.publisher, LIMITS);
         let report = result.as_ref().unwrap_or_else(|err| &err.report);
-        let written = publisher.write_json(report_file, report);
-        // Keep the original failure if writing the partial report failed too.
+        let written = save.write_json(report);
+        // Preserve the original failure if the partial report could not be saved either.
+        if let (Err(_), Err(err)) = (&result, &written) {
+            log::warn!("rebuild: could not save {}: {err}", report_path.display());
+        }
         let report = result?;
         if let Err(source) = written {
             return Err(report.failed(RebuildErrorKind::Write {
@@ -142,7 +169,7 @@ impl Rebuild<'_> {
     /// Writes the same logs as [`Self::write_to`] and returns the report without writing
     /// [`REPORT_FILE_NAME`]. Use this when including the report in your own JSON file.
     ///
-    /// Check your report name with [`OutputDir::check_destination`] before reading inputs.
+    /// Start your report with [`OutputDir::prepare_report`] before reading inputs.
     /// Pass any source paths to [`OutputDir::protect`] for the separate JSON write.
     ///
     /// # Errors
@@ -154,18 +181,22 @@ impl Rebuild<'_> {
     /// use evtx::rebuild::{EvtxInput, OutputDir, Rebuild};
     ///
     /// let dir = OutputDir::new("out").protect(["input.evtx"]);
-    /// dir.check_destination("summary.json")?;
+    /// let save = dir.prepare_report("summary.json")?;
     /// let result = Rebuild::new()
     ///     .evtx(EvtxInput::from_path("input.evtx"))
     ///     .write_logs_to(&dir);
     /// let report = result.as_ref().unwrap_or_else(|err| &err.report);
-    /// let saved = dir.write_json("summary.json", &serde_json::json!({"rebuild": report}));
+    /// let saved = save.write_json(&serde_json::json!({"rebuild": report}));
     /// result?;
     /// saved?;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn write_logs_to(self, dir: &OutputDir) -> Result<RebuildReport, RebuildError> {
-        let mut publisher = self.publisher(dir)?;
+        let mut publisher = self.publisher(dir).map_err(|mut err| {
+            // Host reports can already refer to these inputs by index.
+            err.report.inputs = self.inputs.iter().map(Input::report).collect();
+            err
+        })?;
         self.run(&mut publisher, LIMITS)
     }
 
@@ -266,7 +297,16 @@ impl<'d> Publisher<'d> {
             let same = match protected {
                 Some(original) => original == id,
                 // A missing input need not stop a rebuild. Check again before replacing.
-                None => path.try_exists()? && file_id(path)? == *id,
+                None => match file_id(path) {
+                    Ok(found) => found == *id,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+                    Err(err) => {
+                        return Err(io::Error::new(
+                            err.kind(),
+                            format!("cannot check protected input {}: {err}", path.display()),
+                        ));
+                    }
+                },
             };
             if same || path == target {
                 return Err(io::Error::new(
@@ -282,20 +322,12 @@ impl<'d> Publisher<'d> {
         Ok(Some(file))
     }
 
-    fn write_json(
-        &mut self,
-        mut file: Pending<Self>,
-        value: &impl Serialize,
-    ) -> io::Result<PathBuf> {
-        {
-            let mut writer = BufWriter::new(&mut file.writer);
-            serde_json::to_writer_pretty(&mut writer, value)?;
-            writer.write_all(b"\n")?;
-            writer.flush()?;
-        }
-        let path = file.target.path.clone();
-        self.commit(file)?;
-        Ok(path)
+    fn prepare_report(mut self, name: &str) -> io::Result<PendingReport<'d>> {
+        let file = self.begin(name)?;
+        Ok(PendingReport {
+            publisher: self,
+            file,
+        })
     }
 }
 
@@ -306,7 +338,7 @@ impl Sink for Publisher<'_> {
     fn begin(&mut self, name: &str) -> io::Result<Pending<Self>> {
         let target = self.check_destination(name)?;
         let mut temp = tempfile::Builder::new();
-        temp.suffix(".partial");
+        temp.prefix("evtx-").suffix(".partial");
         #[cfg(unix)]
         {
             // As with File::create, let the caller's umask set the final permissions.
@@ -443,9 +475,9 @@ mod tests {
         let target = dir.path().join("report.json");
         let out = OutputDir::new(dir.path()).on_existing(OnExisting::Replace);
         std::os::unix::fs::symlink(&input, &target).unwrap();
-        assert!(out.check_destination("report.json").is_err());
+        assert!(out.prepare_report("report.json").is_err());
         std::fs::write(&input, b"original").unwrap();
-        assert!(out.write_json("report.json", &1).is_err());
+        assert!(out.prepare_report("report.json").is_err());
         assert!(target.is_symlink());
         assert_eq!(std::fs::read(&input).unwrap(), b"original");
         std::fs::remove_file(&target).unwrap();

@@ -6,7 +6,7 @@
 //! carves ([`CarveInput`]). It reads every record that the parser yields from them, sorts the
 //! records into the logs that they name, drops copies, and writes each log as EVTX files that
 //! Event Viewer and other EVTX tools open. The files go into memory
-//! ([`Rebuild::write_to_memory`]) or, on native targets, a directory ([`Rebuild::write_to`]).
+//! ([`Rebuild::write_to_memory`]) or, on native targets, a directory (`Rebuild::write_to`).
 //!
 //! # Logs, generations and files
 //!
@@ -69,11 +69,11 @@
 //!
 //! # Writing to a directory
 //!
-//! [`Rebuild::write_to`] writes each file under a temporary name in the same directory
-//! and gives it its final name only when complete (see [`OutputDir`]).
-//! It writes a report, [`REPORT_FILE_NAME`], whether the rebuild succeeds or fails.
+//! `Rebuild::write_to` writes each file under a temporary name in the same directory
+//! and gives it its final name only when complete (see `OutputDir`).
+//! It writes a report, `REPORT_FILE_NAME`, whether the rebuild succeeds or fails.
 //! After a failure, the report contains the error and
-//! lists only the files that are complete. Use [`Rebuild::write_logs_to`] to include that
+//! lists only the files that are complete. Use `Rebuild::write_logs_to` to include that
 //! report in an application's own report instead.
 //!
 //! # Example
@@ -166,7 +166,7 @@ pub const MAX_LOGS: usize = 4096;
 #[cfg(not(target_arch = "wasm32"))]
 mod output;
 #[cfg(not(target_arch = "wasm32"))]
-pub use output::{OnExisting, OutputDir, REPORT_FILE_NAME};
+pub use output::{OnExisting, OutputDir, PendingReport, REPORT_FILE_NAME};
 
 /// Where a record that went into a rebuilt file was found. Of the copies of one record, the
 /// one found in the first of these is written.
@@ -748,7 +748,7 @@ enum Opener<'a> {
 
 impl<'a> EvtxInput<'a> {
     /// Creates an input that reads the file at `path`, labelled with the path. The rebuild
-    /// never replaces the file (see [`OutputDir::protect`]).
+    /// never replaces the file (see `OutputDir::protect`).
     pub fn from_path(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         let open = path.clone();
@@ -1011,7 +1011,7 @@ impl<'a> Input<'a> {
 
 /// A rebuild of the logs in one or more inputs (see the [module docs](self)).
 ///
-/// With no inputs, a rebuild writes no logs, and [`write_to`](Self::write_to) writes only a
+/// With no inputs, a rebuild writes no logs, and `write_to` writes only a
 /// report that lists none.
 ///
 /// ```no_run

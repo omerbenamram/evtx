@@ -127,12 +127,12 @@ and this project adheres to
   error as the input's. A bare reader is not an input: each input has a label, which the
   report and errors name. The options are setters on `Rebuild` (`recover_records`,
   `validate_checksums`, `threads` and `ansi_codec`). The rendering that tells copies apart
-  is fixed. `.write_to(&OutputDir)` writes the files and
-  `REPORT_FILE_NAME` into a directory (`OnExisting::Fail` by default, or `Replace`;
-  `OutputDir::protect` names more files never to replace, and `OutputDir::write_json` writes
-  another JSON file the same way). Applications that include the report in their own JSON
-  can check their report name with `OutputDir::check_destination` and use `.write_logs_to(&OutputDir)`
-  to write just the logs. Disk output is available on native targets.
+  is fixed. `.write_to(&OutputDir)` writes the logs and `rebuild-report.json`.
+  The default policy is `OnExisting::Fail`. Use `OnExisting::Replace` to replace readable
+  regular files whose identity can be checked, and `OutputDir::protect` for extra inputs.
+  To include the result in your own JSON, call `OutputDir::prepare_report` before scanning,
+  `.write_logs_to(&OutputDir)` for the logs and `PendingReport::write_json` at the end.
+  Disk output is available on native targets.
   `.write_to_memory()` also works on WebAssembly and returns the files as
   `MemoryFile { file_name, bytes }` with the report. All three return a `RebuildReport`, or a
   `RebuildError` with its `kind` (`RebuildErrorKind`), the report of what was done, and, from

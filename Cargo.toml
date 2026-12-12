@@ -65,7 +65,8 @@ rpmalloc = { version = "0.2.2", optional = true }
 default = ["multithreading", "evtx_dump"]
 fast-alloc = ["tikv-jemallocator", "rpmalloc"]
 evtx_dump = ["simplelog", "clap", "dialoguer", "indoc", "anyhow", "glob", "wevt_templates"]
-# Preserve the former optional dependency's feature for existing callers.
+# Preserve the names of the formerly optional disk dependencies.
+same-file = []
 tempfile = []
 multithreading = ["rayon"]
 # Extract templates and message tables from PE files. Existing caches need no feature.
