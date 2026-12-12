@@ -90,10 +90,11 @@ and this project adheres to
   `--wevt-cache` with `--carve`. `--validate-checksums` skips the chunks of EVTX inputs and
   carves whose CRC32s do not match, but not the chunks that a carve writes for lone records,
   whose CRC32s are the carve's own; `evtx_dump --carve --validate-checksums` does the same.
-  Each file's name is reserved first, by creating it empty, which fails if a file
-  has the name unless replacing was confirmed; the file is written under a temporary name
-  ending in `.partial` in `DIR` and renamed over its name when it is whole. It never replaces
-  an input, a carve source or the WEVT cache. A run that stops on an error leaves no file that
+  Each file is written and synced under a temporary name ending in `.partial` in `DIR`.
+  Its final name appears only once the file is complete. A new output never replaces a
+  file that appeared during the write. When replacing an existing file, the rebuild checks
+  its identity again before renaming. It never replaces a symbolic link, special file,
+  input, carve source or WEVT cache. A run that stops on an error leaves no file that
   passes for a log, and still writes the report, with the error and the files completed; a
   run into a directory whose report may not be replaced fails before it reads anything. It
   reads each input twice and keeps an index of 48 bytes for each record and up to 512 chunks of
@@ -114,7 +115,8 @@ and this project adheres to
   `OutputDir::protect` names more files never to replace, and `OutputDir::write_json` writes
   another JSON file the same way). Applications that include the report in their own JSON
   can check their report name with `OutputDir::check_destination` and use `.write_logs_to(&OutputDir)`
-  to write just the logs. `.write_to_memory()` returns the files as
+  to write just the logs. Disk output is available on native targets.
+  `.write_to_memory()` also works on WebAssembly and returns the files as
   `MemoryFile { file_name, bytes }` with the report. All three return a `RebuildReport`, or a
   `RebuildError` with its `kind` (`RebuildErrorKind`), the report of what was done, and, from
   `write_to_memory`, the files that are complete (`files`). `RebuildReport` sums its inputs

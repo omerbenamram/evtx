@@ -1695,6 +1695,31 @@ fn a_rebuild_into_a_directory_with_a_report_fails_before_it_reads_anything() {
 }
 
 #[test]
+fn a_report_hard_link_to_an_input_is_never_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.evtx");
+    let report_path = dir.path().join(evtx::rebuild::REPORT_FILE_NAME);
+    let log = sample("new-user-security.evtx");
+    std::fs::write(&input, &log).unwrap();
+    std::fs::hard_link(&input, &report_path).unwrap();
+    let out = OutputDir::new(dir.path()).on_existing(OnExisting::Replace);
+    let failure = Rebuild::new()
+        .evtx(EvtxInput::from_path(&input))
+        .write_to(&out)
+        .unwrap_err();
+    assert!(matches!(&failure.kind, RebuildErrorKind::Write { path, .. } if path == &report_path));
+    assert!(failure.report.inputs.is_empty());
+    let out = out.protect([input]);
+    assert!(
+        out.check_destination(evtx::rebuild::REPORT_FILE_NAME)
+            .is_err()
+    );
+    assert!(out.write_json(evtx::rebuild::REPORT_FILE_NAME, &1).is_err());
+    assert_eq!(std::fs::read(report_path).unwrap(), log);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
 fn an_application_can_write_one_combined_report_even_after_a_failure() {
     for conflict in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -1753,6 +1778,12 @@ fn an_output_directory_writes_json_as_it_writes_logs() {
             .is_err()
     );
     out.write_json("notes.json", &2).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"2\n");
+    // JSON object keys cannot be pairs. Keep the old file when serialization fails.
+    assert!(
+        out.write_json("notes.json", &BTreeMap::from([((1, 2), 3)]))
+            .is_err()
+    );
     assert_eq!(std::fs::read(&path).unwrap(), b"2\n");
     assert!(out.write_json("../escape.json", &3).is_err());
     assert!(!dir.path().join("escape.json").exists());
