@@ -322,6 +322,8 @@ and this project adheres to
 
 ### Fixed
 
+- Rebuild gives one warning per affected input with the number of records left out
+  by the generation or file limit. Its report still counts every lost record.
 - Rebuild counts chunks from the fixed 4,096-byte header boundary even if the header
   gives the wrong size, and marks that header as damaged. It also reports a final
   chunk cut off in its header if the complete `ElfChnk` signature is present.

@@ -2213,6 +2213,16 @@ fn assign_generations(index: &mut Index) {
         // Keep records that exceeded the file limit at the end of their log.
         log.sort_unstable_by_key(|e| (e.generation.is_none(), e.generation, e.id));
     }
+    for report in reports {
+        let over = report.losses.over_file_limit;
+        if over != 0 {
+            log::warn!(
+                "rebuild: {}: {over} left out at the limit of {MAX_GENERATIONS} generations \
+                 per log or {MAX_FILES} across all logs",
+                report.label
+            );
+        }
+    }
 }
 
 /// The generation numbered `index + 1`.
@@ -2276,14 +2286,7 @@ fn place_group(
             entry.generation = Some(generation_number(generations.len() - 1));
             *files += 1;
         } else {
-            reports[usize::from(entry.input)].lose(
-                Loss::OverFileLimit,
-                Some(format_args!(
-                    "record {} is left out: its log has {MAX_GENERATIONS} generations, or all \
-                     logs have {MAX_FILES}",
-                    entry.id
-                )),
-            );
+            reports[usize::from(entry.input)].lose(Loss::OverFileLimit, None);
         }
     }
 }

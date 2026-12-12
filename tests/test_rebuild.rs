@@ -877,7 +877,7 @@ fn many_copies_of_one_record_id_are_bounded() {
         log.extend(chunk);
         image.extend_from_slice(&log[EVTX_FILE_HEADER_SIZE..]);
     }
-    let mut carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let mut carved = CarvedEvtx::new(Cursor::new(&image)).unwrap();
     let report = rebuild_carve(&mut carved).write_to_memory().unwrap().report;
     check_balance(&report);
     assert_eq!(report.files().count(), 128);
@@ -886,6 +886,25 @@ fn many_copies_of_one_record_id_are_bounded() {
     assert_eq!(written + over, 3000);
     assert_eq!(over, 3000 - 1280);
     assert_eq!(report.records_lost(), over);
+
+    // A verbose rebuild summarizes the loss instead of printing thousands of warnings.
+    #[cfg(feature = "evtx_dump")]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("image.bin");
+        std::fs::write(&source, &image).unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_evtx_dump"))
+            .args(["rebuild", "-v", "--carve"])
+            .arg(source)
+            .arg("-o")
+            .arg(dir.path().join("logs"))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        let warnings = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(warnings.matches("128 generations").count(), 1);
+        assert!(warnings.contains(&format!("{over} left out")));
+    }
 }
 
 /// A one-record log whose `System` element `system` writes in the template, with `values`.
