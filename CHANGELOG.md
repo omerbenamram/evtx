@@ -41,7 +41,8 @@ and this project adheres to
   after (35 chunks put together), and one with 1 KiB clusters 327 before and 1 after; the
   record still missed was missed before as well.
   The search uses what the decoding budget leaves and a few dozen joins for each cut chunk, so
-  a carve still takes time linear in the source. A raw chunk is put together from the lone
+  a carve still takes time linear in the source. On 32-bit targets, damaged record sizes
+  and template offsets cannot wrap around into the chunk. A raw chunk is put together from the lone
   record after each break, so only with lone records on, or, when the break cuts its last
   record, from the next chunk of the log, which needs no lone records.
 - `evtx_dump rebuild` writes the records of EVTX files and carves back out as `.evtx` files,

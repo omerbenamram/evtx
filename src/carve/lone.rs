@@ -1787,7 +1787,7 @@ pub(super) fn template_table(chunk: &[u8], header: &EvtxChunkHeader) -> Vec<(u32
     for &first in header.template_offsets() {
         let mut offset = first;
         while offset as usize >= EVTX_CHUNK_HEADER_SIZE
-            && (offset as usize) + 24 <= EVTX_CHUNK_SIZE
+            && offset as usize <= EVTX_CHUNK_SIZE - 24
             && seen.insert(offset)
         {
             // Its link to the next definition, and its GUID.

@@ -737,7 +737,7 @@ pub(crate) fn verdict_after_crc(
         .filter(|rest| rest.starts_with(EVTX_RECORD_MAGIC))
         .and_then(|_| bytes::read_u32_le(chunk, at + 4))
         .map(|size| size as usize)
-        .filter(|&size| size >= EVTX_RECORD_HEADER_SIZE + 4 && at + size <= live_end);
+        .filter(|&size| size >= EVTX_RECORD_HEADER_SIZE + 4 && size <= live_end.saturating_sub(at));
     let chain = Chain {
         end: at,
         next_id: id,
