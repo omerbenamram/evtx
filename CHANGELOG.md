@@ -10,9 +10,8 @@ and this project adheres to
 
 ## [0.17.0 - 2026-12-12]
 
-You can now turn damaged logs and raw bytes back into EVTX files. Use
-`evtx_dump --carve disk.raw` for a stream of events, or combine sources
-to write new logs and see which record IDs are missing.
+The new `evtx_dump rebuild` command combines damaged logs and raw bytes
+into new EVTX files and reports which record IDs are missing.
 
 ```sh
 evtx_dump rebuild --from-log Security.evtx --from-raw disk.raw -o logs
@@ -20,9 +19,11 @@ evtx_dump rebuild --from-log Security.evtx --from-raw disk.raw -o logs
 
 In the [worked example](https://github.com/omerbenamram/evtx/blob/v0.17.0/website/content/docs/guides/deleted-events.mdx#fill-a-gap-with-a-separately-collected-log),
 the intact log fills an 83-record gap. The rebuild drops 2,178 duplicate copies.
+For a stream of events, `evtx_dump --carve disk.raw` now also recovers
+NTFS-compressed chunks, fragmented chunks and records outside chunks.
 
-Parsing is faster too. On the 62,031-event Security sample, single-threaded
-JSON time fell from 70.63 to 46.28 ms, XML from 72.02 to 47.52 ms, and JSON
+Parsing is faster too. On the 62,031-event Security sample with one worker
+(`-t 1`), JSON time fell from 70.63 to 46.28 ms, XML from 72.02 to 47.52 ms, and JSON
 with `--separate-json-attributes` from 242.74 to 47.49 ms. These are medians
 of 36 Hyperfine runs per build on a Linux Ryzen 9 3900X, comparing 0.16.1
 with the 0.17 parser at [#428](https://github.com/omerbenamram/evtx/pull/428).

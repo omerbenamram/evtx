@@ -115,7 +115,7 @@ found 27 chunks
 
 `CarvedEvtx` scans raw bytes, drops duplicate chunks and presents a virtual EVTX file to the parser. It also decodes NTFS-compressed logs and joins fragments when the chunk checksum proves the join.
 
-Use `carved.chunk_origins()` to distinguish chunks found in the source from chunks built from isolated records. `ChunkOrigin::Carved` gives the offset, the byte ranges in `extents` and the optional NTFS compression information. `ChunkOrigin::LoneRecords` has no physical chunk offset.
+Use `carved.chunk_origins()` to distinguish chunks found in the source from chunks built from isolated records. `ChunkOrigin::Carved` gives the source `offset` and one byte range per piece in `extents`. Its `compression` field is `None` for uncompressed data. For NTFS compression it gives the compressed length and the cluster size when known. `ChunkOrigin::LoneRecords` has no physical chunk offset.
 
 The default scan includes isolated records and template manifests. `carved.lone_records()` gives their locations and template sources. `carved.template_manifests()` lists the manifests. `CarveOptions::new().scan(Scan::ChunksOnly)` restricts the search to chunks. `Scan::LoneRecords` also searches for isolated records but skips manifests.
 
