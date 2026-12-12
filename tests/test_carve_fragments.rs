@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use evtx::EvtxParser;
-use evtx::carve::{CarveOptions, CarvedChunk, CarvedEvtx, ChunkOrigin};
+use evtx::carve::{CarveOptions, CarvedChunk, CarvedEvtx, ChunkOrigin, Scan};
 
 mod fixtures;
 use fixtures::{Counting, chunk_of, json_by_id, noise, records_in, sample, samples_dir};
@@ -382,6 +382,56 @@ fn a_chunk_without_crc32s_put_together_and_found_whole_comes_out_once() {
 }
 
 #[test]
+fn a_damaged_copy_does_not_repeat_whole_records_after_a_bad_sector() {
+    let log = sample("security.evtx");
+    let chunk = chunk_of(&log, 0);
+    let mut damaged = chunk.to_vec();
+    // This sector cuts record 10 and destroys the header of record 11.
+    damaged[8192..8704].fill(0xee);
+    for order in [[chunk, &damaged], [&damaged, chunk]] {
+        let (image, at) = lay_out(&[(order[0], 4096), (order[1], 4096)]);
+        let carved = carve(image);
+        assert_eq!(
+            carved.chunk_offsets(),
+            &[at[usize::from(order[0] != chunk)]]
+        );
+        assert!(
+            carved.lone_records().is_empty(),
+            "{:?}",
+            carved.lone_records()
+        );
+        assert_eq!(
+            json_by_id(EvtxParser::from_read_seek(carved).unwrap()),
+            chunk_records(&log, 0)
+        );
+    }
+}
+
+#[test]
+fn an_out_of_sequence_record_in_a_cut_chunk_is_not_a_copy() {
+    let log = sample("security.evtx");
+    let chunk = chunk_of(&log, 0);
+    let mut different = chunk.to_vec();
+    // Record 11 starts between sector boundaries. It still parses, but its ID
+    // breaks the sequence and the rest of the chunk has a stale CRC.
+    let at = records_in(chunk)[10].start;
+    assert_ne!(at % 512, 0);
+    different[at + 8..at + 16].copy_from_slice(&12u64.to_le_bytes());
+    let (image, offsets) = lay_out(&[(chunk, 4096), (&different, 4096)]);
+    for scan in [Scan::ChunksOnly, Scan::LoneRecords] {
+        let carved =
+            CarvedEvtx::with_options(Cursor::new(&image), CarveOptions::new().scan(scan)).unwrap();
+        assert_eq!(carved.chunk_offsets(), offsets);
+        let mut parser = EvtxParser::from_read_seek(carved).unwrap();
+        let count = parser
+            .records()
+            .filter(|record| record.as_ref().unwrap().event_record_id == 12)
+            .count();
+        assert_eq!(count, 3);
+    }
+}
+
+#[test]
 fn lone_records_after_the_break_of_a_cut_copy_of_a_chunk_are_kept() {
     // A copy of chunk 0 cut short, whose bytes after the break are the records of chunk 1,
     // whose first cluster, with its header, is lost. The cut copy adds nothing to the whole
@@ -519,6 +569,34 @@ fn check_compressed_split(cluster: usize, at_break: usize, gap: usize, second_fi
             assert_eq!(got.get(&id), Some(&json), "{what}: record {id}");
         }
     }
+}
+
+#[test]
+fn records_in_a_stored_sub_block_of_a_compressed_tail_come_out_once() {
+    let log = sample("post-Security.evtx");
+    let image = compressed_log(512);
+    let starts = unit_starts(&image, 512);
+    let (start, end) = (starts[2], starts[3]);
+    // Store the first sub-block of the third 8 KiB unit as literals. Its whole
+    // records are visible in the raw tail during the search for lone records.
+    let block = u16::from_le_bytes(image[start..start + 2].try_into().unwrap());
+    let next = start + 3 + usize::from(block & 0xfff);
+    let mut tail = vec![0xff, 0x3f];
+    tail.extend_from_slice(&log[16_384..20_480]);
+    tail.extend_from_slice(&image[next..end]);
+    tail.resize(tail.len().next_multiple_of(512), 0);
+    tail.extend_from_slice(&image[end..]);
+    let (pieces, offsets) = lay_out(&[(&image[..start], 4096), (&tail, 4096)]);
+    let carved = carve(pieces);
+    assert!(reassembled(&carved, 0));
+    assert_eq!(extents(&carved, 0)[1].start, offsets[1]);
+    assert!(
+        carved.lone_records().is_empty(),
+        "{:?}",
+        carved.lone_records()
+    );
+    let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
+    assert_eq!(got, json_by_id(EvtxParser::from_buffer(log).unwrap()));
 }
 
 #[test]

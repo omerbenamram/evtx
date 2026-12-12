@@ -27,7 +27,7 @@
 //!
 //! - A chunk whose records end in the first compression unit of more than one cluster size,
 //!   which decode them the same (in its first 4 KiB with any), keeps only what they all decode,
-//!   and its cluster size is not known (see `ChunkOrigin::Lznt1`).
+//!   and its cluster size is not known (see `NtfsCompression::cluster_size`).
 //! - The bytes before a raw chunk can look like the start of a sub-block by chance. Of the chunk
 //!   decoded and the chunk as it is, the one whose events CRC32 matches is kept, then the one
 //!   with more bytes of whole records (a record is whole with its magic, its size at both ends,

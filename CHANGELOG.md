@@ -32,8 +32,9 @@ and this project adheres to
   CRC32 is stale is not put together. It is kept up to its free space, without its slack, and
   its cut copies and the lone records that it holds are dropped, so its records come out once.
   A copy of a chunk cut short in its records is now dropped too when the chunk is found whole
-  elsewhere in the source, before or after the copy: its records up to the cut are the whole
-  chunk's.
+  elsewhere in the source, before or after the copy. The bytes up to the cut and every
+  whole record beyond it must match. A record with an out-of-sequence ID can break the
+  chain without making the rest of the chunk unreadable.
   `CarvedEvtx::chunk_origins()` and `CarvedEvtx::chunk_origin(n)` give the extents of each
   chunk, where its bytes are in the source: one range for a chunk in one place, more for one put together. `evtx_dump --carve`
   prints how many on stderr, and `-v` where. On test NTFS volumes that hold 28 sample logs compressed and
@@ -41,7 +42,8 @@ and this project adheres to
   after (35 chunks put together), and one with 1 KiB clusters 327 before and 1 after; the
   record still missed was missed before as well.
   The search uses what the decoding budget leaves and a few dozen joins for each cut chunk, so
-  a carve still takes time linear in the source. On 32-bit targets, damaged record sizes
+  a carve still takes time linear in the source. A warning gives the number of cut chunks
+  whose search reached its byte or attempt limit. On 32-bit targets, damaged record sizes
   and template offsets cannot wrap around into the chunk. A raw chunk is put together from the lone
   record after each break, so only with lone records on, or, when the break cuts its last
   record, from the next chunk of the log, which needs no lone records.
@@ -187,8 +189,9 @@ and this project adheres to
   each record, its templates, and each chunk's 512-byte header.
 - `CarveOptions` and `CarvedEvtx::with_options` choose what the scan looks for (`scan`:
   `Scan::ChunksOnly`, `Scan::LoneRecords`, or `Scan::LoneRecordsAndManifests`, the default)
-  and lend a WEVT cache to find templates in (`wevt_cache(Arc<WevtCache>)`, with the
-  `wevt_templates` feature). `CarvedEvtx::lone_records()` lists the records found, as
+  and lend a WEVT cache to find templates in (`wevt_cache(Arc<WevtCache>)`).
+  Template lookup uses a random hash key and checks the contents of each possible copy.
+  `CarvedEvtx::lone_records()` lists the records found, as
   `LoneRecord`s: offset, size, record ID, time, the chunk of the virtual file that holds it
   (`chunk`, `None` when it was too large for one), and for its template and each nested
   template a `LoneTemplate`: `Defined` with the `DefinitionSite` where its definition was read
