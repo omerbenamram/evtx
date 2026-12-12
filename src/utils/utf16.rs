@@ -253,8 +253,11 @@ mod tests {
         // which can receive a borrow from the preceding unit.
         const UNITS: [u16; 8] = [0, 1, 0x100, 0x41, 0x7fff, 0x8000, 0xd83d, 0xdc00];
         for mut index in 0..UNITS.len().pow(4) {
-            let mut bytes = [0; 9];
-            for pair in bytes.chunks_exact_mut(2) {
+            // A nonzero group before the mixed one exercises the group
+            // offset. A NUL follows in the tail if neither group has one.
+            let mut bytes = [0; 19];
+            bytes[..8].fill(1);
+            for pair in bytes[8..16].chunks_exact_mut(2) {
                 pair.copy_from_slice(&UNITS[index % UNITS.len()].to_le_bytes());
                 index /= UNITS.len();
             }

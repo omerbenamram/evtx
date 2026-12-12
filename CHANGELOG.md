@@ -146,15 +146,15 @@ and this project adheres to
   also reuses checks on repeated value descriptors while reading each record's own values.
 
 - The renderer formats single-digit integers, hexadecimal values and short ASCII strings
-  faster. It also finds the end of UTF-16 strings four code units at a time and writes
-  record numbers in `evtx_dump` with the same integer formatter.
+  faster. It also finds the end of UTF-16 strings four code units at a time.
 
-- JSON with `--separate-json-attributes` (`ParserSettings::separate_json_attributes`) now
-  renders most records from compiled templates too, in `evtx_dump` and in the record
-  iterators, instead of building each record's tree. The output, errors and limits do not
-  change: a compiled record charges the nodes that building its tree would. Records with an
-  `.MTA` file or a message catalog, arrays, BinXML values other than one nested template, or
-  keys that could take the same number still build their tree.
+- The record iterators and `evtx_dump` now reuse a 64 KiB input buffer alongside each
+  parse arena. This saves an allocation and a zero fill on subsequent chunks.
+  `chunks()` and `into_chunks()` still return independently owned chunks.
+
+- `evtx_dump --separate-json-attributes` and the matching library setting now render
+  simple templates directly in JSON. Records with ambiguous keys, arrays or complex
+  nesting still use the record tree. The output and resource limits stay the same.
 
 - The chunks that `evtx_dump --carve` builds for records outside every chunk now also fill the
   chunk's template table, pad each record to a multiple of 8 bytes, and leave the last 8 bytes of
@@ -185,6 +185,14 @@ and this project adheres to
   chunk's header names an ID range whose first ID is above its last, so that the parser never
   starts the log at it.
 
+### Fixed
+
+- With `recover_records` enabled, the record iterators now look for records inside a
+  recovered record that failed to render, as `evtx_dump` and rebuild already do. They
+  also resume scanning after a failed string or JSON conversion or an error from a
+  `serialized_records` callback. The callback can now see records whose bytes overlap.
+  Any side effects of earlier calls remain.
+
 ## [0.16.1 - 2026-12-05]
 
 0.16.0's release build failed, so 0.16.0 never reached crates.io: this is the first
@@ -193,10 +201,6 @@ notes](https://github.com/omerbenamram/evtx/releases/tag/v0.16.0) before upgradi
 Breaking changes section says what to change.
 
 ### Fixed
-
-- With `recover_records` enabled, the record iterators now also find records inside the
-  span of a recovered record that failed to render. This matches `evtx_dump` and rebuild.
-  The same applies when the callback passed to `serialized_records` returns an error.
 
 - The release build of `evtx_dump` for Linux and macOS works again. `build_pgo.sh` profiles
   `evtx_dump` on the sample logs. Since 0.16.0 `evtx_dump` exits with status 3 for a damaged
