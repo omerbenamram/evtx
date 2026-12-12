@@ -996,11 +996,12 @@ fn record_that_may_not_render(binxml: &mut BinXml, bad: bool) {
     binxml.eof();
 }
 
-#[test]
-fn records_inside_slack_noise_are_rebuilt_as_they_are_printed() {
-    // Record 1 is live. In the chunk's slack, record 2 claims the bytes of record 3 too, and
-    // fails to render: the parser carves record 3 from inside it, and so must the rebuild.
-    let mut log = synthetic_evtx_records(3, |i, binxml| record_that_may_not_render(binxml, i == 1));
+/// A log whose record 1 is live. In the chunk's slack, record 2 claims the bytes of record 3
+/// too, and fails to render when `bad`.
+fn log_with_record_inside_slack(bad: bool) -> Vec<u8> {
+    let mut log = synthetic_evtx_records(3, |i, binxml| {
+        record_that_may_not_render(binxml, bad && i == 1)
+    });
     let chunk = &mut log[EVTX_FILE_HEADER_SIZE..];
     let size_at = |chunk: &[u8], at: usize| u32_at(chunk, at + 4) as usize;
     let first = EVTX_CHUNK_HEADER_SIZE;
@@ -1020,15 +1021,73 @@ fn records_inside_slack_noise_are_rebuilt_as_they_are_printed() {
     chunk[52..56].copy_from_slice(&events.to_le_bytes());
     let header = evtx::checksum_ieee(&[&chunk[..120], &chunk[128..first]].concat());
     chunk[124..128].copy_from_slice(&header.to_le_bytes());
+    log
+}
 
+type Ids = Vec<(u64, bool)>;
+
+/// The (ID, recovered) pairs that a `serialized_records` callback rendering each record to
+/// JSON sees and yields, when it returns an error for record `reject`.
+fn seen_and_yielded(log: &[u8], reject: Option<u64>) -> (Ids, Ids) {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let callback_seen = seen.clone();
+    let settings = ParserSettings::new().recover_records(true);
+    let mut parser = EvtxParser::from_buffer(log.to_vec())
+        .unwrap()
+        .with_configuration(settings);
+    let yielded = parser
+        .serialized_records(move |record| {
+            let record = record?;
+            let id = (record.event_record_id, record.recovered);
+            callback_seen.lock().unwrap().push(id);
+            if Some(id.0) == reject {
+                return Err(evtx::err::EvtxError::CalculationError("rejected".into()));
+            }
+            record.into_json().map(|_| id)
+        })
+        .map(Result::unwrap)
+        .collect();
+    let seen = seen.lock().unwrap().clone();
+    (seen, yielded)
+}
+
+#[test]
+fn records_inside_slack_noise_are_rebuilt_as_they_are_printed() {
+    // Record 2 fails to render: the parser carves record 3 from inside it, and so must the
+    // rebuild.
+    let log = log_with_record_inside_slack(true);
     let settings = ParserSettings::new().recover_records(true);
     assert_eq!(printed_by_chunks(&log, &settings), [1, 3]);
+    let mut parser = EvtxParser::from_buffer(log.clone())
+        .unwrap()
+        .with_configuration(settings.clone());
+    let id = |record: evtx::err::Result<evtx::SerializedEvtxRecord<String>>| {
+        let record = record.unwrap();
+        (record.event_record_id, record.recovered)
+    };
+    let expected = [(1, false), (3, true)];
+    assert_eq!(parser.records().map(id).collect::<Vec<_>>(), expected);
+    assert_eq!(parser.records_json().map(id).collect::<Vec<_>>(), expected);
+    assert_eq!(seen_and_yielded(&log, None).1, expected);
+
     let mut sink = MemorySink::default();
     let report = rebuild(Cursor::new(log), &settings, &mut sink).unwrap();
     let files = parse_files(&sink, &report, encoding_rs::WINDOWS_1252);
     let ids: Vec<u64> = files.values().flatten().map(|(id, _)| *id).collect();
     assert_eq!(ids, [1, 3], "{report:?}");
     assert_eq!(report.records_left_out(), 0);
+}
+
+#[test]
+fn a_callback_that_rejects_a_recovered_record_gets_the_records_inside_it() {
+    // Record 2 renders. Accepted, it hides record 3; rejected, record 3 is carved from inside.
+    let log = log_with_record_inside_slack(false);
+    let (seen, yielded) = seen_and_yielded(&log, None);
+    assert_eq!(seen, [(1, false), (2, true)]);
+    assert_eq!(yielded, seen);
+    let (seen, yielded) = seen_and_yielded(&log, Some(2));
+    assert_eq!(seen, [(1, false), (2, true), (3, true)]);
+    assert_eq!(yielded, [(1, false), (3, true)]);
 }
 
 #[test]
