@@ -7,7 +7,7 @@ use crate::binxml::compiled::{
 };
 use crate::binxml::value_render::ValueRenderer;
 use crate::evtx_chunk::{
-    EVTX_CHUNK_HEADER_SIZE, EvtxChunk, EvtxChunkData, EvtxChunkHeader, RawRecord,
+    ChunkMode, EVTX_CHUNK_HEADER_SIZE, EvtxChunk, EvtxChunkData, EvtxChunkHeader, RawRecord,
 };
 use crate::evtx_file_header::EvtxFileHeader;
 use crate::evtx_record::SerializedEvtxRecord;
@@ -20,7 +20,6 @@ use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 use crate::EvtxRecord;
-use std::cmp::max;
 use std::fmt;
 use std::fmt::Debug;
 use std::iter::Iterator;
@@ -31,7 +30,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(feature = "multithreading")]
 use rayon::spawn;
 
-/// Without `multithreading`, `num_threads` is always 1, so `chunk_pipeline`
+/// Without `multithreading`, `num_threads` is always 1, so `chunk_pipeline_over`
 /// processes inline and never reaches this.
 #[cfg(not(feature = "multithreading"))]
 fn spawn(f: impl FnOnce()) {
@@ -53,7 +52,7 @@ fn chunk_offset(chunk_number: u64) -> Option<u64> {
 /// The bytes of chunk `chunk_number` of `data`: 64 KiB, or fewer where `data` ends. The end of
 /// the data is a short read, not an error: an error is the reader's (a disk that can't be
 /// read, an exception from a Python file object).
-pub(crate) fn read_chunk_bytes<T: Read + Seek>(
+pub(crate) fn read_chunk_bytes<T: Read + Seek + ?Sized>(
     data: &mut T,
     chunk_number: u64,
 ) -> std::result::Result<Vec<u8>, ChunkError> {
@@ -63,7 +62,7 @@ pub(crate) fn read_chunk_bytes<T: Read + Seek>(
 }
 
 /// Read into a reusable buffer, keeping only the bytes read on success.
-fn read_chunk_into<T: Read + Seek>(
+fn read_chunk_into<T: Read + Seek + ?Sized>(
     data: &mut T,
     chunk_number: u64,
     bytes: &mut Vec<u8>,
@@ -177,23 +176,26 @@ impl<T: Seek> Seek for Reader<T> {
     }
 }
 
-/// Read chunk `chunk_number` into `buffer` with `read`, then check it.
-/// If it holds data, an `Ok(Some(EvtxChunkData))` is returned. That goes for a last chunk
-/// that the end of the file cuts off too, as long as its header is whole: its data is then
-/// shorter than a chunk, and the records that fit are read.
-/// If it is invalid (bad magic, bad checksum when `validate_checksum` is set to true), if
-/// it can't be read, or if the file ends before the end of its header, an `Err` is returned.
-/// If the chunk is empty, `Ok(None)` is returned.
-/// An empty chunk leaves `buffer` for the next read. Validation takes
-/// ownership of a nonempty chunk's buffer and drops it on failure.
-fn allocate_chunk(
+/// Read and validate a chunk, whether the caller seeks to it or a worker uses its offset.
+fn read_checked_chunk(
     chunk_number: u64,
-    validate_checksum: bool,
+    mode: ChunkMode,
     buffer: &mut Vec<u8>,
     read: impl FnOnce(&mut Vec<u8>) -> std::result::Result<(), ChunkError>,
 ) -> Result<Option<EvtxChunkData>> {
     trace!("Reading chunk number `{}`", chunk_number);
-    read(buffer).map_err(|e| EvtxError::chunk(chunk_number, e))?;
+    read(buffer).map_err(|err| EvtxError::chunk(chunk_number, err))?;
+    chunk_from_bytes(buffer, chunk_number, mode)
+}
+
+/// Check chunk `chunk_number` in `buffer`. A nonempty chunk takes the buffer. Empty
+/// chunks in dirty logs leave it for the next read. If the final chunk is cut short
+/// but its header is whole, read the records that fit.
+pub(crate) fn chunk_from_bytes(
+    buffer: &mut Vec<u8>,
+    chunk_number: u64,
+    mode: ChunkMode,
+) -> Result<Option<EvtxChunkData>> {
     let amount_read = buffer.len();
 
     if amount_read < EVTX_CHUNK_HEADER_SIZE {
@@ -205,7 +207,7 @@ fn allocate_chunk(
         return Ok(None);
     }
 
-    let mut chunk = EvtxChunkData::new(std::mem::take(buffer), validate_checksum)
+    let mut chunk = EvtxChunkData::read(std::mem::take(buffer), mode)
         .map_err(|e| EvtxError::chunk(chunk_number, e))?;
     chunk.number = Some(chunk_number);
     if amount_read < EVTX_CHUNK_SIZE {
@@ -215,6 +217,52 @@ fn allocate_chunk(
         );
     }
     Ok(Some(chunk))
+}
+
+/// Finds the first chunk of `data`, an EVTX file with `whole_chunks` whole chunks after its
+/// header, whose number is in `numbers`: returns it, or the error reading it, with its number.
+/// Chunks of zeros are skipped. A chunk that can't be read or parsed is an error, unless it is
+/// past the whole chunks and is not a chunk: then the file ends. In recovery mode a full
+/// chunk with bad magic defers the error to the record iterator.
+pub(crate) fn find_next_chunk<T: Read + Seek + ?Sized>(
+    data: &mut T,
+    numbers: std::ops::Range<u64>,
+    whole_chunks: u64,
+    mode: ChunkMode,
+    buffer: &mut Vec<u8>,
+) -> Option<(Result<EvtxChunkData>, u64)> {
+    for chunk_number in numbers {
+        // Bytes past the last known whole chunk need a valid header to identify them.
+        let mode = if mode == ChunkMode::Recover && chunk_number >= whole_chunks {
+            ChunkMode::Read
+        } else {
+            mode
+        };
+        let chunk = read_checked_chunk(chunk_number, mode, buffer, |bytes| {
+            read_chunk_into(data, chunk_number, bytes)
+        });
+        match chunk {
+            Ok(Some(chunk)) => return Some((Ok(chunk), chunk_number)),
+            // A dirty file can have chunks of zeros in the middle: read past them.
+            Ok(None) => {}
+            Err(err) => {
+                // Past the last whole chunk there is a cut-off chunk, which is read like the
+                // others, or the end of the file, or bytes that aren't a chunk.
+                let not_a_chunk = matches!(
+                    &err,
+                    EvtxError::FailedToParseChunk { source, .. } if matches!(
+                        **source,
+                        ChunkError::IncompleteChunk | ChunkError::FailedToParseChunkHeader(_)
+                    )
+                );
+                if chunk_number > whole_chunks || (chunk_number == whole_chunks && not_a_chunk) {
+                    return None;
+                }
+                return Some((Err(err), chunk_number));
+            }
+        }
+    }
+    None
 }
 
 /// The input buffer and parse arena for one chunk in flight.
@@ -240,24 +288,284 @@ enum ChunkSource {
 }
 
 impl ChunkSource {
-    /// The chunk, read and checked first if it is in the file (see [`allocate_chunk`]).
+    /// The chunk, read and checked first if it is in the file (see [`chunk_from_bytes`]).
     /// `None` for an empty chunk.
     fn into_chunk(
         self,
         chunk_number: u64,
-        validate_checksums: bool,
+        mode: ChunkMode,
         buffer: &mut Vec<u8>,
     ) -> Option<Result<EvtxChunkData>> {
         match self {
             ChunkSource::Read(chunk) => Some(chunk),
-            ChunkSource::File(file) => {
-                allocate_chunk(chunk_number, validate_checksums, buffer, |bytes| {
-                    read_chunk_at(&file, chunk_number, bytes)
-                })
-                .transpose()
-            }
+            ChunkSource::File(file) => read_checked_chunk(chunk_number, mode, buffer, |bytes| {
+                read_chunk_at(&file, chunk_number, bytes)
+            })
+            .transpose(),
         }
     }
+}
+
+/// The input to a chunk pipeline. The caller reads each chunk into a reusable buffer,
+/// unless a worker can read a whole chunk at its file offset. The tag travels with the
+/// chunk, including on error, so a rebuild can identify its input and a carve its losses.
+pub(crate) trait ChunkInput<T> {
+    fn next_numbered(&mut self, buffer: &mut Vec<u8>) -> Option<(Result<EvtxChunkData>, u64, T)>;
+
+    fn claim_whole_chunk(&mut self) -> Option<(ChunkFile, u64, T)> {
+        None
+    }
+}
+
+impl<T, F> ChunkInput<T> for F
+where
+    F: FnMut(&mut Vec<u8>) -> Option<(Result<EvtxChunkData>, u64, T)>,
+{
+    fn next_numbered(&mut self, buffer: &mut Vec<u8>) -> Option<(Result<EvtxChunkData>, u64, T)> {
+        self(buffer)
+    }
+}
+
+/// Parses each chunk of `chunks` and turns it into a payload with `f` (a chunk that fails to
+/// read or parse becomes `on_err(err, tag)`); yields one payload per chunk, in the order of
+/// `chunks`. Each chunk comes with its number in its file and a `tag` that goes with it to `f`.
+///
+/// The Rayon pool keeps up to two chunks in flight per configured worker.
+/// All chunks share a store of compiled templates keyed by contents.
+pub(crate) fn chunk_pipeline_over<'a, T, P>(
+    settings: Arc<ParserSettings>,
+    mut chunks: impl ChunkInput<T> + 'a,
+    on_err: impl Fn(EvtxError, T) -> P + Send + Sync + Clone + 'static,
+    f: impl Fn(&mut EvtxChunk<'_>, T) -> P + Send + Sync + Clone + 'static,
+) -> impl Iterator<Item = P> + 'a
+where
+    T: Send + 'static,
+    P: Send + 'static,
+{
+    let mut next = next_chunk_batch(settings, on_err, f);
+    std::iter::from_fn(move || next(&mut chunks))
+}
+
+/// Borrow the source for one step at a time. A rebuild updates the same report while
+/// reading inputs and while consuming their parsed chunks, both on the caller's thread.
+pub(crate) fn next_chunk_batch<T, P, I>(
+    settings: Arc<ParserSettings>,
+    on_err: impl Fn(EvtxError, T) -> P + Send + Sync + Clone + 'static,
+    f: impl Fn(&mut EvtxChunk<'_>, T) -> P + Send + Sync + Clone + 'static,
+) -> impl FnMut(&mut I) -> Option<P>
+where
+    T: Send + 'static,
+    P: Send + 'static,
+    I: ChunkInput<T>,
+{
+    let schedule = Arc::clone(&settings);
+    let mode = settings.chunk_mode();
+    let program_store = Arc::new(crate::binxml::compiled::ProgramStore::default());
+    // Parse chunk `chunk_number` into the reused arena of `scratch` and build its payload.
+    let work =
+        move |chunk_res: Result<EvtxChunkData>, chunk_number: u64, tag: T, scratch: Scratch| {
+            let chunk_data = match chunk_res {
+                Ok(chunk_data) => chunk_data,
+                Err(err) => {
+                    return ChunkBatch {
+                        payload: on_err(err, tag),
+                        scratch,
+                    };
+                }
+            };
+            let mut chunk = EvtxChunk::new_with_arena(
+                &chunk_data.data,
+                &chunk_data.header,
+                Arc::clone(&settings),
+                scratch
+                    .arena
+                    .unwrap_or_else(|| Bump::with_capacity(EVTX_CHUNK_SIZE)),
+                Arc::clone(&program_store),
+                Some(chunk_number),
+            );
+            let payload = f(&mut chunk, tag);
+            // The chunk took the buffer of `scratch` when it was read, so its bytes go back.
+            ChunkBatch {
+                payload,
+                scratch: Scratch {
+                    arena: Some(chunk.arena),
+                    data: chunk_data.data,
+                },
+            }
+        };
+
+    // Recycle each buffer and arena when its batch is yielded. The pool needs
+    // at most one pair per chunk in flight.
+    let mut pool: Vec<Scratch> = Vec::new();
+
+    // `thread::Result` so a panicking `work` propagates to the consumer thread
+    // (matching the old `par_iter().collect()` behavior) instead of hitting
+    // rayon's global handler, which aborts the process by default.
+    // Only the threaded path needs a channel. A batch without a payload is an empty
+    // chunk that a worker read, which the walk skips.
+    let mut channel = None;
+    let mut reorder: std::collections::BTreeMap<u64, std::thread::Result<ChunkBatch<Option<P>>>> =
+        std::collections::BTreeMap::new();
+    let mut next_seq = 0u64;
+    let mut next_yield = 0u64;
+    let mut in_flight = 0usize;
+    let mut exhausted = false;
+
+    move |chunks| {
+        // A caller can move an iterator into a Rayon worker between calls to next().
+        // Stop queuing work there and finish earlier batches in order before reading inline.
+        let num_threads = schedule.worker_count();
+        let max_in_flight = num_threads.saturating_mul(2);
+        loop {
+            if in_flight == 0 {
+                if exhausted {
+                    return None;
+                }
+                if num_threads == 1 {
+                    let mut scratch = pool.pop().unwrap_or_default();
+                    let (chunk_res, chunk_number, tag) = chunks.next_numbered(&mut scratch.data)?;
+                    let batch = work(chunk_res, chunk_number, tag, scratch);
+                    pool.push(batch.scratch);
+                    return Some(batch.payload);
+                }
+            }
+            let (tx, rx) = channel.get_or_insert_with(
+                std::sync::mpsc::channel::<(u64, std::thread::Result<ChunkBatch<Option<P>>>)>,
+            );
+            // Keep the pipeline full. The consumer thread walks the chunks and reads
+            // those that workers don't; parsing + serialization go to the rayon pool.
+            while num_threads > 1 && !exhausted && in_flight < max_in_flight {
+                let mut scratch = pool.pop().unwrap_or_default();
+                let (source, chunk_number, tag) = if let Some((file, number, tag)) =
+                    chunks.claim_whole_chunk()
+                {
+                    (ChunkSource::File(file), number, tag)
+                } else {
+                    let Some((res, number, tag)) = chunks.next_numbered(&mut scratch.data) else {
+                        exhausted = true;
+                        break;
+                    };
+                    (ChunkSource::Read(res), number, tag)
+                };
+                let seq = next_seq;
+                next_seq += 1;
+                in_flight += 1;
+                let tx = tx.clone();
+                let work = work.clone();
+                spawn(move || {
+                    let batch = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let chunk = source.into_chunk(chunk_number, mode, &mut scratch.data);
+                        let Some(chunk_res) = chunk else {
+                            return ChunkBatch {
+                                payload: None,
+                                scratch,
+                            };
+                        };
+                        let batch = work(chunk_res, chunk_number, tag, scratch);
+                        ChunkBatch {
+                            payload: Some(batch.payload),
+                            scratch: batch.scratch,
+                        }
+                    }));
+                    // The receiver may be gone if the iterator was dropped.
+                    let _ = tx.send((seq, batch));
+                });
+            }
+
+            if let Some(batch) = reorder.remove(&next_yield) {
+                next_yield += 1;
+                in_flight -= 1;
+                let batch = match batch {
+                    Ok(batch) => batch,
+                    Err(panic) => std::panic::resume_unwind(panic),
+                };
+                pool.push(batch.scratch);
+                match batch.payload {
+                    Some(payload) => return Some(payload),
+                    // An empty chunk: keep the pipeline full and look at the next batch.
+                    None => continue,
+                }
+            }
+
+            if in_flight == 0 {
+                return None;
+            }
+
+            // Only an iterator moved mid-stream can have outstanding work here on a
+            // Rayon thread. Help the pool finish it instead of blocking its last worker.
+            #[cfg(feature = "multithreading")]
+            if num_threads == 1 {
+                match rx.try_recv() {
+                    Ok((seq, batch)) => {
+                        reorder.insert(seq, batch);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        // Jobs from another pool can only finish there. Wait briefly
+                        // for a batch before trying to help this pool again.
+                        if rayon::yield_now() != Some(rayon::Yield::Executed)
+                            && let Ok((seq, batch)) =
+                                rx.recv_timeout(std::time::Duration::from_millis(1))
+                        {
+                            reorder.insert(seq, batch);
+                        }
+                    }
+                    Err(_) => return None,
+                }
+                continue;
+            }
+            let (seq, batch) = rx.recv().ok()?;
+            reorder.insert(seq, batch);
+        }
+    }
+}
+
+/// How records are rendered into a [`RenderedChunk`]. `evtx_dump` uses it; it is not part of
+/// the supported API.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderOptions {
+    /// The output format.
+    pub format: RenderFormat,
+    /// Whether each record starts with a line that gives its event record ID.
+    pub record_numbers: bool,
+}
+
+/// The output format of a [`RenderedChunk`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderFormat {
+    Xml,
+    Json,
+}
+
+/// Renders the records of each chunk of `chunks` into one buffer for each chunk (see
+/// [`EvtxParser::chunks_json_bytes`]), then lets `adjust` change it with the chunk's tag.
+pub(crate) fn rendered_chunks_over<'a, T: Send + 'static>(
+    settings: Arc<ParserSettings>,
+    chunks: impl ChunkInput<T> + 'a,
+    options: RenderOptions,
+    adjust: impl Fn(&mut RenderedChunk, T) + Send + Sync + Clone + 'static,
+) -> impl Iterator<Item = RenderedChunk> + 'a {
+    let RenderOptions {
+        format,
+        record_numbers,
+    } = options;
+    let failed = |err, _| RenderedChunk {
+        data: Vec::new(),
+        items: vec![RenderedChunkItem::Failed(err)],
+    };
+    // Shared by the workers, to size each chunk's buffer (see `render_chunk`).
+    let largest_output = Arc::new(AtomicUsize::new(0));
+    chunk_pipeline_over(settings, chunks, failed, move |chunk, tag| {
+        let mut rendered = match format {
+            RenderFormat::Json => {
+                render_chunk::<JsonProgram>(chunk, record_numbers, &largest_output)
+            }
+            RenderFormat::Xml => render_chunk::<XmlProgram>(chunk, record_numbers, &largest_output),
+        };
+        adjust(&mut rendered, tag);
+        rendered
+    })
 }
 
 /// One record inside a [`RenderedChunk`]: either the half-open end offset of
@@ -495,9 +803,8 @@ pub struct EvtxParser<T: ReadSeek> {
     data: Reader<T>,
     header: EvtxFileHeader,
     config: Arc<ParserSettings>,
-    /// The calculated_chunk_count is the: (<file size> - <header size>) / <chunk size>
-    /// This is needed because the chunk count of an EVTX file can be larger than the u16
-    /// value stored in the file header.
+    /// Whole chunks after the file header. A file can contain more chunks than
+    /// its 16-bit header field can count.
     calculated_chunk_count: u64,
 }
 impl<T: ReadSeek> Debug for EvtxParser<T> {
@@ -514,7 +821,7 @@ pub struct ParserSettings {
     /// Controls the number of threads used for parsing chunks concurrently.
     num_threads: usize,
     /// If enabled, chunk with bad checksums will be skipped.
-    validate_checksums: bool,
+    pub(crate) validate_checksums: bool,
     /// If enabled, XML attributes will be separated in JSON
     /// into a separate field. Example:
     /// {
@@ -543,7 +850,6 @@ pub struct ParserSettings {
     recover_records: bool,
     /// Optional offline WEVT template cache used as a fallback when embedded EVTX templates
     /// are missing/corrupt (common in carved/dirty logs).
-    #[cfg(feature = "wevt_templates")]
     wevt_cache: Option<Arc<crate::wevt_templates::WevtCache>>,
     /// Optional `.MTA` file whose localized strings are added to records as `RenderingInfo`.
     mta: Option<Arc<MtaFile>>,
@@ -560,12 +866,9 @@ impl Debug for ParserSettings {
             .field("separate_json_attributes", &self.separate_json_attributes)
             .field("indent", &self.indent)
             .field("ansi_codec", &self.ansi_codec.name())
-            .field("recover_records", &self.recover_records);
-
-        #[cfg(feature = "wevt_templates")]
-        ds.field("wevt_cache", &self.wevt_cache.is_some());
-
-        ds.field("mta", &self.mta.is_some());
+            .field("recover_records", &self.recover_records)
+            .field("wevt_cache", &self.wevt_cache.is_some())
+            .field("mta", &self.mta.is_some());
         #[cfg(feature = "wevt_templates")]
         ds.field("messages", &self.messages.is_some());
 
@@ -577,9 +880,7 @@ impl PartialEq for ParserSettings {
     fn eq(&self, other: &ParserSettings) -> bool {
         // Caches and MTA files compare by identity.
         #[cfg(feature = "wevt_templates")]
-        if self.wevt_cache.as_ref().map(Arc::as_ptr) != other.wevt_cache.as_ref().map(Arc::as_ptr)
-            || self.messages.as_ref().map(Arc::as_ptr) != other.messages.as_ref().map(Arc::as_ptr)
-        {
+        if self.messages.as_ref().map(Arc::as_ptr) != other.messages.as_ref().map(Arc::as_ptr) {
             return false;
         }
         self.ansi_codec.name() == other.ansi_codec.name()
@@ -588,6 +889,8 @@ impl PartialEq for ParserSettings {
             && self.separate_json_attributes == other.separate_json_attributes
             && self.indent == other.indent
             && self.recover_records == other.recover_records
+            && self.wevt_cache.as_ref().map(Arc::as_ptr)
+                == other.wevt_cache.as_ref().map(Arc::as_ptr)
             && self.mta.as_ref().map(Arc::as_ptr) == other.mta.as_ref().map(Arc::as_ptr)
     }
 }
@@ -595,13 +898,12 @@ impl PartialEq for ParserSettings {
 impl Default for ParserSettings {
     fn default() -> Self {
         ParserSettings {
-            num_threads: 0,
+            num_threads: 1,
             validate_checksums: false,
             separate_json_attributes: false,
             indent: true,
             ansi_codec: WINDOWS_1252,
             recover_records: false,
-            #[cfg(feature = "wevt_templates")]
             wevt_cache: None,
             mta: None,
             #[cfg(feature = "wevt_templates")]
@@ -615,26 +917,34 @@ impl ParserSettings {
         ParserSettings::default()
     }
 
-    /// Sets the number of worker threads.
-    /// `0` will let rayon decide.
+    /// Sets the parallelism for parsing chunks. By default the caller parses each
+    /// chunk itself (`1`). Zero uses the size of the shared Rayon pool. Values above
+    /// one queue up to twice that many chunks without resizing the pool.
     ///
-    #[cfg(feature = "multithreading")]
+    /// Inside a Rayon worker or without the `multithreading` feature, the caller
+    /// always parses chunks itself.
     pub fn num_threads(mut self, num_threads: usize) -> Self {
-        self.num_threads = if num_threads == 0 {
-            rayon::current_num_threads()
+        if cfg!(feature = "multithreading") {
+            self.num_threads = num_threads;
         } else {
-            num_threads
-        };
+            warn!(
+                "Setting num_threads has no effect when compiling without multithreading support."
+            );
+        }
         self
     }
 
-    /// Does nothing and emits a warning when complied without multithreading.
-    #[cfg(not(feature = "multithreading"))]
-    pub fn num_threads(mut self, _num_threads: usize) -> Self {
-        warn!("Setting num_threads has no effect when compiling without multithreading support.");
-
-        self.num_threads = 1;
-        self
+    // Resolve zero only when reading. Setting one must never start the Rayon pool.
+    // A worker waiting for chunks queued on its own pool can starve all its peers.
+    pub(crate) fn worker_count(&self) -> usize {
+        #[cfg(feature = "multithreading")]
+        if self.num_threads != 1 && rayon::current_thread_index().is_none() {
+            return match self.num_threads {
+                0 => rayon::current_num_threads(),
+                n => n,
+            };
+        }
+        1
     }
 
     /// Sets the [`AnsiCodec`] used to decode ANSI strings.
@@ -645,7 +955,6 @@ impl ParserSettings {
     }
 
     /// Attach an offline WEVT template cache used as a fallback during parsing.
-    #[cfg(feature = "wevt_templates")]
     pub fn wevt_cache(mut self, cache: Option<Arc<crate::wevt_templates::WevtCache>>) -> Self {
         self.wevt_cache = cache;
         self
@@ -680,6 +989,8 @@ impl ParserSettings {
         self
     }
 
+    /// Skip chunks with invalid checksums or unreadable headers, even when
+    /// [`recover_records`](Self::recover_records) is enabled.
     pub fn validate_checksums(mut self, validate_checksums: bool) -> Self {
         self.validate_checksums = validate_checksums;
 
@@ -704,6 +1015,10 @@ impl ParserSettings {
     /// [`EvtxParser::serialized_records`] callback returns an error, and look for other records
     /// inside the bytes it claimed. `evtx_dump --recover-records` marks them in its output.
     ///
+    /// A full chunk with an unreadable header yields its error first, then the records
+    /// whose data and template definitions are intact. [`validate_checksums`](Self::validate_checksums)
+    /// skips such a chunk entirely.
+    ///
     /// ```rust
     /// # use evtx::{EvtxParser, ParserSettings};
     /// # let fp = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("samples/security.evtx");
@@ -725,7 +1040,6 @@ impl ParserSettings {
         self.ansi_codec
     }
 
-    #[cfg(feature = "wevt_templates")]
     pub(crate) fn get_wevt_cache(&self) -> Option<&Arc<crate::wevt_templates::WevtCache>> {
         self.wevt_cache.as_ref()
     }
@@ -779,6 +1093,14 @@ impl ParserSettings {
 
     pub(crate) fn should_indent(&self) -> bool {
         self.indent
+    }
+
+    pub(crate) fn get_num_threads(&self) -> usize {
+        self.num_threads
+    }
+
+    pub(crate) fn chunk_mode(&self) -> ChunkMode {
+        ChunkMode::new(self.validate_checksums, self.recover_records)
     }
 
     pub(crate) fn should_recover_records(&self) -> bool {
@@ -896,57 +1218,6 @@ impl<T: ReadSeek> EvtxParser<T> {
         &self.header
     }
 
-    /// Find the next chunk, starting at `chunk_number` (inclusive) and before `end`.
-    /// If a chunk is found, returns the data of the chunk or the relevant error,
-    /// and the number of that chunk. Chunks are read into `buffer` (see `allocate_chunk`).
-    pub(crate) fn find_next_chunk(
-        &mut self,
-        mut chunk_number: u64,
-        end: u64,
-        buffer: &mut Vec<u8>,
-    ) -> Option<(Result<EvtxChunkData>, u64)> {
-        loop {
-            if chunk_number >= end {
-                return None;
-            }
-            let data = &mut self.data;
-            match allocate_chunk(
-                chunk_number,
-                self.config.validate_checksums,
-                buffer,
-                |bytes| read_chunk_into(data, chunk_number, bytes),
-            ) {
-                Err(err) => {
-                    // Past the last whole chunk there is a cut-off chunk, which is read like
-                    // the others, or the end of the file, or bytes that aren't a chunk.
-                    let not_a_chunk = matches!(
-                        &err,
-                        EvtxError::FailedToParseChunk { source, .. } if matches!(
-                            **source,
-                            ChunkError::IncompleteChunk | ChunkError::FailedToParseChunkHeader(_)
-                        )
-                    );
-                    let whole_chunks = self.calculated_chunk_count;
-                    if chunk_number > whole_chunks || (chunk_number == whole_chunks && not_a_chunk)
-                    {
-                        return None;
-                    } else {
-                        return Some((Err(err), chunk_number));
-                    }
-                }
-                Ok(None) => {
-                    // We try to read past the `chunk_count` to allow for dirty files.
-                    // But if we get an empty chunk, we need to keep looking.
-                    // Increment and try again.
-                    chunk_number = chunk_number.checked_add(1)?
-                }
-                Ok(Some(chunk)) => {
-                    return Some((Ok(chunk), chunk_number));
-                }
-            };
-        }
-    }
-
     /// The next chunk in record order and its number, advancing `cursor` past it.
     fn next_chunk(
         &mut self,
@@ -955,7 +1226,13 @@ impl<T: ReadSeek> EvtxParser<T> {
     ) -> Option<(Result<EvtxChunkData>, u64)> {
         loop {
             let end = cursor.end();
-            if let Some((chunk, chunk_number)) = self.find_next_chunk(cursor.next, end, buffer) {
+            if let Some((chunk, chunk_number)) = find_next_chunk(
+                &mut self.data,
+                cursor.next..end,
+                self.calculated_chunk_count,
+                self.config.chunk_mode(),
+                buffer,
+            ) {
                 cursor.next = chunk_number.checked_add(1)?;
                 return Some((chunk, chunk_number));
             }
@@ -972,7 +1249,7 @@ impl<T: ReadSeek> EvtxParser<T> {
     /// one, so once it has wrapped around, its oldest chunk can be anywhere in the file. The file
     /// header names that chunk too, but a log that wasn't closed cleanly can be ahead of its
     /// header: the LiveId sample's header names the chunk after its oldest.
-    fn oldest_chunk(&mut self) -> u64 {
+    pub(crate) fn oldest_chunk(&mut self) -> u64 {
         let mut oldest = (u64::MAX, 0);
         let mut header = [0; EVTX_CHUNK_HEADER_SIZE];
         // One more than the whole chunks, for a last chunk that the end of the file cuts off.
@@ -999,8 +1276,10 @@ impl<T: ReadSeek> EvtxParser<T> {
     /// Return an iterator over all the chunks, in record order: from the chunk that holds the
     /// oldest records to the end of the file, then from the start of the file, as Windows reads
     /// a log that has wrapped around.
-    /// Each chunk supports iterating over it's records in their un-serialized state
-    /// (before they are converted to XML or JSON).
+    /// Each chunk lets you iterate over its records before conversion to XML or JSON.
+    /// With [record recovery](ParserSettings::recover_records), a full chunk with a
+    /// damaged header has no live records. Its record iterator yields the header error
+    /// before any recovered records.
     pub fn chunks(&mut self) -> IterChunks<'_, T> {
         let cursor = ChunkCursor::at(self.oldest_chunk());
         IterChunks {
@@ -1011,8 +1290,6 @@ impl<T: ReadSeek> EvtxParser<T> {
 
     /// Consumes the parser, returning an iterator over all the chunks, in record order (see
     /// [`Self::chunks`]).
-    /// Each chunk supports iterating over it's records in their un-serialized state
-    /// (before they are converted to XML or JSON).
     pub fn into_chunks(mut self) -> IntoIterChunks<T> {
         let cursor = ChunkCursor::at(self.oldest_chunk());
         IntoIterChunks {
@@ -1021,167 +1298,19 @@ impl<T: ReadSeek> EvtxParser<T> {
         }
     }
     /// Parse each chunk and turn it into a payload with `f` (a chunk that fails to
-    /// read or parse becomes `on_err(err)`); yields one payload per chunk, in chunk order.
-    ///
-    /// With the `multithreading` feature, chunks are processed on the rayon pool as a
-    /// bounded streaming pipeline: up to `2 * num_threads` chunks are in flight while
-    /// already-completed chunks are drained by the caller, so workers never idle behind
-    /// the (serial) consumer.
-    pub(crate) fn chunk_pipeline<'a, P: Send + 'static>(
+    /// read or parse becomes `on_err(err)`); yields one payload per chunk, in chunk order
+    /// (see [`chunk_pipeline_over`]).
+    fn chunk_pipeline<'a, P: Send + 'static>(
         &'a mut self,
         on_err: impl Fn(EvtxError) -> P + Send + Sync + Clone + 'static,
         f: impl Fn(&mut EvtxChunk<'_>) -> P + Send + Sync + Clone + 'static,
     ) -> impl Iterator<Item = P> + 'a {
-        // Retrieve parser settings here, while `self` is immutably borrowed.
-        let num_threads = max(self.config.num_threads, 1);
-        let settings = Arc::clone(&self.config);
-        let program_store = Arc::new(crate::binxml::compiled::ProgramStore::default());
-        // Parse chunk `chunk_number` into the reused arena of `scratch` and build its payload.
-        let work = move |chunk_res: Result<EvtxChunkData>, chunk_number: u64, scratch: Scratch| {
-            let chunk_data = match chunk_res {
-                Ok(chunk_data) => chunk_data,
-                Err(err) => {
-                    return ChunkBatch {
-                        payload: on_err(err),
-                        scratch,
-                    };
-                }
-            };
-            let mut chunk = EvtxChunk::new_with_arena(
-                &chunk_data.data,
-                &chunk_data.header,
-                Arc::clone(&settings),
-                scratch
-                    .arena
-                    .unwrap_or_else(|| Bump::with_capacity(EVTX_CHUNK_SIZE)),
-                Arc::clone(&program_store),
-                Some(chunk_number),
-            );
-            let payload = f(&mut chunk);
-            // The chunk took the buffer of `scratch` when it was read, so its bytes go back.
-            ChunkBatch {
-                payload,
-                scratch: Scratch {
-                    arena: Some(chunk.arena),
-                    data: chunk_data.data,
-                },
-            }
-        };
-
-        let max_in_flight = num_threads * 2;
-        // With more than one thread, each worker reads the whole chunks it is given itself.
-        let chunk_file = match &self.data {
-            Reader::Shared(file) if num_threads > 1 => Some(Arc::clone(file)),
-            _ => None,
-        };
-        let validate_checksums = self.config.validate_checksums;
-
-        // `self` is mutably borrowed from here on.
-        let mut chunks = self.chunks();
-        // Recycle each buffer and arena when its batch is yielded. The pool needs
-        // at most one pair per chunk in flight.
-        let mut pool: Vec<Scratch> = Vec::new();
-
-        // `thread::Result` so a panicking `work` propagates to the consumer thread
-        // (matching the old `par_iter().collect()` behavior) instead of hitting
-        // rayon's global handler, which aborts the process by default.
-        // Only the threaded path needs a channel. A batch without a payload is an empty
-        // chunk that a worker read, which the walk skips.
-        let mut channel = None;
-        let mut reorder: std::collections::BTreeMap<
-            u64,
-            std::thread::Result<ChunkBatch<Option<P>>>,
-        > = std::collections::BTreeMap::new();
-        let mut next_seq = 0u64;
-        let mut next_yield = 0u64;
-        let mut in_flight = 0usize;
-        let mut exhausted = false;
-
-        std::iter::from_fn(move || {
-            if num_threads == 1 {
-                // Single-threaded: process inline; a cross-thread round-trip per
-                // chunk costs ~3% wall time for no benefit.
-                let mut scratch = pool.pop().unwrap_or_default();
-                let (chunk_res, chunk_number) = chunks.next_numbered(&mut scratch.data)?;
-                let batch = work(chunk_res, chunk_number, scratch);
-                pool.push(batch.scratch);
-                return Some(batch.payload);
-            }
-            let (tx, rx) = channel.get_or_insert_with(
-                std::sync::mpsc::channel::<(u64, std::thread::Result<ChunkBatch<Option<P>>>)>,
-            );
-            loop {
-                // Keep the pipeline full. The consumer thread walks the chunks and reads
-                // those that workers don't; parsing + serialization go to the rayon pool.
-                while !exhausted && in_flight < max_in_flight {
-                    let mut scratch = pool.pop().unwrap_or_default();
-                    let (source, chunk_number) = if let Some(file) = &chunk_file
-                        && let Some(number) = chunks.claim_whole_chunk()
-                    {
-                        (ChunkSource::File(Arc::clone(file)), number)
-                    } else {
-                        let Some((res, number)) = chunks.next_numbered(&mut scratch.data) else {
-                            exhausted = true;
-                            break;
-                        };
-                        (ChunkSource::Read(res), number)
-                    };
-                    let seq = next_seq;
-                    next_seq += 1;
-                    in_flight += 1;
-                    let tx = tx.clone();
-                    let work = work.clone();
-                    spawn(move || {
-                        let batch = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let chunk = source.into_chunk(
-                                chunk_number,
-                                validate_checksums,
-                                &mut scratch.data,
-                            );
-                            let Some(chunk_res) = chunk else {
-                                return ChunkBatch {
-                                    payload: None,
-                                    scratch,
-                                };
-                            };
-                            let batch = work(chunk_res, chunk_number, scratch);
-                            ChunkBatch {
-                                payload: Some(batch.payload),
-                                scratch: batch.scratch,
-                            }
-                        }));
-                        // The receiver may be gone if the iterator was dropped.
-                        let _ = tx.send((seq, batch));
-                    });
-                }
-
-                if let Some(batch) = reorder.remove(&next_yield) {
-                    next_yield += 1;
-                    in_flight -= 1;
-                    let batch = match batch {
-                        Ok(batch) => batch,
-                        Err(panic) => std::panic::resume_unwind(panic),
-                    };
-                    pool.push(batch.scratch);
-                    match batch.payload {
-                        Some(payload) => return Some(payload),
-                        // An empty chunk: keep the pipeline full and look at the next batch.
-                        None => continue,
-                    }
-                }
-
-                if in_flight == 0 && exhausted {
-                    return None;
-                }
-
-                match rx.recv() {
-                    Ok((seq, batch)) => {
-                        reorder.insert(seq, batch);
-                    }
-                    Err(_) => return None,
-                }
-            }
-        })
+        chunk_pipeline_over(
+            Arc::clone(&self.config),
+            self.chunks(),
+            move |err, ()| on_err(err),
+            move |chunk, ()| f(chunk),
+        )
     }
 
     /// Return an iterator over all the records.
@@ -1212,7 +1341,10 @@ impl<T: ReadSeek> EvtxParser<T> {
         &mut self,
         record_numbers: bool,
     ) -> impl Iterator<Item = RenderedChunk> + '_ {
-        self.rendered_chunks(false, record_numbers)
+        self.rendered_chunks(RenderOptions {
+            format: RenderFormat::Xml,
+            record_numbers,
+        })
     }
 
     /// CLI-internal: see [`Self::chunks_xml_bytes`].
@@ -1221,27 +1353,20 @@ impl<T: ReadSeek> EvtxParser<T> {
         &mut self,
         record_numbers: bool,
     ) -> impl Iterator<Item = RenderedChunk> + '_ {
-        self.rendered_chunks(true, record_numbers)
+        self.rendered_chunks(RenderOptions {
+            format: RenderFormat::Json,
+            record_numbers,
+        })
     }
 
-    fn rendered_chunks(
+    /// Render each chunk with the same options as [`crate::carve::CarvedEvtx::rendered_chunks`].
+    /// Used by `evtx_dump`. This is not part of the supported API.
+    #[doc(hidden)]
+    pub fn rendered_chunks(
         &mut self,
-        json: bool,
-        record_numbers: bool,
+        options: RenderOptions,
     ) -> impl Iterator<Item = RenderedChunk> + '_ {
-        let failed = |err| RenderedChunk {
-            data: Vec::new(),
-            items: vec![RenderedChunkItem::Failed(err)],
-        };
-        // Shared by the workers, to size each chunk's buffer (see `render_chunk`).
-        let largest_output = Arc::new(AtomicUsize::new(0));
-        self.chunk_pipeline(failed, move |chunk| {
-            if json {
-                render_chunk::<JsonProgram>(chunk, record_numbers, &largest_output)
-            } else {
-                render_chunk::<XmlProgram>(chunk, record_numbers, &largest_output)
-            }
-        })
+        rendered_chunks_over(Arc::clone(&self.config), self.chunks(), options, |_, ()| {})
     }
 
     /// Render directly from the record's bytes once the decoder has
@@ -1261,6 +1386,9 @@ impl<T: ReadSeek> EvtxParser<T> {
                 std::iter::from_fn(|| {
                     iter.next_with(
                         |chunk, raw| {
+                            if raw.recovered {
+                                return None;
+                            }
                             let renderer = renderer.as_mut()?;
                             render_cached_record(chunk, raw, json, renderer)
                                 .map(|record| record.and_then(convert))
@@ -1343,24 +1471,24 @@ pub struct IterChunks<'c, T: ReadSeek> {
     cursor: ChunkCursor,
 }
 
-impl<T: ReadSeek> IterChunks<'_, T> {
-    /// The next chunk and its number in the file.
-    /// The chunk is read into `buffer`, which it takes (see `allocate_chunk`).
-    fn next_numbered(&mut self, buffer: &mut Vec<u8>) -> Option<(Result<EvtxChunkData>, u64)> {
-        self.parser.next_chunk(&mut self.cursor, buffer)
+impl<T: ReadSeek> ChunkInput<()> for IterChunks<'_, T> {
+    fn next_numbered(&mut self, buffer: &mut Vec<u8>) -> Option<(Result<EvtxChunkData>, u64, ())> {
+        let (chunk, number) = self.parser.next_chunk(&mut self.cursor, buffer)?;
+        Some((chunk, number, ()))
     }
 
-    /// The number of the next chunk, without reading it, when that is a whole chunk: one that
-    /// [`Self::next_numbered`] would read next. The end of the file, where the walk can end or
-    /// wrap around, is left to `next_numbered`.
-    fn claim_whole_chunk(&mut self) -> Option<u64> {
+    // Leave the end of the file, where the walk can end or wrap around, to `next_chunk`.
+    fn claim_whole_chunk(&mut self) -> Option<(ChunkFile, u64, ())> {
+        let Reader::Shared(file) = &self.parser.data else {
+            return None;
+        };
         let cursor = &mut self.cursor;
         let chunk_number = cursor.next;
         if chunk_number >= self.parser.calculated_chunk_count.min(cursor.end()) {
             return None;
         }
         cursor.next = chunk_number + 1;
-        Some(chunk_number)
+        Some((Arc::clone(file), chunk_number, ()))
     }
 }
 
@@ -1368,7 +1496,8 @@ impl<T: ReadSeek> Iterator for IterChunks<'_, T> {
     type Item = Result<EvtxChunkData>;
     fn next(&mut self) -> Option<<Self as Iterator>::Item> {
         // A new buffer, so each chunk owns its bytes.
-        self.next_numbered(&mut Vec::new()).map(|(chunk, _)| chunk)
+        self.next_numbered(&mut Vec::new())
+            .map(|(chunk, _, ())| chunk)
     }
 }
 
@@ -1921,7 +2050,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "wevt_templates")]
     fn settings_compare_wevt_caches_by_identity() {
         use crate::wevt_templates::WevtCache;
 
@@ -1936,6 +2064,22 @@ mod tests {
             with(Some(Arc::new(WevtCache::new())))
         );
         assert_ne!(with(Some(cache)), with(None));
+    }
+
+    #[test]
+    fn parser_defaults_to_one_worker() {
+        let settings = ParserSettings::new();
+        assert_eq!(settings.worker_count(), 1);
+        assert_eq!(settings.clone().num_threads(1).worker_count(), 1);
+        #[cfg(feature = "multithreading")]
+        assert_eq!(
+            settings.num_threads(0).worker_count(),
+            rayon::current_num_threads()
+        );
+        #[cfg(not(feature = "multithreading"))]
+        for threads in [0, 3] {
+            assert_eq!(settings.clone().num_threads(threads).worker_count(), 1);
+        }
     }
 
     #[test]

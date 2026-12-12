@@ -120,11 +120,15 @@ evtx_dump --events 120-130,2000 Security.evtx
 
 ```bash
 for f in winevt/Logs/*.evtx; do
-  evtx_dump -o jsonl -f "out/$(basename "$f" .evtx).jsonl" --no-confirm-overwrite "$f"
+  evtx_dump -o jsonl -f "out/$(basename "$f" .evtx).jsonl" --overwrite "$f"
 done
 ```
 
-`-f` creates `out/` if it is missing, and without `--no-confirm-overwrite` it asks before it replaces a file.
+`-f` creates `out/` if needed. By default the dump asks before replacing a file.
+
+<Callout title="Not in a release yet" type="warn">
+The next release adds `--overwrite` and accepts `evtx_dump info Security.evtx`. With earlier releases, use `--no-confirm-overwrite` and `evtx_dump info -i Security.evtx`. Both older spellings still work.
+</Callout>
 
 **A compressed log**, without unpacking it to disk:
 
@@ -139,10 +143,15 @@ A log copied from a running system is marked dirty, and often has a half-written
 | Exit status | Meaning |
 | --- | --- |
 | 0 | Every record was read. |
-| 1 | The run could not start or had to stop: the file is missing, or it is not an event log. |
+| 1 | The run could not start or had to stop. Check the input path and the output destination. |
+| 2 | Invalid command-line arguments. Put the subcommand before its inputs and options. |
 | 3 | The output is complete except for the records or chunks named on stderr. From evtx 0.16; before that this case also exits with 0. |
 
-In a script, treat 3 as "keep the output, and keep stderr next to it".
+Keep stderr next to the output when a run exits with 3.
+
+<Callout title="Not in a release yet" type="warn">
+The next release adds `evtx_dump rebuild`. A partial rebuild exits with 3. A fatal error exits with 1 and can leave complete files from earlier in the run. Both mark the report `"incomplete": true`. Add `--json` to get this run's report on stdout even when the command cannot save it.
+</Callout>
 
 ## When you need more
 
@@ -151,9 +160,9 @@ In a script, treat 3 as "keep the output, and keep stderr next to it".
 | You want the sentence Event Viewer shows ("An account was successfully logged on...") | `--mta` or `--messages` | [Event messages](/docs/guides/event-messages) |
 | The log was cleared, or you want the old records still inside the file | `--recover-records` | [Deleted and damaged logs](/docs/guides/deleted-events) |
 | You have a disk image or unallocated space, not a `.evtx` | `--carve` | [Deleted and damaged logs](/docs/guides/deleted-events) |
-| You want the carved records back as `.evtx` files, one for each log | `--carve --rebuild DIR` | [Deleted and damaged logs](/docs/guides/deleted-events) |
+| You want carved records, or the records of damaged logs, back as `.evtx` files, one set for each log | `evtx_dump rebuild [LOG]... [--carve IMAGE]... -o DIR` | [Deleted and damaged logs](/docs/guides/deleted-events) |
 | Your SIEM rejects a field that is a number in one event and an object in the next | `--separate-json-attributes` | [Feeding a SIEM](/docs/guides/siem-pipelines) |
 | Text from a system with a non-Western code page comes out garbled | `--ansi-codec windows-1251` (or `gbk`, `shift_jis`, ...) | |
-| A log looks damaged and you want to see its chunks before parsing it | `evtx_dump info -i Security.evtx` | [Deleted and damaged logs](/docs/guides/deleted-events) |
+| A log looks damaged and you want to see its chunks before parsing it | `evtx_dump info Security.evtx` | [Deleted and damaged logs](/docs/guides/deleted-events) |
 
 `evtx_dump` parses on every core and still writes records in file order. A 30 MB Security log with 62,031 records takes about 30 ms on a 4-core machine. `-t 1` keeps it to one thread, for when you run many copies side by side.

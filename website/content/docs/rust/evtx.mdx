@@ -111,10 +111,14 @@ found 41 chunks
 4142 records
 ```
 
-`CarvedEvtx` scans a disk image, unallocated space or a memory dump for event log chunks, drops copies of a chunk it already has, and reads as a virtual `.evtx` that the parser takes like any other. It also decodes the chunks of logs that NTFS compressed, and `carved.compressed_chunk(n)` says whether chunk `n` was one of them, where its compressed data starts and the cluster size (in the next release). See [Deleted and damaged logs](/docs/guides/deleted-events) for what it finds and what it can't.
+`CarvedEvtx` scans a disk image, unallocated space or a memory dump for event log chunks, drops copies of a chunk it already has, and reads as a virtual `.evtx` that the parser takes like any other. It also decodes the chunks of logs that NTFS compressed, and puts together a chunk whose file is in pieces where the chunk is, when the chunk's CRC32 proves the join. In the next release, `carved.chunk_origins()` says where each chunk of the virtual file came from: `ChunkOrigin::Carved` with its `offset`, its `extents` in the source (one range for each piece) and its `compression` (`None`, or the cluster size of an NTFS-compressed chunk), or `ChunkOrigin::LoneRecords`. See [Deleted and damaged logs](/docs/guides/deleted-events) for what it finds and what it can't.
 
 <Callout title="Not in a release yet" type="warn">
-In the next release, `CarvedEvtx` also parses records outside every chunk it carved, and `carved.lone_records()` says where each one was and where its template came from. It finds their templates in the template manifests (`WEVT_TEMPLATE` resources) of the provider binaries that the source holds too, and `carved.template_manifests()` lists them. `CarvedEvtx::with_options(source, CarveOptions::new().lone_records(false))` carves chunks only, and `CarveOptions::new().template_manifests(false)` leaves the manifests out.
+In the next release, the default scan includes isolated records and template manifests. `carved.lone_records()` gives their locations and template sources. `carved.template_manifests()` lists the manifests. `CarveOptions::new().scan(Scan::ChunksOnly)` restricts the search to chunks. `Scan::LoneRecords` also searches for isolated records but skips manifests.
+
+To rebuild logs, use `Rebuild::new().evtx(EvtxInput::from_path("Security.evtx")).carve(CarveInput::from_path("disk.raw"))`. Each path is protected against replacement. Pass `&OutputDir::new("logs")` to `write_to` to get the files and a report, or use `write_to_memory()` for bytes. A failed run returns its partial report in `RebuildError::report`.
+
+A `WevtCache` works without default features. Enable `wevt_templates` for PE extraction and provider messages.
 </Callout>
 
 ## Message text

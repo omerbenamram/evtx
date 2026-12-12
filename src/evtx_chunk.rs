@@ -16,9 +16,10 @@ use crate::{ParserSettings, checksum_ieee};
 
 /// Size in bytes of an EVTX chunk header.
 pub const EVTX_CHUNK_HEADER_SIZE: usize = 512;
+pub(crate) const CHUNK_MAGIC: &[u8; 8] = b"ElfChnk\0";
 
 bitflags! {
-    #[derive(Debug)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct ChunkFlags: u32 {
         const EMPTY = 0x0;
         const DIRTY = 0x1;
@@ -26,7 +27,7 @@ bitflags! {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct EvtxChunkHeader {
     pub first_event_record_number: u64,
     pub last_event_record_number: u64,
@@ -49,6 +50,29 @@ pub struct EvtxChunkHeader {
     //  ----------       ------------------
     strings_offsets: [u32; 64],
     template_offsets: [u32; 32],
+    /// Keep the original signature so the record iterator can report a damaged header.
+    magic: [u8; 8],
+}
+
+/// How to read the chunk header. A request to validate checksums takes precedence
+/// over recovering records without a header, since there are no checksums to verify.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChunkMode {
+    Read,
+    Validate,
+    Recover,
+}
+
+impl ChunkMode {
+    pub(crate) fn new(validate: bool, recover: bool) -> Self {
+        if validate {
+            Self::Validate
+        } else if recover {
+            Self::Recover
+        } else {
+            Self::Read
+        }
+    }
 }
 
 /// A struct which owns all the data associated with a chunk.
@@ -65,14 +89,28 @@ impl EvtxChunkData {
     /// Construct a new chunk from the given data.
     /// Note that even when validate_checksum is set to false, the header magic is still checked.
     pub fn new(data: Vec<u8>, validate_checksum: bool) -> EvtxChunkResult<Self> {
-        let header = EvtxChunkHeader::from_bytes(&data)?;
+        Self::read(data, ChunkMode::new(validate_checksum, false))
+    }
 
+    /// Only a full chunk at a known offset can be recovered without its header.
+    /// Its records iterator reports the header error before carving the data.
+    pub(crate) fn read(data: Vec<u8>, mode: ChunkMode) -> EvtxChunkResult<Self> {
+        let header = match EvtxChunkHeader::from_bytes(&data) {
+            Err(DeserializationError::InvalidEvtxChunkMagic { magic })
+                if mode == ChunkMode::Recover && data.len() == crate::EVTX_CHUNK_SIZE =>
+            {
+                EvtxChunkHeader::lost(magic)
+            }
+            header => header?,
+        };
         let chunk = EvtxChunkData {
             header,
             data,
             number: None,
         };
-        if validate_checksum && let Some(err) = chunk.checksum_error() {
+        if mode == ChunkMode::Validate
+            && let Some(err) = chunk.checksum_error()
+        {
             return Err(err);
         }
 
@@ -97,17 +135,23 @@ impl EvtxChunkData {
     }
 
     pub fn validate_data_checksum(&self) -> bool {
+        if self.header.is_lost() {
+            return false;
+        }
         self.header.flags.contains(ChunkFlags::NO_CRC32)
             || events_crc_matches(&self.data, &self.header)
     }
 
     pub fn validate_header_checksum(&self) -> bool {
+        if self.header.is_lost() {
+            return false;
+        }
         self.header.flags.contains(ChunkFlags::NO_CRC32)
             || self.header.header_chunk_checksum == self.header_crc()
     }
 
     pub fn validate_checksum(&self) -> bool {
-        self.checksum_error().is_none()
+        !self.header.is_lost() && self.checksum_error().is_none()
     }
 
     /// The first check `validate_checksum` fails: the header's CRC32, then the records'.
@@ -283,7 +327,9 @@ impl<'a> Iterator for IterChunkRecords<'a> {
 
 impl<'a> IterChunkRecords<'a> {
     /// The next result of `Iterator::next`, passed through `finish`, unless
-    /// `direct` renders the record first.
+    /// `direct` renders the record first. It sees every raw hit, including
+    /// those that will fail to decode. Return `None` for recovered records
+    /// so the decoder can rescan past false hits.
     ///
     /// The built-in iterators use `direct` to render a live record straight
     /// from its bytes when they already know its template. When `direct`
@@ -308,9 +354,7 @@ impl<'a> IterChunkRecords<'a> {
                 Err(err) => return Some(finish(Err(err))),
             };
 
-            if !raw.recovered
-                && let Some(result) = direct(chunk, &raw)
-            {
+            if let Some(result) = direct(chunk, &raw) {
                 return Some(result);
             }
 
@@ -385,6 +429,15 @@ impl<'a> Iterator for IterRawRecords<'a> {
             let offset = self.walk?;
             if offset >= self.live_end() {
                 self.skip_to(offset, None);
+                if self.chunk.header.is_lost() {
+                    let err = DeserializationError::InvalidEvtxChunkMagic {
+                        magic: self.chunk.header.magic,
+                    };
+                    return Some(Err(EvtxError::chunk(
+                        self.chunk.number.unwrap_or_default(),
+                        err.into(),
+                    )));
+                }
                 // The chunk's data ends where its header says more records are: the end of
                 // the file cut the chunk off between two records.
                 if self.cut_off()
@@ -592,6 +645,31 @@ impl EvtxChunkHeader {
         &self.template_offsets
     }
 
+    pub(crate) fn is_lost(&self) -> bool {
+        &self.magic != CHUNK_MAGIC
+    }
+
+    /// The header of a chunk that lost its own: no live records (the free space starts right
+    /// after the header) and empty string and template tables.
+    #[cold]
+    fn lost(magic: [u8; 8]) -> EvtxChunkHeader {
+        EvtxChunkHeader {
+            first_event_record_number: 0,
+            last_event_record_number: 0,
+            first_event_record_id: 0,
+            last_event_record_id: 0,
+            header_size: 0,
+            last_event_record_data_offset: 0,
+            free_space_offset: EVTX_CHUNK_HEADER_SIZE as u32,
+            events_checksum: 0,
+            header_chunk_checksum: 0,
+            flags: ChunkFlags::EMPTY,
+            strings_offsets: [0; 64],
+            template_offsets: [0; 32],
+            magic,
+        }
+    }
+
     pub fn from_bytes(data: &[u8]) -> DeserializationResult<EvtxChunkHeader> {
         // We only parse the fixed header prefix; the rest of the chunk may be shorter in some
         // corrupted cases, but the header itself must be present.
@@ -599,7 +677,7 @@ impl EvtxChunkHeader {
 
         let magic = bytes::read_array_r::<8>(data, 0, "chunk header magic")?;
 
-        if &magic != b"ElfChnk\x00" {
+        if &magic != CHUNK_MAGIC {
             return Err(DeserializationError::InvalidEvtxChunkMagic { magic });
         }
 
@@ -645,6 +723,7 @@ impl EvtxChunkHeader {
             flags,
             template_offsets,
             strings_offsets,
+            magic,
         })
     }
 }
@@ -655,6 +734,99 @@ pub(crate) fn events_crc_matches(chunk: &[u8], header: &EvtxChunkHeader) -> bool
     chunk
         .get(EVTX_CHUNK_HEADER_SIZE..header.free_space_offset as usize)
         .is_some_and(|records| checksum_ieee(records) == header.events_checksum)
+}
+
+/// How far a chunk's records follow each other from the end of its header (see [`verdict`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Chain {
+    /// Where they end.
+    pub(crate) end: usize,
+    /// The record ID that the record there must have.
+    pub(crate) next_id: u64,
+    /// The size of the record there, when its magic is there and its size fits before the
+    /// free space.
+    pub(crate) cut_size: Option<usize>,
+}
+
+/// What a chunk's bytes show about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Verdict {
+    /// The bytes are the chunk that its header describes: its events CRC32 matches, or, when
+    /// its flags say that it has no CRC32, its records follow each other from its header to
+    /// its free space, from the first record ID to the last that the header names.
+    pub(crate) proven: bool,
+    /// Its events CRC32 matches: the header's `events_checksum` is the CRC32 of its records.
+    pub(crate) crc32_matches: bool,
+    /// How far its records follow each other: to the free space when its CRC32 matches.
+    pub(crate) chain: Chain,
+}
+
+impl Verdict {
+    /// Whether the chunk is cut short: not proven, and its records stop before its free space,
+    /// as where its file goes on elsewhere.
+    pub(crate) fn is_cut(&self, header: &EvtxChunkHeader) -> bool {
+        !self.proven && self.chain.end < header.free_space_offset as usize
+    }
+}
+
+/// What `chunk`'s bytes show about it (see [`Verdict`]). Its records are walked only when its
+/// events CRC32 does not match: each whole record (see [`whole_record_end`]) right after the one
+/// before, with the next record ID, up to the free space.
+pub(crate) fn verdict(chunk: &[u8], header: &EvtxChunkHeader) -> Verdict {
+    verdict_after_crc(chunk, header, events_crc_matches(chunk, header))
+}
+
+/// [`verdict`], when whether the events CRC32 of `chunk` matches is known already.
+pub(crate) fn verdict_after_crc(
+    chunk: &[u8],
+    header: &EvtxChunkHeader,
+    crc32_matches: bool,
+) -> Verdict {
+    let live_end = header.free_space_offset as usize;
+    let last_id = header.last_event_record_id;
+    if crc32_matches {
+        return Verdict {
+            proven: true,
+            crc32_matches: true,
+            chain: Chain {
+                end: live_end,
+                next_id: last_id.wrapping_add(1),
+                cut_size: None,
+            },
+        };
+    }
+    let walk_end = live_end.min(chunk.len());
+    let mut at = EVTX_CHUNK_HEADER_SIZE;
+    let mut id = header.first_event_record_id;
+    // Whether the walk reached the last record ID that the header names: it stops there, as
+    // the next ID can be past `u64::MAX`.
+    let mut all = false;
+    while at < walk_end && !all && id <= last_id {
+        match whole_record_end(chunk, at, walk_end, &(id..=id)) {
+            Some(end) => {
+                at = end;
+                all = id == last_id;
+                id = id.wrapping_add(1);
+            }
+            None => break,
+        }
+    }
+    let cut_size = chunk
+        .get(at..)
+        .filter(|rest| rest.starts_with(EVTX_RECORD_MAGIC))
+        .and_then(|_| bytes::read_u32_le(chunk, at + 4))
+        .map(|size| size as usize)
+        .filter(|&size| size >= EVTX_RECORD_HEADER_SIZE + 4 && size <= live_end.saturating_sub(at));
+    let chain = Chain {
+        end: at,
+        next_id: id,
+        cut_size,
+    };
+    Verdict {
+        proven: header.flags.contains(ChunkFlags::NO_CRC32) && at == live_end && all,
+        crc32_matches: false,
+        chain,
+    }
 }
 
 /// The CRC32 of a chunk's header, the one its `header_chunk_checksum` holds: bytes 0..120 and
@@ -695,6 +867,7 @@ mod tests {
             flags: ChunkFlags::EMPTY,
             strings_offsets: [0_u32; 64],
             template_offsets: [0_u32; 32],
+            magic: *CHUNK_MAGIC,
         };
 
         assert_eq!(
@@ -908,6 +1081,24 @@ mod tests {
             offsets.push(offsets[id] + size as usize);
         }
         (data, offsets)
+    }
+
+    #[test]
+    fn a_verdict_stops_at_a_last_record_id_of_u64_max() {
+        let (mut data, offsets) = security_chunk();
+        data[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
+        data[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+        data[offsets[1] + 8..offsets[1] + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+        let header = EvtxChunkHeader::from_bytes(&data).unwrap();
+        let verdict = verdict(&data, &header);
+        assert!(!verdict.proven);
+        assert_eq!(verdict.chain.end, offsets[2]);
+        assert_eq!(verdict.chain.next_id, 0);
+        // Without CRC32s, a chunk whose free space follows that record is proven.
+        data[48..52].copy_from_slice(&(offsets[2] as u32).to_le_bytes());
+        data[120..124].copy_from_slice(&ChunkFlags::NO_CRC32.bits().to_le_bytes());
+        let header = EvtxChunkHeader::from_bytes(&data).unwrap();
+        assert!(verdict_after_crc(&data, &header, false).proven);
     }
 
     /// The raw records of a chunk: `(ID, recovered)` for each, `None` for an error.

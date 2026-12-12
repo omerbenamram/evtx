@@ -38,6 +38,18 @@ pub fn sample(name: &str) -> Vec<u8> {
     std::fs::read(samples_dir().join(name)).unwrap()
 }
 
+/// An empty chunk, a full chunk with records 92 through 177 and no readable header,
+/// then a short copy of the same damaged chunk. Only the full chunk can be recovered.
+pub fn log_with_damaged_chunk_header() -> Vec<u8> {
+    let mut log = sample("security.evtx");
+    let start = EVTX_FILE_HEADER_SIZE + EVTX_CHUNK_SIZE;
+    log.truncate(start + EVTX_CHUNK_SIZE);
+    log[EVTX_FILE_HEADER_SIZE..start].fill(0);
+    log[start..start + EVTX_CHUNK_HEADER_SIZE].fill(0xff);
+    log.extend_from_within(start..start + 20_000);
+    log
+}
+
 /// The cluster size of the test images: a damaged cluster is this long.
 pub const CLUSTER: usize = 4096;
 
@@ -655,6 +667,111 @@ impl std::io::Read for BadSectors {
 }
 
 impl std::io::Seek for BadSectors {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+/// Each record's JSON, by record ID, without those that fail to parse. No record may come out
+/// twice.
+pub fn json_by_id<T: std::io::Read + std::io::Seek>(
+    parser: EvtxParser<T>,
+) -> std::collections::BTreeMap<u64, String> {
+    let settings = ParserSettings::new().num_threads(1);
+    let mut parser = parser.with_configuration(settings);
+    let mut out = std::collections::BTreeMap::new();
+    for record in parser.records_json() {
+        let Ok(record) = record else { continue };
+        assert!(
+            out.insert(record.event_record_id, record.data).is_none(),
+            "record {} came out twice",
+            record.event_record_id
+        );
+    }
+    out
+}
+
+/// Chunk `n` of the log `log`.
+pub fn chunk_of(log: &[u8], n: usize) -> &[u8] {
+    &log[EVTX_FILE_HEADER_SIZE + n * EVTX_CHUNK_SIZE..][..EVTX_CHUNK_SIZE]
+}
+
+/// Where each record of `chunk` starts and ends, up to its free space.
+pub fn records_in(chunk: &[u8]) -> Vec<std::ops::Range<usize>> {
+    let free = u32::from_le_bytes(chunk[48..52].try_into().unwrap()) as usize;
+    let mut at = 512;
+    let mut out = Vec::new();
+    while at < free {
+        let size = u32::from_le_bytes(chunk[at + 4..at + 8].try_into().unwrap()) as usize;
+        out.push(at..at + size);
+        at += size;
+    }
+    out
+}
+
+/// A source that counts the bytes read from it.
+pub struct Counting<R> {
+    pub inner: R,
+    pub bytes: std::rc::Rc<std::cell::Cell<u64>>,
+}
+
+impl<R: std::io::Read> std::io::Read for Counting<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.bytes.set(self.bytes.get() + n as u64);
+        Ok(n)
+    }
+}
+
+impl<R: std::io::Seek> std::io::Seek for Counting<R> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+/// Reads `inner`, and fails once more than `limit` bytes were read.
+pub struct FailsAfter<R> {
+    pub inner: R,
+    pub read: usize,
+    pub limit: usize,
+}
+
+impl<R: std::io::Read> std::io::Read for FailsAfter<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.read > self.limit {
+            return Err(std::io::Error::other("the disk is gone"));
+        }
+        let n = self.inner.read(buf)?;
+        self.read += n;
+        Ok(n)
+    }
+}
+
+impl<R: std::io::Seek> std::io::Seek for FailsAfter<R> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+/// A reader that counts how many readers of its kind are open.
+pub struct Counted {
+    pub inner: std::io::Cursor<std::sync::Arc<[u8]>>,
+    pub open: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.open.set(self.open.get() - 1);
+    }
+}
+
+impl std::io::Read for Counted {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl std::io::Seek for Counted {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
         self.inner.seek(pos)
     }

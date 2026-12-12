@@ -7,8 +7,9 @@
 - wevt_template: the WEVT_TEMPLATE (CRIM) blobs in those PE files.
 - mta: the .MTA files.
 - carve: the NTFS-compressed logs in samples/ntfs_compressed, the first chunk of a log
-  without its file header, and a chunk without its first 4 KiB (its records are lone
-  records) followed by the template manifest of services.exe.
+  without its file header, chunks split in two with a gap between the pieces, raw and
+  compressed, for the search that puts them together, and a chunk without its first 4 KiB
+  (its records are lone records) followed by the template manifest of services.exe.
 """
 
 import hashlib
@@ -72,6 +73,21 @@ log = (samples / "security.evtx").read_bytes()
 headless = log[FILE_HEADER + CHUNK + 4096 : FILE_HEADER + 2 * CHUNK]
 for blob in crim_blobs((samples / "dlls" / "services.exe").read_bytes()):
     seed("carve", headless + blob)
+
+# A chunk is put together from pieces when its file is fragmented: one split 20 KiB into its
+# records with a sector of zeros in between, followed by the next chunk, and a compressed one
+# split inside a compression unit, at a 512-byte cluster.
+security = (samples / "security.evtx").read_bytes()[FILE_HEADER : FILE_HEADER + 2 * CHUNK]
+seed("carve", security[:20480] + bytes(512) + security[20480:])
+compressed = (samples / "ntfs_compressed" / "post-Security_c512.bin").read_bytes()
+seed("carve", compressed[:11264] + bytes(1024) + compressed[11264:])
+
+# A chunk whose first and last record IDs are the largest a record can have, and whose first
+# record has that ID: the walk over its records must stop there, not count past it.
+largest = bytearray(security[:CHUNK])
+largest[24:40] = (2**64 - 1).to_bytes(8, "little") * 2
+largest[512 + 8 : 512 + 16] = (2**64 - 1).to_bytes(8, "little")
+seed("carve", bytes(largest))
 
 for target, count in sorted(seeds.items()):
     print(f"{target}: {count} seeds")

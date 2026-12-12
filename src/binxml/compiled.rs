@@ -4187,6 +4187,23 @@ pub(crate) trait ValueSource<'a> {
         out: &mut Vec<u8>,
         mode: StringEscapeMode,
     ) -> Result<()>;
+    #[inline(always)]
+    fn write_json_scalar(
+        &self,
+        s: &Self::Value,
+        vr: &mut ValueRenderer,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let quoted = !self.bare(s);
+        if quoted {
+            out.push(b'"');
+        }
+        self.write(s, vr, out, StringEscapeMode::Json)?;
+        if quoted {
+            out.push(b'"');
+        }
+        Ok(())
+    }
     fn nested(&self, slot: &Self::Value) -> Option<Instance<Self::Scope>>;
     /// A decoded embedded fragment: its arena and top-level elements.
     fn fragment<'s>(
@@ -4648,19 +4665,6 @@ fn exec_json<'a, V: ValueSource<'a>>(
     let slots = pf.slots(instance.slots);
     let slot_at = |id: u16| slots.get(usize::from(id));
 
-    macro_rules! write_scalar {
-        ($s:expr) => {{
-            let s = $s;
-            if pf.bare(s) {
-                pf.write(s, vr, out, StringEscapeMode::Json)?;
-            } else {
-                out.push(b'"');
-                pf.write(s, vr, out, StringEscapeMode::Json)?;
-                out.push(b'"');
-            }
-        }};
-    }
-
     let null = |slot: u16| slot_at(slot).is_some_and(|s| pf.null(s));
     let replayed = pf.replay_prefix(instance, vr, out)?;
     let mut ops = prog.ops.get(replayed..).ok_or_else(prefix::stale)?.iter();
@@ -4744,7 +4748,7 @@ fn exec_json<'a, V: ValueSource<'a>>(
                             exec_json(inst, progs, pf, vr, out)?;
                             out.push(b'}');
                         } else {
-                            write_scalar!(s);
+                            pf.write_json_scalar(s, vr, out)?;
                         }
                     }
                 }
@@ -4779,7 +4783,7 @@ fn exec_json<'a, V: ValueSource<'a>>(
                     wrote = true;
                     member.write(lits, out);
                     if let Some(s) = value {
-                        write_scalar!(s);
+                        pf.write_json_scalar(s, vr, out)?;
                     }
                 }
                 if wrote {
@@ -4797,7 +4801,7 @@ fn exec_json<'a, V: ValueSource<'a>>(
                         out.extend_from_slice(b",\"#text\":");
                     }
                     if let Some(s) = value {
-                        write_scalar!(s);
+                        pf.write_json_scalar(s, vr, out)?;
                     } else {
                         out.extend_from_slice(b"null");
                     }

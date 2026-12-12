@@ -49,7 +49,6 @@ impl Guid {
     }
 
     /// Its 16 on-disk bytes.
-    #[cfg_attr(not(feature = "wevt_templates"), allow(dead_code))]
     pub(crate) fn to_bytes(self) -> [u8; 16] {
         let mut bytes = [0u8; 16];
         bytes[..4].copy_from_slice(&self.data1.to_le_bytes());

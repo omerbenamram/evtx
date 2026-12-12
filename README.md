@@ -38,17 +38,18 @@ What it does:
 evtx_dump Security.evtx                        # XML, as Event Viewer shows it
 evtx_dump -o jsonl Security.evtx               # one JSON object per line
 evtx_dump -o json Security.evtx                # the same, with a "Record <id>" line before each
-evtx_dump -o jsonl -f out.jsonl Security.evtx  # to a file (asks before it overwrites one)
+evtx_dump -o jsonl -f out.jsonl Security.evtx  # asks before replacing the file
+evtx_dump --overwrite -f out.xml Security.evtx # replaces the file without prompting
 zcat Security.evtx.gz | evtx_dump -o jsonl -   # from stdin
 evtx_dump --events 100-200,950 Security.evtx   # only these EventRecordIDs
-evtx_dump info -i Security.evtx                # the file and chunk headers, without parsing records
+evtx_dump info Security.evtx                   # the file and chunk headers, without parsing records
 ```
 
 `evtx_dump --help` lists every option. A few things worth knowing:
 
 - Records go to stdout and errors to stderr. A record or chunk that can't be read is reported and skipped, and the exit status is then 3. Status 1 means the run could not start or had to stop.
 - Chunks are parsed on one thread per core, and the records still come out in file order. `-t 1` uses a single thread.
-- JSON output is always compact. `--no-indent` changes XML only.
+- JSON records are always compact. `--no-indent` changes XML only.
 - `--separate-json-attributes` writes `"EventID": 6009, "EventID_attributes": {"Qualifiers": 32768}` where the default writes `"EventID": {"#attributes": {"Qualifiers": 32768}, "#text": 6009}`. Use it when a field has to keep one type, for example in Elasticsearch.
 - `info` shows the version, the dirty and full flags, each chunk's record numbers and IDs, and whether the CRC32s match. It is the place to start with a log that looks wrong.
 
@@ -69,14 +70,27 @@ Clearing a log resets its chunks but leaves the old records in them. `--recover-
 - `evtx_dump --carve -o jsonl unallocated.bin`
 - `evtx_dump --carve --recover-records -v -o jsonl disk.raw` also reads the slack of each chunk, and lists where each chunk was found.
 
-A chunk holds the templates and strings its records need, so records are carved a chunk at a time. A record whose chunk header was overwritten can't be rendered. In the library, `evtx::carve::CarvedEvtx` turns a source into a virtual EVTX file for `EvtxParser::from_read_seek`.
+A record can survive the loss of its chunk header. `--carve` looks for these lone records too and recovers the ones it can match to the templates and strings they need. In the library, `evtx::carve::CarvedEvtx` turns a source into a virtual EVTX file for `EvtxParser::from_read_seek`.
 
-`--rebuild <DIR>` writes what a carve found back as `.evtx` files, one for each log, that Event Viewer and other tools can open. A log is the records of one computer and channel. When the same record IDs turn up twice with different contents (the log was cleared, or the computer was set up again), each run of IDs becomes a file of its own (`_gen1`, `_gen2`). Each record renders as it did where it was found. Next to the files, `rebuild-report.json` lists for each file its records, its first and last record, the IDs missing between them with the times on either side, and how many records came from whole chunks, NTFS-compressed chunks, chunk slack and records outside every chunk. `evtx_dump` prints a short summary of it, and no records:
+### Rebuild event logs
 
-- `evtx_dump --carve --rebuild logs/ disk.raw`
-- `evtx_dump --rebuild logs/ damaged.evtx` does the same for a damaged log file.
+Combine an intact log with records recovered from raw data, or give `rebuild` just the sources you have.
 
-In the library, this is the `evtx::rebuild` module.
+```bash
+evtx_dump rebuild Security.evtx --carve disk.raw -o logs
+```
+
+Put inputs and options after `rebuild`. List any number of EVTX files, including damaged logs. Repeat `--carve SOURCE` for each raw source. Each scan looks for chunks, isolated records and template manifests. Use `-` once to read either kind of input from stdin.
+
+The command writes one log per computer and channel. Different events that reuse record IDs start new generations (`_gen2`, `_gen3`). It drops verified duplicates. Events with no reliable channel or computer go to `unknown-log.evtx`. Use `-v` for byte offsets and the extents of reassembled chunks. Add `--recover-records` to search cleared chunks and slack.
+
+`logs/rebuild-report.json` lists the files, gaps in record IDs and the counts for each input. `--json` also prints this run's report to stdout, including on failure. Diagnostics go to stderr. Exit 0 means the run completed, 3 means some input or data was lost, 1 means the run stopped and 2 means invalid arguments.
+
+Work from a stable copy. If the CRC32 of a whole chunk changes between reads, records that need the second read count as lost, even when only slack changed.
+
+Use a fresh output directory. Existing logs with matching names and an existing report stop the rebuild unless you pass `--overwrite`. Inputs, their hard links and the template cache stay protected. Other files stay untouched.
+
+In Rust, pass `EvtxInput::from_path` and `CarveInput::from_path` to `Rebuild::new().evtx(…).carve(…)`. Use `write_to(&OutputDir)` for files or `write_to_memory()` for bytes.
 
 ### Message text from `.MTA` files
 
@@ -92,14 +106,16 @@ Without an `.MTA` file, `evtx_dump` builds the same `RenderingInfo` from the pro
 
 - `evtx_dump --messages C:/copy/of/Windows/System32 Security.evtx`
 
-`--messages` takes a folder or a single binary, and can be given more than once. `--messages-locale` picks another locale folder. Use the binaries of the machine that wrote the log: the text differs between Windows builds. Rendering with messages is several times slower. In the library, this is `ParserSettings::messages` with a `wevt_templates::messages::MessageCatalog`.
+`--messages` takes a folder or a single binary, and can be given more than once. `--messages-locale` picks another locale folder. Use the binaries of the machine that wrote the log: the text differs between Windows builds. Rendering with messages is several times slower. In the library, this is `ParserSettings::messages` with a `wevt_templates::messages::MessageCatalog`. These APIs require the `wevt_templates` feature.
 
 ### Records whose template is missing (WEVT_TEMPLATE cache)
 
 A record refers to a template, which is normally stored in the same chunk. When that template is missing or damaged, the record can't be rendered. The same templates are in the provider's binary (EXE, DLL or SYS), and `evtx_dump` can collect them into a cache file and fall back to it.
 
 - Build a cache, a single `.wevtcache` file: `evtx_dump extract-wevt-templates --input <provider.dll> --output /tmp/wevt_cache.wevtcache --overwrite`
-- Use it: `evtx_dump --wevt-cache /tmp/wevt_cache.wevtcache <log.evtx>`. The cache is consulted only for a record that fails because its template GUID is missing or damaged, so the output of a healthy log does not change.
+- Use it: `evtx_dump --wevt-cache /tmp/wevt_cache.wevtcache <log.evtx>`. For records in chunks, the parser uses the cache when the embedded template cannot be read and its GUID is still available.
+
+Library users can load `evtx::wevt_templates::WevtCache` and pass it to `ParserSettings::wevt_cache` or `CarveOptions::wevt_cache` with default features disabled. Enable `wevt_templates` to extract resources from provider binaries. The default CLI build already enables it.
 
 Two commands help when you debug this:
 

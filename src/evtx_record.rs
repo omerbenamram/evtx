@@ -22,6 +22,26 @@ pub type RecordId = u64;
 pub(crate) const EVTX_RECORD_HEADER_SIZE: usize = 24;
 pub(crate) const EVTX_RECORD_MAGIC: &[u8; 4] = b"\x2a\x2a\x00\x00";
 
+/// The fields of a record header after its magic, as they are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecordHeader {
+    /// The record's size, with its header and the copy of its size at its end.
+    pub(crate) size: u32,
+    pub(crate) event_record_id: u64,
+    /// The record's timestamp, as a FILETIME.
+    pub(crate) filetime: u64,
+}
+
+/// The header of the record that starts at `at` in `bytes`, if `bytes` hold all of it. Its
+/// magic is not checked.
+pub(crate) fn record_header(bytes: &[u8], at: usize) -> Option<RecordHeader> {
+    Some(RecordHeader {
+        size: bytes::read_u32_le(bytes, at.checked_add(4)?)?,
+        event_record_id: bytes::read_u64_le(bytes, at.checked_add(8)?)?,
+        filetime: bytes::read_u64_le(bytes, at.checked_add(16)?)?,
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct EvtxRecord<'a> {
     pub chunk: &'a EvtxChunk<'a>,

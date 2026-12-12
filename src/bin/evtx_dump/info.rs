@@ -1,3 +1,7 @@
+use std::fs::File;
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
+
 use anyhow::{Context, Result};
 use bitflags::Flags;
 use bitflags::parser::WriteHex;
@@ -7,12 +11,12 @@ use evtx::{
     EvtxFileHeader, HeaderFlags,
 };
 use indoc::indoc;
-use std::fs::File;
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+
+use crate::plural;
 
 pub fn command() -> Command {
     Command::new("info")
+        .override_usage("evtx_dump info <EVTX>")
         .about("Show an EVTX file's header and each chunk's record IDs, flags and CRC32s")
         .long_about(indoc!(
             r#"
@@ -25,19 +29,28 @@ pub fn command() -> Command {
         "#
         ))
         .arg(
+            Arg::new("EVTX")
+                .value_parser(clap::value_parser!(PathBuf))
+                .required_unless_present("input")
+                .conflicts_with("input")
+                .help("Input EVTX file path."),
+        )
+        .arg(
             Arg::new("input")
                 .long("input")
                 .short('i')
-                .required(true)
-                .value_name("EVTX")
-                .help("Input EVTX file path."),
+                .value_parser(clap::value_parser!(PathBuf))
+                .hide(true),
         )
 }
 
 pub fn run(matches: &ArgMatches) -> Result<()> {
-    let input = PathBuf::from(matches.get_one::<String>("input").expect("required"));
+    let input = matches
+        .get_one::<PathBuf>("EVTX")
+        .or_else(|| matches.get_one("input"))
+        .expect("required");
     let mut file =
-        File::open(&input).with_context(|| format!("Failed to open {}", input.display()))?;
+        File::open(input).with_context(|| format!("Failed to open {}", input.display()))?;
     let mut out = BufWriter::new(io::stdout().lock());
     write_info(&mut file, &mut out)?;
     out.flush()?;
@@ -211,10 +224,6 @@ fn write_info(file: &mut (impl Read + Seek), out: &mut impl Write) -> Result<()>
         plural(failing, "chunk fails", "chunks fail"),
     )?;
     Ok(())
-}
-
-fn plural(count: u64, one: &'static str, many: &'static str) -> &'static str {
-    if count == 1 { one } else { many }
 }
 
 /// The names of the flags set, then any bits evtx doesn't define, in hex.
