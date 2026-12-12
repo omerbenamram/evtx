@@ -1274,7 +1274,8 @@ fn a_binxml_value_the_template_does_not_use_is_still_read() {
 
 /// `<Event><System><tag>%0</tag><B N="%1"/><C>%2</C><G>%3</G></System>%4</Event>`: a UInt32,
 /// a UInt8 attribute, a UInt64 element left out when its value is NULL and a GUID, then the
-/// event's payload. `tag` makes another template with the same values.
+/// event's payload. `tag` makes another template with the same values, and tag `W` wraps the
+/// payload in `<Payload>%4</Payload>`.
 fn system_template(root: &mut BinXml, tag: &str) {
     root.open("Event", true).close_start();
     root.open("System", true).close_start();
@@ -1294,7 +1295,13 @@ fn system_template(root: &mut BinXml, tag: &str) {
         .substitution(3, 0x0f)
         .end_element();
     root.end_element();
+    if tag == "W" {
+        root.open("Payload", true).close_start();
+    }
     root.optional_substitution(4, 0x21);
+    if tag == "W" {
+        root.end_element();
+    }
     root.end_element();
 }
 
@@ -1435,6 +1442,18 @@ fn records_that_repeat_their_system_element_render_as_decoded() {
         ("D", Some(4), 0, Some(1), 2, Nested(17)),
         ("D", Some(1000000), 3, Some(1), 3, Nested(18)),
         ("D", Some(2), 3, Some(1), 3, Nested(19)),
+        ("W", Some(4), 0, Some(1), 3, Nested(20)), // the payload in an element
+        ("W", Some(4), 0, Some(1), 3, Nested(21)),
+        ("W", Some(5), 0, Some(1), 3, Nested(22)),
+        ("W", Some(70000), 9, Some(1), 4, Nested(23)), // T and N change length, G changes
+        ("W", Some(70000), 9, Some(1), 4, Empty),
+        ("W", Some(6), 9, Some(1), 4, Nested(24)),
+        ("W", Some(7), 9, Some(1), 4, Nested(25)),
+        ("W", Some(8), 9, None, 4, Nested(26)),
+        ("W", Some(9), 9, None, 4, Nested(27)),
+        ("W", Some(10), 9, None, 4, Plain), // a payload with no template
+        ("W", Some(11), 9, None, 4, Nested(28)),
+        ("W", Some(12), 9, None, 4, Nested(29)),
     ];
     let evtx = synthetic_evtx_records(records.len(), |i, record| {
         let (tag, t, n, c, g, payload) = records[i];
@@ -1447,25 +1466,30 @@ fn records_that_repeat_their_system_element_render_as_decoded() {
         }
         record.eof();
     });
-    let settings: [fn() -> evtx::ParserSettings; 3] = [
-        evtx::ParserSettings::new,
-        || evtx::ParserSettings::new().indent(false),
-        || evtx::ParserSettings::new().separate_json_attributes(true),
-    ];
-    for settings in settings {
-        for rendered in rendered_alike(&evtx, settings) {
+    let [[_, json], ..] = SETTINGS.map(|settings| {
+        let rendered = rendered_alike(&evtx, settings);
+        for rendered in &rendered {
             let failed: Vec<_> = (rendered.iter().enumerate())
                 .filter_map(|(i, r)| r.is_err().then_some(i))
                 .collect();
             assert_eq!(failed, [14]);
         }
-    }
-    let [_, json] = rendered_alike(&evtx, evtx::ParserSettings::new);
+        rendered
+    });
     let json: Vec<_> = json.into_iter().map(Result::unwrap_or_default).collect();
     assert!(json[3].contains(r#""T":12345"#), "{}", json[3]);
     assert!(json[19].contains(r#""D":1000000"#), "{}", json[19]);
     assert_eq!(json[8].matches("System").count(), 1, "{}", json[8]);
+    assert!(json[24].contains(r#""W":70000"#), "{}", json[24]);
+    assert!(json[24].contains(r#""Payload":{"Event""#), "{}", json[24]);
 }
+
+/// The settings that the crafted multi-record tests render under.
+const SETTINGS: [fn() -> evtx::ParserSettings; 3] = [
+    evtx::ParserSettings::new,
+    || evtx::ParserSettings::new().indent(false),
+    || evtx::ParserSettings::new().separate_json_attributes(true),
+];
 
 /// `<Event><System><S>%0</S><A>%1</A><C>%2</C><X N="%3"/></System>%4</Event>`: a SID, a
 /// UInt32, a UInt64 and a UInt8 that is the last value before the event's payload.
@@ -1546,17 +1570,13 @@ fn records_that_repeat_sids_and_trailing_values_render_as_decoded() {
         }
         record.eof();
     });
-    let settings: [fn() -> evtx::ParserSettings; 3] = [
-        evtx::ParserSettings::new,
-        || evtx::ParserSettings::new().indent(false),
-        || evtx::ParserSettings::new().separate_json_attributes(true),
-    ];
-    for settings in settings {
-        for rendered in rendered_alike(&evtx, settings) {
+    let [[xml, _], ..] = SETTINGS.map(|settings| {
+        let rendered = rendered_alike(&evtx, settings);
+        for rendered in &rendered {
             assert!(rendered.iter().all(Result::is_ok), "{rendered:?}");
         }
-    }
-    let [xml, _] = rendered_alike(&evtx, evtx::ParserSettings::new);
+        rendered
+    });
     let xml: Vec<_> = xml.into_iter().map(Result::unwrap).collect();
     for (i, expected) in [
         (3, "<S>S-1-5-1000</S>"),

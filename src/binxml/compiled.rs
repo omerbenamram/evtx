@@ -14,6 +14,13 @@
 //! the CLI materializes its raw input. Failed execution rolls output back
 //! before falling back.
 
+use std::cell::{Cell, RefCell};
+use std::collections::hash_map::Entry;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::Arc;
+
+use ahash::AHashMap;
+
 use crate::ChunkOffset;
 use crate::ParserSettings;
 use crate::binxml::ir::{
@@ -33,12 +40,7 @@ use crate::evtx_chunk::{EvtxChunk, RawRecord};
 use crate::model::ir::{Attr, Element, ElementId, IrArena, IrTree, Node, Placeholder, Text};
 use crate::mta::{self, RenderingInfo, SystemFields};
 use crate::utils::{ByteCursor, Utf16LeSlice, heap_size};
-use ahash::AHashMap;
 use prefix::{Plan, Start};
-use std::cell::{Cell, RefCell};
-use std::collections::hash_map::Entry;
-use std::hash::{BuildHasher, Hasher};
-use std::sync::Arc;
 
 mod prefix;
 
@@ -2487,7 +2489,8 @@ impl<'a> Preflight<'a> {
     /// to the final BinXML value. Keep the prefix's slots (see
     /// `remember_prefix`) and point them at the new values. Nested instances
     /// append their own slots after these and never change the prefix.
-    fn begin_record(&mut self, descriptors: &[[u8; 4]], off: &mut usize) {
+    fn begin_record(&mut self, descriptors: &'a [[u8; 4]], off: &mut usize) {
+        self.root = descriptors;
         self.nested.clear();
         self.ansi.clear();
         self.ansi_spans.clear();
@@ -2587,7 +2590,6 @@ impl<'a> Preflight<'a> {
         let mut off = cur.pos();
         let (slot_start, first) = if is_root {
             self.begin_record(descriptors, &mut off);
-            self.root = descriptors;
             // The matching prefix has the same widths, but the new record
             // can be closer to the end of the chunk.
             if off > data.len() {
@@ -3176,6 +3178,7 @@ fn exec<'a, V: ValueSource<'a>>(
                             tail_text.write(lits, out);
                         }
                         SlotClass::Element => {
+                            pf.reached_payload(prog.ops.len() - ops.len() - 1, out);
                             prefix.write(lits, out);
                             let s = slot_at(*slot).expect("element class implies present");
                             if prog.indent_on {
@@ -4217,7 +4220,7 @@ impl<'a> RawValues<'_, 'a> {
     #[cold]
     #[inline(never)]
     fn record(&self, s: &RawSlot, from: usize, to: usize, mode: StringEscapeMode) {
-        if !self.plan.borrow_mut().record(s, self.data, from, to, mode) {
+        if !self.plan.borrow_mut().record(s, from, to, mode) {
             self.recording.set(false);
         }
     }
@@ -4317,7 +4320,8 @@ impl<'a> ValueSource<'a> for RawValues<'_, 'a> {
     }
     #[inline(always)]
     fn nested(&self, s: &RawSlot) -> Option<Instance> {
-        // An element before the payload's op: a plan would cover what it renders.
+        // A guard so that no plan covers an element. `start` already takes only fixed-width
+        // values before the payload.
         self.recording.set(false);
         s.nested_idx().map(|i| self.pf.nested[i])
     }
@@ -4341,14 +4345,10 @@ impl<'a> ValueSource<'a> for RawValues<'_, 'a> {
             return Ok(0);
         }
         let slots = self.slots(instance.slots);
-        let start = (self.plan.borrow_mut()).start(
-            instance.prog,
-            slots,
-            self.pf.root,
-            self.data,
-            vr,
-            out,
-        )?;
+        let start =
+            self.plan
+                .borrow_mut()
+                .start(instance.prog, slots, self.pf.root, self.data, vr, out)?;
         Ok(match start {
             Start::Replayed(ops) => ops,
             Start::Recording => {
@@ -4715,6 +4715,9 @@ fn exec_json<'a, V: ValueSource<'a>>(
                         } else if pf.empty(s) {
                             empty.write(lits, out);
                         } else if pf.element(s) {
+                            // A plan ends before this op's key.
+                            let before = out.len() - prefix.of(lits).len();
+                            pf.reached_payload(prog.ops.len() - ops.len() - 1, &out[..before]);
                             let Some(inst) = pf.nested(s) else {
                                 return Err(unresolved_nested_json());
                             };
@@ -6021,8 +6024,9 @@ mod tests {
         results
     }
 
-    // Read one chunk. The smaller Security fixture has strings in its header slots.
-    fn repeated_system_chunk() -> crate::evtx_chunk::EvtxChunkData {
+    /// The first chunk of `security_big_sample.evtx`. Its values before the payload are
+    /// fixed-width, unlike `security.evtx`'s, which has strings there.
+    fn security_big_chunk() -> crate::evtx_chunk::EvtxChunkData {
         let mut file = std::fs::File::open(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/samples/security_big_sample.evtx",
@@ -6056,7 +6060,7 @@ mod tests {
     fn patched_security_chunk(
         patch: fn(usize, &[RawSlot], &mut [u8]),
     ) -> crate::evtx_chunk::EvtxChunkData {
-        let mut data = repeated_system_chunk();
+        let mut data = security_big_chunk();
         let mut slots = Vec::new();
         {
             let chunk = data.parse(Arc::new(ParserSettings::default())).unwrap();
@@ -6089,16 +6093,20 @@ mod tests {
         crate::evtx_chunk::EvtxChunkData::new(bytes, false).unwrap()
     }
 
+    /// Where the type of value `j` is in the descriptors before `slots`, which is not empty.
+    fn type_byte(slots: &[RawSlot], j: usize) -> usize {
+        slots[0].off as usize - 4 * slots.len() + 4 * j + 2
+    }
+
     /// Integer values that stay, change at the same length or change length from one record to
     /// the next. Some records change a descriptor: an integer's type at the same width, an
     /// integer to NULL, or the payload to binary data, which isn't an element.
     fn vary_values(i: usize, slots: &[RawSlot], bytes: &mut [u8]) {
         use value_ty::*;
-        let Some((payload, values)) = slots.split_last() else {
+        let Some((_, values)) = slots.split_last() else {
             return;
         };
-        let table = values.first().map_or(payload.off, |s| s.off) as usize - 4 * slots.len();
-        let type_at = |j: usize| table + 4 * j + 2;
+        let type_at = |j| type_byte(slots, j);
         let mut retyped = false;
         for (j, s) in values.iter().enumerate() {
             if !matches!(s.ty, INT8..=UINT64 | HEX_INT32 | HEX_INT64) {
@@ -6141,7 +6149,7 @@ mod tests {
                 let mut data = if patched {
                     patched_security_chunk(vary_values)
                 } else {
-                    repeated_system_chunk()
+                    security_big_chunk()
                 };
                 let chunk = data.parse(Arc::new(settings())).unwrap();
                 let n = chunk.iter_raw().count();
@@ -6172,11 +6180,8 @@ mod tests {
     fn a_plan_ends_with_its_record_shape() {
         let mut data = patched_security_chunk(|i, slots, bytes| {
             // Every third record's payload becomes binary data of the same length.
-            if i % 3 == 2
-                && let Some((payload, values)) = slots.split_last()
-            {
-                let table = values.first().map_or(payload.off, |s| s.off) as usize;
-                bytes[table - 4 * slots.len() + 4 * values.len() + 2] = value_ty::BINARY;
+            if i % 3 == 2 && !slots.is_empty() {
+                bytes[type_byte(slots, slots.len() - 1)] = value_ty::BINARY;
             }
         });
         let chunk = data.parse(Arc::new(ParserSettings::default())).unwrap();

@@ -79,18 +79,19 @@ pub(super) struct Plan {
     /// The recorded values before the payload.
     raw: Vec<u8>,
     fields: Vec<Field>,
-    /// The last program that qualified. A program records when it qualifies twice in a row, so
-    /// that records which alternate between templates don't pay for recording each.
+    /// The program of the last instance that ended with a payload and had no plan to replay.
+    /// Instances of other shapes leave it as it is. A program records only when it follows
+    /// itself here, so records that alternate between templates don't pay for recording each.
     seen: usize,
-    /// A program whose recording never reached its payload, which records no more.
+    /// A program whose record rendered without its recording making a plan, such as a payload
+    /// that renders as a value or text longer than [`MAX_TEXT`]. It records no more until
+    /// another program takes its place here.
     refused: usize,
-    /// The program being recorded, until [`Plan::finish`].
+    /// The program being recorded, until [`Plan::finish`] or [`Plan::clear`].
     pending: usize,
-    /// While recording: where the record's output started, where its first value starts, and
-    /// how many bytes its values before the payload have.
+    /// While recording, where the record's output started and where its first value starts.
     origin: usize,
     base: u32,
-    values: u32,
 }
 
 impl Default for Plan {
@@ -108,7 +109,6 @@ impl Default for Plan {
             pending: NONE,
             origin: 0,
             base: 0,
-            values: 0,
         }
     }
 }
@@ -129,9 +129,11 @@ fn count(what: usize) {
 }
 
 impl Plan {
-    /// Drops the plan.
+    /// Drops the plan and any recording. A record that fails while recording leaves its program
+    /// free to record the next.
     pub(super) fn clear(&mut self) {
         self.prog = NONE;
+        self.pending = NONE;
     }
 
     /// The program the plan covers.
@@ -158,6 +160,7 @@ impl Plan {
         }
         let shape = (|| {
             let (payload, before) = slots.split_last()?;
+            // The preflight makes a slot per descriptor, so the length check is only a guard.
             if !payload.is_binxml_payload()
                 || before.len() > MAX_VALUES
                 || descriptors.len() != slots.len()
@@ -207,7 +210,6 @@ impl Plan {
         self.fields.clear();
         self.origin = out.len();
         self.base = base;
-        self.values = values.len() as u32;
         Ok(Start::Recording)
     }
 
@@ -215,7 +217,6 @@ impl Plan {
     pub(super) fn record(
         &mut self,
         s: &RawSlot,
-        data: &[u8],
         from: usize,
         to: usize,
         mode: StringEscapeMode,
@@ -224,13 +225,14 @@ impl Plan {
             return true; // no text, whatever its bytes
         }
         let field = (|| {
-            let off = s.off.checked_sub(self.base)?;
-            if off.checked_add(u32::from(s.len))? > self.values || self.fields.len() >= MAX_VALUES {
+            let off = s.off.checked_sub(self.base)? as usize;
+            let tail = self.raw.get(off..)?;
+            // The cap bounds a template that writes its values more than once.
+            if tail.len() < usize::from(s.len) || self.fields.len() >= MAX_VALUES {
                 return None;
             }
-            // `off` and `values` are at most `MAX_RAW`, so `off + 8` doesn't overflow.
-            let (key, mask) = match data.get(s.off as usize..)?.first_chunk::<8>() {
-                Some(word) if (1..=8).contains(&s.len) && off + 8 <= self.values => (
+            let (key, mask) = match tail.first_chunk::<8>() {
+                Some(word) if (1..=8).contains(&s.len) => (
                     u64::from_le_bytes(*word),
                     u64::MAX >> (64 - 8 * u32::from(s.len)),
                 ),
@@ -309,8 +311,9 @@ impl Plan {
     }
 }
 
-/// A plan that doesn't fit its record, which its checks rule out. The record then renders as
-/// any record that fails the compiled lane does.
+/// A plan that doesn't fit its record, which its checks rule out. This error never reaches a
+/// user. `exec_or_rollback` drops it and the record renders from its tree, as any record that
+/// fails the compiled lane does.
 #[cold]
 pub(super) fn stale() -> EvtxError {
     EvtxError::FailedToCreateRecordModel("compiled prefix does not fit its record")
