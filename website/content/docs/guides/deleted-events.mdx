@@ -3,17 +3,49 @@ title: Deleted and damaged logs
 description: Get records back from cleared logs, chunk slack, disk images and unallocated space.
 ---
 
-An event log is a file of 64 KiB chunks. Windows reuses chunks, and clearing a log resets them without wiping them, so old records stay in the file until new ones are written over them. Chunks also survive outside any file, in unallocated space and in shadow copies. There are two options for getting at them:
+| What you have | What you need | Command |
+| --- | --- | --- |
+| An event log | Old records left in the file | `evtx_dump --recover-records Security.evtx` |
+| Raw bytes | Recovered events | [`evtx_dump --carve disk.raw`](#no-log-file---carve) |
+| A disk image | Reconstructed logs | [`evtx-recover disk.E01 -o logs`](#recover-logs-from-a-disk-image) |
+| Damaged event log | New EVTX files | [`evtx_dump rebuild --from-log Security.evtx -o restored`](#rebuild-event-logs) |
+| A suspicious log | File and chunk headers | `evtx_dump info Security.evtx` |
 
-| Situation | Use |
-| --- | --- |
-| You have the `.evtx`, and want the old records still inside it | `--recover-records` |
-| You have no usable `.evtx`: a disk image, unallocated space, a memory dump, a log with a broken header | `--carve` |
-| A raw image, and you want the old records inside every chunk found in it | `--carve --recover-records` |
-| You want what was carved, or what is left of damaged logs, as `.evtx` files, one set for each log, to open in other tools | `evtx_dump rebuild` |
-| A log looks wrong and you want to see why before parsing it | `evtx_dump info LOG.evtx` |
+## Recover logs from a disk image
+
+<Callout title="Not in a release yet" type="warn">
+`evtx-recover` is a separate tool in the `mft` repository. [Install it from source](/docs/install#disk-image-recovery).
+</Callout>
+
+Start with the image itself. You don't need to extract `Security.evtx` first. The command reads allocated and deleted logs through NTFS, scans the image for surviving records and writes new `.evtx` files and `recover-report.json` in `logs/`. Use a fresh output directory.
+
+```bash
+evtx-recover disk.E01 -o logs > summary.txt
+echo $?
+```
+
+```text
+evtx-recover: incomplete recovery. See recover-report.json for details.
+3
+```
+
+Exit 3 means the tool wrote partial results. Check the summary and the report before using the logs.
+
+```bash
+grep '^Written:' summary.txt
+```
+
+```text
+Written: 87 records (21 from files, 66 from the carve, 16 found by both) in 8 files for 8 logs into logs
+```
+
+This example uses the [9 MiB NTFS test disk](https://github.com/omerbenamram/mft/tree/master/testdata/evtx-recover) converted to E01. The tool wrote 87 records. Sixteen appeared both in files and in the scan, and each counts once. The tool lost two other records. The report shows `recover.incomplete` as `true` and `rebuild.records_lost` as `2`.
+
+`evtx-recover` reads raw, E01, AFF, VMDK, VHD and VHDX images directly. See [the recovery tool's guide](https://github.com/omerbenamram/mft/tree/master/crates/evtx-recover) for the report fields and options.
 
 ## Old records inside a log: `--recover-records`
+
+Windows reuses 64 KiB chunks. Clearing a log resets them, so old records can survive until other data overwrites them.
 
 This is the RDP connection log (`TerminalServices-RemoteConnectionManager/Operational`) from a shadow copy of a machine that had RDP open to the internet. Event 1149 is a successful RDP authentication, with the user and the source address:
 
@@ -45,36 +77,37 @@ In Python it is `PyEvtxParser("RCM.evtx", recover_records=True, skip_errors=True
 
 ## No log file: `--carve`
 
+<Callout title="Not in a release yet" type="warn">
+The compressed chunks in this example need the next release of `evtx`. Earlier versions of `--carve` read the uncompressed chunks.
+</Callout>
+
+To get events you can filter, scan the raw bytes and write one JSON object per line. Add `--recover-records` to search cleared chunks and unused space at the end of each chunk.
+
 ```bash
 evtx_dump --carve -o jsonl disk.raw > carved.jsonl
 ```
 
 ```text
-Carved 41 chunks from disk.raw
+Carved 27 chunks from disk.raw
 ```
-
-`--carve` reads the file from start to end and parses the chunks it finds as one log. A chunk carries its own templates and strings. When chunks have the same header and live records, the carver usually keeps the fuller one. It keeps distinct slack from complete copies and from shorter copies that still contain a whole deleted record. Use `rebuild` to remove duplicate events.
 
 The 2,138,112-byte test image contains `samples/security.evtx` without its file header or its third chunk, followed by the NTFS-compressed `post-Security.evtx`. Random bytes precede and separate the two logs.
 
-The computer and channel in each event determine its log. The computer name in `security.evtx` changes after record 42, so the records appear under two names. A slash in a channel becomes `%4` in the file name.
+`--carve` reads the file from start to end. A chunk carries its own templates and strings. When chunks have the same header and live records, the carver usually keeps the fuller one. It keeps distinct slack from complete copies and from shorter copies that still contain a whole deleted record. Use [`rebuild`](#rebuild-event-logs) to remove duplicate events.
 
-Repeated IDs with different contents can indicate a cleared log or a new installation. The rebuild separates these runs of IDs into generations such as `_gen2`. If different logs would share a file name, the second gets a suffix such as `~2` before the generation number.
-
-Find the gap in the last file with `jq`.
+Count the events by channel.
 
 ```bash
 jq -r '.Event.System.Channel' carved.jsonl | sort | uniq -c
 ```
 
 ```text
-   2261 Security
-   1881 System
+   2304 Security
 ```
 
 Things to know:
 
-- Give it the biggest thing you have: a raw image, the output of `blkls`, a `pagefile.sys`, a memory dump. An E01 has to be mounted or converted to raw first.
+- Use a raw image, the output of `blkls`, a `pagefile.sys` or a memory dump. For an E01, use `evtx-recover` directly or convert it to raw bytes before running `evtx_dump --carve`.
 - The records of all logs come out in one stream, in the order the chunks were found. Split them by `Event.System.Channel`.
 - `-v` prints the offset of each chunk on standard error, for your notes: `21:19:10 [INFO] chunk 0: offset 4096 (0x1000)`.
 - It fails with exit status 1 when it finds no chunks and no records at all.
@@ -85,7 +118,7 @@ Things to know:
 Carving records outside every chunk ships with the next release of `evtx`. Before it, `--carve` skipped them.
 </Callout>
 
-Often only part of a chunk survives: the cluster that held its header was reused, and the records after it were not. `--carve` also looks for records outside every chunk it carved, and parses them too. `damaged.raw` here is a second test image: the same two sample logs in random data, with the first 512 bytes of one Security chunk and the first 4 KiB of one Application chunk overwritten.
+Often only part of a chunk survives: the cluster that held its header was reused, and the records after it were not. `--carve` also looks for records outside every chunk it carved, and parses them too. `damaged.raw` contains Security and Application logs in random data. The first 512 bytes of one Security chunk and the first 4 KiB of one Application chunk were overwritten.
 
 ```bash
 evtx_dump --carve -o jsonl damaged.raw > carved.jsonl
@@ -186,7 +219,7 @@ evtx_dump --carve -o jsonl ntfs.raw > carved.jsonl
 Carved 41 chunks from ntfs.raw
 ```
 
-`ntfs.raw` here is a 16 MB NTFS volume with 4 KiB clusters, made with `mkntfs` and `ntfs-3g`, whose `Windows\System32\winevt\Logs` folder is compressed and holds the same two sample logs. They take 872 KiB of the volume, compressed from 3.3 MB, and all 4,142 records come back. Before this, `--carve` found no chunks in it.
+`ntfs.raw` here is a 16 MB NTFS volume with 4 KiB clusters, made with `mkntfs` and `ntfs-3g`, whose `Windows\System32\winevt\Logs` folder is compressed and holds `samples/security.evtx` and `samples/system.evtx`. They take 872 KiB of the volume, compressed from 3.3 MB, and all 4,142 records come back. Before this, `--carve` found no chunks in it.
 
 ```bash
 jq -r '.Event.System.Channel' carved.jsonl | sort | uniq -c
@@ -239,39 +272,58 @@ jq -r '.Event.System.Channel' carved.jsonl | sort | uniq -c
 - A chunk put together comes out up to its free space, without its slack, so `--recover-records` finds no old records after its records. Its records come out once: its cut copies, wherever they are, and the records found outside every chunk that are in its pieces are dropped.
 - The search has a budget that grows with the input, so a carve of a crafted input still takes time in proportion to its size. On a 2 GiB test image without compressed logs, `--carve` took 0.62 s before and after, with the same output; on a 256 MB one, it ran 2% more instructions.
 
-### Rebuild event logs
+## Rebuild event logs
 
 <Callout title="Not in a release yet" type="warn">
-The next release of `evtx` adds `evtx_dump rebuild`.
+`evtx` 0.17 adds `evtx_dump rebuild`.
 </Callout>
 
-Use `rebuild` when the next tool needs EVTX files. For a raw image, give it `--carve` and an output directory. It searches for chunks, isolated records and template manifests in one scan. Add `--recover-records` to include records from cleared chunks and slack.
+Use `rebuild` when the next tool needs `.evtx` files. Give each input a flag. You can use either flag alone, repeat it or combine both. The command leaves your inputs alone and writes new files to the directory named by `-o`.
 
-Work from a stable copy. If the CRC32 of a whole chunk changes between reads, records that need the second read count as lost, even when only slack changed.
+- `--from-log FILE` reads an EVTX file at its normal chunk offsets, even if its file header is damaged.
+- `--from-raw SOURCE` scans raw bytes for chunks, isolated records and provider templates. For a container such as E01, use [`evtx-recover`](#recover-logs-from-a-disk-image).
+
+Add `--recover-records` to include records from cleared chunks and slack. Work from a stable copy. If a chunk's CRC32 changes between reads, the report counts records that need the second read as lost.
+
+### Rebuild a single file
+
+Here `Security.evtx` is a copy of `samples/security.evtx`. The computer was renamed after record 42, so one input produces two files in `restored/`.
 
 ```bash
-evtx_dump rebuild --carve disk.raw -o logs
+evtx_dump rebuild --from-log Security.evtx -o restored
+```
+
+```text
+Rebuilt 2 logs as 2 files in restored (report: restored/rebuild-report.json)
+  Security_37L4247F27-25.evtx: 42 records, IDs 1 to 42 (2016-07-08 18:12:51 to 2016-07-08 18:14:59 UTC), no IDs missing; 42 in chunks
+  Security_WIN-03DLIIOFRRA.evtx: 2219 records, IDs 43 to 2261 (2016-07-08 18:15:19 to 2017-04-14 01:21:10 UTC), no IDs missing; 2219 in chunks
+```
+
+### Rebuild from raw bytes
+
+Use the same `disk.raw` as in the [carving example](#no-log-file---carve). This time the recovered events go into EVTX files in `carved/`.
+
+```bash
+evtx_dump rebuild --from-raw disk.raw -o carved
 ```
 
 ```text
 Carved 27 chunks from disk.raw
-Rebuilt 3 logs as 4 files in logs (report: logs/rebuild-report.json)
+Rebuilt 3 logs as 4 files in carved (report: carved/rebuild-report.json)
   Security_37L4247F27-25.evtx: 42 records, IDs 1 to 42 (2016-07-08 18:12:51 to 2016-07-08 18:14:59 UTC), no IDs missing; 42 in chunks
   Security_37L4247F27-25_gen2.evtx: 38 records, IDs 1 to 38 (2017-12-13 14:48:10 to 2017-12-13 14:49:47 UTC), no IDs missing; 38 in compressed chunks
   Security_John-PC.evtx: 88 records, IDs 39 to 126 (2017-12-13 14:50:02 to 2017-12-13 15:12:27 UTC), no IDs missing; 88 in compressed chunks
   Security_WIN-03DLIIOFRRA.evtx: 2136 records, IDs 43 to 2261 (2016-07-08 18:15:19 to 2017-04-14 01:21:10 UTC), 83 IDs missing in 1 gap; 2136 in chunks
 ```
 
-`disk.raw` here is a third test image, of 2.1 MB: the chunks of `security.evtx` without its file header and without its third chunk, and, after them, the NTFS-compressed copy of `post-Security.evtx`, with random data before and between them. The records are not printed: they are in the files.
-
-A log is the records of one computer and one channel, as the `System` element of each record names them. A file is named after both, and a `/` in a channel name becomes `%4`, as Windows writes it: `Microsoft-Windows-CAPI2%4Operational_WIN-M5327EF98B9.evtx`. The Security log of `security.evtx` comes out as two files because the computer was renamed after record 42.
+A log is the records of one computer and one channel, as the `System` element of each record names them. A file is named after both, and a `/` in a channel name becomes `%4`, as Windows writes it: `Microsoft-Windows-CAPI2%4Operational_WIN-M5327EF98B9.evtx`.
 
 When the same record IDs of one log turn up twice with other records, the log was cleared or the computer was set up again, and the two runs of IDs are two logs: one file can't hold both. Each comes out as a file of its own, numbered by time: the first keeps the log's name, and later ones get `_gen2`, `_gen3` and on. `Security_37L4247F27-25.evtx` and `Security_37L4247F27-25_gen2.evtx` above are two installations that both called themselves `37L4247F27-25`. A record found twice, the same in both places, is written once. Two records with the same ID and different contents are never merged or dropped. When two logs would get the same file name, such as computers `PC` and `pc`, the second log's files all get `~2` before `_gen` and `_part`: `Security_pc~2.evtx`.
 
 `rebuild-report.json` says what each file holds, and where the gaps are:
 
 ```bash
-jq '.logs[].files[] | select(.file_name == "Security_WIN-03DLIIOFRRA.evtx") | .missing' logs/rebuild-report.json
+jq '.logs[].files[] | select(.file_name == "Security_WIN-03DLIIOFRRA.evtx") | .missing' carved/rebuild-report.json
 ```
 
 ```json
@@ -297,7 +349,7 @@ IDs 178 through 260 belonged to the missing chunk. The adjacent timestamps come 
 Check what each input contributed.
 
 ```bash
-jq 'del(.logs)' logs/rebuild-report.json
+jq 'del(.logs)' carved/rebuild-report.json
 ```
 
 ```json
@@ -331,19 +383,19 @@ jq 'del(.logs)' logs/rebuild-report.json
 }
 ```
 
-On a completed run, `records` equals `written` plus `duplicates` plus the losses for that input. A carve also reports unreadable source bytes. An EVTX input reports whether the file header was damaged.
+On a completed run, `records` equals `written` plus `duplicates` plus the losses for that input. A `--from-raw` input has `"kind": "carve"` and reports unreadable source bytes. A `--from-log` input has `"kind": "evtx"` and reports whether the file header was damaged.
 
-#### Combine files and carves
+### Fill a gap with a separately collected log
 
-Add `samples/security.evtx` as `Security.evtx` to fill the gap. The example reuses the directory from the previous step, so it explicitly allows replacement. Use a new directory to keep both results.
+Add the intact log alongside the raw bytes. Use a new directory so you can compare the results.
 
 ```bash
-evtx_dump rebuild Security.evtx --carve disk.raw -o logs --overwrite
+evtx_dump rebuild --from-log Security.evtx --from-raw disk.raw -o combined
 ```
 
 ```text
 Carved 27 chunks from disk.raw
-Rebuilt 3 logs as 4 files in logs (report: logs/rebuild-report.json)
+Rebuilt 3 logs as 4 files in combined (report: combined/rebuild-report.json)
   Security_37L4247F27-25.evtx: 42 records, IDs 1 to 42 (2016-07-08 18:12:51 to 2016-07-08 18:14:59 UTC), no IDs missing; 42 in chunks
   Security_37L4247F27-25_gen2.evtx: 38 records, IDs 1 to 38 (2017-12-13 14:48:10 to 2017-12-13 14:49:47 UTC), no IDs missing; 38 in compressed chunks
   Security_John-PC.evtx: 88 records, IDs 39 to 126 (2017-12-13 14:50:02 to 2017-12-13 15:12:27 UTC), no IDs missing; 88 in compressed chunks
@@ -354,7 +406,7 @@ Dropped 2178 duplicate records
 The intact file supplied the 83 missing records. The rebuild also identified 2,178 copies. `found_in` counts distinct records seen in each kind of input. `from_inputs` tells you which inputs supplied the written copies.
 
 ```bash
-jq -c '.logs[].files[] | {file_name, found_in}' logs/rebuild-report.json
+jq -c '.logs[].files[] | {file_name, found_in}' combined/rebuild-report.json
 ```
 
 ```text
@@ -364,7 +416,24 @@ jq -c '.logs[].files[] | {file_name, found_in}' logs/rebuild-report.json
 {"file_name":"Security_WIN-03DLIIOFRRA.evtx","found_in":{"evtx_only":83,"carve_only":0,"both":2136}}
 ```
 
-#### Interpret the results
+### Combine several logs and raw sources
+
+Here we add `samples/system.evtx` as `System.evtx` and a small simulated memory dump. The dump contains the chunk of `samples/new-user-security.evtx` between two blocks of random bytes. To see what each input contributed, print the source name, the number of records written and the duplicates dropped.
+
+```bash
+evtx_dump rebuild --from-log Security.evtx --from-log System.evtx \
+  --from-raw disk.raw --from-raw memory.dmp -o merged --json 2>rebuild.log |
+  jq -r '.inputs[] | [.label, .written, .duplicates] | @tsv'
+```
+
+```text
+Security.evtx	2261	0
+System.evtx	1881	0
+disk.raw	126	2178
+memory.dmp	4	0
+```
+
+### Interpret the results
 
 - Each file has fresh file and chunk headers, string and template tables and checksums. The rebuild preserves the event IDs, timestamps and rendered contents. It cannot preserve original byte positions or Windows log settings. Keep the source and report. We checked the example files with `evtx_dump info`. We have not tested them in Event Viewer.
 - `sources` counts records from regular chunks, compressed chunks, recovered areas (`slack`) and isolated records (`lone_record`). To inspect physical offsets and extents, run with `-v`.
@@ -372,9 +441,9 @@ jq -c '.logs[].files[] | {file_name, found_in}' logs/rebuild-report.json
 - The rebuild distinguishes 4,096 named logs by default. Larger batches allow one name per input up to 16,384. `past_log_limit` counts records grouped under the unknown log beyond that limit. Check `losses.over_file_limit` for records that could not fit in any generation.
 - The same inputs and options give the same files across runs and worker counts. Use stable inputs. The rebuild reads them twice and keeps a 48-byte index entry per record and up to 32 MiB of source chunks.
 
-#### Run without prompts
+### Run without prompts
 
-Repeat `--carve SOURCE` for additional raw sources. Use `-` once to read an EVTX file or a raw source from stdin. A damaged EVTX file header can still leave readable chunks at their usual offsets. `--wevt-cache` supplies extra templates for a carve. `--validate-checksums` skips input chunks with bad checksums.
+Use `--from-log -` or `--from-raw -` once to read from stdin. `--wevt-cache` supplies extra templates and requires a `--from-raw` input. `--validate-checksums` skips input chunks with bad checksums.
 
 A conflict with the report or a log stops the run unless you use `--overwrite`. The command never prompts. It protects input files, hard links to them and the cache. Unrelated files remain in place, so use the report to identify this run's output. Only completed files get their final names. Use a directory you control because another writer could replace an existing file between the final check and rename.
 

@@ -6,7 +6,7 @@ use std::io::{self, BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use clap::{Arg, ArgAction, ArgMatches, Command};
+use clap::{Arg, ArgAction, ArgGroup, ArgMatches, Command};
 use indoc::indoc;
 
 use evtx::carve::CarvedEvtx;
@@ -25,10 +25,12 @@ pub fn command() -> Command {
         .about("Rebuild Windows event logs from EVTX files and raw data")
         .long_about(indoc!(
             "
-            Rebuild Windows event logs from EVTX files and raw data. Give EVTX files as
-            inputs and use --carve for each raw source. The rebuild reads chunks even if
-            the EVTX file header is damaged. If an input cannot be read, the others continue.
-            Use - once for stdin, as an EVTX input or as a raw source after --carve.
+            Rebuild Windows event logs from EVTX files and raw data. Use --from-log for
+            each EVTX file and --from-raw for each raw source. You can mix the two options
+            and repeat either one. Use - once with either option to read from stdin.
+
+            Rebuild reads chunks even if the EVTX file header is damaged. If one input
+            cannot be read, the others continue.
 
             Each computer and channel gets its own log, such as Security_PC1.evtx.
             Repeated IDs with different contents start new generations (_gen2, _gen3, ...).
@@ -38,21 +40,35 @@ pub fn command() -> Command {
             report lists missing IDs, sources, duplicates and losses. Exit status is 0 for
             a complete run, 3 for partial results, 1 for a fatal error and 2 for usage."
         ))
-        .arg(
-            Arg::new("input")
-                .value_name("INPUT")
-                .action(ArgAction::Append)
-                .value_parser(clap::value_parser!(PathBuf))
-                .required_unless_present("carve")
-                .help("An EVTX file, which can be damaged. Can be given more than once."),
+        .after_help(indoc!(
+            "
+            Examples:
+              evtx_dump rebuild --from-log Security.evtx -o logs
+              evtx_dump rebuild --from-raw disk.raw -o logs
+              evtx_dump rebuild --from-log System.evtx --from-log Security.evtx -o logs
+              evtx_dump rebuild --from-log Security.evtx --from-raw disk.raw -o logs"
+        ))
+        .group(
+            ArgGroup::new("inputs")
+                .args(["from-log", "from-raw"])
+                .required(true)
+                .multiple(true),
         )
         .arg(
-            Arg::new("carve")
-                .long("carve")
+            Arg::new("from-log")
+                .long("from-log")
+                .value_name("FILE")
+                .action(ArgAction::Append)
+                .value_parser(clap::value_parser!(PathBuf))
+                .help("Read an EVTX file, even if damaged. Repeat for each log."),
+        )
+        .arg(
+            Arg::new("from-raw")
+                .long("from-raw")
                 .value_name("SOURCE")
                 .action(ArgAction::Append)
                 .value_parser(clap::value_parser!(PathBuf))
-                .help("Scan a raw source for chunks, lone records and template manifests. Repeat for each source."),
+                .help("Scan raw bytes for chunks, lone records and provider templates. Repeat for each source."),
         )
         .arg(
             Arg::new("output")
@@ -81,15 +97,21 @@ pub fn command() -> Command {
                 .long("wevt-cache")
                 .value_name("WEVTCACHE")
                 .value_parser(clap::value_parser!(PathBuf))
-                .requires("carve")
-                .help("A WEVT template cache file (`.wevtcache`) in which --carve looks for the templates of records outside every chunk."),
+                .requires("from-raw")
+                .help("Use this WEVT template cache (.wevtcache) for records found outside chunks. Requires --from-raw."),
         )
 }
 
 pub fn run(matches: &ArgMatches) -> Result<()> {
     init_logging(verbosity(matches));
-    let evtx_paths = matches.get_many::<PathBuf>("input").into_iter().flatten();
-    let carve_paths = matches.get_many::<PathBuf>("carve").into_iter().flatten();
+    let evtx_paths = matches
+        .get_many::<PathBuf>("from-log")
+        .into_iter()
+        .flatten();
+    let carve_paths = matches
+        .get_many::<PathBuf>("from-raw")
+        .into_iter()
+        .flatten();
     let wevt_cache_path = matches.get_one::<PathBuf>("wevt-cache");
     let dir = matches.get_one::<PathBuf>("output").expect("required");
     if evtx_paths
@@ -101,7 +123,7 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
     {
         clap::Error::raw(
             clap::error::ErrorKind::ArgumentConflict,
-            "Use stdin only once, as an EVTX input or with --carve.\n",
+            "Use stdin only once, with --from-log - or --from-raw -.\n",
         )
         .exit();
     }
