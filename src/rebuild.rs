@@ -1043,7 +1043,9 @@ pub struct Rebuild<'a> {
 
 impl Default for Rebuild<'_> {
     fn default() -> Self {
-        let settings = ParserSettings::default();
+        // Rebuild renders XML only to check records and compare copies.
+        // Leave out indentation so we do not hash formatting whitespace.
+        let settings = ParserSettings::default().indent(false);
         #[cfg(feature = "multithreading")]
         let settings = settings.num_threads(0);
         Self {
@@ -3217,10 +3219,13 @@ mod tests {
             computer: format!("host-{id}"),
             channel: "Security".into(),
         };
+        assert_eq!(index.log(name(0)), 0);
         let unknown = index.unknown_log();
-        for id in 0..5_000 {
-            assert_ne!(index.log(name(id)), unknown, "host-{id}");
+        assert_eq!(unknown, 1);
+        for id in 1..5_000 {
+            assert_eq!(index.log(name(id)), id + 1);
         }
+        assert_eq!(index.log_count(), 5_001);
         assert_eq!(index.log(name(5_000)), unknown);
         assert_ne!(index.log(name(4_999)), unknown);
     }

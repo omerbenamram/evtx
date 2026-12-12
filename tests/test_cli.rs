@@ -90,6 +90,9 @@ fn subcommands_never_ignore_dump_arguments() {
             .output()
             .unwrap();
         assert_eq!(result.status.code(), Some(2), "{args:?}");
+        if args.get(1) == Some(&"info") {
+            assert!(String::from_utf8_lossy(&result.stderr).contains("Put 'info' first"));
+        }
         assert!(result.stdout.is_empty());
     }
 }

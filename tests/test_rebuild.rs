@@ -2426,6 +2426,10 @@ fn rebuild_reports_a_cut_off_chunk_header_but_not_unrelated_trailing_bytes() {
         (&log[EVTX_FILE_HEADER_SIZE..][..511], 1),
     ] {
         let report = rebuild_evtx([complete, tail].concat())
+            .evtx(EvtxInput::from_reader(
+                "empty",
+                Cursor::new(log[..EVTX_FILE_HEADER_SIZE].to_vec()),
+            ))
             .write_to_memory()
             .unwrap()
             .report;
@@ -2433,7 +2437,22 @@ fn rebuild_reports_a_cut_off_chunk_header_but_not_unrelated_trailing_bytes() {
         check_balance(&report);
         assert_eq!(input.written, 4);
         assert_eq!(input.unreadable_chunks, unreadable, "{input:?}");
+        assert_eq!(report.inputs[1].unreadable_chunks, 0);
+        assert!(report.inputs[1].error.is_none());
         assert_eq!(report.is_incomplete(), unreadable != 0);
+    }
+}
+
+#[test]
+fn a_short_file_header_with_no_chunk_is_not_a_clean_empty_log() {
+    let log = sample("new-user-security.evtx");
+    for len in [128, EVTX_FILE_HEADER_SIZE - 1] {
+        let report = rebuild_evtx(log[..len].to_vec())
+            .write_to_memory()
+            .unwrap()
+            .report;
+        assert!(report.inputs[0].error.is_some());
+        assert!(report.is_incomplete());
     }
 }
 
