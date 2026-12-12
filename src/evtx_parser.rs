@@ -20,7 +20,6 @@ use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 use crate::EvtxRecord;
-use std::cmp::max;
 use std::fmt;
 use std::fmt::Debug;
 use std::iter::Iterator;
@@ -339,7 +338,7 @@ where
     T: Send + 'static,
     P: Send + 'static,
 {
-    let num_threads = max(settings.num_threads, 1);
+    let schedule = Arc::clone(&settings);
     let validate_checksums = settings.validate_checksums;
     let program_store = Arc::new(crate::binxml::compiled::ProgramStore::default());
     // Parse chunk `chunk_number` into the reused arena of `scratch` and build its payload.
@@ -375,7 +374,6 @@ where
             }
         };
 
-    let max_in_flight = num_threads * 2;
     // Recycle each buffer and arena when its batch is yielded. The pool needs
     // at most one pair per chunk in flight.
     let mut pool: Vec<Scratch> = Vec::new();
@@ -394,22 +392,29 @@ where
     let mut exhausted = false;
 
     std::iter::from_fn(move || {
-        if num_threads == 1 {
-            // Single-threaded: process inline; a cross-thread round-trip per
-            // chunk costs ~3% wall time for no benefit.
-            let mut scratch = pool.pop().unwrap_or_default();
-            let (chunk_res, chunk_number, tag) = chunks.next_numbered(&mut scratch.data)?;
-            let batch = work(chunk_res, chunk_number, tag, scratch);
-            pool.push(batch.scratch);
-            return Some(batch.payload);
-        }
-        let (tx, rx) = channel.get_or_insert_with(
-            std::sync::mpsc::channel::<(u64, std::thread::Result<ChunkBatch<Option<P>>>)>,
-        );
+        // A caller can move an iterator into a Rayon worker between calls to next().
+        // Stop queuing work there and finish earlier batches in order before reading inline.
+        let num_threads = schedule.worker_count();
+        let max_in_flight = num_threads.saturating_mul(2);
         loop {
+            if in_flight == 0 {
+                if exhausted {
+                    return None;
+                }
+                if num_threads == 1 {
+                    let mut scratch = pool.pop().unwrap_or_default();
+                    let (chunk_res, chunk_number, tag) = chunks.next_numbered(&mut scratch.data)?;
+                    let batch = work(chunk_res, chunk_number, tag, scratch);
+                    pool.push(batch.scratch);
+                    return Some(batch.payload);
+                }
+            }
+            let (tx, rx) = channel.get_or_insert_with(
+                std::sync::mpsc::channel::<(u64, std::thread::Result<ChunkBatch<Option<P>>>)>,
+            );
             // Keep the pipeline full. The consumer thread walks the chunks and reads
             // those that workers don't; parsing + serialization go to the rayon pool.
-            while !exhausted && in_flight < max_in_flight {
+            while num_threads > 1 && !exhausted && in_flight < max_in_flight {
                 let mut scratch = pool.pop().unwrap_or_default();
                 let (source, chunk_number, tag) = if let Some((file, number, tag)) =
                     chunks.claim_whole_chunk()
@@ -463,16 +468,29 @@ where
                 }
             }
 
-            if in_flight == 0 && exhausted {
+            if in_flight == 0 {
                 return None;
             }
 
-            match rx.recv() {
-                Ok((seq, batch)) => {
-                    reorder.insert(seq, batch);
+            // Only an iterator moved mid-stream can have outstanding work here on a
+            // Rayon thread. Help the pool finish it instead of blocking its last worker.
+            #[cfg(feature = "multithreading")]
+            if num_threads == 1 {
+                match rx.try_recv() {
+                    Ok((seq, batch)) => {
+                        reorder.insert(seq, batch);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        if rayon::yield_now() == Some(rayon::Yield::Idle) {
+                            std::thread::yield_now();
+                        }
+                    }
+                    Err(_) => return None,
                 }
-                Err(_) => return None,
+                continue;
             }
+            let (seq, batch) = rx.recv().ok()?;
+            reorder.insert(seq, batch);
         }
     })
 }
@@ -861,7 +879,7 @@ impl PartialEq for ParserSettings {
 impl Default for ParserSettings {
     fn default() -> Self {
         ParserSettings {
-            num_threads: 0,
+            num_threads: 1,
             validate_checksums: false,
             separate_json_attributes: false,
             indent: true,
@@ -881,26 +899,34 @@ impl ParserSettings {
         ParserSettings::default()
     }
 
-    /// Sets the number of worker threads.
-    /// `0` will let rayon decide.
+    /// Sets the parallelism for parsing chunks. By default the caller parses each
+    /// chunk itself (`1`). Zero uses the size of the shared Rayon pool. Values above
+    /// one queue up to twice that many chunks without resizing the pool.
     ///
-    #[cfg(feature = "multithreading")]
+    /// Inside a Rayon worker or without the `multithreading` feature, the caller
+    /// always parses chunks itself.
     pub fn num_threads(mut self, num_threads: usize) -> Self {
-        self.num_threads = if num_threads == 0 {
-            rayon::current_num_threads()
+        if cfg!(feature = "multithreading") {
+            self.num_threads = num_threads;
         } else {
-            num_threads
-        };
+            warn!(
+                "Setting num_threads has no effect when compiling without multithreading support."
+            );
+        }
         self
     }
 
-    /// Does nothing and emits a warning when complied without multithreading.
-    #[cfg(not(feature = "multithreading"))]
-    pub fn num_threads(mut self, _num_threads: usize) -> Self {
-        warn!("Setting num_threads has no effect when compiling without multithreading support.");
-
-        self.num_threads = 1;
-        self
+    // Resolve zero only when reading. Setting one must never start the Rayon pool.
+    // A worker waiting for chunks queued on its own pool can starve all its peers.
+    pub(crate) fn worker_count(&self) -> usize {
+        #[cfg(feature = "multithreading")]
+        if self.num_threads != 1 && rayon::current_thread_index().is_none() {
+            return match self.num_threads {
+                0 => rayon::current_num_threads(),
+                n => n,
+            };
+        }
+        1
     }
 
     /// Sets the [`AnsiCodec`] used to decode ANSI strings.
@@ -2007,6 +2033,22 @@ mod tests {
             with(Some(Arc::new(WevtCache::new())))
         );
         assert_ne!(with(Some(cache)), with(None));
+    }
+
+    #[test]
+    fn parser_defaults_to_one_worker() {
+        let settings = ParserSettings::new();
+        assert_eq!(settings.worker_count(), 1);
+        assert_eq!(settings.clone().num_threads(1).worker_count(), 1);
+        #[cfg(feature = "multithreading")]
+        assert_eq!(
+            settings.num_threads(0).worker_count(),
+            rayon::current_num_threads()
+        );
+        #[cfg(not(feature = "multithreading"))]
+        for threads in [0, 3] {
+            assert_eq!(settings.clone().num_threads(threads).worker_count(), 1);
+        }
     }
 
     #[test]

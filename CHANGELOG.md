@@ -309,8 +309,11 @@ and this project adheres to
 - A fatal error now marks the saved `rebuild-report.json` as incomplete even when
   the rebuild stopped before it could count any losses. The command still exits with 1.
 - `Rebuild::new()` and `Rebuild::default()` now use the same automatic parallelism as
-  `.threads(0)`. Inside a Rayon worker, a rebuild parses chunks on that worker so several
-  rebuilds cannot leave the whole pool waiting for work queued on the same pool.
+  `.threads(0)`. `EvtxParser` still defaults to one thread. Explicitly setting
+  `.num_threads(0)` selects automatic parallelism when iteration starts.
+- Inside Rayon, `EvtxParser`, `CarvedEvtx` and `Rebuild` now parse chunks on the
+  calling worker. Concurrent readers can finish even when they occupy every worker
+  in the pool. The `multithreading` feature now requires Rayon 1.7 or later.
 - With `recover_records` enabled, the record iterators now look for records inside a
   recovered record that failed to render, as `evtx_dump` and rebuild already do. They
   also resume scanning after a failed string or JSON conversion or an error from a

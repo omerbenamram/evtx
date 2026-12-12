@@ -1146,7 +1146,6 @@ impl<'a> Input<'a> {
 /// }
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-#[derive(Default)]
 pub struct Rebuild<'a> {
     inputs: Vec<Input<'a>>,
     /// How the parser reads the inputs. Only the options that `Rebuild` sets differ from the
@@ -1154,6 +1153,19 @@ pub struct Rebuild<'a> {
     /// presentation setting.
     settings: ParserSettings,
     chunk_provenance: bool,
+}
+
+impl Default for Rebuild<'_> {
+    fn default() -> Self {
+        let settings = ParserSettings::default();
+        #[cfg(feature = "multithreading")]
+        let settings = settings.num_threads(0);
+        Self {
+            inputs: Vec::new(),
+            settings,
+            chunk_provenance: false,
+        }
+    }
 }
 
 impl fmt::Debug for Rebuild<'_> {
@@ -2112,19 +2124,6 @@ fn error_chain(err: &dyn std::error::Error) -> String {
     text
 }
 
-// Resolve the default only when parsing starts. A caller that sets one thread never has
-// to start Rayon's pool. Inside Rayon, blocking on the pipeline could leave every worker
-// waiting for tasks queued on the same pool.
-#[cfg(feature = "multithreading")]
-fn rebuild_parallelism(settings: ParserSettings) -> ParserSettings {
-    let threads = if rayon::current_thread_index().is_some() {
-        1
-    } else {
-        settings.get_num_threads()
-    };
-    settings.num_threads(threads)
-}
-
 /// The first read of each input: each record's log, ID, timestamp, hash and place. One
 /// pipeline reads all the inputs, so that their chunks are parsed in parallel and share the
 /// templates compiled. Returns up to `max_seeds` of the chunks of lone records read, to be read
@@ -2147,8 +2146,6 @@ fn index_inputs(
     };
     // One key for every thread and input, so that copies hash the same; another for each run.
     let key = std::hash::RandomState::new();
-    #[cfg(feature = "multithreading")]
-    let settings = rebuild_parallelism(settings);
     let chunks = chunk_pipeline_over(
         Arc::new(settings),
         |buffer: &mut Vec<u8>| read.next_chunk(buffer),
@@ -3561,8 +3558,7 @@ mod tests {
     #[test]
     #[cfg(feature = "multithreading")]
     fn a_rebuild_defaults_to_the_pool_size_and_runs_inline_inside_rayon() {
-        let threads =
-            |rebuild: Rebuild<'_>| rebuild_parallelism(rebuild.settings).get_num_threads();
+        let threads = |rebuild: Rebuild<'_>| rebuild.settings.worker_count();
         assert_eq!(threads(Rebuild::new()), rayon::current_num_threads());
         assert_eq!(
             threads(Rebuild::default()),
