@@ -83,18 +83,26 @@ impl<'a> Utf16LeSlice<'a> {
         // character. A NUL is kept, as the decoder below keeps it.
         let (units, tail) = self.as_bytes().as_chunks::<2>();
         if tail.is_empty()
-            && units
-                .iter()
-                .fold(0u16, |acc, unit| acc | u16::from_le_bytes(*unit))
-                < 0x80
+            && let Some(text) = ascii_string(units)
         {
-            return String::from_utf8(units.iter().map(|&[low, _]| low).collect())
-                .map_err(|_| Utf16LeDecodeError::InvalidData);
+            return Ok(text);
         }
         let mut out = String::with_capacity(self.as_bytes().len() / 2);
         decode_utf16le(self.as_bytes(), false, |ch| out.push(ch))?;
         Ok(out)
     }
+}
+
+/// Keep NULs here. Each caller decides whether a NUL ends its string.
+#[inline]
+fn ascii_string(units: &[[u8; 2]]) -> Option<String> {
+    let bits = units
+        .iter()
+        .fold(0u16, |acc, unit| acc | u16::from_le_bytes(*unit));
+    if bits >= 0x80 {
+        return None;
+    }
+    String::from_utf8(units.iter().map(|&[low, _]| low).collect()).ok()
 }
 
 /// The one UTF-16LE decoder: push each char of `bytes` (stopping at the first
@@ -159,12 +167,7 @@ pub(crate) fn decode_utf16le_lossy_z(bytes: &[u8]) -> String {
     if units.is_empty() {
         return String::new();
     }
-    let bits = units
-        .iter()
-        .fold(0u16, |acc, unit| acc | u16::from_le_bytes(*unit));
-    if bits < 0x80 {
-        let mut text =
-            String::from_utf8(units.iter().map(|&[low, _]| low).collect()).expect("ASCII");
+    if let Some(mut text) = ascii_string(units) {
         if let Some(nul) = text.find('\0') {
             text.truncate(nul);
         }

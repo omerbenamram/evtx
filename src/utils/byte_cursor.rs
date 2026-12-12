@@ -201,7 +201,7 @@ impl<'a> ByteCursor<'a> {
 
     /// Read a length-prefixed UTF-16LE string and decode it into UTF-8.
     ///
-    /// This is intended for legacy paths that still require owned `String` values.
+    /// Use this for owned strings, such as the names in a chunk’s string table.
     #[inline(always)]
     pub(crate) fn len_prefixed_utf16_string_utf8(
         &mut self,
