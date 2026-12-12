@@ -166,7 +166,7 @@ impl<'a> EvtxRecord<'a> {
     /// instead. The chunk's render budget pays for it (see `ChunkBudget`).
     pub(crate) fn render_into(&self, json: bool, data: &mut Vec<u8>) -> Result<()> {
         let settings = &self.chunk.settings;
-        let needs_tree = settings.get_mta().is_some() || settings.needs_tree_for_strings();
+        let needs_tree = settings.record_needs_tree();
         let chunk_budget = &self.chunk.render_budget;
         chunk_budget.render(self.nodes, data, |budget, data| {
             let mut tree = match &self.content {

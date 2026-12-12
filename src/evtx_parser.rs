@@ -3,7 +3,7 @@ use crate::err::{ChunkError, EvtxError, InputError, Result};
 use crate::AnsiCodec;
 use crate::binxml::compiled::{
     ChunkBudget, CompiledRenderer, JsonProgram, MAX_RENDER_NODES, ProgramCache, StoredProgram,
-    XmlProgram, try_render_compiled,
+    XmlProgram, try_render_cached, try_render_compiled,
 };
 use crate::evtx_chunk::{
     EVTX_CHUNK_HEADER_SIZE, EvtxChunk, EvtxChunkData, EvtxChunkHeader, RawRecord,
@@ -118,7 +118,8 @@ impl RenderedChunk {
 
 /// Use the same compiled programs as `EvtxRecord::render_into`. With no
 /// template cache this can only render a complete instance of known
-/// templates. On a miss the iterator will decode this record as usual.
+/// templates. On a miss the iterator will decode this record as usual. An
+/// error, such as output past the record's limit, is the record's error.
 fn render_cached_record<'a>(
     chunk: &'a EvtxChunk<'a>,
     raw: &RawRecord<'a>,
@@ -129,12 +130,8 @@ fn render_cached_record<'a>(
     let result = chunk
         .render_budget
         .render(MAX_RENDER_NODES, &mut data, |budget, out| {
-            let mut programs = chunk.render_caches.borrow_mut();
-            if json {
-                try_render_compiled(raw, chunk, None, &mut programs.json, renderer, budget, out)
-            } else {
-                try_render_compiled(raw, chunk, None, &mut programs.xml, renderer, budget, out)
-            }
+            let caches = &mut chunk.render_caches.borrow_mut();
+            try_render_cached(raw, chunk, caches, json, renderer, budget, out)
         });
     let id = raw.event_record_id;
     match result {
@@ -566,6 +563,14 @@ impl ParserSettings {
         false
     }
 
+    /// Whether the record API must render records from their tree: it adds the `RenderingInfo`
+    /// of an `.MTA` file or a message catalog to the tree. The chunk renderer splices the `.MTA`
+    /// part into compiled output instead (see `try_render_compiled`), so it checks only
+    /// [`Self::needs_tree_for_strings`].
+    pub(crate) fn record_needs_tree(&self) -> bool {
+        self.get_mta().is_some() || self.needs_tree_for_strings()
+    }
+
     /// Adds the `RenderingInfo` element of the `.MTA` file, then of the message catalog, to a
     /// record's tree.
     pub(crate) fn add_rendering_info<'a>(
@@ -966,15 +971,8 @@ impl<T: ReadSeek> EvtxParser<T> {
             |err| vec![Err(err)],
             move |chunk| {
                 let mut f = f.clone();
-                chunk
-                    .iter()
-                    .filter_map(|record| {
-                        let recovered = record.as_ref().is_ok_and(|r| r.recovered);
-                        let out = f(record);
-                        // Carved hits that fail to render are noise, like ones that fail to build.
-                        (!recovered || out.is_ok()).then_some(out)
-                    })
-                    .collect()
+                let mut records = chunk.iter();
+                std::iter::from_fn(|| records.next_with(|_, _| None, &mut f)).collect()
             },
         )
         .flatten()
@@ -1030,8 +1028,7 @@ impl<T: ReadSeek> EvtxParser<T> {
             |err| vec![Err(err)],
             move |chunk| {
                 let settings = &chunk.settings;
-                let use_programs = settings.get_mta().is_none()
-                    && !settings.needs_tree_for_strings()
+                let use_programs = !settings.record_needs_tree()
                     && (!json || !settings.should_separate_json_attributes());
                 let mut renderer = use_programs.then(CompiledRenderer::default);
                 let mut iter = chunk.iter();
@@ -1042,7 +1039,7 @@ impl<T: ReadSeek> EvtxParser<T> {
                             render_cached_record(chunk, raw, json, renderer)
                                 .map(|record| record.and_then(convert))
                         },
-                        |record| record.render_bytes(json).and_then(convert),
+                        |record| record.and_then(|r| r.render_bytes(json)).and_then(convert),
                     )
                 })
                 .collect()

@@ -2802,8 +2802,9 @@ pub(crate) struct CompiledRenderer<'a> {
 ///
 /// The chunk API supplies the template cache. The record API passes `None`
 /// to use only programs that it already prepared by decoding another record.
-/// In that mode a miss must not build a tree, change a cache or spend nodes:
-/// the record still has to go through the normal decoder with its full budget.
+/// In that mode nothing compiles and no fragment is built, so the render
+/// builds no tree, changes no cache and spends none of `budget`'s nodes. A
+/// miss then leaves the record's whole budget to the normal decoder.
 ///
 /// Returns `Ok(false)` with `out` untouched when the record isn't covered (the
 /// caller then uses the regular path). On `Ok(true)` the record was rendered
@@ -2870,15 +2871,25 @@ pub(crate) fn try_render_compiled<'a, P: StoredProgram>(
             fields.rendering_info(mta, raw.event_record_id, value)
         }
     };
-    if cache.is_none() {
-        // Allocate a per-record buffer only on a hit. A referenced template
+    let speculative = cache.is_none();
+    if speculative {
+        // The record API renders each record into a buffer of its own.
+        // Reserve it only now that the preflight accepted the record, so a
+        // miss there allocates nothing. The executor can still roll back
+        // after this, and then the space goes unused. A referenced template
         // can fill four times the input size with markup. Cap that extra
         // space at 1 KiB so large payloads don't pay the multiplier.
         out.reserve((4 * bytes.len()).min(bytes.len() + 1024));
     }
     let start = out.len();
     let rendered = exec_or_rollback(instance, progs, &values, chunk, cache, vr, out);
-    budget.nodes.set(values.budget.nodes.get());
+    if speculative {
+        // Fragments are built only with a template cache, so the executor
+        // spent no nodes, and a miss leaves the record's budget as it was.
+        debug_assert_eq!(values.budget.nodes.get(), budget.nodes.get());
+    } else {
+        budget.nodes.set(values.budget.nodes.get());
+    }
     if !rendered? {
         return Ok(false);
     }
@@ -4277,6 +4288,26 @@ pub(crate) fn try_render_validated<'a>(
     rendered
 }
 
+/// Renders a live record straight from its bytes with the programs that
+/// `caches` already holds, as `try_render_validated` renders a decoded one.
+/// This is `try_render_compiled` with no template cache: a miss returns
+/// `Ok(false)` and spends nothing.
+pub(crate) fn try_render_cached<'a>(
+    raw: &RawRecord<'_>,
+    chunk: &'a EvtxChunk<'a>,
+    caches: &mut RenderCaches,
+    json: bool,
+    renderer: &mut CompiledRenderer<'a>,
+    budget: &Budget,
+    out: &mut Vec<u8>,
+) -> Result<bool> {
+    if json {
+        try_render_compiled(raw, chunk, None, &mut caches.json, renderer, budget, out)
+    } else {
+        try_render_compiled(raw, chunk, None, &mut caches.xml, renderer, budget, out)
+    }
+}
+
 /// Whether `ty` renders as a bare JSON number/bool (`write_value_as_number`).
 fn json_bare_type(ty: u8) -> bool {
     matches!(ty, value_ty::INT8..=value_ty::UINT64 | value_ty::BOOL)
@@ -5435,5 +5466,56 @@ mod tests {
         pf.begin_record(&[[8, 0, UINT32, 0], [2, 0, UTF16_STRING, 0]], &mut off);
         assert!(pf.prefix.is_empty() && pf.slots.is_empty());
         assert_eq!(off, 100);
+    }
+
+    /// The record iterators render a live record from its bytes only with a program that
+    /// decoding a record compiled. A miss leaves the record's budget, the chunk's budget and
+    /// the output as they were, and a hit spends no nodes either.
+    #[test]
+    fn cached_records_reuse_decoded_programs_and_miss_for_free() {
+        use crate::evtx_chunk::EvtxChunkData;
+        use crate::evtx_parser::{EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE};
+
+        const PREFIX: &[u8] = b"earlier output";
+
+        /// Renders the chunk's first record as the record iterators do, with a fresh budget.
+        /// Returns whether it rendered, and what it added after `PREFIX`.
+        fn direct<'a>(chunk: &'a EvtxChunk<'a>, json: bool) -> (bool, Vec<u8>) {
+            let raw = chunk.iter_raw().next().unwrap().unwrap();
+            let chunk_budget = ChunkBudget::default();
+            let caches = &mut chunk.render_caches.borrow_mut();
+            let programs = caches.xml.programs.len() + caches.json.programs.len();
+            let mut out = PREFIX.to_vec();
+            let rendered = chunk_budget
+                .render(MAX_RENDER_NODES, &mut out, |budget, out| {
+                    let mut renderer = CompiledRenderer::default();
+                    let rendered =
+                        try_render_cached(&raw, chunk, caches, json, &mut renderer, budget, out);
+                    assert_eq!(budget.nodes.get(), MAX_RENDER_NODES);
+                    rendered
+                })
+                .unwrap();
+            assert_eq!(chunk_budget.nodes.get(), MAX_CHUNK_NODES);
+            let after = caches.xml.programs.len() + caches.json.programs.len();
+            assert_eq!(after, programs, "the direct path compiles nothing");
+            if !rendered {
+                assert_eq!(out, PREFIX);
+                assert_eq!(chunk_budget.out.get(), MAX_CHUNK_OUTPUT);
+            }
+            (rendered, out[PREFIX.len()..].to_vec())
+        }
+
+        let file = include_bytes!("../../samples/security.evtx");
+        let data = file[EVTX_FILE_HEADER_SIZE..][..EVTX_CHUNK_SIZE].to_vec();
+        let mut data = EvtxChunkData::new(data, false).unwrap();
+        let mut chunk = data.parse(Arc::new(ParserSettings::default())).unwrap();
+        for json in [false, true] {
+            // No record of this format was decoded yet, so it has no programs.
+            assert_eq!(direct(&chunk, json), (false, Vec::new()));
+            let record = chunk.iter().next().unwrap().unwrap();
+            let decoded = record.render_bytes(json).unwrap().data;
+            // Decoding compiled them, and the record now renders the same from its bytes.
+            assert_eq!(direct(&chunk, json), (true, decoded));
+        }
     }
 }

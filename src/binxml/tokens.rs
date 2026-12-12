@@ -353,14 +353,12 @@ pub(crate) fn read_template_values_cursor<'a>(
             offset = position_before_reading_value,
             substitution = descriptor.value_type,
         );
+        let expected_position = position_before_reading_value + u64::from(descriptor.size);
 
         // A deleted substitution can occupy bytes even though it has no value.
         if descriptor.value_type == BinXmlValueType::NullType {
             trace!("\t Skipping `NullType` descriptor");
-            cursor.set_pos_u64(
-                position_before_reading_value + u64::from(descriptor.size),
-                "NullType Descriptor",
-            )?;
+            cursor.set_pos_u64(expected_position, "NullType Descriptor")?;
             values.push(BinXmlValue::NullType);
             continue;
         }
@@ -374,7 +372,6 @@ pub(crate) fn read_template_values_cursor<'a>(
 
         trace!("\t {:?}", value);
         let current_position = cursor.position();
-        let expected_position = position_before_reading_value + u64::from(descriptor.size);
 
         match current_position.cmp(&expected_position) {
             Ordering::Equal => {}
