@@ -14,7 +14,7 @@ use sonic_rs::format::{CompactFormatter, Formatter};
 use sonic_rs::writer::WriteExt;
 use zmij::Buffer as ZmijBuffer;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StringEscapeMode {
     /// Escape string content for embedding inside a JSON string literal
     /// (no surrounding quotes).
