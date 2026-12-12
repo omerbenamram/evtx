@@ -161,6 +161,7 @@ impl<'a> ByteCursor<'a> {
 
     /// Read `char_count` UTF-16 code units (little-endian), stopping at NUL if present,
     /// without trimming whitespace.
+    #[inline(always)]
     pub(crate) fn utf16_by_char_count(
         &mut self,
         char_count: usize,
@@ -184,6 +185,7 @@ impl<'a> ByteCursor<'a> {
 
     /// Read a `u16` length prefix (number of UTF-16 code units), then that many code units,
     /// decoding until NUL (if present). Optionally reads and discards a trailing NUL code unit.
+    #[inline(always)]
     pub(crate) fn len_prefixed_utf16_string(
         &mut self,
         is_null_terminated: bool,
@@ -199,7 +201,8 @@ impl<'a> ByteCursor<'a> {
 
     /// Read a length-prefixed UTF-16LE string and decode it into UTF-8.
     ///
-    /// This is intended for legacy paths that still require owned `String` values.
+    /// Use this for owned strings, such as the names in a chunk’s string table.
+    #[inline(always)]
     pub(crate) fn len_prefixed_utf16_string_utf8(
         &mut self,
         is_null_terminated: bool,
@@ -214,6 +217,7 @@ impl<'a> ByteCursor<'a> {
     }
 
     /// Read a length-prefixed UTF-16LE string and decode into a bump string.
+    #[inline(always)]
     pub(crate) fn len_prefixed_utf16_string_bump(
         &mut self,
         is_null_terminated: bool,

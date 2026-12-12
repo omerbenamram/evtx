@@ -30,6 +30,10 @@ const MAX_TEXT: usize = 4096;
 /// Most bytes of values before the payload that a plan keeps a copy of.
 const MAX_RAW: usize = 4096;
 
+/// Stop after this many runs without a replay. This allows some changes of layout
+/// but avoids comparing and copying descriptors throughout a chunk of alternating layouts.
+const MAX_MISSES: u8 = 16;
+
 /// What the executor did with a root instance (see [`Plan::start`]).
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) enum Start {
@@ -68,16 +72,18 @@ struct Field {
 /// A shape records on its second root instance in a row, so records whose shapes alternate,
 /// or that each fall back between two, don't pay for a recording that never replays. With one
 /// shape throughout, the first instance is `Seen`, the second records and the third replays.
+/// After [`MAX_MISSES`] runs without a replay, the plan stops trying for the rest of its
+/// chunk, so it no longer copies or compares descriptors on each change.
 #[derive(Clone, Copy, Default)]
 enum State {
     #[default]
     Empty,
-    /// One instance had this shape and qualified.
+    /// One instance had this shape. The next one with it still has to pass the checks on its
+    /// values before it records.
     Seen(usize),
-    /// The instance with this shape is recording, until [`Plan::finish`]. If the next one
-    /// still finds it, the recording made no plan, such as for a payload that renders as a
-    /// value or text longer than [`MAX_TEXT`], and the rest of the shape's run doesn't record.
-    Recording(usize),
+    /// The second instance tried to record. If the next still finds this state, the shape
+    /// was ineligible or the recording made no plan, so skip the rest of its run.
+    Tried(usize),
     /// The plan covers this shape.
     Ready(usize),
 }
@@ -88,6 +94,8 @@ enum State {
 #[derive(Default)]
 pub(super) struct Plan {
     state: State,
+    /// Runs started since the last replay. A fallback breaks a run but keeps this count.
+    misses: u8,
     /// All descriptors but the payload's.
     descriptors: Vec<[u8; 4]>,
     /// Whether the output before the record ended with `{`.
@@ -147,6 +155,9 @@ impl Plan {
         vr: &mut ValueRenderer,
         out: &mut Vec<u8>,
     ) -> Result<Start> {
+        if self.misses >= MAX_MISSES {
+            return Ok(Start::Skipped);
+        }
         let shape = (|| {
             let (payload, before) = slots.split_last()?;
             // The preflight makes a slot per descriptor, so the length check is only a guard.
@@ -174,28 +185,30 @@ impl Plan {
                     self.clear();
                     return Err(err);
                 }
+                self.misses = 0;
                 return Ok(Start::Replayed(self.cut));
             }
-            // The last instance of this shape recorded without making a plan.
-            State::Recording(p) if same(self, p) => return Ok(Start::Skipped),
+            State::Tried(p) if same(self, p) => return Ok(Start::Skipped),
             State::Seen(p) => same(self, p),
             _ => false,
         };
-        // NULL's class is `Sized`, but it has no text.
-        let fixed =
-            |s: &RawSlot| s.ty == value_ty::NULL || TY_CLASS[usize::from(s.ty)].plain_fixed_width();
-        if values.len() > MAX_RAW || !before.iter().all(fixed) {
-            self.clear();
-            return Ok(Start::Skipped);
-        }
         if !seen {
+            self.misses += 1;
             self.state = State::Seen(prog);
             self.descriptors.clear();
             self.descriptors.extend_from_slice(leading);
             self.after_brace = after_brace;
             return Ok(Start::Skipped);
         }
-        self.state = State::Recording(prog);
+        // Ineligible values rule out the entire run. Their types and widths are in the
+        // descriptors, so only a different shape needs these checks again.
+        self.state = State::Tried(prog);
+        // NULL's class is `Sized`, but it has no text.
+        let fixed =
+            |s: &RawSlot| s.ty == value_ty::NULL || TY_CLASS[usize::from(s.ty)].plain_fixed_width();
+        if values.len() > MAX_RAW || !before.iter().all(fixed) {
+            return Ok(Start::Skipped);
+        }
         self.raw.clear();
         self.raw.extend_from_slice(values);
         self.fields.clear();
@@ -246,7 +259,7 @@ impl Plan {
     /// The recording reached op `cut`, which renders the payload, with the record's output in
     /// `out`. Without a plan, the rest of the shape's run doesn't record.
     pub(super) fn finish(&mut self, cut: usize, out: &[u8]) {
-        let State::Recording(prog) = self.state else {
+        let State::Tried(prog) = self.state else {
             return;
         };
         let Some(text) = out.get(self.origin..) else {
@@ -321,6 +334,7 @@ mod tests {
     /// A shape records on its second instance in a row and replays from its third. A recording
     /// without a plan stops only the rest of its shape's run, and anything that breaks a run
     /// (another shape, a record without a payload, or `clear`) makes the next shape start over.
+    /// Repeated shape changes without a replay stop the plan for the rest of its chunk.
     #[test]
     fn a_shape_records_on_its_second_instance_in_a_row() {
         use Start::*;
@@ -338,13 +352,28 @@ mod tests {
         let s1 = [slot(0, 4, UINT32), slot(4, 2, BIN_XML)];
         let s2 = [slot(0, 4, HEX_INT32), slot(4, 2, BIN_XML)];
         let mut plan = Plan::default();
-        let mut vr = ValueRenderer::new();
-        let mut start =
-            |plan: &mut Plan, prog: usize, slots: &[RawSlot], descriptors: &[[u8; 4]]| {
-                let mut out = Vec::new();
-                let s = plan.start(prog, slots, descriptors, &data, &mut vr, &mut out);
-                (s.unwrap(), out)
-            };
+        let start = |plan: &mut Plan, prog: usize, slots: &[RawSlot], descriptors: &[[u8; 4]]| {
+            let mut out = Vec::new();
+            let s = plan.start(
+                prog,
+                slots,
+                descriptors,
+                &data,
+                &mut ValueRenderer::new(),
+                &mut out,
+            );
+            (s.unwrap(), out)
+        };
+        // Alternate the two layouts, starting with the given one.
+        let alternate = |plan: &mut Plan, pairs: u8, order: &[_; 2]| {
+            for _ in 0..pairs {
+                for &(slots, desc) in order {
+                    assert_eq!(start(plan, 7, slots, desc).0, Skipped);
+                }
+            }
+        };
+        let a = (&s1[..], &d1[..]);
+        let b = (&s2[..], &d2[..]);
         // One shape: observed, recorded, then replayed.
         assert_eq!(start(&mut plan, 7, &s1, &d1).0, Skipped);
         assert_eq!(start(&mut plan, 7, &s1, &d1).0, Recording);
@@ -378,11 +407,12 @@ mod tests {
         assert_eq!(start(&mut plan, 8, &s2, &d2).0, Skipped);
         assert_eq!(start(&mut plan, 8, &s2, &d2).0, Recording);
         // Alternating shapes never record.
-        for _ in 0..4 {
-            assert_eq!(start(&mut plan, 7, &s1, &d1).0, Skipped);
-            assert_eq!(start(&mut plan, 7, &s2, &d2).0, Skipped);
-        }
-        // A record without a payload breaks the run.
+        alternate(&mut plan, MAX_MISSES / 2, &[a, b]);
+        // The run of alternating shapes reached the limit for this chunk.
+        assert_eq!(start(&mut plan, 7, &s1, &d1).0, Skipped);
+        assert_eq!(start(&mut plan, 7, &s1, &d1).0, Skipped);
+        // The next chunk's plan starts fresh. A record without a payload breaks the run.
+        let mut plan = Plan::default();
         assert_eq!(start(&mut plan, 7, &s1, &d1).0, Skipped);
         assert_eq!(start(&mut plan, 7, &s1[..1], &d1[..1]).0, Skipped);
         assert_eq!(start(&mut plan, 7, &s1, &d1).0, Skipped);
@@ -396,6 +426,50 @@ mod tests {
         plan.finish(3, b"abc");
         assert_eq!(plan.covers(), Some(7));
         plan.clear();
+        assert_eq!(start(&mut plan, 7, &s1, &d1).0, Skipped);
+        assert_eq!(start(&mut plan, 7, &s1, &d1).0, Recording);
+
+        // A long run with a string before the payload cannot record. It costs one miss
+        // and still lets the next fixed-width run record and replay.
+        let mut plan = Plan::default();
+        let text = value_ty::UTF16_STRING;
+        let strings = [slot(0, 4, text), slot(4, 2, BIN_XML)];
+        let descriptors = [[4, 0, text, 0], [2, 0, BIN_XML, 0]];
+        for _ in 0..=2 * MAX_MISSES {
+            assert_eq!(start(&mut plan, 7, &strings, &descriptors).0, Skipped);
+        }
+        assert_eq!(plan.misses, 1);
+        assert_eq!(start(&mut plan, 7, &s1, &d1).0, Skipped);
+        assert_eq!(start(&mut plan, 7, &s1, &d1).0, Recording);
+        plan.finish(3, b"abc");
+        assert_eq!(start(&mut plan, 7, &s1, &d1).0, Replayed(3));
+
+        // One shape short of the limit, a replay resets the count.
+        let mut plan = Plan::default();
+        alternate(&mut plan, MAX_MISSES / 2 - 1, &[a, b]);
+        assert_eq!(start(&mut plan, 7, &s1, &d1).0, Skipped);
+        assert_eq!(start(&mut plan, 7, &s1, &d1).0, Recording);
+        plan.finish(3, b"abc");
+        assert_eq!(start(&mut plan, 7, &s1, &d1).0, Replayed(3));
+        alternate(&mut plan, MAX_MISSES / 2 - 1, &[b, a]);
+        assert_eq!(start(&mut plan, 7, &s2, &d2).0, Skipped);
+        assert_eq!(start(&mut plan, 7, &s2, &d2).0, Recording);
+        // One more change reaches the limit.
+        assert_eq!(start(&mut plan, 7, &s1, &d1).0, Skipped);
+        assert_eq!(start(&mut plan, 7, &s1, &d1).0, Skipped);
+        // So do recordings that never make a plan, here with text over the limit, between
+        // other shapes. A fallback doesn't restart the plan; the next chunk's starts fresh.
+        let mut plan = Plan::default();
+        for _ in 0..MAX_MISSES / 2 {
+            assert_eq!(start(&mut plan, 7, &s1, &d1).0, Skipped);
+            assert_eq!(start(&mut plan, 7, &s1, &d1).0, Recording);
+            plan.finish(3, &[b'x'; MAX_TEXT + 1]);
+            assert_eq!(start(&mut plan, 7, &s2, &d2).0, Skipped);
+        }
+        plan.clear();
+        assert_eq!(start(&mut plan, 7, &s1, &d1).0, Skipped);
+        assert_eq!(start(&mut plan, 7, &s1, &d1).0, Skipped);
+        let mut plan = Plan::default();
         assert_eq!(start(&mut plan, 7, &s1, &d1).0, Skipped);
         assert_eq!(start(&mut plan, 7, &s1, &d1).0, Recording);
     }

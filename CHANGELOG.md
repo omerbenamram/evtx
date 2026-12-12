@@ -141,6 +141,11 @@ and this project adheres to
 
 ### Changed
 
+- A chunk reads the names of its string table the first time a record looks one up, instead of
+  when the chunk is opened, so a chunk whose records all render from programs compiled in other
+  chunks never reads it. While a logger shows warnings, the table is still read when the chunk
+  is opened, so its warnings come at the same time as before. Names in plain ASCII, the usual
+  case, also decode faster.
 - On Unix, with more than one thread, the worker threads read the whole chunks of a regular
   file opened with `EvtxParser::from_path` or `EvtxParser::from_file` themselves, at their
   offsets, instead of waiting for one thread to read each chunk. They read through the parser's

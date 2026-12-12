@@ -1,20 +1,18 @@
-use crate::err::{
-    ChunkError, DeserializationError, DeserializationResult, EvtxChunkResult, EvtxError,
-};
+use std::sync::Arc;
 
-use crate::evtx_record::{
-    EVTX_RECORD_HEADER_SIZE, EVTX_RECORD_MAGIC, EvtxRecord, EvtxRecordHeader, whole_record_end,
-};
-use crate::utils::bytes;
-
+use bumpalo::Bump;
 use log::{debug, info, trace};
 
 use crate::binxml::ir::{IrTemplateCache, build_record_content};
-use crate::string_cache::StringCache;
+use crate::err::{
+    ChunkError, DeserializationError, DeserializationResult, EvtxChunkResult, EvtxError,
+};
+use crate::evtx_record::{
+    EVTX_RECORD_HEADER_SIZE, EVTX_RECORD_MAGIC, EvtxRecord, EvtxRecordHeader, whole_record_end,
+};
+use crate::string_cache::LazyStringCache;
+use crate::utils::bytes;
 use crate::{ParserSettings, checksum_ieee};
-
-use bumpalo::Bump;
-use std::sync::Arc;
 
 /// Size in bytes of an EVTX chunk header.
 pub const EVTX_CHUNK_HEADER_SIZE: usize = 512;
@@ -138,7 +136,7 @@ impl EvtxChunkData {
 pub struct EvtxChunk<'chunk> {
     pub data: &'chunk [u8],
     pub header: &'chunk EvtxChunkHeader,
-    pub(crate) string_cache: StringCache,
+    pub(crate) string_cache: LazyStringCache<'chunk>,
     #[doc(hidden)]
     pub arena: Bump,
 
@@ -188,7 +186,7 @@ impl<'chunk> EvtxChunk<'chunk> {
         arena.reset();
 
         info!("Initializing string cache");
-        let string_cache = StringCache::populate(data, &header.strings_offsets);
+        let string_cache = LazyStringCache::new(data, &header.strings_offsets);
 
         EvtxChunk {
             header,
@@ -872,6 +870,32 @@ mod tests {
             assert!(buckets > 0);
             assert_eq!(render(&data), expected);
         }
+    }
+
+    #[test]
+    fn the_string_table_is_read_from_the_data_the_chunk_was_made_with() {
+        let (data, _) = security_chunk();
+        let header = EvtxChunkHeader::from_bytes(&data[..EVTX_CHUNK_HEADER_SIZE]).unwrap();
+        let bucket = *header.strings_offsets.iter().find(|&&o| o > 0).unwrap();
+        let mut chunk = EvtxChunk::new(&data, &header, Arc::new(ParserSettings::new())).unwrap();
+        chunk.string_cache = LazyStringCache::with_eager(&data, &header.strings_offsets, false);
+
+        // The public fields can point elsewhere before the table is first read.
+        let zeros = vec![0; data.len()];
+        let mut other = EvtxChunkHeader::from_bytes(&data[..EVTX_CHUNK_HEADER_SIZE]).unwrap();
+        other.strings_offsets = [0; 64];
+        chunk.data = &zeros;
+        chunk.header = &other;
+
+        let expected = crate::string_cache::StringCache::populate(&data, &header.strings_offsets);
+        assert_eq!(
+            chunk
+                .string_cache
+                .get_cached_string(bucket)
+                .unwrap()
+                .as_str(),
+            expected.get_cached_string(bucket).unwrap().as_str()
+        );
     }
 
     /// Chunk 0 of security.evtx (records 1 to 91), and the offset of each record by ID.
