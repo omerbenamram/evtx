@@ -98,7 +98,7 @@ fn fill_chunk(
     Ok(())
 }
 
-/// The file that the worker threads read whole chunks from (see [`EvtxParser::from_file`]).
+/// The file that the parser and its worker threads share (see [`EvtxParser::from_file`]).
 /// Only Unix can read a file at an offset without moving its position, which the parser's own
 /// reads use; Windows' `seek_read` moves it. Elsewhere there is no such file, and no value of
 /// this type can be made.
@@ -107,7 +107,18 @@ type ChunkFile = Arc<File>;
 #[cfg(not(all(unix, feature = "multithreading")))]
 type ChunkFile = Arc<std::convert::Infallible>;
 
-/// [`read_chunk_into`], reading at the chunk's offset instead of seeking.
+#[cfg(all(unix, feature = "multithreading"))]
+fn shared_file(file: &ChunkFile) -> &File {
+    file
+}
+
+#[cfg(not(all(unix, feature = "multithreading")))]
+fn shared_file(file: &ChunkFile) -> &File {
+    match **file {}
+}
+
+/// [`read_chunk_into`], reading at the chunk's offset instead of seeking, so that the file's
+/// position doesn't move.
 #[cfg(all(unix, feature = "multithreading"))]
 fn read_chunk_at(
     file: &ChunkFile,
@@ -122,6 +133,48 @@ fn read_chunk_at(
 #[cfg(not(all(unix, feature = "multithreading")))]
 fn read_chunk_at(file: &ChunkFile, _: u64, _: &mut Vec<u8>) -> std::result::Result<(), ChunkError> {
     match **file {}
+}
+
+/// What the parser reads its data through.
+enum Reader<T> {
+    /// The reader that it was given.
+    Plain(T),
+    /// A regular file from [`EvtxParser::from_file`]. The parser seeks and reads it through a
+    /// shared reference, and its worker threads read whole chunks from it at their offsets.
+    #[cfg_attr(not(all(unix, feature = "multithreading")), allow(dead_code))]
+    Shared(ChunkFile),
+}
+
+impl<T: Read> Read for Reader<T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Reader::Plain(data) => data.read(buf),
+            Reader::Shared(file) => shared_file(file).read(buf),
+        }
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        match self {
+            Reader::Plain(data) => data.read_exact(buf),
+            Reader::Shared(file) => shared_file(file).read_exact(buf),
+        }
+    }
+}
+
+impl<T: Seek> Seek for Reader<T> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match self {
+            Reader::Plain(data) => data.seek(pos),
+            Reader::Shared(file) => shared_file(file).seek(pos),
+        }
+    }
+
+    fn stream_position(&mut self) -> io::Result<u64> {
+        match self {
+            Reader::Plain(data) => data.stream_position(),
+            Reader::Shared(file) => shared_file(file).stream_position(),
+        }
+    }
 }
 
 /// Read chunk `chunk_number` into `buffer` with `read`, then check it.
@@ -170,6 +223,21 @@ struct Scratch {
     arena: Bump,
 }
 
+impl Scratch {
+    /// `data` with a new arena.
+    fn new(data: Vec<u8>) -> Self {
+        Scratch {
+            data,
+            arena: Bump::with_capacity(EVTX_CHUNK_SIZE),
+        }
+    }
+
+    /// Memory from `pool`, or new memory.
+    fn take(pool: &mut Vec<Scratch>) -> Self {
+        pool.pop().unwrap_or_else(|| Scratch::new(Vec::new()))
+    }
+}
+
 /// One processed chunk's payload plus its memory, for the next chunk to reuse.
 struct ChunkBatch<P> {
     payload: P,
@@ -182,6 +250,27 @@ enum ChunkSource {
     Read(Result<EvtxChunkData>),
     /// A whole chunk, which the worker reads from this file.
     File(ChunkFile),
+}
+
+impl ChunkSource {
+    /// The chunk, read and checked first if it is in the file (see [`allocate_chunk`]).
+    /// `None` for an empty chunk.
+    fn into_chunk(
+        self,
+        chunk_number: u64,
+        validate_checksums: bool,
+        buffer: &mut Vec<u8>,
+    ) -> Option<Result<EvtxChunkData>> {
+        match self {
+            ChunkSource::Read(chunk) => Some(chunk),
+            ChunkSource::File(file) => {
+                allocate_chunk(chunk_number, validate_checksums, buffer, |bytes| {
+                    read_chunk_at(&file, chunk_number, bytes)
+                })
+                .transpose()
+            }
+        }
+    }
 }
 
 /// One record inside a [`RenderedChunk`]: either the half-open end offset of
@@ -416,15 +505,13 @@ impl<T: Read + Seek> ReadSeek for T {}
 /// ```
 ///
 pub struct EvtxParser<T: ReadSeek> {
-    data: T,
+    data: Reader<T>,
     header: EvtxFileHeader,
     config: Arc<ParserSettings>,
     /// The calculated_chunk_count is the: (<file size> - <header size>) / <chunk size>
     /// This is needed because the chunk count of an EVTX file can be larger than the u16
     /// value stored in the file header.
     calculated_chunk_count: u64,
-    /// Set by [`EvtxParser::from_file`] for a regular file.
-    chunk_file: Option<ChunkFile>,
 }
 impl<T: ReadSeek> Debug for EvtxParser<T> {
     fn fmt(&self, f: &mut fmt::Formatter) -> ::std::fmt::Result {
@@ -725,13 +812,15 @@ impl EvtxParser<File> {
         Self::from_file(f)
     }
 
-    /// Loads an evtx file from a file that is already open, as it is: like
-    /// [`EvtxParser::from_read_seek`], it reads the file header from the file's position.
-    /// Fails if the file doesn't start with an EVTX file header there.
+    /// Loads an evtx file from a file that is already open. Like
+    /// [`EvtxParser::from_read_seek`], it reads the file header at the file's current position,
+    /// but it reads every chunk at its offset from the start of the file. So pass a file that is
+    /// positioned at its start. Fails if there is no EVTX file header at the file's position.
     ///
     /// On Unix with the `multithreading` feature, when the file is a regular file, the worker
-    /// threads also read its whole chunks themselves, at their offsets, through one more handle
-    /// to the file. Records and errors come in the same order as with `from_read_seek`.
+    /// threads read its whole chunks themselves, each at its offset, through the same handle.
+    /// Their reads don't move the file's position, and the parser opens no other handle to the
+    /// file. Records and errors come in the same order as with `from_read_seek`.
     ///
     /// ```rust
     /// # use evtx::EvtxParser;
@@ -741,20 +830,12 @@ impl EvtxParser<File> {
     /// assert_eq!(parser.records().count(), 2261);
     /// ```
     pub fn from_file(file: File) -> Result<Self> {
-        // Without a second handle, the parser reads the file itself, as `from_read_seek` does.
+        // Anything else, such as a pipe, can't be read at an offset.
         #[cfg(all(unix, feature = "multithreading"))]
-        let chunk_file = file
-            .metadata()
-            .is_ok_and(|metadata| metadata.is_file())
-            .then(|| file.try_clone().ok().map(Arc::new))
-            .flatten();
-        let parser = Self::from_read_seek(file)?;
-        #[cfg(all(unix, feature = "multithreading"))]
-        let parser = EvtxParser {
-            chunk_file,
-            ..parser
-        };
-        Ok(parser)
+        if file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+            return Self::with_reader(file, |file| Reader::Shared(Arc::new(file)));
+        }
+        Self::from_read_seek(file)
     }
 }
 
@@ -770,7 +851,16 @@ impl EvtxParser<Cursor<Vec<u8>>> {
 impl<T: ReadSeek> EvtxParser<T> {
     /// Loads an evtx file from any seekable reader, such as a `File` or a `Cursor`. Fails if it
     /// doesn't start with an EVTX file header.
-    pub fn from_read_seek(mut read_seek: T) -> Result<Self> {
+    pub fn from_read_seek(read_seek: T) -> Result<Self> {
+        Self::with_reader(read_seek, Reader::Plain)
+    }
+
+    /// Reads the file header from `read_seek`, then reads the rest through
+    /// `into_reader(read_seek)`.
+    fn with_reader<R: ReadSeek>(
+        mut read_seek: R,
+        into_reader: impl FnOnce(R) -> Reader<T>,
+    ) -> Result<Self> {
         let evtx_header = EvtxFileHeader::from_stream(&mut read_seek)?;
 
         // Because an event log can be larger than u16 MAX * EVTX_CHUNK_SIZE,
@@ -799,11 +889,10 @@ impl<T: ReadSeek> EvtxParser<T> {
             );
         }
         Ok(EvtxParser {
-            data: read_seek,
+            data: into_reader(read_seek),
             header: evtx_header,
             config: Arc::new(ParserSettings::default()),
             calculated_chunk_count: chunk_count,
-            chunk_file: None,
         })
     }
 
@@ -878,12 +967,7 @@ impl<T: ReadSeek> EvtxParser<T> {
         buffer: &mut Vec<u8>,
     ) -> Option<(Result<EvtxChunkData>, u64)> {
         loop {
-            // Once it has wrapped around, the walk ends where it started.
-            let end = if cursor.wrapped {
-                cursor.oldest
-            } else {
-                u64::MAX
-            };
+            let end = cursor.end();
             if let Some((chunk, chunk_number)) = self.find_next_chunk(cursor.next, end, buffer) {
                 cursor.next = chunk_number.checked_add(1)?;
                 return Some((chunk, chunk_number));
@@ -997,7 +1081,10 @@ impl<T: ReadSeek> EvtxParser<T> {
 
         let max_in_flight = num_threads * 2;
         // With more than one thread, each worker reads the whole chunks it is given itself.
-        let chunk_file = (num_threads > 1).then(|| self.chunk_file.clone()).flatten();
+        let chunk_file = match &self.data {
+            Reader::Shared(file) if num_threads > 1 => Some(Arc::clone(file)),
+            _ => None,
+        };
         let validate_checksums = self.config.validate_checksums;
 
         // `self` is mutably borrowed from here on.
@@ -1039,25 +1126,21 @@ impl<T: ReadSeek> EvtxParser<T> {
                 while !exhausted && in_flight < max_in_flight {
                     let claimed = chunk_file.as_ref().and_then(|file| {
                         let chunk_number = chunks.claim_whole_chunk()?;
-                        Some((file.clone(), chunk_number))
+                        Some((ChunkSource::File(Arc::clone(file)), chunk_number))
                     });
                     let (source, chunk_number, mut scratch) = match claimed {
-                        Some((file, chunk_number)) => {
-                            let scratch = pool.pop().unwrap_or_else(|| Scratch {
-                                data: Vec::new(),
-                                arena: Bump::with_capacity(EVTX_CHUNK_SIZE),
-                            });
-                            (ChunkSource::File(file), chunk_number, scratch)
+                        Some((source, chunk_number)) => {
+                            (source, chunk_number, Scratch::take(&mut pool))
                         }
-                        None => match chunks.next_with_scratch(&mut pool) {
-                            Some((chunk_res, chunk_number, scratch)) => {
-                                (ChunkSource::Read(chunk_res), chunk_number, scratch)
-                            }
-                            None => {
+                        None => {
+                            let Some((chunk_res, chunk_number, scratch)) =
+                                chunks.next_with_scratch(&mut pool)
+                            else {
                                 exhausted = true;
                                 break;
-                            }
-                        },
+                            };
+                            (ChunkSource::Read(chunk_res), chunk_number, scratch)
+                        }
                     };
                     let seq = next_seq;
                     next_seq += 1;
@@ -1066,26 +1149,16 @@ impl<T: ReadSeek> EvtxParser<T> {
                     let work = work.clone();
                     spawn(move || {
                         let batch = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let chunk_res = match source {
-                                ChunkSource::Read(chunk_res) => chunk_res,
-                                ChunkSource::File(file) => {
-                                    let read = |bytes: &mut Vec<u8>| {
-                                        read_chunk_at(&file, chunk_number, bytes)
-                                    };
-                                    let chunk = allocate_chunk(
-                                        chunk_number,
-                                        validate_checksums,
-                                        &mut scratch.data,
-                                        read,
-                                    );
-                                    let Some(chunk_res) = chunk.transpose() else {
-                                        return ChunkBatch {
-                                            payload: None,
-                                            scratch,
-                                        };
-                                    };
-                                    chunk_res
-                                }
+                            let chunk = source.into_chunk(
+                                chunk_number,
+                                validate_checksums,
+                                &mut scratch.data,
+                            );
+                            let Some(chunk_res) = chunk else {
+                                return ChunkBatch {
+                                    payload: None,
+                                    scratch,
+                                };
                             };
                             let batch = work(chunk_res, chunk_number, scratch);
                             ChunkBatch {
@@ -1273,6 +1346,12 @@ impl ChunkCursor {
             wrapped: false,
         }
     }
+
+    /// The chunk number before which the walk ends: once it has wrapped around, it ends where
+    /// it started.
+    fn end(&self) -> u64 {
+        if self.wrapped { self.oldest } else { u64::MAX }
+    }
 }
 
 pub struct IterChunks<'c, T: ReadSeek> {
@@ -1298,8 +1377,11 @@ impl<T: ReadSeek> IterChunks<'_, T> {
             None => (Vec::new(), None),
         };
         let (chunk_res, chunk_number) = self.next_numbered(&mut data)?;
-        let arena = arena.unwrap_or_else(|| Bump::with_capacity(EVTX_CHUNK_SIZE));
-        Some((chunk_res, chunk_number, Scratch { data, arena }))
+        let scratch = match arena {
+            Some(arena) => Scratch { data, arena },
+            None => Scratch::new(data),
+        };
+        Some((chunk_res, chunk_number, scratch))
     }
 
     /// The number of the next chunk, without reading it, when that is a whole chunk: one that
@@ -1308,9 +1390,7 @@ impl<T: ReadSeek> IterChunks<'_, T> {
     fn claim_whole_chunk(&mut self) -> Option<u64> {
         let cursor = &mut self.cursor;
         let chunk_number = cursor.next;
-        let whole = chunk_number < self.parser.calculated_chunk_count;
-        // Once it has wrapped around, the walk ends at the oldest chunk.
-        if !whole || (cursor.wrapped && chunk_number >= cursor.oldest) {
+        if chunk_number >= self.parser.calculated_chunk_count.min(cursor.end()) {
             return None;
         }
         cursor.next = chunk_number + 1;
@@ -1768,23 +1848,101 @@ mod tests {
                 let from_path = EvtxParser::from_path(file.path()).unwrap();
                 let from_file = EvtxParser::from_file(file.reopen().unwrap()).unwrap();
                 #[cfg(all(unix, feature = "multithreading"))]
-                assert!(from_path.chunk_file.is_some() && from_file.chunk_file.is_some());
+                assert!(
+                    matches!(from_path.data, Reader::Shared(_))
+                        && matches!(from_file.data, Reader::Shared(_))
+                );
                 assert_eq!(read(from_path, &settings, 4), expected, "log {log}");
                 assert_eq!(read(from_file, &settings, 4), expected, "log {log}");
             }
-
-            // The workers read every whole chunk of the second log from the parser's second
-            // handle: with one to a file of zeros, all of them are empty.
-            #[cfg(all(unix, feature = "multithreading"))]
-            if log == 1 {
-                let zeros = tempfile::tempfile().unwrap();
-                zeros.set_len(bytes.len() as u64).unwrap();
-                let mut parser = EvtxParser::from_path(file.path()).unwrap();
-                parser.chunk_file = Some(Arc::new(zeros));
-                let records = read(parser, &ParserSettings::new(), 4);
-                assert_eq!(records, (vec![], "[]".into()));
-            }
         }
+    }
+
+    /// The worker threads read whole chunks at their offsets, through the parser's only handle
+    /// to the file, without moving its position.
+    #[cfg(all(unix, feature = "multithreading"))]
+    #[test]
+    fn workers_read_whole_chunks_at_their_offsets() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+
+        ensure_env_logger_initialized();
+        let evtx_file = include_bytes!("../samples/security.evtx");
+        // Six whole chunks, more than the four that two threads keep in flight.
+        let bytes = &evtx_file[..EVTX_FILE_HEADER_SIZE + 6 * EVTX_CHUNK_SIZE];
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(bytes).unwrap();
+        let mut buffer = EvtxParser::from_buffer(bytes.to_vec()).unwrap();
+        let expected: Vec<u64> = buffer
+            .records()
+            .map(|record| record.unwrap().event_record_id)
+            .collect();
+        assert!(expected.is_sorted() && expected[0] == 1, "{expected:?}");
+
+        let handle = file.reopen().unwrap();
+        let fd = handle.as_raw_fd();
+        let settings = ParserSettings::new().num_threads(2);
+        let mut parser = EvtxParser::from_file(handle)
+            .unwrap()
+            .with_configuration(settings);
+        let Reader::Shared(shared) = &parser.data else {
+            panic!("a regular file isn't shared with the workers");
+        };
+        // The parser keeps the file it was given.
+        assert_eq!(shared.as_raw_fd(), fd);
+        // Another reference to the same file, which sees its position.
+        let probe = Arc::clone(shared);
+        let position = || (&*probe).stream_position().unwrap();
+
+        let mut records = parser.records();
+        assert_eq!(records.next().unwrap().unwrap().event_record_id, 1);
+        // Looking for the oldest chunk reads every chunk header, up to the end of the file. The
+        // four chunks in flight have been read since, but not through the file's position: a
+        // reader that seeks would have left it at the end of the fourth chunk.
+        assert_eq!(position(), bytes.len() as u64);
+        let rest = records.map(|record| record.unwrap().event_record_id);
+        assert_eq!([1].into_iter().chain(rest).collect::<Vec<_>>(), expected);
+
+        // A read at a chunk's offset gets that chunk and leaves the position where it was.
+        (&*probe).seek(SeekFrom::Start(123)).unwrap();
+        let mut chunk = Vec::new();
+        read_chunk_at(&probe, 2, &mut chunk).unwrap();
+        let start = EVTX_FILE_HEADER_SIZE + 2 * EVTX_CHUNK_SIZE;
+        assert_eq!(chunk, &bytes[start..start + EVTX_CHUNK_SIZE]);
+        assert_eq!(position(), 123);
+    }
+
+    /// With one thread, and to walk the chunks, the parser reads its one handle to the file
+    /// itself and lends it to no worker.
+    #[cfg(all(unix, feature = "multithreading"))]
+    #[test]
+    fn one_thread_and_chunks_need_no_other_handle() {
+        use std::os::fd::AsRawFd;
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples/security.evtx");
+        let handle = File::open(path).unwrap();
+        let fd = handle.as_raw_fd();
+        let settings = ParserSettings::new().num_threads(1);
+        let mut parser = EvtxParser::from_file(handle)
+            .unwrap()
+            .with_configuration(settings);
+        let Reader::Shared(shared) = &parser.data else {
+            panic!("a regular file isn't shared");
+        };
+        assert_eq!(shared.as_raw_fd(), fd);
+        let probe = Arc::clone(shared);
+
+        let mut records = parser.records();
+        assert_eq!(records.next().unwrap().unwrap().event_record_id, 1);
+        // Only the parser and `probe` hold the file.
+        assert_eq!(Arc::strong_count(&probe), 2);
+        assert_eq!(records.count(), 2260);
+
+        let mut chunks = parser.chunks();
+        assert!(chunks.next().unwrap().is_ok());
+        assert_eq!(Arc::strong_count(&probe), 2);
+        assert!(chunks.all(|chunk| chunk.is_ok()));
+        assert_eq!(Arc::strong_count(&probe), 2);
     }
 
     #[test]

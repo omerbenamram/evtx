@@ -12,6 +12,8 @@ and this project adheres to
 
 - `EvtxParser::from_file` loads a log from a `File` that is already open, as
   `EvtxParser::from_read_seek` does, and lets its worker threads read the file (see Changed).
+  It reads the file header at the file's position but every chunk at its offset from the start
+  of the file, so pass a file that is positioned at its start.
 - `evtx_dump --rebuild <DIR>` writes the records that a run reads back as `.evtx` files in
   `DIR`, one for each log, in place of printing them. With `--carve`, these are the logs found in
   a disk image or other raw data; without it, the logs mixed in one damaged `.evtx` file. The
@@ -141,7 +143,9 @@ and this project adheres to
 
 - On Unix, with more than one thread, the worker threads read the whole chunks of a regular
   file opened with `EvtxParser::from_path` or `EvtxParser::from_file` themselves, at their
-  offsets, instead of waiting for one thread to read each chunk. `evtx_dump` reads its input
+  offsets, instead of waiting for one thread to read each chunk. They read through the parser's
+  own handle to the file without moving its position, and the parser opens no other handle to
+  it. `evtx_dump` reads its input
   this way, also when it copies stdin to a temporary file. Records and errors come in the same
   order as before. Other readers and platforms read as before.
 - The XML and JSON record iterators now render repeated templates directly from the
