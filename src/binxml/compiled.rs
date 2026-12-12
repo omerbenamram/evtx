@@ -398,6 +398,13 @@ fn suffix_digits(mut suffix: u32, buf: &mut [u8; 10]) -> &[u8] {
     }
 }
 
+#[inline(always)]
+fn write_suffix(out: &mut Vec<u8>, suffix: u32) {
+    if suffix > 0 {
+        push_suffix_digits(out, suffix);
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn push_suffix_digits(out: &mut Vec<u8>, suffix: u32) {
@@ -409,9 +416,7 @@ fn push_suffix_digits(out: &mut Vec<u8>, suffix: u32) {
 /// Write `[_<suffix>]":` after an already-written `"<name>`.
 #[inline(always)]
 fn finish_json_key(out: &mut Vec<u8>, suffix: u32) {
-    if suffix > 0 {
-        push_suffix_digits(out, suffix);
-    }
+    write_suffix(out, suffix);
     out.extend_from_slice(b"\":");
 }
 
@@ -421,9 +426,7 @@ fn finish_json_key(out: &mut Vec<u8>, suffix: u32) {
 fn write_member_stem(out: &mut Vec<u8>, name: &[u8], suffix: u32) {
     out.push(b'"');
     out.extend_from_slice(name);
-    if suffix > 0 {
-        push_suffix_digits(out, suffix);
-    }
+    write_suffix(out, suffix);
 }
 
 /// Write `"<name>[_<suffix>]":` to `out`.
@@ -1716,11 +1719,7 @@ impl<'t, 'a> XmlCompiler<'t, 'a> {
             && !expand
             && children_all_depend(self.arena, element).map_err(|Bail| bail_err())?
         {
-            if element
-                .attrs
-                .iter()
-                .any(|attr| attr.value.iter().any(is_placeholder))
-            {
+            if has_placeholder_attr(element) {
                 return Err(bail_err());
             }
             Some((self.core.open_guard(), self.core.lits.len()))
@@ -2240,13 +2239,18 @@ fn is_placeholder(node: &Node<'_>) -> bool {
     matches!(node, Node::Placeholder(_))
 }
 
+fn has_placeholder_attr(element: &Element<'_>) -> bool {
+    element
+        .attrs
+        .iter()
+        .any(|attr| attr.value.iter().any(is_placeholder))
+}
+
 /// Whether what `element` renders to varies by instance: it holds a placeholder, or an element
 /// below it depends on a value.
 fn subtree_varies(tree: &IrTree<'_>, element: &Element<'_>) -> bool {
-    for attr in &element.attrs {
-        if attr.value.iter().any(is_placeholder) {
-            return true;
-        }
+    if has_placeholder_attr(element) {
+        return true;
     }
     for node in &element.children {
         match node {
@@ -2902,18 +2906,22 @@ pub(crate) fn try_render_compiled<'a, P: StoredProgram>(
         out.reserve((4 * bytes.len()).min(bytes.len() + 1024));
     }
     let start = out.len();
-    let separate = progs.programs[instance.prog].separate_attributes();
+    let program = instance.prog;
     let rendered = exec_or_rollback(instance, progs, &values, chunk, cache, vr, out);
     // Fragments are built only with a template cache, so without one only a
     // separate-attributes program spends nodes, which a rollback refunded.
-    debug_assert!(!speculative || separate || values.budget.nodes.get() == budget.nodes.get());
+    debug_assert!(
+        !speculative
+            || progs.programs[program].separate_attributes()
+            || values.budget.nodes.get() == budget.nodes.get()
+    );
     budget.nodes.set(values.budget.nodes.get());
     if !rendered? {
         return Ok(false);
     }
     if let Some(info) = rendering_info {
         // With an MTA file, separate attributes always use the tree walker.
-        debug_assert!(!separate);
+        debug_assert!(!progs.programs[program].separate_attributes());
         let appended = append_rendering_info::<P>(&info, chunk, start, out);
         values.budget().check(out.len())?;
         if !appended {
@@ -3550,7 +3558,7 @@ fn separate_clone_cost(
         || tree.arena().count() > MAX_ELEMENT_DEPTH / 2
         // The tree walker never flattens `Data` at the outer root.
         || (is_root && is_data_container_name(root.name.as_str()))
-        || root.attrs.iter().any(|a| a.value.iter().any(is_placeholder))
+        || has_placeholder_attr(root)
         // The parent's `JOp::SlotChild` writes a nested root's key, and no attributes member.
         || (!is_root
             && (!root.attrs.is_empty() || ends_as_a_made_key(root.name.as_str().as_bytes())));
@@ -3610,14 +3618,11 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
                 .map_err(|_| Bail);
         }
 
-        let ph_attrs = element
+        let ph_attrs = has_placeholder_attr(element);
+        let static_attr_text = element
             .attrs
             .iter()
-            .any(|a| a.value.iter().any(|n| matches!(n, Node::Placeholder(_))));
-        let static_attr_text = element.attrs.iter().any(|a| {
-            !a.value.iter().any(|n| matches!(n, Node::Placeholder(_)))
-                && a.value.iter().any(literal_nonempty)
-        });
+            .any(|a| !a.value.iter().any(is_placeholder) && a.value.iter().any(literal_nonempty));
 
         match classify_children(element) {
             ChildrenKind::SinglePlaceholder(ph) => {
@@ -3673,8 +3678,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         suffix: u32,
     ) -> std::result::Result<(), Bail> {
         let child = self.element_ref(id);
-        let varies = subtree_varies(self.tree(), child);
-        if varies {
+        if subtree_varies(self.tree(), child) {
             match classify_children(child) {
                 ChildrenKind::SinglePlaceholder(ph) => {
                     return self.compile_elem_op(child, Some(ph.id), Some(suffix));
@@ -3684,17 +3688,17 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
                     if child.children.iter().any(|node| {
                         matches!(node, Node::Element(id)
                             if self.element_ref(*id).dependency.is_none())
-                    }) && !(child.attrs.iter()).any(|a| a.value.iter().any(is_placeholder)) => {}
+                    }) && !has_placeholder_attr(child) => {}
                 _ => return Err(Bail),
             }
         }
-        if self.separate_attrs_plain(child, suffix).map_err(|_| Bail)? {
-            if !varies && Self::content_layout_plain(child) == (false, false) {
-                return Ok(());
-            }
-            self.core.lits.push(b',');
+        let attributes = self.attr_flags_plain(&child.attrs).1;
+        if !self
+            .separate_member_key_plain(child, suffix, attributes)
+            .map_err(|_| Bail)?
+        {
+            return Ok(());
         }
-        self.key_with_suffix_plain(child.name.as_str(), suffix);
         self.compile_element_value(id, is_data_container_name(child.name.as_str()))
     }
 
@@ -5091,6 +5095,24 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         Ok(wrote_any)
     }
 
+    /// Write a child's attributes member, if present, and return whether
+    /// the value key was written. An attribute-only child has no value key.
+    fn separate_member_key_plain(
+        &mut self,
+        child: &Element<'a>,
+        suffix: u32,
+        attributes: bool,
+    ) -> Result<bool> {
+        if self.render_separate_attrs_plain(child, suffix, attributes)? {
+            if Self::content_layout_plain(child) == (false, false) {
+                return Ok(false);
+            }
+            self.core.lits.push(b',');
+        }
+        self.key_with_suffix_plain(child.name.as_str(), suffix);
+        Ok(true)
+    }
+
     /// `render_separate_attrs_plain`, finding out whether `element` has attributes to write.
     fn separate_attrs_plain(&mut self, element: &Element<'a>, suffix: u32) -> Result<bool> {
         let has_text = self.attr_flags_plain(&element.attrs).1;
@@ -5359,17 +5381,9 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
 
         let container = is_data_container_name(cname);
         if self.separate {
-            let wrote_attrs = self.render_separate_attrs_plain(child, suffix, attributes)?;
-            let (child_text, child_elem) = Self::content_layout_plain(child);
-            let child_has_value = child_elem || child_text;
-            let write_value = child_has_value || !wrote_attrs;
-            if wrote_attrs && write_value {
-                self.core.lits.push(b',');
-            }
-            if !write_value {
+            if !self.separate_member_key_plain(child, suffix, attributes)? {
                 return Ok(MemberPlain::None);
             }
-            self.key_with_suffix_plain(cname, suffix);
             Ok(MemberPlain::ElementNoAttrs { container })
         } else {
             self.key_with_suffix_plain(cname, suffix);
