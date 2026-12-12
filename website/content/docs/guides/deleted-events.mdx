@@ -14,7 +14,7 @@ description: Get records back from cleared logs, chunk slack, disk images and un
 ## Recover logs from a disk image
 
 <Callout title="Not in a release yet" type="warn">
-`evtx-recover` is a separate tool in the `mft` repository. [Install it from source](/docs/install#disk-image-recovery) to use it with `evtx_dump` or on its own.
+`evtx-recover` is a separate tool in the `mft` repository. [Install it from source](/docs/install#disk-image-recovery).
 </Callout>
 
 Start with the image itself. You don't need to extract `Security.evtx` first. The command reads allocated and deleted logs through NTFS, scans the image for surviving records and writes new `.evtx` files and `recover-report.json` in `logs/`. Use a fresh output directory.
@@ -273,7 +273,7 @@ jq -r '.Event.System.Channel' carved.jsonl | sort | uniq -c
 ## Rebuild event logs
 
 <Callout title="Not in a release yet" type="warn">
-The next release of `evtx` adds `evtx_dump rebuild`.
+`evtx` 0.17 adds `evtx_dump rebuild`.
 </Callout>
 
 Use `rebuild` when the next tool needs `.evtx` files. Give each input a flag. You can use either flag alone, repeat it or combine both. The command leaves your inputs alone and writes new files to the directory named by `-o`.

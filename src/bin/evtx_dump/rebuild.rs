@@ -68,7 +68,7 @@ pub fn command() -> Command {
                 .value_name("SOURCE")
                 .action(ArgAction::Append)
                 .value_parser(clap::value_parser!(PathBuf))
-                .help("Scan a raw disk image or memory dump for chunks, lone records and provider templates. Repeat for each source."),
+                .help("Scan raw bytes for chunks, lone records and provider templates. Repeat for each source."),
         )
         .arg(
             Arg::new("output")
