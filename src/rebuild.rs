@@ -2225,33 +2225,15 @@ fn dedup_copies(index: &mut Index) {
             e.binxml_offset,
         )
     });
-    let copies = |a: &Entry, b: &Entry| {
-        (a.log, a.id, a.filetime, a.hash) == (b.log, b.id, b.filetime, b.hash)
-    };
-    for group in entries.chunk_by_mut(copies) {
-        let kinds = group
-            .iter()
-            .fold(Flags::default(), |kinds, e| kinds | e.flags)
-            .kinds();
-        group[0].flags |= kinds;
-        for copy in &group[1..] {
-            reports[usize::from(copy.input)].count(Fate::Duplicate, 1);
+    entries.dedup_by(|copy, kept| {
+        if (copy.log, copy.id, copy.filetime, copy.hash)
+            != (kept.log, kept.id, kept.filetime, kept.hash)
+        {
+            return false;
         }
-    }
-    entries.dedup_by(|later, kept| copies(later, kept));
-    // The hashes are keyed for each run: records that differ, with the same ID and timestamp,
-    // are put back in an order that does not depend on them, so that which of them goes on
-    // which generation is the same on every run. A record's place is unique.
-    entries.sort_unstable_by_key(|e| {
-        (
-            e.log,
-            e.id,
-            e.filetime,
-            e.source,
-            e.input,
-            e.chunk,
-            e.binxml_offset,
-        )
+        kept.flags |= copy.flags.kinds();
+        reports[usize::from(copy.input)].count(Fate::Duplicate, 1);
+        true
     });
 }
 
@@ -2264,8 +2246,20 @@ fn assign_generations(index: &mut Index) {
     let mut files = 0usize;
     for log in entries.chunk_by_mut(|a, b| a.log == b.log) {
         let mut generations: Vec<Generation> = Vec::new();
+        let mut repeated_ids = false;
         for group in log.chunk_by_mut(|a, b| a.id == b.id) {
+            if group.len() > 1 {
+                // A fresh hash key per run can reorder ties. Place them by source instead.
+                group.sort_unstable_by_key(|e| {
+                    (e.filetime, e.source, e.input, e.chunk, e.binxml_offset)
+                });
+                repeated_ids = true;
+            }
             place_group(group, &mut generations, &mut files, reports);
+        }
+        // With unique IDs the log already has one generation in order (or none at the limit).
+        if !repeated_ids {
+            continue;
         }
         // Numbered from 1 in the order of their first records' timestamps.
         let mut order: Vec<usize> = (0..generations.len()).collect();
@@ -2279,9 +2273,9 @@ fn assign_generations(index: &mut Index) {
                 .generation
                 .map(|placed| number[placed.get() as usize - 1]);
         }
+        // Keep records that exceeded the file limit at the end of their log.
+        log.sort_unstable_by_key(|e| (e.generation.is_none(), e.generation, e.id));
     }
-    // `None` sorts first: put the records left out after the others.
-    entries.sort_unstable_by_key(|e| (e.log, e.generation.is_none(), e.generation, e.id));
 }
 
 /// The generation numbered `index + 1`.
