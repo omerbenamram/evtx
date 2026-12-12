@@ -1842,6 +1842,50 @@ fn an_input_that_cannot_be_opened_is_lost_alone() {
 }
 
 #[test]
+fn a_reader_that_fails_to_start_is_closed_before_the_next_input() {
+    use std::io::{self, Read, Seek, SeekFrom};
+
+    struct NoLength(Counted);
+
+    impl Read for NoLength {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl Seek for NoLength {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            match pos {
+                SeekFrom::End(_) => Err(io::Error::other("no length")),
+                _ => self.0.seek(pos),
+            }
+        }
+    }
+
+    let open = std::rc::Rc::new(std::cell::Cell::new(0));
+    let mut rebuild = Rebuild::new();
+    for _ in 0..2 {
+        rebuild = rebuild.evtx(EvtxInput::open_with("no length", || {
+            assert_eq!(open.get(), 0, "the previous failed reader is still open");
+            open.set(open.get() + 1);
+            Ok(NoLength(Counted {
+                inner: Cursor::new(vec![0; EVTX_FILE_HEADER_SIZE].into()),
+                open: open.clone(),
+            }))
+        }));
+    }
+    let report = rebuild.write_to_memory().unwrap().report;
+    assert_eq!(report.inputs_not_read(), 2);
+    assert!(
+        report
+            .inputs
+            .iter()
+            .all(|input| input.error.as_deref().unwrap().contains("no length"))
+    );
+    assert_eq!(open.get(), 0);
+}
+
+#[test]
 fn many_inputs_that_open_themselves_are_not_all_held_open() {
     // 300 copies of a log, each opened when it is read: they are rebuilt as one copy is, and
     // at most 64 are open at once.

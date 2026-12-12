@@ -1577,15 +1577,18 @@ impl FirstRead<'_, '_> {
     fn start(&mut self, number: usize) -> Option<Reading> {
         let report = &mut self.index.report.inputs[number];
         let started = match &mut self.inputs[number] {
-            Input::Evtx(input) => start_evtx(input).map(|(whole_chunks, damaged)| {
-                Reading::Evtx(EvtxReading {
-                    input: number,
-                    next: 0,
-                    whole_chunks,
-                    damaged,
-                    found: false,
-                })
-            }),
+            Input::Evtx(input) => start_evtx(input)
+                // A failed start has no Reading for finish() to close.
+                .inspect_err(|_| input.close())
+                .map(|(whole_chunks, damaged)| {
+                    Reading::Evtx(EvtxReading {
+                        input: number,
+                        next: 0,
+                        whole_chunks,
+                        damaged,
+                        found: false,
+                    })
+                }),
             Input::Carve(input) => {
                 let carved = input.carve()?;
                 report.kind = InputKind::Carve {
