@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(feature = "multithreading")]
 use rayon::spawn;
 
-/// Without `multithreading`, `num_threads` is always 1, so `chunk_pipeline`
+/// Without `multithreading`, `num_threads` is always 1, so `chunk_pipeline_over`
 /// processes inline and never reaches this.
 #[cfg(not(feature = "multithreading"))]
 fn spawn(f: impl FnOnce()) {
@@ -481,8 +481,13 @@ where
                         reorder.insert(seq, batch);
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        if rayon::yield_now() == Some(rayon::Yield::Idle) {
-                            std::thread::yield_now();
+                        // Jobs from another pool can only finish there. Wait briefly
+                        // for a batch before trying to help this pool again.
+                        if rayon::yield_now() != Some(rayon::Yield::Executed)
+                            && let Ok((seq, batch)) =
+                                rx.recv_timeout(std::time::Duration::from_millis(1))
+                        {
+                            reorder.insert(seq, batch);
                         }
                     }
                     Err(_) => return None,

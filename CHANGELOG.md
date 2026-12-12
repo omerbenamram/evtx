@@ -313,7 +313,7 @@ and this project adheres to
   to write the report. The command still exits with 1.
 - `Rebuild::new()` and `Rebuild::default()` now use the same automatic parallelism as
   `.threads(0)`. `EvtxParser` still defaults to one thread. Explicitly setting
-  `.num_threads(0)` selects automatic parallelism when iteration starts.
+  `.num_threads(0)` selects automatic parallelism while iterating.
 - Inside Rayon, `EvtxParser`, `CarvedEvtx` and `Rebuild` now parse chunks on the
   calling worker. Concurrent readers can finish even when they occupy every worker
   in the pool. The `multithreading` feature now requires Rayon 1.7 or later.
