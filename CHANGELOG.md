@@ -121,7 +121,8 @@ and this project adheres to
   In the library, this is the new `evtx::rebuild` module. `Rebuild::new()` takes EVTX inputs
   with `.evtx()`: `EvtxInput::from_path(path)`, `EvtxInput::from_reader(label, reader)`, or
   `EvtxInput::open_with(label, closure)`, which opens the input only while it is read, at most
-  64 at once. It takes carves with `.carve()`: `CarveInput::new(label, &mut carved)`, or
+  64 at once. `CarveInput::from_path(path)` runs a full scan and protects the source from
+  replacement. Pass an existing carve with `CarveInput::new(label, &mut carved)` or use
   `CarveInput::from_fn(label, closure)`, which carves when the input is read and reports an
   error as the input's. A bare reader is not an input: each input has a label, which the
   report and errors name. The options are setters on `Rebuild` (`recover_records`,

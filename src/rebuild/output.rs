@@ -8,8 +8,8 @@ use serde::Serialize;
 use tempfile::NamedTempFile;
 
 use super::{
-    Input, LIMITS, Pending, Rebuild, RebuildError, RebuildErrorKind, RebuildReport, Sink,
-    is_safe_file_name,
+    CarveSlot, Input, LIMITS, Pending, Rebuild, RebuildError, RebuildErrorKind, RebuildReport,
+    Sink, is_safe_file_name,
 };
 
 /// The name of the report that [`Rebuild::write_to`] writes into its directory.
@@ -64,7 +64,8 @@ impl OutputDir {
 
     /// Adds files that are never replaced, under any of their names (a hard link, another
     /// spelling), such as the source of a carve. The files of inputs created with
-    /// [`EvtxInput::from_path`](super::EvtxInput::from_path) are protected without this.
+    /// [`EvtxInput::from_path`](super::EvtxInput::from_path) and
+    /// [`CarveInput::from_path`](super::CarveInput::from_path) are protected automatically.
     pub fn protect<P: Into<PathBuf>>(mut self, paths: impl IntoIterator<Item = P>) -> Self {
         self.protected.extend(paths.into_iter().map(Into::into));
         self
@@ -220,7 +221,10 @@ impl<'d> Publisher<'d> {
                 .iter()
                 .chain(inputs.iter().filter_map(|input| match input {
                     Input::Evtx(input) => input.path.as_ref(),
-                    Input::Carve(_) => None,
+                    Input::Carve(input) => match &input.carve {
+                        CarveSlot::Path(path) => Some(path),
+                        _ => None,
+                    },
                 }))
                 .map(|path| (path.clone(), file_id(path).ok()))
                 .collect(),

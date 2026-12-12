@@ -79,13 +79,10 @@
 //! # Example
 //!
 //! ```no_run
-//! use evtx::carve::CarvedEvtx;
 //! use evtx::rebuild::{CarveInput, OutputDir, Rebuild};
-//! use std::fs::File;
 //!
-//! let mut carved = CarvedEvtx::new(File::open("disk.img")?)?;
 //! let report = Rebuild::new()
-//!     .carve(CarveInput::new("disk.img", &mut carved))
+//!     .carve(CarveInput::from_path("disk.img"))
 //!     .write_to(&OutputDir::new("rebuilt"))?;
 //! for log in &report.logs {
 //!     for file in &log.files {
@@ -831,7 +828,7 @@ impl<'a> EvtxInput<'a> {
     }
 }
 
-/// A carve used as a rebuild input: an existing [`CarvedEvtx`], or a closure that creates one.
+/// A source to carve by path, an existing [`CarvedEvtx`], or a closure that creates one.
 /// The rebuild counts its records where the carve found them, and its input report includes
 /// what the carve lost.
 pub struct CarveInput<'a> {
@@ -851,6 +848,17 @@ impl fmt::Debug for CarveInput<'_> {
 type CarveFn<'a> = Box<dyn FnOnce() -> io::Result<Box<dyn Carve + 'a>> + 'a>;
 
 impl<'a> CarveInput<'a> {
+    /// Search the file at `path` for chunks, lone records and their templates.
+    /// The rebuild labels the input with its path and protects it from replacement.
+    /// If the file cannot be read, the error appears in [`InputReport::error`].
+    pub fn from_path(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        Self {
+            label: path.display().to_string(),
+            carve: CarveSlot::Path(path),
+        }
+    }
+
     /// Creates an input that reads the chunks and lone records of `carved`.
     pub fn new<R: Read + Seek + 'a>(
         label: impl Into<String>,
@@ -862,21 +870,9 @@ impl<'a> CarveInput<'a> {
         }
     }
 
-    /// Creates an input whose carve `carve` creates when the rebuild first reads it. The
-    /// rebuild keeps the carve until it ends. If `carve` fails, the input is reported as one
-    /// that could not be read ([`InputReport::error`]), and the rebuild goes on with the other
-    /// inputs.
-    ///
-    /// ```no_run
-    /// use evtx::carve::CarvedEvtx;
-    /// use evtx::rebuild::{CarveInput, OutputDir, Rebuild};
-    /// use std::fs::File;
-    ///
-    /// let report = Rebuild::new()
-    ///     .carve(CarveInput::from_fn("disk.img", || CarvedEvtx::new(File::open("disk.img")?)))
-    ///     .write_to(&OutputDir::new("rebuilt"))?;
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
+    /// Supply a custom carve, for example to use a WEVT cache. The rebuild runs the
+    /// closure once before indexing and keeps the carve until it ends. Failures appear
+    /// in [`InputReport::error`]. Use `OutputDir::protect` for files opened by the closure.
     pub fn from_fn<F, R>(label: impl Into<String>, carve: F) -> Self
     where
         F: FnOnce() -> io::Result<CarvedEvtx<R>> + 'a,
@@ -894,6 +890,7 @@ impl<'a> CarveInput<'a> {
     /// The carve, created now if it is not created yet.
     fn open(&mut self) -> io::Result<&mut (dyn Carve + 'a)> {
         self.carve = match std::mem::replace(&mut self.carve, CarveSlot::Failed) {
+            CarveSlot::Path(path) => CarveSlot::Open(Box::new(CarvedEvtx::new(File::open(path)?)?)),
             CarveSlot::Pending(create) => CarveSlot::Open(create()?),
             carve => carve,
         };
@@ -906,13 +903,14 @@ impl<'a> CarveInput<'a> {
         match &mut self.carve {
             CarveSlot::Open(carve) => Some(&mut **carve),
             CarveSlot::Borrowed(carve) => Some(*carve),
-            CarveSlot::Pending(_) | CarveSlot::Failed => None,
+            CarveSlot::Path(_) | CarveSlot::Pending(_) | CarveSlot::Failed => None,
         }
     }
 }
 
 /// The carve of a [`CarveInput`].
 enum CarveSlot<'a> {
+    Path(PathBuf),
     /// Not created yet.
     Pending(CarveFn<'a>),
     Open(Box<dyn Carve + 'a>),

@@ -83,7 +83,7 @@ Put all inputs and options after `rebuild`. Repeat `--carve SOURCE` to scan seve
 
 Rebuilding leaves unrelated files alone. If an output log or `rebuild-report.json` already exists, the command stops without prompting. Use `--overwrite` to replace matching outputs. Inputs, their hard links and the template cache stay protected.
 
-In the library, this is the `evtx::rebuild` module: `Rebuild::new().evtx(EvtxInput::from_path("Security.evtx")).carve(CarveInput::new("disk.raw", &mut carved))`, then `.write_to(&OutputDir::new("logs"))` or `.write_to_memory()`.
+In the library, this is the `evtx::rebuild` module: `Rebuild::new().evtx(EvtxInput::from_path("Security.evtx")).carve(CarveInput::from_path("disk.raw"))`, then `.write_to(&OutputDir::new("logs"))` or `.write_to_memory()`.
 
 ### Message text from `.MTA` files
 

@@ -1966,6 +1966,27 @@ fn an_output_directory_writes_json_as_it_writes_logs() {
 }
 
 #[test]
+fn a_carve_path_protects_the_source_under_every_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("image.raw");
+    let log = sample("new-user-security.evtx");
+    std::fs::write(&path, &log).unwrap();
+    let output = OutputDir::new(dir.path()).on_existing(OnExisting::Replace);
+    let rebuild = || Rebuild::new().carve(CarveInput::from_path(&path));
+    let report = rebuild().write_to(&output).unwrap();
+    assert_eq!(report.inputs[0].label, path.display().to_string());
+    assert_eq!(report.inputs[0].written, 4);
+
+    let alias = dir.path().join(evtx::rebuild::REPORT_FILE_NAME);
+    std::fs::remove_file(&alias).unwrap();
+    std::fs::hard_link(&path, &alias).unwrap();
+    let err = rebuild().write_to(&output).unwrap_err();
+    assert!(matches!(err.kind, RebuildErrorKind::Write { path, .. } if path == alias));
+    assert!(err.report.inputs.is_empty());
+    assert_eq!(std::fs::read(alias).unwrap(), log);
+}
+
+#[test]
 fn an_input_given_by_its_path_is_never_replaced() {
     // The input is in the output directory under the name of a file that the rebuild writes.
     let dir = tempfile::tempdir().unwrap();
