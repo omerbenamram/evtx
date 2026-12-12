@@ -34,10 +34,13 @@ use crate::model::ir::{Attr, Element, ElementId, IrArena, IrTree, Node, Placehol
 use crate::mta::{self, RenderingInfo, SystemFields};
 use crate::utils::{ByteCursor, Utf16LeSlice, heap_size};
 use ahash::AHashMap;
-use std::cell::Cell;
+use prefix::{Plan, Start};
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
+
+mod prefix;
 
 const INDENT_WIDTH: u16 = 2;
 const XML_DECL: &[u8] = b"<?xml version=\"1.0\" encoding=\"utf-8\"?>\n";
@@ -786,6 +789,8 @@ pub(crate) struct ProgramCache<P> {
     programs: Vec<Arc<P>>,
     /// Bytes this chunk's compilations may still write (see [`MAX_CHUNK_PROGRAMS`]).
     budget: usize,
+    /// The start of the last record these programs rendered from its bytes, for the next.
+    plan: RefCell<Plan>,
 }
 
 impl<P> Default for ProgramCache<P> {
@@ -794,6 +799,7 @@ impl<P> Default for ProgramCache<P> {
             by_key: AHashMap::default(),
             programs: Vec::new(),
             budget: MAX_CHUNK_PROGRAMS,
+            plan: RefCell::default(),
         }
     }
 }
@@ -2342,6 +2348,8 @@ struct Preflight<'a> {
     /// The initial descriptors of the preceding outer instance that need
     /// no payload checks or side tables. Their slots can be rebased.
     prefix: &'a [[u8; 4]],
+    /// The descriptors of the record's outer instance.
+    root: &'a [[u8; 4]],
     slots: Vec<RawSlot>,
     nested: Vec<Instance>,
     /// Decoded ANSI values, concatenated; `ansi_spans[i]` is value `i`.
@@ -2579,6 +2587,7 @@ impl<'a> Preflight<'a> {
         let mut off = cur.pos();
         let (slot_start, first) = if is_root {
             self.begin_record(descriptors, &mut off);
+            self.root = descriptors;
             // The matching prefix has the same widths, but the new record
             // can be closer to the end of the chunk.
             if off > data.len() {
@@ -2859,6 +2868,24 @@ pub(crate) struct CompiledRenderer<'a> {
 pub(crate) fn try_render_compiled<'a, P: StoredProgram>(
     raw: &RawRecord<'_>,
     chunk: &'a EvtxChunk<'a>,
+    cache: Option<&mut IrTemplateCache<'a>>,
+    progs: &mut ProgramCache<P>,
+    renderer: &mut CompiledRenderer<'a>,
+    budget: &Budget,
+    out: &mut Vec<u8>,
+) -> Result<bool> {
+    let rendered = render_compiled(raw, chunk, cache, progs, renderer, budget, out);
+    // A record that this lane didn't render leaves no plan for the next.
+    if !matches!(rendered, Ok(true)) {
+        progs.plan.get_mut().clear();
+    }
+    rendered
+}
+
+/// `try_render_compiled`, which drops the program cache's plan unless this renders the record.
+fn render_compiled<'a, P: StoredProgram>(
+    raw: &RawRecord<'_>,
+    chunk: &'a EvtxChunk<'a>,
     mut cache: Option<&mut IrTemplateCache<'a>>,
     progs: &mut ProgramCache<P>,
     renderer: &mut CompiledRenderer<'a>,
@@ -2899,6 +2926,8 @@ pub(crate) fn try_render_compiled<'a, P: StoredProgram>(
         pf,
         data: chunk.data,
         budget: budget.clone(),
+        plan: &progs.plan,
+        recording: Cell::new(false),
     };
     let rendering_info = match chunk.settings.get_mta() {
         None => None,
@@ -3061,7 +3090,8 @@ fn exec<'a, V: ValueSource<'a>>(
     }
 
     let null = |slot: u16| slot_at(slot).is_some_and(|s| pf.null(s));
-    let mut ops = prog.ops.iter();
+    let replayed = pf.replay_prefix(instance, vr, out)?;
+    let mut ops = prog.ops.get(replayed..).ok_or_else(prefix::stale)?.iter();
     while let Some(op) = ops.next() {
         match op {
             XOp::Lit(r) => r.write(lits, out),
@@ -3184,6 +3214,7 @@ fn exec<'a, V: ValueSource<'a>>(
                     }
                 }
                 SlotClass::Element => {
+                    pf.reached_payload(prog.ops.len() - ops.len() - 1, out);
                     let s = slot_at(*slot).expect("element class implies present");
                     render_element_slot(
                         s,
@@ -4155,6 +4186,19 @@ pub(crate) trait ValueSource<'a> {
     }
     /// What rendering this record may still spend.
     fn budget(&self) -> &Budget;
+    /// An executor starts `instance`: writes its output up to the payload's op from the
+    /// previous record's, when that fits, and returns how many ops that covered (see `prefix`).
+    fn replay_prefix(
+        &self,
+        _instance: Instance<Self::Scope>,
+        _vr: &mut ValueRenderer,
+        _out: &mut Vec<u8>,
+    ) -> Result<usize> {
+        Ok(0)
+    }
+    /// The executor reached op `op`, which renders a nonempty payload in element position
+    /// after `out`.
+    fn reached_payload(&self, _op: usize, _out: &[u8]) {}
 }
 
 struct RawValues<'s, 'a> {
@@ -4163,9 +4207,21 @@ struct RawValues<'s, 'a> {
     /// A copy of the record's budget: the executors run faster with one of their own (0.8% of
     /// the instructions on `security_big_sample.evtx`).
     budget: Budget,
+    /// The program cache's plan (see `prefix`), and whether the outer instance records it.
+    plan: &'s RefCell<Plan>,
+    recording: Cell<bool>,
 }
 
 impl<'a> RawValues<'_, 'a> {
+    /// While recording, value `s` wrote `out[from..to]`.
+    #[cold]
+    #[inline(never)]
+    fn record(&self, s: &RawSlot, from: usize, to: usize, mode: StringEscapeMode) {
+        if !self.plan.borrow_mut().record(s, self.data, from, to, mode) {
+            self.recording.set(false);
+        }
+    }
+
     /// Substitution `id` of an instance, as `mta::SystemFields` reads it: decoded the way the
     /// record's tree holds it.
     fn mta_value<'s, P: TemplateProgram>(
@@ -4246,16 +4302,23 @@ impl<'a> ValueSource<'a> for RawValues<'_, 'a> {
         out: &mut Vec<u8>,
         mode: StringEscapeMode,
     ) -> Result<()> {
+        let from = out.len();
         vr.write_raw_value_text(
             out,
             s.ty,
             s.bytes(self.data),
             s.ansi_idx().map(|i| self.pf.ansi(i)),
             mode,
-        )
+        )?;
+        if self.recording.get() {
+            self.record(s, from, out.len(), mode);
+        }
+        Ok(())
     }
     #[inline(always)]
     fn nested(&self, s: &RawSlot) -> Option<Instance> {
+        // An element before the payload's op: a plan would cover what it renders.
+        self.recording.set(false);
         s.nested_idx().map(|i| self.pf.nested[i])
     }
     #[inline(always)]
@@ -4265,6 +4328,41 @@ impl<'a> ValueSource<'a> for RawValues<'_, 'a> {
     #[inline(always)]
     fn budget(&self) -> &Budget {
         &self.budget
+    }
+    #[inline(always)]
+    fn replay_prefix(
+        &self,
+        instance: Instance,
+        vr: &mut ValueRenderer,
+        out: &mut Vec<u8>,
+    ) -> Result<usize> {
+        // Only the outer instance: nested ones start after its slots.
+        if instance.slots.0 != 0 {
+            return Ok(0);
+        }
+        let slots = self.slots(instance.slots);
+        let start = (self.plan.borrow_mut()).start(
+            instance.prog,
+            slots,
+            self.pf.root,
+            self.data,
+            vr,
+            out,
+        )?;
+        Ok(match start {
+            Start::Replayed(ops) => ops,
+            Start::Recording => {
+                self.recording.set(true);
+                0
+            }
+            Start::Skipped => 0,
+        })
+    }
+    #[inline(always)]
+    fn reached_payload(&self, op: usize, out: &[u8]) {
+        if self.recording.replace(false) {
+            self.plan.borrow_mut().finish(op, out);
+        }
     }
 }
 
@@ -4548,7 +4646,8 @@ fn exec_json<'a, V: ValueSource<'a>>(
     }
 
     let null = |slot: u16| slot_at(slot).is_some_and(|s| pf.null(s));
-    let mut ops = prog.ops.iter();
+    let replayed = pf.replay_prefix(instance, vr, out)?;
+    let mut ops = prog.ops.get(replayed..).ok_or_else(prefix::stale)?.iter();
     while let Some(op) = ops.next() {
         match op {
             JOp::Lit(r) => r.write(lits, out),
@@ -4697,6 +4796,7 @@ fn exec_json<'a, V: ValueSource<'a>>(
                 if pf.empty(s) || !pf.element(s) {
                     continue; // constraint guarantees elem-or-empty
                 }
+                pf.reached_payload(prog.ops.len() - ops.len() - 1, out);
                 let Some(inst) = pf.nested(s) else {
                     return Err(unresolved_nested_json());
                 };
@@ -5873,5 +5973,240 @@ mod tests {
         };
         assert_eq!(chunk_lane(cost), (true, 0, tree_json, None));
         assert_eq!(chunk_lane(cost - 1), short);
+    }
+
+    /// The records of `chunk` that `steps` names, by index and format, rendered from their
+    /// bytes as the chunk renderer renders them: with programs, plans and preflight scratch that
+    /// every step shares, or with new ones for each step, which never use a plan.
+    fn render_steps<'a>(
+        chunk: &'a EvtxChunk<'a>,
+        steps: &[(usize, bool)],
+        shared: bool,
+    ) -> Vec<(std::result::Result<bool, String>, Vec<u8>)> {
+        let raws: Vec<_> = chunk.iter_raw().map(Result::unwrap).collect();
+        let mut cache = IrTemplateCache::with_capacity(0, &chunk.arena);
+        let (mut xml, mut json) = (XmlProgramCache::default(), JsonProgramCache::default());
+        let mut renderer = CompiledRenderer::default();
+        let mut results = Vec::new();
+        for &(i, as_json) in steps {
+            if !shared {
+                (xml, json, renderer) = Default::default();
+            }
+            let mut out = PREFIX.to_vec();
+            let budget = Budget::new(out.len());
+            let (raw, cache) = (&raws[i], Some(&mut cache));
+            let rendered = if as_json {
+                try_render_compiled(
+                    raw,
+                    chunk,
+                    cache,
+                    &mut json,
+                    &mut renderer,
+                    &budget,
+                    &mut out,
+                )
+            } else {
+                try_render_compiled(
+                    raw,
+                    chunk,
+                    cache,
+                    &mut xml,
+                    &mut renderer,
+                    &budget,
+                    &mut out,
+                )
+            };
+            results.push((rendered.map_err(|err| err.to_string()), out));
+        }
+        results
+    }
+
+    // Read one chunk. The smaller Security fixture has strings in its header slots.
+    fn repeated_system_chunk() -> crate::evtx_chunk::EvtxChunkData {
+        let mut file = std::fs::File::open(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/samples/security_big_sample.evtx",
+        ))
+        .unwrap();
+        let data = crate::evtx_parser::read_chunk_bytes(&mut file, 0).unwrap();
+        crate::evtx_chunk::EvtxChunkData::new(data, false).unwrap()
+    }
+
+    #[test]
+    fn records_with_strings_before_the_payload_run_the_whole_program() {
+        let mut data = security_chunk();
+        let chunk = data.parse(Arc::new(ParserSettings::default())).unwrap();
+        let steps = [
+            (0, false),
+            (1, false),
+            (2, false),
+            (0, true),
+            (1, true),
+            (2, true),
+        ];
+        let before = prefix::REPLAYS.with(Cell::get);
+        let shared = render_steps(&chunk, &steps, true);
+        assert_eq!(before, prefix::REPLAYS.with(Cell::get));
+        assert!(shared.iter().all(|(r, _)| *r == Ok(true)));
+        assert_eq!(shared, render_steps(&chunk, &steps, false));
+    }
+
+    /// The first chunk of `security_big_sample.evtx` with each record's values changed by `patch`, given
+    /// the record's index, the slots of its outer instance and the chunk's bytes.
+    fn patched_security_chunk(
+        patch: fn(usize, &[RawSlot], &mut [u8]),
+    ) -> crate::evtx_chunk::EvtxChunkData {
+        let mut data = repeated_system_chunk();
+        let mut slots = Vec::new();
+        {
+            let chunk = data.parse(Arc::new(ParserSettings::default())).unwrap();
+            let mut cache = IrTemplateCache::with_capacity(0, &chunk.arena);
+            let mut progs = XmlProgramCache::default();
+            let mut renderer = CompiledRenderer::default();
+            for raw in chunk.iter_raw() {
+                let raw = raw.unwrap();
+                let budget = Budget::new(0);
+                let rendered = try_render_compiled(
+                    &raw,
+                    &chunk,
+                    Some(&mut cache),
+                    &mut progs,
+                    &mut renderer,
+                    &budget,
+                    &mut Vec::new(),
+                );
+                let pf = &renderer.preflight;
+                slots
+                    .push(matches!(rendered, Ok(true)).then(|| pf.slots[..pf.root.len()].to_vec()));
+            }
+        }
+        let mut bytes = std::mem::take(&mut data.data);
+        for (i, slots) in slots.iter().enumerate() {
+            if let Some(slots) = slots {
+                patch(i, slots, &mut bytes);
+            }
+        }
+        crate::evtx_chunk::EvtxChunkData::new(bytes, false).unwrap()
+    }
+
+    /// Integer values that stay, change at the same length or change length from one record to
+    /// the next. Some records change a descriptor: an integer's type at the same width, an
+    /// integer to NULL, or the payload to binary data, which isn't an element.
+    fn vary_values(i: usize, slots: &[RawSlot], bytes: &mut [u8]) {
+        use value_ty::*;
+        let Some((payload, values)) = slots.split_last() else {
+            return;
+        };
+        let table = values.first().map_or(payload.off, |s| s.off) as usize - 4 * slots.len();
+        let type_at = |j: usize| table + 4 * j + 2;
+        let mut retyped = false;
+        for (j, s) in values.iter().enumerate() {
+            if !matches!(s.ty, INT8..=UINT64 | HEX_INT32 | HEX_INT64) {
+                continue;
+            }
+            let v: u64 = match (i / 2 + j) % 4 {
+                0 => continue,
+                1 => 0,
+                2 => u64::MAX,
+                _ => i as u64 * 7919,
+            };
+            let at = s.off as usize..s.off as usize + usize::from(s.len);
+            bytes[at].copy_from_slice(&v.to_le_bytes()[..usize::from(s.len)]);
+            if !retyped && i % 5 == 4 && matches!(s.ty, UINT32 | UINT64) {
+                bytes[type_at(j)] = if s.ty == UINT32 { HEX_INT32 } else { HEX_INT64 };
+                retyped = true;
+            } else if !retyped && i % 11 == 10 {
+                bytes[type_at(j)] = NULL;
+                retyped = true;
+            }
+        }
+        if i % 7 == 6 {
+            bytes[type_at(values.len())] = BINARY;
+        }
+    }
+
+    /// A record whose start matches the record before renders as it does on its own, in every
+    /// format, through one program cache per format or both through one renderer, and with
+    /// values that stay, change, change length or change type, and payloads that stop being
+    /// elements.
+    #[test]
+    fn records_render_from_the_previous_records_start_as_they_do_on_their_own() {
+        let settings: [fn() -> ParserSettings; 3] = [
+            ParserSettings::default,
+            || ParserSettings::default().indent(false),
+            || ParserSettings::default().separate_json_attributes(true),
+        ];
+        for patched in [false, true] {
+            for settings in settings {
+                let mut data = if patched {
+                    patched_security_chunk(vary_values)
+                } else {
+                    repeated_system_chunk()
+                };
+                let chunk = data.parse(Arc::new(settings())).unwrap();
+                let n = chunk.iter_raw().count();
+                let each = |json| (0..n).map(|i| (i, json)).collect::<Vec<_>>();
+                let both: Vec<_> = (0..n).flat_map(|i| [(i, false), (i, true)]).collect();
+                for steps in [each(false), each(true), both] {
+                    let before = prefix::REPLAYS.with(Cell::get);
+                    let shared = render_steps(&chunk, &steps, true);
+                    let after = prefix::REPLAYS.with(Cell::get);
+                    assert_eq!(shared, render_steps(&chunk, &steps, false));
+                    let rendered = shared.iter().filter(|(r, _)| *r == Ok(true)).count();
+                    assert!(rendered > steps.len() / 2, "{rendered} of {}", steps.len());
+                    let [replays, rewrites, moves]: [usize; 3] =
+                        std::array::from_fn(|k| after[k] - before[k]);
+                    assert!(
+                        replays > 0 && rewrites > 0,
+                        "{replays} replays, {rewrites} rewrites"
+                    );
+                    assert!(!patched || moves > 0, "no value changed length");
+                }
+            }
+        }
+    }
+
+    /// A plan never outlives a record that this lane didn't render, nor covers a record whose
+    /// payload is empty or not an element.
+    #[test]
+    fn a_plan_ends_with_its_record_shape() {
+        let mut data = patched_security_chunk(|i, slots, bytes| {
+            // Every third record's payload becomes binary data of the same length.
+            if i % 3 == 2
+                && let Some((payload, values)) = slots.split_last()
+            {
+                let table = values.first().map_or(payload.off, |s| s.off) as usize;
+                bytes[table - 4 * slots.len() + 4 * values.len() + 2] = value_ty::BINARY;
+            }
+        });
+        let chunk = data.parse(Arc::new(ParserSettings::default())).unwrap();
+        let mut cache = IrTemplateCache::with_capacity(0, &chunk.arena);
+        let mut progs = JsonProgramCache::default();
+        let mut renderer = CompiledRenderer::default();
+        let (mut covered, mut missed) = (0, 0);
+        for (i, raw) in chunk.iter_raw().enumerate() {
+            let budget = Budget::new(0);
+            let rendered = try_render_compiled(
+                &raw.unwrap(),
+                &chunk,
+                Some(&mut cache),
+                &mut progs,
+                &mut renderer,
+                &budget,
+                &mut Vec::new(),
+            );
+            // JSON takes a payload only as an element: the lane misses the binary ones.
+            let plan = progs.plan.get_mut().covers();
+            if matches!(rendered, Ok(true)) {
+                covered += usize::from(plan.is_some());
+            } else {
+                assert_eq!(plan, None, "record {i}");
+                missed += 1;
+            }
+        }
+        assert!(
+            covered > 0 && missed > 0,
+            "{covered} covered, {missed} missed"
+        );
     }
 }

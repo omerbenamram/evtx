@@ -1,0 +1,317 @@
+//! Renders the start of a record from the record its template rendered before.
+//!
+//! Most records of a log start with the same `System` element: the same literals around the
+//! same fixed-width values, most of them equal to the previous record's, then the event's
+//! payload as one BinXML value. For such a record, a [`Plan`] holds what the previous record of
+//! the same program and descriptors rendered before its payload, and which bytes each value
+//! wrote there. The executor copies that text, writes again only the values whose bytes
+//! changed, and runs the program's ops from the payload's on, as for any record.
+//!
+//! A plan covers a root instance whose values are all fixed-width scalars, pointer-width
+//! integers, SIDs or NULLs, then one nonempty BinXML value. Their type decides whether they are
+//! empty or NULL, their width is in their descriptors, and their text never needs escaping, so
+//! with the same program and the same descriptors every op before the payload's does the same,
+//! and writes the same bytes except for the values' text. The value formatter writes that text
+//! as it would there. The preceding output is the only other input to those ops (a JSON comma
+//! after `{`), and the plan checks it.
+
+use super::{RawSlot, TY_CLASS, TyClass};
+use crate::binxml::value_render::{StringEscapeMode, ValueRenderer};
+use crate::binxml::value_variant::value_ty;
+use crate::err::{EvtxError, Result};
+
+/// Most values before the payload, and most it rewrites. The `System` element has 17.
+const MAX_VALUES: usize = 64;
+
+/// Most bytes a plan keeps. The `System` element renders to about 1 KiB.
+const MAX_TEXT: usize = 4096;
+
+/// Most bytes of values before the payload that a plan keeps a copy of.
+const MAX_RAW: usize = 4096;
+
+/// No program.
+const NONE: usize = usize::MAX;
+
+/// What the executor did with a root instance (see [`Plan::start`]).
+pub(super) enum Start {
+    /// It wrote the plan's text, which covers this many ops.
+    Replayed(usize),
+    /// The instance qualifies: the plan records the values its ops write until
+    /// [`Plan::finish`].
+    Recording,
+    Skipped,
+}
+
+/// One value the plan's text holds.
+///
+/// A value of 1 to 8 bytes with at least 8 bytes from its start to the payload compares as one
+/// little-endian `u64` load masked to its own bytes. Its key and its text change together, and
+/// only when a new value renders at the same width, so they always match. Any other value has
+/// `mask == 0` and compares its bytes with the plan's copy of the recorded values, which never
+/// changes, and nor does its text. Two values may share bytes, so each keeps its own.
+struct Field {
+    /// Its bytes, from the first value's.
+    off: u16,
+    len: u16,
+    ty: u8,
+    mode: StringEscapeMode,
+    /// Its text in the plan's.
+    start: u32,
+    end: u32,
+    /// The value that wrote that text, under `mask`.
+    key: u64,
+    mask: u64,
+}
+
+/// The start of the last record a program rendered, kept by the program cache whose indices it
+/// holds, so that it never applies to another cache's programs. Its size is bounded: see
+/// [`MAX_VALUES`], [`MAX_TEXT`] and [`MAX_RAW`].
+pub(super) struct Plan {
+    /// The program it covers, or [`NONE`].
+    prog: usize,
+    /// All descriptors but the payload's.
+    descriptors: Vec<[u8; 4]>,
+    /// Whether the output before the record ended with `{`.
+    after_brace: bool,
+    /// The ops its text covers: the payload's op is the next.
+    cut: usize,
+    text: Vec<u8>,
+    /// The recorded values before the payload.
+    raw: Vec<u8>,
+    fields: Vec<Field>,
+    /// The last program that qualified. A program records when it qualifies twice in a row, so
+    /// that records which alternate between templates don't pay for recording each.
+    seen: usize,
+    /// A program whose recording never reached its payload, which records no more.
+    refused: usize,
+    /// The program being recorded, until [`Plan::finish`].
+    pending: usize,
+    /// While recording: where the record's output started, where its first value starts, and
+    /// how many bytes its values before the payload have.
+    origin: usize,
+    base: u32,
+    values: u32,
+}
+
+impl Default for Plan {
+    fn default() -> Self {
+        Plan {
+            prog: NONE,
+            descriptors: Vec::new(),
+            after_brace: false,
+            cut: 0,
+            text: Vec::new(),
+            raw: Vec::new(),
+            fields: Vec::new(),
+            seen: NONE,
+            refused: NONE,
+            pending: NONE,
+            origin: 0,
+            base: 0,
+            values: 0,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Counts of replays, fields rewritten, and rewrites that changed length.
+    pub(super) static REPLAYS: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+#[cfg(test)]
+fn count(what: usize) {
+    REPLAYS.with(|counts| {
+        let mut all = counts.get();
+        all[what] += 1;
+        counts.set(all);
+    });
+}
+
+impl Plan {
+    /// Drops the plan.
+    pub(super) fn clear(&mut self) {
+        self.prog = NONE;
+    }
+
+    /// The program the plan covers.
+    #[cfg(test)]
+    pub(super) fn covers(&self) -> Option<usize> {
+        (self.prog != NONE).then_some(self.prog)
+    }
+
+    /// A root instance of `prog` starts, with `slots` and `descriptors` from its preflight.
+    /// Writes the plan's text when it matches the instance; otherwise drops it, and records
+    /// when the instance qualifies.
+    #[inline(always)]
+    pub(super) fn start(
+        &mut self,
+        prog: usize,
+        slots: &[RawSlot],
+        descriptors: &[[u8; 4]],
+        data: &[u8],
+        vr: &mut ValueRenderer,
+        out: &mut Vec<u8>,
+    ) -> Result<Start> {
+        if self.pending != NONE {
+            self.refused = std::mem::replace(&mut self.pending, NONE);
+        }
+        let shape = (|| {
+            let (payload, before) = slots.split_last()?;
+            if !payload.is_binxml_payload()
+                || before.len() > MAX_VALUES
+                || descriptors.len() != slots.len()
+            {
+                return None;
+            }
+            let base = before.first().map_or(payload.off, |s| s.off);
+            let values = data.get(base as usize..payload.off as usize)?;
+            Some((before, base, values, descriptors.get(..before.len())?))
+        })();
+        let Some((before, base, values, leading)) = shape else {
+            self.clear();
+            return Ok(Start::Skipped);
+        };
+        let after_brace = out.last() == Some(&b'{');
+        if self.prog == prog && self.after_brace == after_brace && self.descriptors == leading {
+            if let Err(err) = self.replay(values, vr, out) {
+                self.clear();
+                return Err(err);
+            }
+            return Ok(Start::Replayed(self.cut));
+        }
+        self.clear();
+        let seen = std::mem::replace(&mut self.seen, prog);
+        // The preflight checked each value's width against its type, a SID's against its
+        // sub-authority count.
+        let fixed = |s: &RawSlot| {
+            s.ty == value_ty::NULL
+                || matches!(
+                    TY_CLASS[usize::from(s.ty)],
+                    TyClass::Fixed(_) | TyClass::SizeT | TyClass::Sid
+                )
+        };
+        if seen != prog
+            || prog == self.refused
+            || values.len() > MAX_RAW
+            || !before.iter().all(fixed)
+        {
+            return Ok(Start::Skipped);
+        }
+        self.pending = prog;
+        self.descriptors.clear();
+        self.descriptors.extend_from_slice(leading);
+        self.after_brace = after_brace;
+        self.raw.clear();
+        self.raw.extend_from_slice(values);
+        self.fields.clear();
+        self.origin = out.len();
+        self.base = base;
+        self.values = values.len() as u32;
+        Ok(Start::Recording)
+    }
+
+    /// While recording, value `s` wrote `out[from..to]`. `false` stops the recording.
+    pub(super) fn record(
+        &mut self,
+        s: &RawSlot,
+        data: &[u8],
+        from: usize,
+        to: usize,
+        mode: StringEscapeMode,
+    ) -> bool {
+        if s.ty == value_ty::NULL {
+            return true; // no text, whatever its bytes
+        }
+        let field = (|| {
+            let off = s.off.checked_sub(self.base)?;
+            if off.checked_add(u32::from(s.len))? > self.values || self.fields.len() >= MAX_VALUES {
+                return None;
+            }
+            // `off` and `values` are at most `MAX_RAW`, so `off + 8` doesn't overflow.
+            let (key, mask) = match data.get(s.off as usize..)?.first_chunk::<8>() {
+                Some(word) if (1..=8).contains(&s.len) && off + 8 <= self.values => (
+                    u64::from_le_bytes(*word),
+                    u64::MAX >> (64 - 8 * u32::from(s.len)),
+                ),
+                _ => (0, 0),
+            };
+            Some(Field {
+                off: u16::try_from(off).ok()?,
+                len: s.len,
+                ty: s.ty,
+                mode,
+                start: u32::try_from(from.checked_sub(self.origin)?).ok()?,
+                end: u32::try_from(to.checked_sub(self.origin)?).ok()?,
+                key,
+                mask,
+            })
+        })();
+        field.map(|field| self.fields.push(field)).is_some()
+    }
+
+    /// The recording reached op `cut`, which renders the payload, with the record's output in
+    /// `out`. Without a plan, the program records no more.
+    pub(super) fn finish(&mut self, cut: usize, out: &[u8]) {
+        let Some(text) = out.get(self.origin..) else {
+            return;
+        };
+        if cut == 0 || text.len() > MAX_TEXT {
+            return;
+        }
+        self.text.clear();
+        self.text.extend_from_slice(text);
+        self.cut = cut;
+        self.prog = std::mem::replace(&mut self.pending, NONE);
+    }
+
+    /// Writes the text for the values in `values`, the bytes before the payload. They have the
+    /// plan's widths, so the same length as its copy.
+    #[inline(never)]
+    fn replay(&mut self, values: &[u8], vr: &mut ValueRenderer, out: &mut Vec<u8>) -> Result<()> {
+        #[cfg(test)]
+        count(0);
+        // The plan's text written so far.
+        let mut copied = 0;
+        for field in &mut self.fields {
+            let (off, len) = (usize::from(field.off), usize::from(field.len));
+            let tail = values.get(off..).ok_or_else(stale)?;
+            let new = tail.get(..len).ok_or_else(stale)?;
+            let mut key = 0;
+            if field.mask != 0 {
+                key = u64::from_le_bytes(*tail.first_chunk::<8>().ok_or_else(stale)?);
+                if (key ^ field.key) & field.mask == 0 {
+                    continue;
+                }
+            } else if self.raw.get(off..off + len).ok_or_else(stale)? == new {
+                continue;
+            }
+            let (start, end) = (field.start as usize, field.end as usize);
+            out.extend_from_slice(self.text.get(copied..start).ok_or_else(stale)?);
+            let from = out.len();
+            vr.write_raw_value_text(out, field.ty, new, None, field.mode)?;
+            let written = out.get(from..).ok_or_else(stale)?;
+            #[cfg(test)]
+            count(1);
+            if written.len() != end - start {
+                // The plan keeps the old key and text, so the next record writes it again.
+                #[cfg(test)]
+                count(2);
+            } else if field.mask != 0 {
+                let kept = self.text.get_mut(start..end).ok_or_else(stale)?;
+                kept.copy_from_slice(written);
+                field.key = key;
+            }
+            copied = end;
+        }
+        out.extend_from_slice(self.text.get(copied..).ok_or_else(stale)?);
+        Ok(())
+    }
+}
+
+/// A plan that doesn't fit its record, which its checks rule out. The record then renders as
+/// any record that fails the compiled lane does.
+#[cold]
+pub(super) fn stale() -> EvtxError {
+    EvtxError::FailedToCreateRecordModel("compiled prefix does not fit its record")
+}
