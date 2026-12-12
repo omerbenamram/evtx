@@ -170,6 +170,10 @@ and this project adheres to
   renderer copies the earlier record's text up to the event data and formats again only the
   values that changed. The output is unchanged.
 
+- XML and JSON rendering can be faster when UTF-16 strings repeat within a chunk.
+  For strings of 9 to 96 code units, compiled templates can reuse up to 96 bytes of
+  rendered text per string. The output is unchanged.
+
 - XML and JSON rendering is faster for short ASCII values that need no escaping
   and for templates with many short pieces of fixed text.
 

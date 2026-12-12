@@ -33,7 +33,7 @@ use crate::binxml::tokens::{
     Stream, TokenSink, ends_stream, read_template_instance_header, single_instance_offset,
     starts_with_element, walk_tokens,
 };
-use crate::binxml::value_render::{StringEscapeMode, ValueRenderer};
+use crate::binxml::value_render::{SHORT_ASCII_BYTES, StringEscapeMode, ValueRenderer};
 use crate::binxml::value_variant::{BinXmlValue, BinXmlValueType, decode_ansi_value, value_ty};
 use crate::err::{EvtxError, Result};
 use crate::evtx_chunk::{EvtxChunk, RawRecord};
@@ -41,8 +41,10 @@ use crate::model::ir::{Attr, Element, ElementId, IrArena, IrTree, Node, Placehol
 use crate::mta::{self, RenderingInfo, SystemFields};
 use crate::utils::{ByteCursor, Utf16LeSlice, heap_size};
 use prefix::{Plan, Start};
+use text::TextCache;
 
 mod prefix;
+mod text;
 
 const INDENT_WIDTH: u16 = 2;
 const XML_DECL: &[u8] = b"<?xml version=\"1.0\" encoding=\"utf-8\"?>\n";
@@ -2363,6 +2365,8 @@ struct Preflight<'a> {
     arrays: Vec<(u32, u32)>,
     /// Flat `(offset, byte len)` spans of string-array items (NUL-free).
     array_items: Vec<(u32, u16)>,
+    /// The text of the chunk's recent UTF-16 values (see `text`).
+    text: TextCache<'a>,
 }
 
 /// The `elem_slots` index of the one place a nonempty BinXML value renders as
@@ -4313,13 +4317,18 @@ impl<'a> ValueSource<'a> for RawValues<'_, 'a> {
         mode: StringEscapeMode,
     ) -> Result<()> {
         let from = out.len();
-        vr.write_raw_value_text(
-            out,
-            s.ty,
-            s.bytes(self.data),
-            s.ansi_idx().map(|i| self.pf.ansi(i)),
-            mode,
-        )?;
+        // Leave short strings to the formatter's ASCII path.
+        if s.ty == value_ty::UTF16_STRING && usize::from(s.len) > SHORT_ASCII_BYTES {
+            self.pf.text.write(s.bytes(self.data), vr, out, mode)?;
+        } else {
+            vr.write_raw_value_text(
+                out,
+                s.ty,
+                s.bytes(self.data),
+                s.ansi_idx().map(|i| self.pf.ansi(i)),
+                mode,
+            )?;
+        }
         if self.recording.get() {
             self.record(s, from, out.len(), mode);
         }
@@ -5809,6 +5818,65 @@ mod tests {
         pf.begin_record(&[[8, 0, UINT32, 0], [2, 0, UTF16_STRING, 0]], &mut off);
         assert!(pf.prefix.is_empty() && pf.slots.is_empty());
         assert_eq!(off, 100);
+    }
+
+    /// Only UTF-16 strings beyond the formatter's short path use the text cache.
+    #[test]
+    fn raw_values_write_long_strings_through_the_text_cache() {
+        use super::text::utf16_str;
+        use value_ty::*;
+
+        let mut data = Vec::new();
+        let mut slots = Vec::new();
+        for (ty, bytes) in [
+            (UTF16_STRING, utf16_str("abcdefgh")),
+            (UTF16_STRING, utf16_str("abcd<f\"h")),
+            (UTF16_STRING, utf16_str("abcdefghi")),
+            (UTF16_STRING, utf16_str("a<c\0defghi")),
+            (UINT32, 7u32.to_le_bytes().to_vec()),
+        ] {
+            slots.push(RawSlot {
+                off: data.len() as u32,
+                len: bytes.len() as u16,
+                ty,
+                nested: NO_NESTED,
+                aux: NO_AUX,
+            });
+            data.extend_from_slice(&bytes);
+        }
+        let pf = Preflight {
+            slots,
+            ..Preflight::default()
+        };
+        let plan = RefCell::new(Plan::default());
+        let values = RawValues {
+            pf: &pf,
+            data: &data,
+            budget: Budget::new(0),
+            plan: &plan,
+            recording: Cell::new(false),
+        };
+        let mut vr = ValueRenderer::new();
+        for mode in StringEscapeMode::ALL {
+            for round in 0..2 {
+                for s in &pf.slots {
+                    let before = pf.text.misses();
+                    let (mut out, mut expected) = (Vec::new(), Vec::new());
+                    values.write(s, &mut vr, &mut out, mode).unwrap();
+                    vr.write_raw_value_text(&mut expected, s.ty, s.bytes(&data), None, mode)
+                        .unwrap();
+                    assert_eq!(out, expected, "{mode:?}");
+                    let misses = pf.text.misses();
+                    if s.ty != UTF16_STRING || usize::from(s.len) <= SHORT_ASCII_BYTES {
+                        assert_eq!(misses, before, "the cache is not looked up");
+                    } else if round == 1 {
+                        assert_eq!(misses, 0, "a repeat hits");
+                    } else {
+                        assert_eq!(misses, before + 1);
+                    }
+                }
+            }
+        }
     }
 
     const PREFIX: &[u8] = b"earlier output";
