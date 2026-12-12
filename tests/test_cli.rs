@@ -77,8 +77,35 @@ fn evtx_dump_info(path: &std::path::Path) -> String {
 }
 
 #[test]
+fn subcommands_never_ignore_dump_arguments() {
+    let log = "samples/security.evtx";
+    for args in [
+        &[][..],
+        &[log, "info", "-i", log],
+        &["--validate-checksums", "info", "-i", log],
+        &["info", log, "-i", log],
+    ] {
+        let result = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2), "{args:?}");
+        assert!(result.stdout.is_empty());
+    }
+}
+
+#[test]
 fn info_shows_the_header_and_each_chunk() {
-    insta::assert_snapshot!(evtx_dump_info(&regular_sample()));
+    let log = regular_sample();
+    let output = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+        .arg("info")
+        .arg(&log)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let info = evtx_dump_info(&log);
+    assert_eq!(output.stdout, info.as_bytes());
+    insta::assert_snapshot!(info);
 }
 
 #[test]

@@ -68,11 +68,10 @@ struct EvtxDump {
 
 impl EvtxDump {
     pub fn from_cli_matches(matches: &ArgMatches) -> Result<Self> {
-        let input = PathBuf::from(
-            matches
-                .get_one::<String>("INPUT")
-                .expect("This is a required argument"),
-        );
+        let input = matches
+            .get_one::<PathBuf>("INPUT")
+            .expect("required")
+            .clone();
 
         let format = match matches
             .get_one::<String>("output-format")
@@ -816,11 +815,13 @@ fn run_cli() -> Result<()> {
     let matches = Command::new("EVTX Parser")
         .version(env!("CARGO_PKG_VERSION"))
         .author("Omer B. <omerbenamram@gmail.com>")
-        .about("Utility to parse EVTX files")
+        .about("Read a Windows event log or rebuild logs from files and raw data")
+        .subcommand_negates_reqs(true)
         .arg(
             Arg::new("INPUT")
-                .required(false)
-                .help("Input EVTX file path, or '-' to read from stdin. Required unless using a subcommand."),
+                .required(true)
+                .value_parser(clap::value_parser!(PathBuf))
+                .help("Input EVTX file path, or '-' to read from stdin."),
         )
         .args(parser_args())
         .arg(
@@ -945,26 +946,18 @@ fn run_cli() -> Result<()> {
         .subcommand(rebuild::command())
         .get_matches();
 
+    // args_conflicts_with_subcommands can treat a subcommand name as the input
+    // after a dump flag, e.g. `--validate-checksums rebuild --output logs`.
     match matches.subcommand() {
-        Some(("extract-wevt-templates", m)) => return extract_wevt_templates::run(m),
-        Some(("dump-template-instances", m)) => return dump_template_instances::run(m),
-        Some(("apply-wevt-cache", m)) => return apply_wevt_cache::run(m),
-        Some(("info", m)) => return info::run(m),
-        // Clap's args_conflicts_with_subcommands would parse `rebuild` as the dump
-        // input in `--validate-checksums rebuild --output logs`. Reject that spelling.
-        Some(("rebuild", _)) if matches.args_present() => clap::Error::raw(
+        Some((name, _)) if matches.args_present() => clap::Error::raw(
             clap::error::ErrorKind::ArgumentConflict,
-            "Put 'rebuild' first, followed by its inputs and options. See 'evtx_dump rebuild --help'.\n",
+            format!("Put '{name}' first, followed by its inputs and options. See 'evtx_dump {name} --help'.\n"),
         ).exit(),
-        Some(("rebuild", m)) => return rebuild::run(m),
-        _ => {}
+        Some(("extract-wevt-templates", m)) => extract_wevt_templates::run(m),
+        Some(("dump-template-instances", m)) => dump_template_instances::run(m),
+        Some(("apply-wevt-cache", m)) => apply_wevt_cache::run(m),
+        Some(("info", m)) => info::run(m),
+        Some(("rebuild", m)) => rebuild::run(m),
+        _ => EvtxDump::from_cli_matches(&matches)?.run(),
     }
-
-    if matches.get_one::<String>("INPUT").is_none() {
-        bail!("Missing INPUT. Provide an EVTX file path, or use a subcommand (try `--help`).");
-    }
-
-    EvtxDump::from_cli_matches(&matches)?.run()?;
-
-    Ok(())
 }

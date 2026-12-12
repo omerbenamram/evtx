@@ -800,9 +800,8 @@ pub struct EvtxParser<T: ReadSeek> {
     data: Reader<T>,
     header: EvtxFileHeader,
     config: Arc<ParserSettings>,
-    /// The calculated_chunk_count is the: (<file size> - <header size>) / <chunk size>
-    /// This is needed because the chunk count of an EVTX file can be larger than the u16
-    /// value stored in the file header.
+    /// Whole chunks after the file header. A file can contain more chunks than
+    /// its 16-bit header field can count.
     calculated_chunk_count: u64,
 }
 impl<T: ReadSeek> Debug for EvtxParser<T> {

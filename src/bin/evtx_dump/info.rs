@@ -28,19 +28,28 @@ pub fn command() -> Command {
         "#
         ))
         .arg(
+            Arg::new("EVTX")
+                .value_parser(clap::value_parser!(PathBuf))
+                .required_unless_present("input")
+                .conflicts_with("input")
+                .help("Input EVTX file path."),
+        )
+        .arg(
             Arg::new("input")
                 .long("input")
                 .short('i')
-                .required(true)
-                .value_name("EVTX")
-                .help("Input EVTX file path."),
+                .value_parser(clap::value_parser!(PathBuf))
+                .hide(true),
         )
 }
 
 pub fn run(matches: &ArgMatches) -> Result<()> {
-    let input = PathBuf::from(matches.get_one::<String>("input").expect("required"));
+    let input = matches
+        .get_one::<PathBuf>("EVTX")
+        .or_else(|| matches.get_one("input"))
+        .expect("required");
     let mut file =
-        File::open(&input).with_context(|| format!("Failed to open {}", input.display()))?;
+        File::open(input).with_context(|| format!("Failed to open {}", input.display()))?;
     let mut out = BufWriter::new(io::stdout().lock());
     write_info(&mut file, &mut out)?;
     out.flush()?;
