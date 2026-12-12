@@ -137,6 +137,10 @@ and this project adheres to
 
 ### Changed
 
+- The XML and JSON record iterators now render repeated templates directly from the
+  record bytes when the same chunk already has a compiled template. The decoder also
+  checks the types of complete substitution descriptors together.
+
 - The parser does less work when rendering templates as XML and JSON. It skips the search
   for nested elements when a template instance contains only scalar values. The chunk renderer
   also reuses checks on repeated value descriptors while reading each record's own values.

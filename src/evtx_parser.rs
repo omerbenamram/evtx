@@ -1,8 +1,13 @@
 use crate::err::{ChunkError, EvtxError, InputError, Result};
 
 use crate::AnsiCodec;
-use crate::binxml::compiled::{JsonProgram, StoredProgram, XmlProgram};
-use crate::evtx_chunk::{EVTX_CHUNK_HEADER_SIZE, EvtxChunk, EvtxChunkData, EvtxChunkHeader};
+use crate::binxml::compiled::{
+    ChunkBudget, CompiledRenderer, JsonProgram, MAX_RENDER_NODES, ProgramCache, StoredProgram,
+    XmlProgram, try_render_cached, try_render_compiled,
+};
+use crate::evtx_chunk::{
+    EVTX_CHUNK_HEADER_SIZE, EvtxChunk, EvtxChunkData, EvtxChunkHeader, RawRecord,
+};
 use crate::evtx_file_header::EvtxFileHeader;
 use crate::evtx_record::SerializedEvtxRecord;
 use crate::mta::MtaFile;
@@ -111,6 +116,36 @@ impl RenderedChunk {
     }
 }
 
+/// Use the same compiled programs as `EvtxRecord::render_into`. With no
+/// template cache this can only render a complete instance of known
+/// templates. On a miss the iterator will decode this record as usual. An
+/// error, such as output past the record's limit, is the record's error.
+fn render_cached_record<'a>(
+    chunk: &'a EvtxChunk<'a>,
+    raw: &RawRecord<'a>,
+    json: bool,
+    renderer: &mut CompiledRenderer<'a>,
+) -> Option<Result<SerializedEvtxRecord<Vec<u8>>>> {
+    let mut data = Vec::new();
+    let result = chunk
+        .render_budget
+        .render(MAX_RENDER_NODES, &mut data, |budget, out| {
+            let caches = &mut chunk.render_caches.borrow_mut();
+            try_render_cached(raw, chunk, caches, json, renderer, budget, out)
+        });
+    let id = raw.event_record_id;
+    match result {
+        Ok(false) => None,
+        Ok(true) => Some(Ok(SerializedEvtxRecord {
+            event_record_id: id,
+            timestamp: raw.timestamp,
+            data,
+            recovered: raw.recovered,
+        })),
+        Err(err) => Some(Err(EvtxError::record(id, err))),
+    }
+}
+
 /// Render all of a parsed chunk's records into a single buffer, in `P`'s format.
 ///
 /// The buffer starts as big as `largest_output`, the largest output a chunk of
@@ -121,11 +156,7 @@ fn render_chunk<P: StoredProgram>(
     record_numbers: bool,
     largest_output: &AtomicUsize,
 ) -> RenderedChunk {
-    use crate::binxml::compiled::{
-        ChunkBudget, MAX_RENDER_NODES, Preflight, ProgramCache, try_render_compiled,
-    };
     use crate::binxml::ir::{IrTemplateCache, build_tree_from_binxml_bytes_direct};
-    use crate::binxml::value_render::ValueRenderer;
 
     let chunk_ref: &EvtxChunk = chunk;
     let settings = &chunk_ref.settings;
@@ -139,8 +170,7 @@ fn render_chunk<P: StoredProgram>(
     let mut ir_cache =
         IrTemplateCache::with_capacity(chunk_ref.estimated_template_buckets(), &chunk_ref.arena);
     let mut progs = ProgramCache::<P>::default();
-    let mut preflight = Preflight::default();
-    let mut value_renderer = ValueRenderer::new();
+    let mut renderer = CompiledRenderer::default();
     let budget = ChunkBudget::default();
 
     let mut raw_records = chunk_ref.iter_raw();
@@ -166,13 +196,11 @@ fn render_chunk<P: StoredProgram>(
             .render(MAX_RENDER_NODES, &mut data, |budget, data| {
                 let compiled = !settings.needs_tree_for_strings()
                     && try_render_compiled(
-                        raw.bytes,
-                        event_record_id,
+                        &raw,
                         chunk_ref,
-                        &mut ir_cache,
+                        Some(&mut ir_cache),
                         &mut progs,
-                        &mut preflight,
-                        &mut value_renderer,
+                        &mut renderer,
                         budget,
                         data,
                     )?;
@@ -533,6 +561,14 @@ impl ParserSettings {
             return true;
         }
         false
+    }
+
+    /// Whether the record API must render records from their tree: it adds the `RenderingInfo`
+    /// of an `.MTA` file or a message catalog to the tree. The chunk renderer splices the `.MTA`
+    /// part into compiled output instead (see `try_render_compiled`), so it checks only
+    /// [`Self::needs_tree_for_strings`].
+    pub(crate) fn record_needs_tree(&self) -> bool {
+        self.get_mta().is_some() || self.needs_tree_for_strings()
     }
 
     /// Adds the `RenderingInfo` element of the `.MTA` file, then of the message catalog, to a
@@ -935,15 +971,8 @@ impl<T: ReadSeek> EvtxParser<T> {
             |err| vec![Err(err)],
             move |chunk| {
                 let mut f = f.clone();
-                chunk
-                    .iter()
-                    .filter_map(|record| {
-                        let recovered = record.as_ref().is_ok_and(|r| r.recovered);
-                        let out = f(record);
-                        // Carved hits that fail to render are noise, like ones that fail to build.
-                        (!recovered || out.is_ok()).then_some(out)
-                    })
-                    .collect()
+                let mut records = chunk.iter();
+                std::iter::from_fn(|| records.next_with(|_, _| None, &mut f)).collect()
             },
         )
         .flatten()
@@ -988,25 +1017,55 @@ impl<T: ReadSeek> EvtxParser<T> {
         })
     }
 
+    /// Render directly from the record's bytes once the decoder has
+    /// validated its template. Custom callbacks still get an EvtxRecord.
+    fn rendered_records<U: Send + 'static>(
+        &mut self,
+        json: bool,
+        convert: fn(SerializedEvtxRecord<Vec<u8>>) -> Result<U>,
+    ) -> impl Iterator<Item = Result<U>> + '_ {
+        self.chunk_pipeline(
+            |err| vec![Err(err)],
+            move |chunk| {
+                let settings = &chunk.settings;
+                let use_programs = !settings.record_needs_tree()
+                    && (!json || !settings.should_separate_json_attributes());
+                let mut renderer = use_programs.then(CompiledRenderer::default);
+                let mut iter = chunk.iter();
+                std::iter::from_fn(|| {
+                    iter.next_with(
+                        |chunk, raw| {
+                            let renderer = renderer.as_mut()?;
+                            render_cached_record(chunk, raw, json, renderer)
+                                .map(|record| record.and_then(convert))
+                        },
+                        |record| record.and_then(|r| r.render_bytes(json)).and_then(convert),
+                    )
+                })
+                .collect()
+            },
+        )
+        .flatten()
+    }
+
     /// Return an iterator over all the records.
     /// Records will be XML-formatted.
     pub fn records(&mut self) -> impl Iterator<Item = Result<SerializedEvtxRecord<String>>> + '_ {
-        // '_ is required in the signature because the iterator is bound to &self.
-        self.serialized_records(|record| record.and_then(|record| record.into_xml()))
+        self.rendered_records(false, SerializedEvtxRecord::into_string_record)
     }
 
     /// Return an iterator over all the records as rendered XML bytes (skips UTF-8 validation).
     pub fn records_bytes(
         &mut self,
     ) -> impl Iterator<Item = Result<SerializedEvtxRecord<Vec<u8>>>> + '_ {
-        self.serialized_records(|record| record.and_then(|record| record.into_xml_bytes()))
+        self.rendered_records(false, Ok)
     }
 
     /// Return an iterator over all the records as rendered JSON bytes (skips UTF-8 validation).
     pub fn records_json_bytes(
         &mut self,
     ) -> impl Iterator<Item = Result<SerializedEvtxRecord<Vec<u8>>>> + '_ {
-        self.serialized_records(|record| record.and_then(|record| record.into_json_bytes()))
+        self.rendered_records(true, Ok)
     }
 
     /// Return an iterator over all the records.
@@ -1014,7 +1073,7 @@ impl<T: ReadSeek> EvtxParser<T> {
     pub fn records_json(
         &mut self,
     ) -> impl Iterator<Item = Result<SerializedEvtxRecord<String>>> + '_ {
-        self.serialized_records(|record| record.and_then(|record| record.into_json()))
+        self.rendered_records(true, SerializedEvtxRecord::into_string_record)
     }
 
     /// Return an iterator over all the records.
@@ -1022,7 +1081,7 @@ impl<T: ReadSeek> EvtxParser<T> {
     pub fn records_json_value(
         &mut self,
     ) -> impl Iterator<Item = Result<SerializedEvtxRecord<serde_json::Value>>> + '_ {
-        self.serialized_records(|record| record.and_then(|record| record.into_json_value()))
+        self.rendered_records(true, |bytes| bytes.into_string_record()?.into_json_value())
     }
 }
 

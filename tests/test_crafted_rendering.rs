@@ -664,6 +664,57 @@ fn repeated_descriptors_still_read_and_check_each_record() {
 }
 
 #[test]
+fn record_iterators_match_full_decoding_after_the_template_is_cached() {
+    // The first instance compiles the template. Then a scalar can render
+    // directly, a fragment needs the decoder, a short value fails, and the
+    // next record can use the cached template again.
+    let evtx = synthetic_evtx_records(5, |i, record| {
+        let first = match i {
+            2 => value(0x21, |v| {
+                v.fragment_header().text_element("Nested", "text").eof();
+            }),
+            3 => value(0x08, |v| {
+                v.raw(&[1, 2]);
+            }),
+            _ => value(0x08, |v| {
+                v.raw(&(i as u32 + 1).to_le_bytes());
+            }),
+        };
+        let second = value(0x08, |v| {
+            v.raw(&42u32.to_le_bytes());
+        });
+        record.fragment_header();
+        if i == 0 {
+            record.template_instance(|root| pair_template(root, 0x08, 0x08), vec![first, second]);
+        } else {
+            record.template_ref(vec![first, second]);
+        }
+        record.eof();
+    });
+    fn comparable<T>(iter: impl Iterator<Item = evtx::err::Result<T>>) -> Vec<Result<T, String>> {
+        iter.map(|result| result.map_err(|error| format!("{error:?}")))
+            .collect()
+    }
+
+    let mut parser = evtx::EvtxParser::from_buffer(evtx).unwrap();
+    macro_rules! check {
+        ($records:ident, $render:ident) => {{
+            let decoded = comparable(parser.serialized_records(|r| r.and_then(|r| r.$render())));
+            assert_eq!(decoded.len(), 5);
+            assert!(decoded[2].is_ok());
+            assert!(decoded[3].is_err());
+            assert!(decoded[4].is_ok());
+            assert_eq!(comparable(parser.$records()), decoded);
+        }};
+    }
+    check!(records, into_xml);
+    check!(records_bytes, into_xml_bytes);
+    check!(records_json, into_json);
+    check!(records_json_bytes, into_json_bytes);
+    check!(records_json_value, into_json_value);
+}
+
+#[test]
 fn a_repeated_descriptor_with_no_bytes_left_in_the_chunk_fails_the_record() {
     // Both records declare a UInt32 and a UInt64. The second record's UInt64 is written with
     // no bytes, then its descriptor is patched to claim eight. The file ends with that record,

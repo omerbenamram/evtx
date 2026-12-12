@@ -64,6 +64,17 @@ impl SerializedEvtxRecord<Vec<u8>> {
     }
 }
 
+impl SerializedEvtxRecord<String> {
+    pub(crate) fn into_json_value(self) -> Result<SerializedEvtxRecord<serde_json::Value>> {
+        Ok(SerializedEvtxRecord {
+            event_record_id: self.event_record_id,
+            timestamp: self.timestamp,
+            data: serde_json::from_str(&self.data).map_err(crate::err::SerializationError::from)?,
+            recovered: self.recovered,
+        })
+    }
+}
+
 /// Where the record at `at` in a chunk's `data` ends, if it is whole: its header parses (its
 /// magic, a timestamp in range), its size holds the header and the copy of the size, it ends by
 /// `live_end` with that copy, and its ID is in `ids`, the chunk header's range. This is what
@@ -145,17 +156,7 @@ pub(crate) fn render_tree(
 impl<'a> EvtxRecord<'a> {
     /// Consumes the record and returns the rendered JSON as a `serde_json::Value`.
     pub fn into_json_value(self) -> Result<SerializedEvtxRecord<serde_json::Value>> {
-        let event_record_id = self.event_record_id;
-        let timestamp = self.timestamp;
-        let record_with_json = self.into_json()?;
-
-        Ok(SerializedEvtxRecord {
-            event_record_id,
-            timestamp,
-            data: serde_json::from_str(&record_with_json.data)
-                .map_err(crate::err::SerializationError::from)?,
-            recovered: record_with_json.recovered,
-        })
+        self.into_json()?.into_json_value()
     }
 
     /// Render the record through the compiled-template machinery: cached
@@ -165,7 +166,7 @@ impl<'a> EvtxRecord<'a> {
     /// instead. The chunk's render budget pays for it (see `ChunkBudget`).
     pub(crate) fn render_into(&self, json: bool, data: &mut Vec<u8>) -> Result<()> {
         let settings = &self.chunk.settings;
-        let needs_tree = settings.get_mta().is_some() || settings.needs_tree_for_strings();
+        let needs_tree = settings.record_needs_tree();
         let chunk_budget = &self.chunk.render_budget;
         chunk_budget.render(self.nodes, data, |budget, data| {
             let mut tree = match &self.content {
@@ -202,20 +203,17 @@ impl<'a> EvtxRecord<'a> {
         budget: &crate::binxml::compiled::ChunkBudget,
         f: impl FnOnce(&crate::model::ir::IrTree<'_>) -> T,
     ) -> Result<T> {
-        let mut out = None;
         budget.render(self.nodes, &mut Vec::new(), |budget, _| {
-            out = Some(match &self.content {
+            Ok(match &self.content {
                 RecordContent::Tree(tree) => f(tree),
                 RecordContent::Template(content) => {
                     f(&content.materialize(&self.chunk.arena, budget)?)
                 }
-            });
-            Ok(())
-        })?;
-        Ok(out.expect("rendered"))
+            })
+        })
     }
 
-    fn render_bytes(self, json: bool) -> Result<SerializedEvtxRecord<Vec<u8>>> {
+    pub(crate) fn render_bytes(self, json: bool) -> Result<SerializedEvtxRecord<Vec<u8>>> {
         // Estimate buffer size based on BinXML size
         let mut data = Vec::with_capacity(self.binxml_size as usize * 2);
         self.render_into(json, &mut data)
