@@ -193,7 +193,7 @@ Things to know:
 - A record that the overwrite cut in two is lost. So is a template whose names were in the overwritten part, unless another chunk, `--wevt-cache` or a provider binary in the input has it.
 - `--carve --recover-records` still decides on the old records in the slack of a carved chunk. Records outside every chunk are always looked for; the Rust API can turn that off with `CarveOptions::new().scan(Scan::ChunksOnly)`, and the search for template manifests with `Scan::LoneRecords`. Choosing `ChunksOnly` also gives up most raw fragment joins, since they need a lone record past the break.
 
-In Python it is `PyEvtxParser("disk.raw", carve=True)`, and `parser.carved_chunk_offsets` holds the offset of each chunk. It needs version 0.17 or later of the `evtx` package. See [evtx in Python](/docs/python/evtx).
+In Python, use `PyEvtxParser("disk.raw", carve=True)` (0.17 and later). Version 0.18 adds isolated records, NTFS compression, fragment recovery and [`carve_report()`](/docs/python/evtx#carve-events-from-raw-bytes). Only physical chunks have entries in `parser.carved_chunk_offsets`.
 
 ### Logs that NTFS compressed
 
@@ -264,6 +264,8 @@ Use `evtx_dump rebuild` (0.17 and later) when the next tool needs `.evtx` files.
 - `--from-raw SOURCE` scans raw bytes for chunks, isolated records and provider templates. For a container such as E01, use [`evtx-recover`](#recover-logs-from-a-disk-image).
 
 Add `--recover-records` to include records from cleared chunks and slack. Work from a stable copy. If a chunk's CRC32 changes between reads, the report counts records that need the second read as lost.
+
+With the Python package `evtx` 0.18 or later, use [`rebuild`](/docs/python/evtx#rebuild-evtx-files) for a directory of logs or [`rebuild_to_memory`](/docs/python/evtx#keep-the-files-in-memory) for a dictionary of EVTX bytes.
 
 ### Rebuild a single file
 

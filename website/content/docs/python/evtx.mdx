@@ -1,6 +1,6 @@
 ---
 title: evtx (Python)
-description: pip install evtx. Iterate the records of an event log as JSON or XML, from a path or a file object.
+description: Parse event logs as JSON or XML, recover events from raw bytes and rebuild EVTX files in Python.
 ---
 
 ```bash
@@ -87,35 +87,6 @@ for record in PyEvtxParser("RCM.evtx", recover_records=True, skip_errors=True).r
 recovered 350163 2018-08-02T02:37:44.4341228Z UTC
 ```
 
-**Logs in a disk image or a memory dump** (needs version 0.17 or later; see [No log file](/docs/guides/deleted-events#no-log-file---carve))
-
-```python
-import json
-from collections import Counter
-from evtx import PyEvtxParser
-
-parser = PyEvtxParser("disk.raw", carve=True)
-print(len(parser.carved_chunk_offsets), "chunks, the first at", parser.carved_chunk_offsets[0])
-channels = Counter(json.loads(r["data"])["Event"]["System"]["Channel"] for r in parser.records_json())
-print(channels)
-```
-
-```text
-41 chunks, the first at 4096
-Counter({'Security': 2261, 'System': 1881})
-```
-
-`carve=True` reads any file from start to end and parses every chunk it finds as one log, as `evtx_dump --carve` does. `disk.raw` is the test image of that guide.
-
-Things to know:
-
-- Creating the parser is the slow part, because it reads the whole file.
-- `carved_chunk_offsets` says where in the file each chunk was found, for your notes. `chunks()` gives the same offset on each chunk header.
-- A file with no chunks gives no records and no error, and `carved_chunk_offsets` is then empty.
-- A part of the file that can't be read, such as a bad sector, is passed over. `carved_unreadable_bytes` says how much. When it is not 0, the file was not searched in full.
-- `parser.header` is not from the file. It describes the log made of the carved chunks.
-- Don't combine `carve` or `recover_records` with `mta`: such a record can get another event's text.
-
 **The message text of each event** (needs version 0.17 or later; see [Event messages](/docs/guides/event-messages#from-the-machines-own-dlls---messages))
 
 ```python
@@ -157,7 +128,92 @@ for chunk in parser.chunks():
     print(chunk.number, chunk.first_event_record_id, chunk.last_event_record_id, chunk.events_checksum_valid)
 ```
 
-This reads the headers only, like [`evtx_dump info`](/docs/guides/deleted-events#what-is-wrong-with-this-log-info).
+This reads the headers only, like [`evtx_dump info`](/docs/guides/deleted-events#inspect-file-and-chunk-headers).
+
+## Recover events and rebuild logs
+
+### Carve events from raw bytes
+
+Use `carve=True` for a raw disk image, unallocated space or a memory dump. The `evtx` package introduced carving in 0.17. Install `evtx` 0.18 or later for the examples below, including recovery of isolated records, NTFS-compressed chunks and fragments. This example uses [the same raw bytes as the CLI guide](/docs/guides/deleted-events#no-log-file---carve).
+
+```python
+from evtx import PyEvtxParser
+
+parser = PyEvtxParser("disk.raw", carve=True)
+count = sum(1 for _ in parser.records_json())
+report = parser.carve_report()
+origins = report["chunk_origins"]
+print(count, "events in", len(origins), "chunks")
+print(sum(c["compression"] is not None for c in origins), "compressed chunks")
+print("First physical offset", min(parser.carved_chunk_offsets, default=None))
+```
+
+```text
+2304 events in 27 chunks
+2 compressed chunks
+First physical offset 4096
+```
+
+The parser scans the source when you create it. Read `carve_report()` after iteration to include losses found while rereading the data. Calling it while the parser is reading the source can raise `RuntimeError`. Without `carve=True` the method returns `None`.
+
+- `chunk_origins` follows the chunk numbers in `parser.chunks()`. Each physical chunk lists its byte ranges in `extents`. The end of each range is exclusive.
+- `carved_chunk_offsets` lists only physical chunks. For a compressed chunk the offset points to the LZNT1 sub-block that holds its header. A fragmented chunk spans several ranges. Check `compression` and `extents` before reading bytes at an offset.
+- `ChunkHeader.offset` is `None` for a chunk built from isolated records. Zero is a valid offset. Use `lone_records` for the source offset of each isolated record. `lone_record_losses` counts records the parser could not include.
+- For each isolated record, `template` and `nested_templates` tell you where the field names came from. With `matched_by="id_and_value_types"` a different provider can match, so verify the names.
+- `template_manifests` lists provider manifests found in the source. Pass `wevt_cache` to supply more templates. Missing templates can leave values without field names.
+- `unreadable_bytes` counts skipped bytes. A nonzero count means part of the source went unsearched. You can also read it as `parser.carved_unreadable_bytes`. The file header describes the virtual log, so keep the report for source locations.
+
+For an E01 container, use [`evtx-recover`](/docs/guides/deleted-events#recover-logs-from-a-disk-image) or convert the image to raw bytes first. Avoid `mta` with `carve` or `recover_records` because an event can get another event's message.
+
+### Rebuild EVTX files
+
+`rebuild` writes new logs and returns the same information it saves in `rebuild-report.json`. Pass one path or several to either input. Use a fresh directory. The [CLI example](/docs/guides/deleted-events#combine-several-logs-and-raw-sources) uses the same two logs, raw image and simulated memory dump.
+
+```python
+from evtx import rebuild
+
+report = rebuild(
+    from_log=["Security.evtx", "System.evtx"],
+    from_raw=["disk.raw", "memory.dmp"],
+    output="merged",
+)
+for source in report["inputs"]:
+    print(source["label"], source["written"], "written,", source["duplicates"], "duplicates")
+print("Records lost", report["records_lost"])
+```
+
+```text
+Security.evtx 2261 written, 0 duplicates
+System.evtx 1881 written, 0 duplicates
+disk.raw 126 written, 2178 duplicates
+memory.dmp 4 written, 0 duplicates
+Records lost 0
+```
+
+The result is 4,272 records in seven files. If `report["incomplete"]` is true, inspect `report["inputs"]` for errors. A gap in record IDs alone does not mean the rebuild lost a record.
+
+Existing output names raise `FileExistsError` unless you pass `overwrite=True`. Even then, the rebuild protects input files, a supplied cache file and their hard links. If you catch `OSError`, use `getattr(err, "report", None)` to check for a partial report.
+
+### Keep the files in memory
+
+For smaller inputs, `rebuild_to_memory` accepts paths or seekable binary streams. It returns a report and a dictionary of file names to EVTX bytes. `Security.evtx` contains events under two computer names, so the rebuild produces two logs. This example parses each one.
+
+```python
+from io import BytesIO
+from evtx import PyEvtxParser, rebuild_to_memory
+
+with open("Security.evtx", "rb") as log:
+    report, files = rebuild_to_memory(from_log=log)
+
+for name, data in sorted(files.items()):
+    parser = PyEvtxParser(BytesIO(data))
+    print(name, sum(1 for _ in parser.records_json()))
+```
+
+```text
+Security_37L4247F27-25.evtx 42
+Security_WIN-03DLIIOFRRA.evtx 2219
+```
 
 ## Options
 
@@ -171,7 +227,8 @@ All are keyword arguments of `PyEvtxParser`.
 | `number_of_threads` | one per core | you parse many files at once: give each parser `1` or a few |
 | `mta` | `None` | the log was exported with display information. See [Event messages](/docs/guides/event-messages). |
 | `messages` | `None` | you have the DLLs of the machine that wrote the log, and want each event's message text. A `MessageCatalog`, or a folder. |
-| `carve` | `False` | the input is not a log but raw data that may hold logs: a disk image, a memory dump, a log without its header |
+| `carve` | `False` | you want to [search raw bytes](#carve-events-from-raw-bytes) for events |
+| `scan` | `None` | In 0.18 and later, with `carve=True`, use `"records"` to skip provider manifests or `"chunks"` to skip isolated records too. The latter also skips most joins of uncompressed fragments. |
 | `ansi_codec` | `windows-1252` | the log is from a system with another code page, such as `windows-1251` or `gbk` |
 | `indent` | `True` | you want XML on one line. JSON is always compact. |
 | `validate_checksums` | `False` | you want to skip chunks whose CRC32 doesn't match. This drops records from dirty logs. |
