@@ -10,6 +10,7 @@
 
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use bumpalo::Bump;
@@ -222,8 +223,8 @@ pub(crate) struct TemplateSet {
 impl TemplateSet {
     /// Adds `template`, unless a copy of it is there. Returns its index.
     pub(crate) fn add(&mut self, template: Template) -> TemplateIndex {
-        // A fixed key: the hash only finds copies, and nothing depends on its value.
-        let hash = ahash::RandomState::with_seeds(1, 2, 3, 4).hash_one(&template);
+        // Use the map's random key. Template indices depend only on insertion order.
+        let hash = self.by_hash.hasher().hash_one(&template);
         let same = self.by_hash.entry(hash).or_default();
         if let Some(&index) = same
             .iter()
@@ -1382,6 +1383,21 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn distinct_templates_in_one_hash_bucket_keep_their_indices() {
+        let mut templates = TemplateSet::default();
+        let first = made_up_template(7, &[UTF16_STRING]);
+        let other = made_up_template(7, &[HEX_INT32]);
+        assert_eq!(templates.add(first.clone()), 0);
+        // Put the first template in the other one's bucket to force a collision.
+        let hash = templates.by_hash.hasher().hash_one(&other);
+        templates.by_hash.insert(hash, vec![0]);
+        assert_eq!(templates.add(other.clone()), 1);
+        assert_eq!(templates.by_hash[&hash], [0, 1]);
+        assert_eq!(templates.add(first), 0);
+        assert_eq!(templates.add(other), 1);
     }
 
     #[test]

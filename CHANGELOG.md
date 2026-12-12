@@ -176,8 +176,9 @@ and this project adheres to
   each record, its templates, and each chunk's 512-byte header.
 - `CarveOptions` and `CarvedEvtx::with_options` choose what the scan looks for (`scan`:
   `Scan::ChunksOnly`, `Scan::LoneRecords`, or `Scan::LoneRecordsAndManifests`, the default)
-  and lend a WEVT cache to find templates in (`wevt_cache(Arc<WevtCache>)`, with the
-  `wevt_templates` feature). `CarvedEvtx::lone_records()` lists the records found, as
+  and lend a WEVT cache to find templates in (`wevt_cache(Arc<WevtCache>)`).
+  Template lookup uses a random hash key and checks the contents of each possible copy.
+  `CarvedEvtx::lone_records()` lists the records found, as
   `LoneRecord`s: offset, size, record ID, time, the chunk of the virtual file that holds it
   (`chunk`, `None` when it was too large for one), and for its template and each nested
   template a `LoneTemplate`: `Defined` with the `DefinitionSite` where its definition was read
