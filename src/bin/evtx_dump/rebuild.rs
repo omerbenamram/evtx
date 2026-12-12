@@ -2,6 +2,7 @@
 //! set of files for each log, with a report.
 
 use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -67,6 +68,12 @@ pub fn command() -> Command {
                 .action(ArgAction::SetTrue)
                 .help("Replace existing output logs and the report. By default a matching name stops the rebuild. Inputs and the template cache are always protected."),
         )
+        .arg(
+            Arg::new("json")
+                .long("json")
+                .action(ArgAction::SetTrue)
+                .help("Also write the report to stdout, even if the rebuild fails. Diagnostics stay on stderr."),
+        )
         .args(parser_args())
         .arg(
             Arg::new("wevt-cache")
@@ -114,40 +121,73 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
             Ok(carved)
         }));
     }
-    let report = match rebuild.write_to(&dir) {
+    let result = rebuild.write_to(&dir);
+    if matches.get_flag("json") {
+        // Use this run's report even if we could not replace an older one on disk.
+        let report = result.as_ref().unwrap_or_else(|error| &error.report);
+        if let Err(error) = write_report(report).context("Failed to write the report to stdout") {
+            // A closed pipe must not turn a failed or incomplete rebuild into a success.
+            if !report.is_incomplete() {
+                return Err(error);
+            }
+            eprintln!("warning: {error:#}");
+        }
+    }
+    let report = match result {
         Ok(report) => report,
         Err(error) => {
-            let completed: Vec<_> = error.report.files().collect();
-            if !completed.is_empty() {
+            let completed = error.report.files().count() as u64;
+            if completed > 0 {
                 eprintln!(
-                    "Wrote {} whole {} into {} before the rebuild stopped:",
-                    completed.len(),
-                    plural(completed.len() as u64, "file", "files"),
+                    "Wrote {completed} complete {} in {} before the rebuild stopped:",
+                    plural(completed, "file", "files"),
                     dir.path().display()
                 );
-                for file in completed {
+                for file in error.report.files() {
                     eprintln!("  {}", file.file_name);
                 }
             }
             return Err(anyhow::Error::new(error).context("Failed to rebuild the logs"));
         }
     };
-    summarize(&report, dir.path())?;
-    // The exit status says what the report says.
+    summarize(&report, dir.path());
     if report.is_incomplete() {
-        return Err(Incomplete {
-            records: report.records_lost(),
-            chunks: report.unreadable_chunks(),
-            unread_bytes: report.unreadable_bytes(),
-            inputs: report.inputs_not_read() as u64,
-        }
-        .into());
+        let inputs = report.inputs_not_read() as u64;
+        let records = report.records_lost();
+        let chunks = report.unreadable_chunks();
+        let bytes = report.unreadable_bytes();
+        let missing = counts([
+            (inputs, plural(inputs, "input skipped", "inputs skipped")),
+            (records, plural(records, "record lost", "records lost")),
+            (
+                chunks,
+                plural(chunks, "unreadable chunk", "unreadable chunks"),
+            ),
+            (bytes, plural(bytes, "unreadable byte", "unreadable bytes")),
+        ]);
+        return Err(Incomplete(format!("Incomplete rebuild: {missing}")).into());
     }
     Ok(())
 }
 
+fn write_report(report: &RebuildReport) -> io::Result<()> {
+    let mut writer = BufWriter::new(io::stdout().lock());
+    serde_json::to_writer_pretty(&mut writer, report)?;
+    writer.write_all(b"\n")?;
+    writer.flush()
+}
+
+fn counts<const N: usize>(counts: [(u64, &str); N]) -> String {
+    counts
+        .into_iter()
+        .filter(|(count, _)| *count != 0)
+        .map(|(count, label)| format!("{count} {label}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Prints a summary of `report` on stderr.
-fn summarize(report: &RebuildReport, dir: &Path) -> Result<()> {
+fn summarize(report: &RebuildReport, dir: &Path) {
     let files = report.files().count() as u64;
     let logs = report.logs.len() as u64;
     eprintln!(
@@ -159,26 +199,22 @@ fn summarize(report: &RebuildReport, dir: &Path) -> Result<()> {
     );
     let time = |t: evtx::Timestamp| t.strftime("%Y-%m-%d %H:%M:%S").to_string();
     for file in report.files() {
+        let ids = file.missing_records();
         let missing = match file.missing.len() as u64 {
             0 => "no IDs missing".to_string(),
             gaps => format!(
-                "{} IDs missing in {gaps} {}",
-                file.missing_records(),
+                "{ids} {} missing in {gaps} {}",
+                plural(ids, "ID", "IDs"),
                 plural(gaps, "gap", "gaps")
             ),
         };
         let sources = file.sources;
-        let found = [
+        let found = counts([
             (sources.chunk, "in chunks"),
             (sources.compressed_chunk, "in compressed chunks"),
             (sources.slack, "in chunk slack"),
             (sources.lone_record, "lone"),
-        ]
-        .iter()
-        .filter(|(count, _)| *count > 0)
-        .map(|(count, place)| format!("{count} {place}"))
-        .collect::<Vec<_>>()
-        .join(", ");
+        ]);
         eprintln!(
             "  {}: {} {}, IDs {} to {} ({} to {} UTC), {missing}; {found}",
             file.file_name,
@@ -192,23 +228,26 @@ fn summarize(report: &RebuildReport, dir: &Path) -> Result<()> {
     }
     let duplicates = report.duplicates();
     if duplicates > 0 {
-        eprintln!("Dropped {duplicates} copies of records found more than once");
+        eprintln!(
+            "Dropped {duplicates} duplicate {}",
+            plural(duplicates, "record", "records")
+        );
     }
     for log in &report.logs {
         if log.past_log_limit > 0 {
             eprintln!(
-                "{} records name a log first seen after {MAX_LOGS} others, and are in the \
-                 unknown log's file",
-                log.past_log_limit
+                "Grouped {} {} under the unknown log after reaching the limit of {MAX_LOGS} logs",
+                log.past_log_limit,
+                plural(log.past_log_limit, "record", "records")
             );
         }
         if log.generations_not_written > 0 {
             eprintln!(
-                "{} {} of the log {} had no record that could be written, and no file",
+                "Skipped {} {} of {} with no writable records",
                 log.generations_not_written,
                 plural(log.generations_not_written, "generation", "generations"),
                 log.name.as_ref().map_or_else(
-                    || "of unknown records".to_string(),
+                    || "the unknown log".to_string(),
                     |name| format!("{} on {}", name.channel, name.computer)
                 ),
             );
@@ -224,37 +263,48 @@ fn summarize(report: &RebuildReport, dir: &Path) -> Result<()> {
         } = input.kind
         {
             eprintln!(
-                "The file header of {} could not be read; its chunks were read anyway",
+                "Read the chunks of {} despite a damaged file header",
                 input.label
             );
         }
         let losses = input.losses;
-        if losses.total() > 0 {
+        let lost = losses.total();
+        if lost > 0 {
+            let reasons = counts([
+                (losses.unreadable, "unreadable"),
+                (losses.not_rewritten, "could not be rewritten unchanged"),
+                (losses.too_large, "too large for a chunk"),
+                (losses.over_file_limit, "over the file limit"),
+                (losses.lone_records.total(), "left out by the carve"),
+            ]);
             eprintln!(
-                "Lost {} records of {}: {} unreadable, {} that can't be written to render \
-                 the same, {} too large for a chunk, {} past the limit of files, {} found \
-                 outside the carved chunks that the carve could not write (see the warnings \
-                 with -v)",
-                losses.total(),
+                "Lost {lost} {} from {}: {reasons}",
+                plural(lost, "record", "records"),
                 input.label,
-                losses.unreadable,
-                losses.not_rewritten,
-                losses.too_large,
-                losses.over_file_limit,
-                losses.lone_records.total(),
             );
         }
     }
     // Files of another run, which the report does not name, would pass for this run's.
     let written: std::collections::HashSet<&str> =
         report.files().map(|file| file.file_name.as_str()).collect();
-    let others = fs::read_dir(dir)
-        .with_context(|| format!("Failed to read the directory {}", dir.display()))?
-        .filter_map(|entry| entry.ok())
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            eprintln!(
+                "warning: could not check {} for other logs: {error}",
+                dir.display()
+            );
+            return;
+        }
+    };
+    let others = entries
+        .flatten()
         .filter(|entry| {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            name.to_lowercase().ends_with(".evtx") && !written.contains(name.as_ref())
+            name.to_lowercase().ends_with(".evtx")
+                && !written.contains(name.as_ref())
+                && entry.path().is_file()
         })
         .count() as u64;
     if others > 0 {
@@ -265,5 +315,4 @@ fn summarize(report: &RebuildReport, dir: &Path) -> Result<()> {
             plural(others, "file", "files")
         );
     }
-    Ok(())
 }

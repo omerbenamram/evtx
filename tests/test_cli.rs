@@ -704,6 +704,73 @@ fn run_rebuild<S: AsRef<std::ffi::OsStr>>(out: &std::path::Path, args: &[S]) -> 
 }
 
 #[test]
+fn rebuild_json_matches_the_saved_report_on_complete_partial_and_failed_runs() {
+    let log = samples_dir().join("new-user-security.evtx");
+    for expected in [0, 3, 1] {
+        let d = tempdir().unwrap();
+        let missing = d.path().join("missing.evtx");
+        let mut args = vec![
+            "--json".as_ref(),
+            "-v".as_ref(),
+            log.as_os_str(),
+            "--carve".as_ref(),
+            log.as_os_str(),
+            "--carve".as_ref(),
+            log.as_os_str(),
+        ];
+        match expected {
+            3 => args.push(missing.as_os_str()),
+            1 => std::fs::create_dir(d.path().join("Security_IE8Win7.evtx")).unwrap(),
+            _ => {}
+        }
+        let run = run_rebuild(d.path(), &args);
+        assert_eq!(run.status, Some(expected), "{}", run.stderr);
+        assert_eq!(
+            run.stdout,
+            std::fs::read(d.path().join("rebuild-report.json")).unwrap()
+        );
+        let report = run.report.unwrap();
+        assert_eq!(report["incomplete"], expected != 0);
+        assert_eq!(report["error"].is_string(), expected == 1);
+        if expected != 1 {
+            assert!(run.stderr.contains("offset 4096"), "{}", run.stderr);
+            assert_eq!(report["logs"][0]["files"][0]["found_in"]["both"], 4);
+            assert_eq!(
+                report["inputs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|input| input["kind"] == "carve")
+                    .count(),
+                2
+            );
+        }
+    }
+}
+
+#[test]
+fn rebuild_json_reports_the_current_error_when_the_disk_report_cannot_be_replaced() {
+    let d = tempdir().unwrap();
+    std::fs::write(
+        d.path().join("rebuild-report.json"),
+        br#"{"previous":true}"#,
+    )
+    .unwrap();
+    let log = samples_dir().join("new-user-security.evtx");
+    let run = run_rebuild(d.path(), &["--json".as_ref(), log.as_os_str()]);
+    assert_eq!(run.status, Some(1), "{}", run.stderr);
+    assert_eq!(run.report.unwrap()["previous"], true);
+    let report: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(report["incomplete"], true);
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("rebuild-report.json")
+    );
+}
+
+#[test]
 fn it_rebuilds_the_logs_of_a_carve_into_a_directory() {
     // Two copies of the Security log of the same computer, one of them NTFS compressed, with
     // record IDs that start again at 1: they come out as two generations.
@@ -790,7 +857,8 @@ fn it_rebuilds_the_logs_of_a_carve_into_a_directory() {
         std::fs::read(out.join("Security_John-PC.evtx")).unwrap(),
         b"changed"
     );
-    // A log of another run, which the report does not list, is named on stderr.
+    // Only other log files trigger a warning, even in a directory with unrelated entries.
+    std::fs::create_dir(out.join("folder.evtx")).unwrap();
     std::fs::write(out.join("Security_Old-PC.evtx"), b"old").unwrap();
     let run = rebuild(&["--overwrite"]);
     let stderr = &run.stderr;
@@ -840,6 +908,13 @@ fn a_rebuild_that_leaves_records_out_says_so_in_its_report_and_exit_status() {
     let report = run.report.unwrap();
     assert_eq!(report["incomplete"], true, "{report}");
     assert!(report["records_lost"].as_u64().unwrap() > 0, "{report}");
+    assert!(run.stderr.contains("Lost 1 record from "), "{}", run.stderr);
+    assert!(run.stderr.contains(": 1 unreadable\n"), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("Incomplete rebuild: 1 record lost"),
+        "{}",
+        run.stderr
+    );
     assert_eq!(run.status, Some(3), "{}", run.stderr);
 }
 
@@ -895,7 +970,10 @@ fn it_rebuilds_log_files_and_a_carve_together() {
     let stderr = &run.stderr;
     // The input that could not be read makes the rebuild incomplete.
     assert_eq!(run.status, Some(3), "{stderr}");
-    assert!(stderr.contains("nor 1 input(s) at all"), "{stderr}");
+    assert!(
+        stderr.contains("Incomplete rebuild: 1 input skipped"),
+        "{stderr}"
+    );
     assert!(stderr.contains("Rebuilt 2 logs as 2 files in "), "{stderr}");
     let report = run.report.unwrap();
     let inputs = report["inputs"].as_array().unwrap();
@@ -950,6 +1028,13 @@ fn rebuild_refuses_inputs_and_options_that_would_be_ignored() {
         &["samples/security.evtx", "rebuild"][..],
         &["--validate-checksums", "rebuild"],
         &["--events", "7", "rebuild"],
+        &[
+            "rebuild",
+            "--carve",
+            "samples/security.evtx",
+            "--scan",
+            "chunks",
+        ],
         &[
             "rebuild",
             "--carve",

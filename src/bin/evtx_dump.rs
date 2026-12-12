@@ -68,7 +68,7 @@ struct EvtxDump {
     /// When set, only the records whose event record IDs are in these ranges are output.
     ranges: Option<Ranges>,
     /// What could not be read, and so is missing from the output.
-    missing: Incomplete,
+    missing: Missing,
     /// Whether the input is raw data to carve chunks from, rather than an EVTX file.
     carve: bool,
     /// The `--wevt-cache`, which carving also finds lone records' templates in.
@@ -206,7 +206,7 @@ impl EvtxDump {
             verbosity_level,
             stop_after_error,
             ranges: event_ranges,
-            missing: Incomplete::default(),
+            missing: Missing::default(),
             carve,
             wevt_cache,
         })
@@ -281,8 +281,16 @@ impl EvtxDump {
 
     /// Fails when something is missing from the output: a script must be able to tell.
     fn finish(&self) -> Result<()> {
-        if self.missing != Incomplete::default() {
-            return Err(self.missing.into());
+        if self.missing != Missing::default() {
+            let Missing {
+                records,
+                chunks,
+                unread_bytes,
+            } = self.missing;
+            return Err(Incomplete(format!(
+                "could not read {records} record(s), {chunks} chunk(s) and {unread_bytes} byte(s) of the input: \
+                 they are missing from the output (see the errors above)"
+            )).into());
         }
         Ok(())
     }
@@ -795,20 +803,18 @@ fn is_same_file(a: &Path, b: &Path) -> bool {
 /// A failure that stops the run exits with 1, and clap exits with 2 for arguments it refuses.
 const INCOMPLETE_EXIT_CODE: i32 = 3;
 
-/// What a run could not read. Its output is complete but for these.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error(
-    "could not read {records} record(s), {chunks} chunk(s) and {unread_bytes} byte(s) of the input{}: \
-     they are missing from the output (see the errors above)",
-    match inputs { 0 => String::new(), n => format!(", nor {n} input(s) at all") }
-)]
-struct Incomplete {
+/// An otherwise successful command with partial output.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct Incomplete(String);
+
+/// What the dump could not read.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Missing {
     records: u64,
     chunks: u64,
     /// Bytes of a carved source that could not be read.
     unread_bytes: u64,
-    /// Inputs of a rebuild that could not be read at all.
-    inputs: u64,
 }
 
 fn is_broken_pipe(error: &anyhow::Error) -> bool {
