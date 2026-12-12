@@ -1991,6 +1991,21 @@ mod tests {
     }
 
     #[test]
+    fn sizes_and_template_offsets_near_u32_max_do_not_wrap_into_a_chunk() {
+        let log = include_bytes!("../samples/new-user-security.evtx");
+        let mut chunk = log[EVTX_FILE_HEADER_SIZE..][..EVTX_CHUNK_SIZE].to_vec();
+        chunk[EVTX_CHUNK_HEADER_SIZE + 4..EVTX_CHUNK_HEADER_SIZE + 8]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
+        // The only template bucket points to a definition beyond the chunk.
+        chunk[384..512].fill(0);
+        chunk[384..388].copy_from_slice(&u32::MAX.to_le_bytes());
+
+        let header = looks_like_a_chunk(&chunk).unwrap();
+        assert_eq!(verdict(&chunk, &header).chain.cut_size, None);
+        assert!(lone::template_table(&chunk, &header).is_empty());
+    }
+
+    #[test]
     fn a_chunk_header_cut_short_is_not_an_error() {
         let log = include_bytes!("../samples/security.evtx");
         let image = log[EVTX_FILE_HEADER_SIZE..EVTX_FILE_HEADER_SIZE + 300].to_vec();
