@@ -264,6 +264,32 @@ fn it_reports_a_failure_to_write_the_last_output() {
 }
 
 #[test]
+fn dump_and_carve_render_the_same_bytes_with_or_without_record_numbers() {
+    let input = samples_dir().join("new-user-security.evtx");
+    for format in ["xml", "json", "jsonl"] {
+        for hide_ids in [false, true] {
+            let run = |carve| {
+                let mut cmd = Command::new(assert_cmd::cargo_bin!("evtx_dump"));
+                cmd.args(["-o", format]);
+                if hide_ids {
+                    cmd.arg("--dont-show-record-number");
+                }
+                if carve {
+                    cmd.arg("--carve");
+                }
+                let output = cmd.arg(&input).output().unwrap();
+                assert!(output.status.success(), "{output:?}");
+                output.stdout
+            };
+            let dump = run(false);
+            assert!(!dump.is_empty());
+            assert_eq!(dump.starts_with(b"Record "), format != "jsonl" && !hide_ids);
+            assert_eq!(dump, run(true), "{format}, hide_ids={hide_ids}");
+        }
+    }
+}
+
+#[test]
 fn it_carves_chunks_from_raw_data() {
     let evtx = std::fs::read(regular_sample()).unwrap();
     // The log's chunks without its file header, between runs of noise.

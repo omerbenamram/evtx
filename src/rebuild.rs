@@ -104,7 +104,7 @@ use std::fs::File;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::num::NonZeroU32;
-use std::ops::{BitOr, BitOrAssign, RangeInclusive};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -120,8 +120,8 @@ use crate::carve::{
 use crate::err::{ChunkError, EvtxError, Result as EvtxResult};
 use crate::evtx_chunk::EvtxChunkData;
 use crate::evtx_parser::{
-    EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE, ReadSeek, chunk_pipeline_over, find_next_chunk,
-    read_chunk_bytes,
+    ChunkInput, EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE, ReadSeek, find_next_chunk,
+    next_chunk_batch, read_chunk_bytes,
 };
 use crate::evtx_record::{EVTX_RECORD_HEADER_SIZE, EVTX_RECORD_MAGIC, EvtxRecord, record_header};
 use crate::model::ir::{Element, IrTree, Node};
@@ -207,41 +207,23 @@ impl SourceCounts {
     }
 }
 
-/// The kinds of input that held a copy of a record, and whether the record is in the unknown
-/// log only because of [`MAX_LOGS`]. One byte, so that an [`Entry`] stays small.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Flags(u8);
+bitflags! {
+    /// A record's sources and the log limit flag, kept in one byte for [`Entry`].
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    struct Flags: u8 {
+        /// A copy was found in an EVTX input.
+        const EVTX = 1;
+        /// A copy was found in a carve.
+        const CARVE = 2;
+        /// The log was first seen after [`MAX_LOGS`] others.
+        const PAST_LOG_LIMIT = 4;
+    }
+}
 
 impl Flags {
-    /// A copy was found in an EVTX input.
-    const EVTX: Flags = Flags(1);
-    /// A copy was found in a carve.
-    const CARVE: Flags = Flags(2);
-    /// The record names a log, but is in the unknown log because its log was first seen after
-    /// [`MAX_LOGS`] others.
-    const PAST_LOG_LIMIT: Flags = Flags(4);
-
-    fn contains(self, other: Flags) -> bool {
-        self.0 & other.0 == other.0
-    }
-
     /// The kinds of input alone.
-    fn kinds(self) -> Flags {
-        Flags(self.0 & (Flags::EVTX.0 | Flags::CARVE.0))
-    }
-}
-
-impl BitOr for Flags {
-    type Output = Flags;
-
-    fn bitor(self, other: Flags) -> Flags {
-        Flags(self.0 | other.0)
-    }
-}
-
-impl BitOrAssign for Flags {
-    fn bitor_assign(&mut self, other: Flags) {
-        self.0 |= other.0;
+    fn kinds(self) -> Self {
+        self & (Self::EVTX | Self::CARVE)
     }
 }
 
@@ -1020,14 +1002,6 @@ impl<'a> Input<'a> {
         InputReport::new(self.label().to_owned(), kind)
     }
 
-    /// The kind of input, as a record's flags say it.
-    fn flags(&self) -> Flags {
-        match self {
-            Input::Evtx(_) => Flags::EVTX,
-            Input::Carve(_) => Flags::CARVE,
-        }
-    }
-
     /// The carve of a carve input, once it is created.
     fn carve(&mut self) -> Option<&mut (dyn Carve + 'a)> {
         match self {
@@ -1482,26 +1456,6 @@ struct ChunkIndex {
     lost: Vec<(Loss, String)>,
 }
 
-/// What the first read learns about an input outside its chunks.
-enum InputNote {
-    /// The input could not be opened, or it is not an EVTX file.
-    Error { input: usize, error: String },
-    /// Its file header could not be read.
-    DamagedHeader { input: usize },
-    /// A carve was created.
-    Carved {
-        input: usize,
-        unreadable_bytes: u64,
-        /// The lone records that it left out before any chunk was read.
-        lost: LoneRecordLosses,
-    },
-    /// The lone records that a carve left out of a chunk with no records to index.
-    LeftOut {
-        input: usize,
-        left_out: LeftOutRecords,
-    },
-}
-
 /// A chunk of an input, read in the first read to be read again in the second: the bytes of a
 /// chunk of lone records, which a carve writes anew on each read.
 struct Seed {
@@ -1515,7 +1469,7 @@ struct Seed {
 /// opened when its turn comes and closed after.
 struct FirstRead<'i, 'a> {
     inputs: &'i mut [Input<'a>],
-    notes: Vec<InputNote>,
+    index: &'i mut Index,
     seeds: Vec<Seed>,
     /// How many chunks may be kept in `seeds`.
     max_seeds: usize,
@@ -1549,6 +1503,14 @@ struct CarveReading {
 
 type ReadChunk = (EvtxResult<EvtxChunkData>, u64, ChunkTag);
 
+fn input_failed(report: &mut InputReport, error: String) {
+    log::warn!(
+        "rebuild: {}: the input can't be read: {error}",
+        report.label
+    );
+    report.error = Some(error);
+}
+
 impl FirstRead<'_, '_> {
     /// Carves stay open for the second read. Open them now so that a chunk can supply
     /// the context of an isolated record even if the chunk comes first in the input list.
@@ -1565,10 +1527,10 @@ impl FirstRead<'_, '_> {
             let carved = match input.open() {
                 Ok(carved) => carved,
                 Err(err) => {
-                    self.notes.push(InputNote::Error {
-                        input: number,
-                        error: error_chain(&EvtxError::from(err)),
-                    });
+                    input_failed(
+                        &mut self.index.report.inputs[number],
+                        error_chain(&EvtxError::from(err)),
+                    );
                     continue;
                 }
             };
@@ -1597,6 +1559,7 @@ impl FirstRead<'_, '_> {
 
     /// Starts reading input `number`, or notes why it can't be read.
     fn start(&mut self, number: usize) -> Option<Reading> {
+        let report = &mut self.index.report.inputs[number];
         let started = match &mut self.inputs[number] {
             Input::Evtx(input) => start_evtx(input).map(|(whole_chunks, damaged)| {
                 Reading::Evtx(EvtxReading {
@@ -1609,11 +1572,12 @@ impl FirstRead<'_, '_> {
             }),
             Input::Carve(input) => {
                 let carved = input.carve()?;
-                self.notes.push(InputNote::Carved {
-                    input: number,
+                report.kind = InputKind::Carve {
                     unreadable_bytes: carved.unreadable_bytes(),
-                    lost: carved.planning_losses(),
-                });
+                };
+                for (loss, n) in carved.planning_losses().by_reason() {
+                    report.count(Fate::Lost(Loss::LoneRecord(loss)), n);
+                }
                 Ok(Reading::Carve(CarveReading {
                     input: number,
                     next: 0,
@@ -1622,12 +1586,7 @@ impl FirstRead<'_, '_> {
             }
         };
         started
-            .map_err(|err| {
-                self.notes.push(InputNote::Error {
-                    input: number,
-                    error: error_chain(&err),
-                })
-            })
+            .inspect_err(|err| input_failed(report, error_chain(err)))
             .ok()
     }
 
@@ -1641,9 +1600,8 @@ impl FirstRead<'_, '_> {
         let Input::Evtx(input) = &mut inputs[reading.input] else {
             return None;
         };
-        let mut reader = input.reader().ok()?;
         let (chunk, number) = find_next_chunk(
-            &mut reader,
+            input.reader().ok()?,
             reading.next..u64::MAX,
             reading.whole_chunks,
             validate_checksums,
@@ -1690,28 +1648,17 @@ impl FirstRead<'_, '_> {
                 }
                 Err(err) => (Err(err), LeftOutRecords::default()),
             };
-            match chunk {
-                Ok(None) if !left_out.is_empty() => self.notes.push(InputNote::LeftOut {
-                    input: reading.input,
+            if let Some(chunk) = chunk.transpose() {
+                let tag = ChunkTag {
+                    input: place.input,
+                    source,
                     left_out,
-                }),
-                Ok(None) => {}
-                Ok(Some(chunk)) => {
-                    let tag = ChunkTag {
-                        input: place.input,
-                        source,
-                        left_out,
-                    };
-                    return Some((Ok(chunk), place.chunk, tag));
-                }
-                Err(err) => {
-                    let tag = ChunkTag {
-                        input: place.input,
-                        source,
-                        left_out,
-                    };
-                    return Some((Err(err), place.chunk, tag));
-                }
+                };
+                return Some((chunk, place.chunk, tag));
+            }
+            // No chunk goes to the workers, so account for the losses here.
+            if !left_out.is_empty() {
+                self.index.report.inputs[reading.input].lose_left_out(&left_out);
             }
         }
     }
@@ -1725,21 +1672,28 @@ impl FirstRead<'_, '_> {
             input.close();
         }
         if reading.damaged {
-            let input = reading.input;
-            self.notes.push(if reading.found {
-                InputNote::DamagedHeader { input }
+            let report = &mut self.index.report.inputs[reading.input];
+            if reading.found {
+                log::warn!(
+                    "rebuild: {}: the file header can't be read; reading the chunks after it",
+                    report.label
+                );
+                report.kind = InputKind::Evtx {
+                    damaged_file_header: true,
+                };
             } else {
-                InputNote::Error {
-                    input,
-                    error: "its file header can't be read and no chunk follows it: it is not \
-                            an EVTX file"
-                        .to_owned(),
-                }
-            });
+                input_failed(
+                    report,
+                    "its file header can't be read and no chunk follows it: it is not an EVTX file"
+                        .into(),
+                );
+            }
         }
     }
+}
 
-    fn next_chunk(&mut self, buffer: &mut Vec<u8>) -> Option<ReadChunk> {
+impl ChunkInput<ChunkTag> for FirstRead<'_, '_> {
+    fn next_numbered(&mut self, buffer: &mut Vec<u8>) -> Option<ReadChunk> {
         loop {
             let Some(mut reading) = self.reading.take() else {
                 let number = self.next_input;
@@ -1827,87 +1781,40 @@ fn index_inputs(
     max_seeds: usize,
     index: &mut Index,
 ) -> Vec<Seed> {
-    let kinds: Vec<Flags> = inputs.iter().map(Input::flags).collect();
     // One key for every thread and input, so that copies hash the same. Another for each run.
     let key = std::hash::RandomState::new();
     let mut read = FirstRead {
         validate_checksums: settings.validate_checksums,
         inputs,
-        notes: Vec::new(),
+        index,
         seeds: Vec::new(),
         max_seeds,
         next_input: 0,
         reading: None,
     };
     let (mut isolated, originals) = read.open_carves(&key, MAX_ISOLATED_BYTES);
-    let chunks = chunk_pipeline_over(
+    let mut next = next_chunk_batch(
         Arc::new(settings),
-        |buffer: &mut Vec<u8>| read.next_chunk(buffer),
         |err, tag: ChunkTag| Err((err, tag)),
         move |chunk, tag| Ok(index_chunk(chunk, &key, tag, &originals)),
     );
-    for chunk in chunks {
+    while let Some(chunk) = next(&mut read) {
         match chunk {
-            Ok(chunk) => add_chunk(index, chunk, &kinds, &mut isolated),
+            Ok(chunk) => add_chunk(read.index, chunk, &mut isolated),
             Err((err, tag)) => {
-                let report = &mut index.report.inputs[usize::from(tag.input)];
+                let report = &mut read.index.report.inputs[usize::from(tag.input)];
                 log::warn!("rebuild: {}: a chunk is left out: {err}", report.label);
                 report.unreadable_chunks += 1;
                 report.lose_left_out(&tag.left_out);
             }
         }
     }
-    isolated.apply(read.inputs, &mut index.entries);
-    for note in read.notes {
-        match note {
-            InputNote::Error { input, error } => {
-                let report = &mut index.report.inputs[input];
-                log::warn!(
-                    "rebuild: {}: the input can't be read: {error}",
-                    report.label
-                );
-                report.error = Some(error);
-            }
-            InputNote::DamagedHeader { input } => {
-                let report = &mut index.report.inputs[input];
-                log::warn!(
-                    "rebuild: {}: the file header can't be read; reading the chunks after it",
-                    report.label
-                );
-                if let InputKind::Evtx {
-                    damaged_file_header,
-                } = &mut report.kind
-                {
-                    *damaged_file_header = true;
-                }
-            }
-            InputNote::LeftOut { input, left_out } => {
-                index.report.inputs[input].lose_left_out(&left_out);
-            }
-            InputNote::Carved {
-                input,
-                unreadable_bytes,
-                lost,
-            } => {
-                let report = &mut index.report.inputs[input];
-                if let InputKind::Carve {
-                    unreadable_bytes: unreadable,
-                    ..
-                } = &mut report.kind
-                {
-                    *unreadable = unreadable_bytes;
-                }
-                for (loss, n) in lost.by_reason() {
-                    report.count(Fate::Lost(Loss::LoneRecord(loss)), n);
-                }
-            }
-        }
-    }
+    isolated.apply(read.inputs, &mut read.index.entries);
     read.seeds
 }
 
 /// Adds what the first read found in `chunk` to `index`.
-fn add_chunk(index: &mut Index, chunk: ChunkIndex, kinds: &[Flags], isolated: &mut Isolated) {
+fn add_chunk(index: &mut Index, chunk: ChunkIndex, isolated: &mut Isolated) {
     let first = index.entries.len();
     let input = chunk.tag.input;
     let report = &mut index.report.inputs[usize::from(input)];
@@ -1915,7 +1822,10 @@ fn add_chunk(index: &mut Index, chunk: ChunkIndex, kinds: &[Flags], isolated: &m
     for (loss, why) in &chunk.lost {
         report.lose(*loss, Some(format_args!("chunk {}: {why}", chunk.number)));
     }
-    let kind = kinds[usize::from(input)];
+    let kind = match report.kind {
+        InputKind::Evtx { .. } => Flags::EVTX,
+        InputKind::Carve { .. } => Flags::CARVE,
+    };
     let logs: Vec<u32> = chunk
         .names
         .into_iter()
@@ -2485,7 +2395,7 @@ impl ChunkCache {
                 });
             }
         };
-        let data = read_chunk_bytes(&mut &mut *reader, place.chunk);
+        let data = read_chunk_bytes(reader, place.chunk);
         // The least recently used input that can be opened again is closed.
         self.open.retain(|&open| open != number);
         self.open.push(number);
@@ -3137,7 +3047,8 @@ impl FileNames {
             stem.push_str(&format!("_part{part}"));
         }
         let mut name = format!("{stem}.evtx");
-        // Bases never give two files one name: this is only a second check.
+        // Lowercasing depends on context. A final Greek sigma can lowercase differently
+        // before `.evtx` than at the end of a base, so check the whole file name too.
         let mut n = 2;
         while !self.used.insert(name.to_lowercase()) {
             name = format!("{stem}~{n}.evtx");
@@ -3164,19 +3075,20 @@ fn endings_stripped(name: &str) -> Vec<String> {
 /// A part of a file name made from `text`, of at most `max` bytes: `/` is `%4`, as Windows
 /// names its logs, and each character that a file system could take for something else is `_`.
 fn name_part(text: &str, max: usize) -> String {
-    let mut part = String::new();
+    let mut part = String::with_capacity(text.len().min(max));
     for c in text.chars() {
-        let piece = match c {
-            '/' => "%4".to_string(),
+        let mut bytes = [0; 4];
+        let piece: &str = match c {
+            '/' => "%4",
             c if c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ' ' | '(' | ')' | '@') => {
-                c.to_string()
+                c.encode_utf8(&mut bytes)
             }
-            _ => "_".to_string(),
+            _ => "_",
         };
         if part.len() + piece.len() > max {
             break;
         }
-        part.push_str(&piece);
+        part.push_str(piece);
     }
     // Not `.` or `..`, nor hidden; nor ending in a dot or a space, which Windows drops.
     if part.starts_with('.') {
@@ -3419,9 +3331,11 @@ mod tests {
                 }))
             };
             let mut inputs = [inputs(), inputs()];
+            let mut index = Index::default();
+            index.report.inputs = inputs.iter().map(Input::report).collect();
             let mut read = FirstRead {
                 inputs: &mut inputs,
-                notes: Vec::new(),
+                index: &mut index,
                 seeds: Vec::new(),
                 max_seeds: 0,
                 next_input: 0,
@@ -3538,6 +3452,9 @@ mod tests {
             assert_eq!(part, expected, "{text:?}");
             assert!(is_safe_file_name(&format!("{part}.evtx")), "{part}");
         }
+        assert_eq!(name_part("a/界", 2), "a");
+        assert_eq!(name_part("a/界", 5), "a%4");
+        assert_eq!(name_part("a/界", 6), "a%4界");
         let long = "x".repeat(10_000);
         assert_eq!(name_part(&long, 128).len(), 128);
         let wide = "\u{10348}".repeat(1000);
@@ -3573,6 +3490,46 @@ mod tests {
         assert_eq!(names_of(&mut names, "PC", 1, 1), ["Security_PC.evtx"]);
         assert_eq!(names_of(&mut names, "pc", 1, 1), ["Security_pc~2.evtx"]);
         assert_eq!(names_of(&mut names, "P/C", 1, 1), ["Security_P%4C.evtx"]);
+    }
+
+    #[test]
+    fn generated_suffixes_never_alias_a_literal_log_name() {
+        let computers = [
+            "PC",
+            "pc",
+            "PC_gen2_part2",
+            "PC_Gen2",
+            "PC_PART2",
+            "PC_gen2_part2_part2",
+            "PC_Gen2_Gen2",
+            "PC_part2_Gen2",
+            "PC_GEN02",
+            "PC_gen2_part2_gen2_part2",
+        ];
+        for reverse in [false, true] {
+            let mut inputs = computers;
+            if reverse {
+                inputs.reverse();
+            }
+            let mut names = FileNames::default();
+            let mut written = HashSet::new();
+            for computer in inputs {
+                for file in names_of(&mut names, computer, 3, 3) {
+                    assert!(written.insert(file.to_lowercase()), "{file}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lowercasing_a_complete_name_can_differ_from_lowercasing_its_base() {
+        assert_ne!("ΟΣ".to_lowercase(), "Οσ".to_lowercase());
+        assert_eq!("ΟΣ.evtx".to_lowercase(), "Οσ.evtx".to_lowercase());
+        let mut names = FileNames::default();
+        let a = names_of(&mut names, "ΟΣ", 1, 1);
+        let b = names_of(&mut names, "Οσ", 1, 1);
+        assert_ne!(a[0].to_lowercase(), b[0].to_lowercase());
+        assert_eq!(b[0], "Security_Οσ~2.evtx");
     }
 
     #[test]

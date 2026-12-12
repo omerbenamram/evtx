@@ -52,7 +52,7 @@ fn chunk_offset(chunk_number: u64) -> Option<u64> {
 /// The bytes of chunk `chunk_number` of `data`: 64 KiB, or fewer where `data` ends. The end of
 /// the data is a short read, not an error: an error is the reader's (a disk that can't be
 /// read, an exception from a Python file object).
-pub(crate) fn read_chunk_bytes<T: Read + Seek>(
+pub(crate) fn read_chunk_bytes<T: Read + Seek + ?Sized>(
     data: &mut T,
     chunk_number: u64,
 ) -> std::result::Result<Vec<u8>, ChunkError> {
@@ -62,7 +62,7 @@ pub(crate) fn read_chunk_bytes<T: Read + Seek>(
 }
 
 /// Read into a reusable buffer, keeping only the bytes read on success.
-fn read_chunk_into<T: Read + Seek>(
+fn read_chunk_into<T: Read + Seek + ?Sized>(
     data: &mut T,
     chunk_number: u64,
     bytes: &mut Vec<u8>,
@@ -224,7 +224,7 @@ pub(crate) fn chunk_from_bytes(
 /// Chunks of zeros are skipped. A chunk that can't be read or parsed is an error, unless it is
 /// past the whole chunks and is not a chunk: then the file ends. With `validate_checksums`, a
 /// chunk whose CRC32s do not match is an error.
-pub(crate) fn find_next_chunk<T: Read + Seek>(
+pub(crate) fn find_next_chunk<T: Read + Seek + ?Sized>(
     data: &mut T,
     numbers: std::ops::Range<u64>,
     whole_chunks: u64,
@@ -338,6 +338,22 @@ where
     T: Send + 'static,
     P: Send + 'static,
 {
+    let mut next = next_chunk_batch(settings, on_err, f);
+    std::iter::from_fn(move || next(&mut chunks))
+}
+
+/// Borrow the source for one step at a time. A rebuild updates the same report while
+/// reading inputs and while consuming their parsed chunks, both on the caller's thread.
+pub(crate) fn next_chunk_batch<T, P, I>(
+    settings: Arc<ParserSettings>,
+    on_err: impl Fn(EvtxError, T) -> P + Send + Sync + Clone + 'static,
+    f: impl Fn(&mut EvtxChunk<'_>, T) -> P + Send + Sync + Clone + 'static,
+) -> impl FnMut(&mut I) -> Option<P>
+where
+    T: Send + 'static,
+    P: Send + 'static,
+    I: ChunkInput<T>,
+{
     let schedule = Arc::clone(&settings);
     let validate_checksums = settings.validate_checksums;
     let program_store = Arc::new(crate::binxml::compiled::ProgramStore::default());
@@ -391,7 +407,7 @@ where
     let mut in_flight = 0usize;
     let mut exhausted = false;
 
-    std::iter::from_fn(move || {
+    move |chunks| {
         // A caller can move an iterator into a Rayon worker between calls to next().
         // Stop queuing work there and finish earlier batches in order before reading inline.
         let num_threads = schedule.worker_count();
@@ -497,7 +513,7 @@ where
             let (seq, batch) = rx.recv().ok()?;
             reorder.insert(seq, batch);
         }
-    })
+    }
 }
 
 /// How records are rendered into a [`RenderedChunk`]. `evtx_dump` uses it; it is not part of
@@ -1331,7 +1347,10 @@ impl<T: ReadSeek> EvtxParser<T> {
         })
     }
 
-    fn rendered_chunks(
+    /// Render each chunk with the same options as [`crate::carve::CarvedEvtx::rendered_chunks`].
+    /// Used by `evtx_dump`. This is not part of the supported API.
+    #[doc(hidden)]
+    pub fn rendered_chunks(
         &mut self,
         options: RenderOptions,
     ) -> impl Iterator<Item = RenderedChunk> + '_ {

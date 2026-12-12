@@ -100,7 +100,8 @@ and this project adheres to
   source that can't be opened or carved: each is reported with its error.
   `rebuild` stops without prompting if a log or report would replace an existing file.
   `--overwrite` lets it replace those files. Other files in the directory stay untouched.
-  Slack recovery is off by default. The command takes `--recover-records`,
+  With `-v`, the command warns about unreadable inputs and damaged file headers as it
+  reads the inputs. Slack recovery is off by default. The command takes `--recover-records`,
   `--validate-checksums`, `--threads`, `--ansi-codec`, `-v`, and
   `--wevt-cache` with `--carve`. `--validate-checksums` skips the chunks of EVTX inputs and
   carves whose CRC32s do not match, but not the chunks that a carve writes for lone records,
