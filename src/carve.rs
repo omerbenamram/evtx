@@ -84,11 +84,14 @@
 //! starts of compression units for a compressed one, and at the next chunk of the log. A chunk
 //! reassembled this way is kept only when its events CRC32 matches the reassembled bytes, or,
 //! for a chunk whose flags say that it has no CRC32, when its record IDs count up by one from
-//! record to record. Otherwise the cut chunk is carved up to the break.
+//! record to record. Otherwise the carve keeps what it can read of the cut chunk.
+//! If the byte or per-chunk attempt limit stops the search, the carve logs how many
+//! chunks reached a limit.
 //!
 //! [`CarvedChunk::extents`] contains more than one range for a reassembled chunk. Such a chunk
 //! keeps its records up to its free space, without its slack, and its cut copies and the lone
-//! records in its pieces are dropped.
+//! records in its pieces are dropped. A cut copy must agree up to the break and
+//! on every whole record past it.
 //!
 //! [`EvtxParser`]: crate::EvtxParser
 //!
@@ -471,6 +474,12 @@ impl<R: Read + Seek> CarvedEvtx<R> {
                 joined.copies
             );
         }
+        if joined.limited > 0 {
+            log::warn!(
+                "carving: the fragment search reached its byte or attempt limit for {} cut chunks",
+                joined.limited
+            );
+        }
         let lone_records = found.without_owned(lone_found.records);
         let unreadable = found.unreadable();
         let next_record_id = found.next_record_id;
@@ -753,8 +762,7 @@ impl<R: Read + Seek> CarvedEvtx<R> {
 
     /// The size of the virtual file.
     fn len(&self) -> u64 {
-        let chunks = self.offsets.len() + self.lone.len();
-        EVTX_FILE_HEADER_SIZE as u64 + chunks as u64 * EVTX_CHUNK_SIZE as u64
+        EVTX_FILE_HEADER_SIZE as u64 + self.chunk_count() as u64 * EVTX_CHUNK_SIZE as u64
     }
 }
 
@@ -953,14 +961,13 @@ impl Found {
         }
     }
 
-    /// The lone records of `lone` without those whose bytes a chunk kept as it is holds: they
-    /// are its records, or its slack. The scan looks for lone records past where the records
-    /// of a cut chunk stop, as they can go on elsewhere: the rest of the chunk then holds them.
-    fn without_owned(&self, mut lone: Vec<FoundRecord>) -> Vec<FoundRecord> {
+    /// Test whether an offset lies in the source extents of any selected chunk.
+    /// Merge overlapping pieces once so each lookup takes one binary search.
+    fn covers(&self, select: impl Fn(&Entry) -> bool) -> impl Fn(u64) -> bool {
         let mut held: Vec<Range<u64>> = self
             .entries
             .iter()
-            .filter(|entry| !entry.dropped && entry.carved.stored.layout().is_none())
+            .filter(|entry| !entry.dropped && select(entry))
             .flat_map(|entry| entry.carved.stored.extents().iter().cloned())
             .collect();
         held.sort_unstable_by_key(|range| range.start);
@@ -971,30 +978,37 @@ impl Found {
                 _ => merged.push(range),
             }
         }
-        lone.retain(|record| {
-            let offset = record.offset();
+        move |offset| {
             let after = merged.partition_point(|range| range.end <= offset);
-            merged.get(after).is_none_or(|range| range.start > offset)
-        });
+            merged.get(after).is_some_and(|range| range.start <= offset)
+        }
+    }
+
+    /// The lone records of `lone` without those whose bytes a chunk kept as it is holds: they
+    /// are its records, or its slack. The scan looks for lone records past where the records
+    /// of a cut chunk stop, as they can go on elsewhere: the rest of the chunk then holds them.
+    fn without_owned(&self, mut lone: Vec<FoundRecord>) -> Vec<FoundRecord> {
+        if !lone.is_empty() {
+            let held = self.covers(|entry| entry.carved.stored.layout().is_none());
+            lone.retain(|record| !held(record.offset()));
+        }
         lone
     }
 
     /// The chunks kept, in order, and what finding lone records' templates needs of each.
     fn finish(self) -> (Vec<Carved>, Vec<lone::KnownChunk>) {
-        let kept: Vec<Entry> = self
-            .entries
+        self.entries
             .into_iter()
             .filter(|entry| !entry.dropped)
-            .collect();
-        let tables = kept
-            .iter()
-            .map(|entry| lone::KnownChunk {
-                carved: entry.carved.clone(),
-                ids: entry.header.record_id_range(),
-                templates: entry.templates.clone(),
+            .map(|entry| {
+                let known = lone::KnownChunk {
+                    carved: entry.carved.clone(),
+                    ids: entry.header.record_id_range(),
+                    templates: entry.templates,
+                };
+                (entry.carved, known)
             })
-            .collect();
-        (kept.into_iter().map(|entry| entry.carved).collect(), tables)
+            .unzip()
     }
 }
 
@@ -1362,7 +1376,7 @@ fn find_chunks<R: Read + Seek>(
 /// `skip`, where a compressed unit could start (see [`compressed::unit_start`]). `block` holds
 /// the source from `block_start`, with a sub-block's length and more after `to`. Moves `from` to
 /// `to`.
-pub(super) fn find_unit_starts(
+fn find_unit_starts(
     starts: &mut Vec<u64>,
     block: &[u8],
     block_start: u64,
@@ -2023,6 +2037,7 @@ mod tests {
 
     /// What putting the cut chunks of a source together did.
     struct Searched {
+        limited: usize,
         /// How many records and chunks found elsewhere it looked at.
         looked: u64,
         /// How many bytes of the source it read.
@@ -2052,6 +2067,7 @@ mod tests {
         let scanned = source.bytes;
         let outcome = fragments::reassemble(&mut source, len, &mut found, after, &[]);
         Searched {
+            limited: outcome.limited,
             looked: outcome.looked,
             read: source.bytes - scanned,
             cut,
@@ -2091,7 +2107,10 @@ mod tests {
         let chunk = &log[EVTX_FILE_HEADER_SIZE..][..EVTX_CHUNK_SIZE];
         let searched = search_in([chunk, &chunk[..8192]].concat(), Some(0));
         assert_eq!(searched.cut, 1);
+        assert_eq!(searched.limited, 1);
         assert_eq!(searched.read, 0);
+        let complete = search_in([chunk, &chunk[..8192]].concat(), None);
+        assert_eq!(complete.limited, 0);
     }
 
     #[test]

@@ -122,6 +122,8 @@ pub(super) struct Outcome {
     pub(super) joined: usize,
     /// How many cut chunks were dropped: copies of a chunk found whole or put together.
     pub(super) copies: usize,
+    /// Searches that stopped at the byte or per-chunk attempt limit.
+    pub(super) limited: usize,
     /// How many records and chunks found elsewhere in the source were looked at as ways of
     /// going on with a cut chunk: the work of the search, which a crafted source must not make
     /// grow faster than the source.
@@ -192,6 +194,7 @@ pub(super) fn reassemble<R: Read + Seek>(
         source_len,
         budget: after.budget,
         tries: 0,
+        limited: false,
         copies_looked: 0,
         units: Index::default(),
         lone: Index::new(
@@ -240,6 +243,7 @@ pub(super) fn reassemble<R: Read + Seek>(
         if found.entries[index].dropped {
             continue;
         }
+        search.limited = false;
         if copy_of_proven(found, &proven, &mut search, index) {
             found.remove(index);
             outcome.copies += 1;
@@ -247,16 +251,14 @@ pub(super) fn reassemble<R: Read + Seek>(
         }
         let entry = &found.entries[index];
         let header = entry.header.clone();
-        let Some(stored) = put_together(
+        if let Some(stored) = put_together(
             &mut search,
             entry.carved.stored.offset(),
             entry.carved.stored.layout(),
             &header,
             entry.verdict.chain,
-        ) else {
-            continue;
-        };
-        if let Some(kept) = install(found, &mut search, index, stored, &header) {
+        ) && let Some(kept) = install(found, &mut search, index, stored, &header)
+        {
             if found.entries[index].dropped {
                 outcome.copies += 1;
             } else {
@@ -266,6 +268,8 @@ pub(super) fn reassemble<R: Read + Seek>(
             if !twins.contains(&kept) {
                 twins.push(kept);
             }
+        } else if search.limited {
+            outcome.limited += 1;
         }
     }
     // The cut chunks before a copy of theirs that was put together.
@@ -403,6 +407,8 @@ struct Search<'s, R> {
     budget: u64,
     /// How many joins are left for the chunk being put together.
     tries: usize,
+    /// Whether a limit prevented a comparison or join on the current chunk.
+    limited: bool,
     /// The records of the cut compressed chunks in units that may go on with them, in the first
     /// sub-block of each unit that holds a record's magic: where the unit starts in the source,
     /// by record ID and where the record starts in what the unit decodes to, so that those at
@@ -473,6 +479,7 @@ impl<R: Read + Seek> Search<'_, R> {
     /// Takes `cost` from the budget. False when it is spent.
     fn charge(&mut self, cost: u64) -> bool {
         let Some(left) = self.budget.checked_sub(cost) else {
+            self.limited = true;
             return false;
         };
         self.budget = left;
@@ -482,6 +489,7 @@ impl<R: Read + Seek> Search<'_, R> {
     /// Takes a try, and `cost` from the budget. False when either is spent.
     fn spend(&mut self, cost: usize) -> bool {
         if self.tries == 0 || !self.charge(cost as u64) {
+            self.limited = true;
             return false;
         }
         self.tries -= 1;
@@ -496,13 +504,6 @@ fn unit_starts_before<R: Read + Seek>(
     found: &Found,
     end: u64,
 ) -> Vec<u64> {
-    let mut proven: Vec<Range<u64>> = found
-        .entries
-        .iter()
-        .filter(|entry| !entry.dropped && entry.verdict.proven)
-        .flat_map(|entry| entry.carved.stored.extents().iter().cloned())
-        .collect();
-    proven.sort_unstable_by_key(|range| range.start);
     let mut starts = Vec::new();
     let mut block = vec![0u8; SCAN_BLOCK_SIZE + lznt1::MAX_SUB_BLOCK_LEN + 2];
     let mut from = 0u64;
@@ -519,16 +520,8 @@ fn unit_starts_before<R: Read + Seek>(
         let block_start = from;
         find_unit_starts(&mut starts, &block[..len], block_start, &mut from, to, 0);
     }
-    // Each range is less than two chunks long: any that starts less than that before a place
-    // may hold it.
-    starts.retain(|&at| {
-        let after = proven.partition_point(|range| range.start <= at);
-        !proven[..after]
-            .iter()
-            .rev()
-            .take_while(|range| range.start + 2 * EVTX_CHUNK_SIZE as u64 > at)
-            .any(|range| range.contains(&at))
-    });
+    let proven = found.covers(|entry| entry.verdict.proven);
+    starts.retain(|&at| !proven(at));
     starts
 }
 
@@ -632,7 +625,7 @@ struct Piece {
 /// A chunk being put together: its data so far, from the pieces of the source. Its bytes as
 /// they are for a raw chunk, up to its free space, its LZNT1 data for a compressed one, as much
 /// as decoding a chunk looks at.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 struct Joined {
     pieces: Vec<Piece>,
     input: Vec<u8>,
@@ -684,8 +677,8 @@ struct Splice {
 /// What a way of going on with a cut chunk showed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Weight {
-    /// It proves the chunk.
-    Proven,
+    /// The trial proves the chunk with this compression layout.
+    Proven(Option<Units>),
     /// Its records go on further than those of any other tried so far at this break.
     Lead,
     Nothing,
@@ -725,7 +718,6 @@ struct Break<'h> {
     /// What `joined` decodes to with each way of laying out its units tried at this break.
     decoded: Vec<(Units, Decoded)>,
     lead: Option<Lead>,
-    proven: Option<(Joined, Option<Units>)>,
     /// The way being tried, and what it decodes to.
     trial: Joined,
     chunk: Vec<u8>,
@@ -784,7 +776,6 @@ fn put_together<R: Read + Seek>(
         chain,
         decoded: Vec::new(),
         lead: None,
-        proven: None,
         chunk,
         window,
     };
@@ -832,10 +823,7 @@ impl Break<'_> {
         };
         for _ in 1..MAX_FRAGMENTS {
             match self.look(search, &next_chunk_units) {
-                Weight::Proven => {
-                    let (joined, units) = self.proven.take()?;
-                    return self.finish(&joined, units);
-                }
+                Weight::Proven(units) => return self.finish(units),
                 Weight::Spent => return None,
                 Weight::Lead | Weight::Nothing => {}
             }
@@ -867,7 +855,7 @@ impl Break<'_> {
             self.raw_splices(search)
         };
         let weight = self.weigh_all(search, splices);
-        if matches!(weight, Weight::Proven | Weight::Spent) || !self.compressed {
+        if matches!(weight, Weight::Proven(_) | Weight::Spent) || !self.compressed {
             return weight;
         }
         // A unit that goes on with the records after a break between units can also come after
@@ -885,7 +873,7 @@ impl Break<'_> {
                     return Weight::Spent;
                 };
                 let weight = self.weigh_all(search, splices);
-                if weight == Weight::Proven || weight == Weight::Spent {
+                if matches!(weight, Weight::Proven(_) | Weight::Spent) {
                     return weight;
                 }
                 if self.lead_end() != lead {
@@ -909,7 +897,7 @@ impl Break<'_> {
         let mut any = Weight::Nothing;
         for splice in splices {
             match self.weigh(search, splice) {
-                weight @ (Weight::Proven | Weight::Spent) => return weight,
+                weight @ (Weight::Proven(_) | Weight::Spent) => return weight,
                 Weight::Lead => any = Weight::Lead,
                 Weight::Nothing => {}
             }
@@ -946,8 +934,7 @@ impl Break<'_> {
         };
         let verdict = verdict(&self.chunk, self.header);
         if verdict.proven {
-            self.proven = Some((self.trial.clone(), splice.units));
-            return Weight::Proven;
+            return Weight::Proven(splice.units);
         }
         let end = verdict.chain.end;
         if end <= splice.past || self.lead_end().is_some_and(|lead| end <= lead) {
@@ -1190,10 +1177,11 @@ impl Break<'_> {
         Some(splices)
     }
 
-    /// The pieces of the chunk that `joined` and `units` prove: up to its free space for a raw
+    /// The pieces of the proven trial: up to its free space for a raw
     /// chunk; for a compressed one, as many as its decode up to the end of the unit that holds
     /// its free space looks at.
-    fn finish(&mut self, joined: &Joined, units: Option<Units>) -> Option<Stored> {
+    fn finish(&mut self, units: Option<Units>) -> Option<Stored> {
+        let joined = &self.trial;
         let fso = self.header.free_space_offset as usize;
         if !self.compressed {
             return Stored::new(joined.extents(fso), None);
