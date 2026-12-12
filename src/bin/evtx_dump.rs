@@ -1,5 +1,3 @@
-#![allow(clippy::upper_case_acronyms)]
-
 use anyhow::{Context, Result, bail};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use dialoguer::Confirm;
@@ -48,17 +46,10 @@ static ALLOC: rpmalloc::RpMalloc = rpmalloc::RpMalloc;
 #[link(name = "advapi32")]
 unsafe extern "system" {}
 
-#[derive(Copy, Clone, PartialOrd, PartialEq, Eq)]
-pub enum EvtxOutputFormat {
-    JSON,
-    XML,
-}
-
 struct EvtxDump {
     parser_settings: ParserSettings,
     input: PathBuf,
-    show_record_number: bool,
-    output_format: EvtxOutputFormat,
+    render: RenderOptions,
     /// Where the records go: stdout, until `open_output` has created the `-f` file.
     output: Box<dyn Write>,
     /// The `-f` file, until it has been created.
@@ -83,21 +74,22 @@ impl EvtxDump {
                 .expect("This is a required argument"),
         );
 
-        let output_format = match matches
+        let format = match matches
             .get_one::<String>("output-format")
             .expect("has default")
             .as_str()
         {
-            "xml" => EvtxOutputFormat::XML,
-            "json" | "jsonl" => EvtxOutputFormat::JSON,
-            _ => EvtxOutputFormat::XML,
+            "json" | "jsonl" => RenderFormat::Json,
+            _ => RenderFormat::Xml,
         };
 
         let no_indent = flag_or_jsonl(matches, "no-indent");
 
         let separate_json_attrib_flag = matches.get_flag("separate-json-attributes");
-
-        let no_show_record_number = flag_or_jsonl(matches, "no-show-record-number");
+        let render = RenderOptions {
+            format,
+            record_numbers: !flag_or_jsonl(matches, "no-show-record-number"),
+        };
 
         let num_threads: u32 = *matches.get_one("num-threads").expect("has default");
 
@@ -199,8 +191,7 @@ impl EvtxDump {
         Ok(EvtxDump {
             parser_settings,
             input,
-            show_record_number: !no_show_record_number,
-            output_format,
+            render,
             output: Box::new(BufWriter::new(io::stdout())),
             output_file,
             verbosity_level,
@@ -229,27 +220,14 @@ impl EvtxDump {
             }
             self.open_output()?;
             let chunks = carved
-                .rendered_chunks(
-                    self.parser_settings.clone(),
-                    RenderOptions {
-                        format: if self.output_format == EvtxOutputFormat::JSON {
-                            RenderFormat::Json
-                        } else {
-                            RenderFormat::Xml
-                        },
-                        record_numbers: self.show_record_number,
-                    },
-                )
+                .rendered_chunks(self.parser_settings.clone(), self.render)
                 .with_context(|| {
                     format!(
                         "Failed to read the chunks carved from {}",
                         self.input.display()
                     )
                 })?;
-            for chunk in chunks {
-                self.dump_chunk(chunk)?;
-            }
-            self.output.flush()?;
+            self.dump_chunks(chunks)?;
             // Known once their chunks have been read. A lone record left out of its chunk
             // yields no error of its own: it is counted here.
             let losses = carved.lone_record_losses();
@@ -324,19 +302,13 @@ impl EvtxDump {
             );
         }
 
-        match self.output_format {
-            EvtxOutputFormat::XML => {
-                for chunk in parser.chunks_xml_bytes(self.show_record_number) {
-                    self.dump_chunk(chunk)?
-                }
-            }
-            EvtxOutputFormat::JSON => {
-                for chunk in parser.chunks_json_bytes(self.show_record_number) {
-                    self.dump_chunk(chunk)?
-                }
-            }
-        };
+        self.dump_chunks(parser.rendered_chunks(self.render))
+    }
 
+    fn dump_chunks(&mut self, chunks: impl Iterator<Item = RenderedChunk>) -> Result<()> {
+        for chunk in chunks {
+            self.dump_chunk(chunk)?;
+        }
         // Dropping the buffer flushes it too, but ignores a failed write.
         self.output.flush()?;
         Ok(())
