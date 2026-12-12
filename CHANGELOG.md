@@ -152,6 +152,10 @@ and this project adheres to
   parse arena. After a full chunk passes validation, the next read can skip allocating
   and zeroing a buffer. `chunks()` and `into_chunks()` still return independently owned chunks.
 
+- `evtx_dump --separate-json-attributes` and the matching library setting now render
+  simple templates directly in JSON. Records with ambiguous keys, arrays or complex
+  nesting still use the record tree. The output and resource limits stay the same.
+
 - The chunks that `evtx_dump --carve` builds for records outside every chunk now also fill the
   chunk's template table, pad each record to a multiple of 8 bytes, and leave the last 8 bytes of
   the chunk free, as Windows does. The records they hold do not change. libevtx read some of the
