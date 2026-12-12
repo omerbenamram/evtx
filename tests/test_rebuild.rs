@@ -1526,7 +1526,7 @@ fn records_found_in_several_inputs_come_out_once() {
 /// A separate carve of the very same record, without the chunk's template definitions.
 /// An unresolved nested instance is enough to make its rendered XML different.
 #[test]
-fn an_isolated_copy_borrows_its_templates_from_the_complete_log() {
+fn an_isolated_copy_counts_toward_the_complete_log() {
     for (name, offset) in [
         ("new-user-security.evtx", 6912),
         ("Security_short_selected.evtx", 6880),
@@ -1548,7 +1548,6 @@ fn an_isolated_copy_borrows_its_templates_from_the_complete_log() {
                 Rebuild::new().evtx(log).carve(image)
             }
             .threads(threads)
-            .chunk_provenance(true)
             .write_to_memory()
             .unwrap();
             let report = &both.report;
@@ -1559,13 +1558,14 @@ fn an_isolated_copy_borrows_its_templates_from_the_complete_log() {
                 (1, 0, 1),
                 "{name}: {report:?}"
             );
-            let InputKind::Carve {
-                chunk_provenance, ..
-            } = &input.kind
-            else {
-                panic!()
-            };
-            assert_eq!(chunk_provenance[0].carve_only, 0);
+            assert!(matches!(
+                input.kind,
+                InputKind::Carve {
+                    unreadable_bytes: 0,
+                    ..
+                }
+            ));
+            assert_eq!(carved.lone_records()[0].offset, 0);
             assert_eq!(
                 report.files().map(|file| file.found_in.both).sum::<u64>(),
                 1
