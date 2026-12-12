@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "evtx"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "ahash",
  "bitflags 2.13.2",

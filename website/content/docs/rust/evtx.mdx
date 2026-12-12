@@ -90,6 +90,8 @@ Failed to read the record at offset 0x8088 of chunk 1 (file offset 0x19088)
 
 ## Carve chunks from raw data
 
+This uses the same `disk.raw` as the [carving example](/docs/guides/deleted-events#no-log-file---carve). Version 0.17 recovers the compressed chunks in this input.
+
 ```rust
 use evtx::EvtxParser;
 use evtx::carve::CarvedEvtx;
@@ -107,19 +109,19 @@ fn main() -> anyhow::Result<()> {
 ```
 
 ```text
-found 41 chunks
-4142 records
+found 27 chunks
+2304 records
 ```
 
-`CarvedEvtx` scans a disk image, unallocated space or a memory dump for event log chunks, drops copies of a chunk it already has, and reads as a virtual `.evtx` that the parser takes like any other. It also decodes the chunks of logs that NTFS compressed, and puts together a chunk whose file is in pieces where the chunk is, when the chunk's CRC32 proves the join. In the next release, `carved.chunk_origins()` says where each chunk of the virtual file came from: `ChunkOrigin::Carved` with its `offset`, its `extents` in the source (one range for each piece) and its `compression` (`None`, or the cluster size of an NTFS-compressed chunk), or `ChunkOrigin::LoneRecords`. See [Deleted and damaged logs](/docs/guides/deleted-events) for what it finds and what it can't.
+`CarvedEvtx` scans raw bytes, drops duplicate chunks and presents a virtual EVTX file to the parser. It also decodes NTFS-compressed logs and joins fragments when the chunk checksum proves the join.
 
-<Callout title="Not in a release yet" type="warn">
-In the next release, the default scan includes isolated records and template manifests. `carved.lone_records()` gives their locations and template sources. `carved.template_manifests()` lists the manifests. `CarveOptions::new().scan(Scan::ChunksOnly)` restricts the search to chunks. `Scan::LoneRecords` also searches for isolated records but skips manifests.
+Use `carved.chunk_origins()` to distinguish chunks found in the source from chunks built from isolated records. `ChunkOrigin::Carved` gives the source `offset` and one byte range per piece in `extents`. Its `compression` field is `None` for uncompressed data. For NTFS compression it gives the compressed length and the cluster size when known. `ChunkOrigin::LoneRecords` has no physical chunk offset.
+
+The default scan includes isolated records and template manifests. `carved.lone_records()` gives their locations and template sources. `carved.template_manifests()` lists the manifests. `CarveOptions::new().scan(Scan::ChunksOnly)` restricts the search to chunks. `Scan::LoneRecords` also searches for isolated records but skips manifests.
 
 To rebuild logs, use `Rebuild::new().evtx(EvtxInput::from_path("Security.evtx")).carve(CarveInput::from_path("disk.raw"))`. Each path is protected against replacement. Pass `&OutputDir::new("logs")` to `write_to` to get the files and a report, or use `write_to_memory()` for bytes. A failed run returns its partial report in `RebuildError::report`.
 
 A `WevtCache` works without default features. Enable `wevt_templates` for PE extraction and provider messages.
-</Callout>
 
 ## Message text
 

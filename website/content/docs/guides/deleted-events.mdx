@@ -69,17 +69,13 @@ The third line is not in the log as Windows would read it. Without `--recover-re
 
 A recovered record has `"recovered": true` as its first key. Live records omit that key. A recovered record can repeat a live one. Compare the log, record ID, time and contents before counting it twice. The flag alone cannot tell you why a record disappeared from the live log.
 
-<Callout title="Not in a release yet" type="warn">
-In the next release, `--recover-records` also searches complete chunks with a damaged signature at known positions in an EVTX file. The parser reports the bad header and returns records it can still decode. In a test with the second chunk header of `security.evtx` erased, this recovered IDs 92 through 177. `--validate-checksums` skips the damaged chunk even when recovery is enabled.
-</Callout>
+From version 0.17, `--recover-records` also searches complete chunks with a damaged signature at known positions in an EVTX file. The parser reports the bad header and returns records it can still decode. In a test with the second chunk header of `security.evtx` erased, this recovered IDs 92 through 177. `--validate-checksums` skips the damaged chunk even when recovery is enabled.
 
 In Python it is `PyEvtxParser("RCM.evtx", recover_records=True, skip_errors=True)`, and every record has a `recovered` key that is `True` or `False`.
 
 ## No log file: `--carve`
 
-<Callout title="Not in a release yet" type="warn">
-The compressed chunks in this example need the next release of `evtx`. Earlier versions of `--carve` read the uncompressed chunks.
-</Callout>
+Version 0.17 adds recovery of NTFS-compressed chunks, fragmented chunks and records outside chunks. Earlier versions of `--carve` read the intact, uncompressed chunks in this example.
 
 To get events you can filter, scan the raw bytes and write one JSON object per line. Add `--recover-records` to search cleared chunks and unused space at the end of each chunk.
 
@@ -113,10 +109,6 @@ Things to know:
 - It fails with exit status 1 when it finds no chunks and no records at all.
 
 ### Records without their chunk
-
-<Callout title="Not in a release yet" type="warn">
-Carving records outside every chunk ships with the next release of `evtx`. Before it, `--carve` skipped them.
-</Callout>
 
 Often only part of a chunk survives: the cluster that held its header was reused, and the records after it were not. `--carve` also looks for records outside every chunk it carved, and parses them too. `damaged.raw` contains Security and Application logs in random data. The first 512 bytes of one Security chunk and the first 4 KiB of one Application chunk were overwritten.
 
@@ -205,10 +197,6 @@ In Python it is `PyEvtxParser("disk.raw", carve=True)`, and `parser.carved_chunk
 
 ### Logs that NTFS compressed
 
-<Callout title="Not in a release yet" type="warn">
-Carving compressed logs is merged but not released: it ships with the next release of `evtx`.
-</Callout>
-
 Windows often keeps `winevt\Logs` compressed. On disk such a log is NTFS compression (LZNT1), not chunks, and `--carve` decodes it where it finds it. Nothing changes in the command:
 
 ```bash
@@ -238,10 +226,6 @@ jq -r '.Event.System.Channel' carved.jsonl | sort | uniq -c
 - A chunk whose records all end in the first compression unit of more than one cluster size keeps only what those cluster sizes decode the same, since nothing shows which is right for the rest: its first 4 KiB when its records end there, and its first 12 or 28 KiB when they end within those. `-v` then says `cluster size unknown, only what decodes the same with each`.
 
 ### Chunks in pieces
-
-<Callout title="Not in a release yet" type="warn">
-Putting chunks together from pieces is merged but not released: it ships with the next release of `evtx`.
-</Callout>
 
 A log file on a volume is often in pieces, and a chunk can start at the end of one piece and go on in another, anywhere on the disk. `--carve` finds the rest of such a chunk, compressed or not, and prints how many chunks it put together:
 
@@ -274,11 +258,7 @@ jq -r '.Event.System.Channel' carved.jsonl | sort | uniq -c
 
 ## Rebuild event logs
 
-<Callout title="Not in a release yet" type="warn">
-`evtx` 0.17 adds `evtx_dump rebuild`.
-</Callout>
-
-Use `rebuild` when the next tool needs `.evtx` files. Give each input a flag. You can use either flag alone, repeat it or combine both. The command leaves your inputs alone and writes new files to the directory named by `-o`.
+Use `evtx_dump rebuild` (0.17 and later) when the next tool needs `.evtx` files. Give each input a flag. You can use either flag alone, repeat it or combine both. The command leaves your inputs alone and writes new files to the directory named by `-o`.
 
 - `--from-log FILE` reads an EVTX file at its normal chunk offsets, even if its file header is damaged.
 - `--from-raw SOURCE` scans raw bytes for chunks, isolated records and provider templates. For a container such as E01, use [`evtx-recover`](#recover-logs-from-a-disk-image).
