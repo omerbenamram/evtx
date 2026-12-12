@@ -77,10 +77,8 @@ and this project adheres to
   `duplicates` + `losses`, with the losses by reason (unreadable, not rewritten, too large,
   over the file limit, and the lone records that the carve left out, also those of a chunk
   that can't be parsed). An EVTX input also has `damaged_file_header`. A carve also has
-  `unreadable_bytes`, its unreadable source bytes, and, with `--chunk-provenance`,
-  `chunk_provenance`: for each chunk of its virtual file, its records and those of them found
-  in no EVTX input (`carve_only`). A record that is not the same when it is read the second time (its header
-  no longer has its ID and time, or the carve leaves it out) is not written, and is counted.
+  `unreadable_bytes`, the number of unreadable source bytes. The rebuild counts a record
+  as lost if its ID or time changes on the second read or the carve leaves it out.
   Then `records_lost`, `incomplete`, and `error` when the rebuild stopped.
   stderr has a short summary of it, and a warning when `DIR` holds other `.evtx` files that
   the report does not list. A completed run exits with 3 if an input could not be read or
@@ -90,7 +88,7 @@ and this project adheres to
   source that can't be opened or carved: each is reported with its error.
   `rebuild` asks before it writes into a directory that holds files, and
   `--no-confirm-overwrite` skips the question. It takes `--recover-records`,
-  `--validate-checksums`, `--threads`, `--ansi-codec`, `--chunk-provenance`, `-v`, and
+  `--validate-checksums`, `--threads`, `--ansi-codec`, `-v`, and
   `--wevt-cache` with `--carve`. `--validate-checksums` skips the chunks of EVTX inputs and
   carves whose CRC32s do not match, but not the chunks that a carve writes for lone records,
   whose CRC32s are the carve's own; `evtx_dump --carve --validate-checksums` does the same.
@@ -112,8 +110,8 @@ and this project adheres to
   `CarveInput::from_fn(label, closure)`, which carves when the input is read and reports an
   error as the input's. A bare reader is not an input: each input has a label, which the
   report and errors name. The options are setters on `Rebuild` (`recover_records`,
-  `validate_checksums`, `threads`, `ansi_codec`, and `chunk_provenance`, off by default; the
-  rendering that tells copies apart is fixed). `.write_to(&OutputDir)` writes the files and
+  `validate_checksums`, `threads` and `ansi_codec`). The rendering that tells copies apart
+  is fixed. `.write_to(&OutputDir)` writes the files and
   `REPORT_FILE_NAME` into a directory (`OnExisting::Fail` by default, or `Replace`;
   `OutputDir::protect` names more files never to replace, and `OutputDir::write_json` writes
   another JSON file the same way), and `.write_to_memory()` returns the files as
@@ -122,7 +120,7 @@ and this project adheres to
   `write_to_memory`, the files that are complete (`files`). `RebuildReport` sums its inputs
   with `records_lost()`, `duplicates()`, `unreadable_chunks()`, `unreadable_bytes()` and
   `inputs_not_read()`. `InputReport::kind` is an `InputKind`: `Evtx { damaged_file_header }`
-  or `Carve { unreadable_bytes, chunk_provenance }`. A `MissingRange` has the fields
+  or `Carve { unreadable_bytes }`. A `MissingRange` has the fields
   `first_id`, `last_id`, `count`, `previous` and `next`, and `ids()`. A `RebuiltLog` has
   `name` and `generations`. With no inputs, a rebuild writes no logs and an empty report.
 
@@ -304,8 +302,7 @@ and this project adheres to
 ### Fixed
 
 - `evtx_dump` rejects inputs and options before `rebuild` instead of silently ignoring
-  them. `--chunk-provenance` requires a `--carve` source. Both errors exit with status 2
-  before creating the output directory.
+  them. The command exits with status 2 before creating the output directory.
 - A fatal error now marks the saved `rebuild-report.json` as incomplete even when
   the rebuild stopped before it could count any losses. The command still exits with 1.
 - `Rebuild::new()` and `Rebuild::default()` now use the same automatic parallelism as

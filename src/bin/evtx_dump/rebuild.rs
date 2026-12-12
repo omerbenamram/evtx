@@ -116,13 +116,6 @@ pub fn command() -> Command {
                 .help("A WEVT template cache file (`.wevtcache`) in which --carve looks for the templates of records outside every chunk."),
         )
         .arg(
-            Arg::new("chunk-provenance")
-                .long("chunk-provenance")
-                .requires("carve")
-                .action(ArgAction::SetTrue)
-                .help("Count records in each virtual chunk of a --carve source and how many no INPUT has. This includes chunks generated from lone records. Chunk numbers are not disk offsets."),
-        )
-        .arg(
             Arg::new("verbose")
                 .short('v')
                 .action(ArgAction::Count)
@@ -148,8 +141,7 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
         .threads(threads as usize)
         .recover_records(matches.get_flag("recover-records"))
         .validate_checksums(matches.get_flag("validate-checksums"))
-        .ansi_codec(*matches.get_one("ansi-codec").expect("has default"))
-        .chunk_provenance(matches.get_flag("chunk-provenance"));
+        .ansi_codec(*matches.get_one("ansi-codec").expect("has default"));
     for path in evtx_paths {
         rebuild = rebuild.evtx(EvtxInput::from_path(path));
     }

@@ -77,7 +77,7 @@ A record can survive the loss of its chunk header. `--carve` looks for these lon
 - `evtx_dump rebuild damaged.evtx -o logs/` does the same for a damaged log file, even one whose file header is gone.
 - `evtx_dump rebuild Security.evtx System.evtx --carve unallocated.bin -o logs/` merges the logs of both.
 
-Put all inputs and options after `rebuild`. With `--carve`, add `--chunk-provenance` for record counts by virtual chunk number. These counts include chunks built from lone records, so the number of entries can exceed the number of chunks found on disk.
+Put all inputs and options after `rebuild`. Use `-v` to see the byte offsets of carved chunks and the extents of each reassembled chunk.
 
 In the library, this is the `evtx::rebuild` module: `Rebuild::new().evtx(EvtxInput::from_path("Security.evtx")).carve(CarveInput::new("disk.raw", &mut carved))`, then `.write_to(&OutputDir::new("logs"))` or `.write_to_memory()`.
 

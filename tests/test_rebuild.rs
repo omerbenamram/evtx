@@ -1560,7 +1560,6 @@ fn a_rebuild_says_which_kinds_of_input_contained_each_record() {
     let rebuilt = Rebuild::new()
         .evtx(EvtxInput::from_reader("damaged copy", Cursor::new(damaged)))
         .carve(CarveInput::new("image", &mut carved))
-        .chunk_provenance(true)
         .write_to_memory()
         .unwrap();
     let report = &rebuilt.report;
@@ -1574,14 +1573,13 @@ fn a_rebuild_says_which_kinds_of_input_contained_each_record() {
             ..
         }
     ));
-    let InputKind::Carve {
-        unreadable_bytes: 0,
-        chunk_provenance,
-        ..
-    } = &carve.kind
-    else {
-        panic!("{carve:?}");
-    };
+    assert!(matches!(
+        carve.kind,
+        InputKind::Carve {
+            unreadable_bytes: 0,
+            ..
+        }
+    ));
     let in_chunks = |range: std::ops::Range<usize>| -> u64 {
         chunks[range]
             .iter()
@@ -1603,20 +1601,13 @@ fn a_rebuild_says_which_kinds_of_input_contained_each_record() {
     assert_eq!(found.both, in_chunks(2..3));
     assert_eq!(found.carve_only, in_chunks(3..chunks.len()));
 
-    // The carve's chunks, by their number in its virtual file: the first is the log's chunk 2.
-    let provenance: Vec<(u64, u64, u64)> = chunk_provenance
-        .iter()
-        .map(|chunk| (chunk.chunk, chunk.records, chunk.carve_only))
-        .collect();
-    let expected: Vec<(u64, u64, u64)> = chunks[2..]
-        .iter()
-        .enumerate()
-        .map(|(n, chunk)| {
-            let records = records_in(chunk).len() as u64;
-            (n as u64, records, if n == 0 { 0 } else { records })
-        })
-        .collect();
-    assert_eq!(provenance, expected);
+    // The first chunk in the image is the shared one. Keep the actual byte range
+    // available on the carve after rebuilding.
+    let Some(ChunkOrigin::Carved(shared)) = carved.chunk_origin(0) else {
+        panic!("missing carved chunk");
+    };
+    assert_eq!(shared.offset, 1000);
+    assert_eq!(shared.extents, &[1000..1000 + EVTX_CHUNK_SIZE as u64]);
 
     // The same as JSON.
     let json = serde_json::to_value(report).unwrap();
@@ -1631,10 +1622,8 @@ fn a_rebuild_says_which_kinds_of_input_contained_each_record() {
         json["inputs"][1].get("damaged_file_header").is_none(),
         "{json}"
     );
-    assert_eq!(
-        json["inputs"][1]["chunk_provenance"][0]["carve_only"], 0,
-        "{json}"
-    );
+    assert_eq!(json["inputs"][1]["unreadable_bytes"], 0, "{json}");
+    assert_eq!(json["inputs"][1]["duplicates"], found.both, "{json}");
     assert!(json["logs"][0]["files"][0]["found_in"]["evtx_only"].is_u64());
 }
 
@@ -1961,32 +1950,4 @@ fn the_report_of_a_rebuild_that_stopped_says_why_in_full() {
     let error = json["error"].as_str().unwrap();
     assert!(error.contains("the disk is gone"), "{error}");
     assert_eq!(json["incomplete"], true, "{json}");
-}
-
-#[test]
-fn the_records_of_each_chunk_of_a_carve_are_listed_when_asked() {
-    let log = sample("security.evtx");
-    let mut image = noise(1000, 9);
-    image.extend_from_slice(&log[EVTX_FILE_HEADER_SIZE..]);
-    for provenance in [false, true] {
-        let mut carved = CarvedEvtx::new(Cursor::new(image.clone())).unwrap();
-        let report = rebuild_carve(&mut carved)
-            .chunk_provenance(provenance)
-            .write_to_memory()
-            .unwrap()
-            .report;
-        let json = serde_json::to_value(&report).unwrap();
-        let InputKind::Carve {
-            chunk_provenance, ..
-        } = &report.inputs[0].kind
-        else {
-            panic!("{report:?}");
-        };
-        assert_eq!(!chunk_provenance.is_empty(), provenance);
-        assert_eq!(
-            json["inputs"][0].get("chunk_provenance").is_some(),
-            provenance,
-            "{json}"
-        );
-    }
 }

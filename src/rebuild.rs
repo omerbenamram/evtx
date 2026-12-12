@@ -417,11 +417,6 @@ pub enum InputKind {
         /// The number of source bytes that could not be read
         /// ([`CarvedEvtx::unreadable_bytes`](crate::carve::CarvedEvtx::unreadable_bytes)).
         unreadable_bytes: u64,
-        /// The number of records found in each chunk of the carve's virtual file that holds
-        /// any, in the order of the chunks. It is listed only when the rebuild was asked for it
-        /// ([`Rebuild::chunk_provenance`]). Otherwise it is empty, and the JSON leaves it out.
-        #[serde(skip_serializing_if = "Vec::is_empty")]
-        chunk_provenance: Vec<CarvedChunkRecords>,
     },
 }
 
@@ -475,20 +470,6 @@ enum Fate {
     Lost(Loss),
 }
 
-/// The number of records found in one chunk of a carve's virtual file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[non_exhaustive]
-pub struct CarvedChunkRecords {
-    /// The chunk's number in the virtual file: see
-    /// [`CarvedEvtx::chunk_origin`](crate::carve::CarvedEvtx::chunk_origin).
-    pub chunk: u64,
-    /// The number of records that the parser found in the chunk. This includes the records
-    /// dropped as copies and the records lost when the files were written.
-    pub records: u64,
-    /// The number of those records of which no EVTX input held a copy.
-    pub carve_only: u64,
-}
-
 /// What a rebuild read from one input, and what it lost there.
 ///
 /// Its counts balance: `records == written + duplicates + losses.total()`. In the report of a
@@ -535,9 +516,7 @@ impl InputReport {
     /// For a carve: the number of source bytes that could not be read. Zero for an EVTX file.
     fn unreadable_bytes(&self) -> u64 {
         match self.kind {
-            InputKind::Carve {
-                unreadable_bytes, ..
-            } => unreadable_bytes,
+            InputKind::Carve { unreadable_bytes } => unreadable_bytes,
             InputKind::Evtx { .. } => 0,
         }
     }
@@ -1097,7 +1076,6 @@ impl<'a> Input<'a> {
             },
             Input::Carve(_) => InputKind::Carve {
                 unreadable_bytes: 0,
-                chunk_provenance: Vec::new(),
             },
         };
         InputReport::new(self.label().to_owned(), kind)
@@ -1152,7 +1130,6 @@ pub struct Rebuild<'a> {
     /// defaults, so that what a record is compared and named by does not depend on any
     /// presentation setting.
     settings: ParserSettings,
-    chunk_provenance: bool,
 }
 
 impl Default for Rebuild<'_> {
@@ -1163,7 +1140,6 @@ impl Default for Rebuild<'_> {
         Self {
             inputs: Vec::new(),
             settings,
-            chunk_provenance: false,
         }
     }
 }
@@ -1177,7 +1153,6 @@ impl fmt::Debug for Rebuild<'_> {
             .field("validate_checksums", &settings.validate_checksums)
             .field("threads", &settings.get_num_threads())
             .field("ansi_codec", &settings.get_ansi_codec().name())
-            .field("chunk_provenance", &self.chunk_provenance)
             .finish()
     }
 }
@@ -1231,14 +1206,6 @@ impl<'a> Rebuild<'a> {
     /// of copies, because both use the rendered text.
     pub fn ansi_codec(mut self, ansi_codec: AnsiCodec) -> Self {
         self.settings = self.settings.ansi_codec(ansi_codec);
-        self
-    }
-
-    /// Sets whether the report lists, for each carve, the records found in each of its chunks,
-    /// and how many of them no EVTX input has (see [`InputKind::Carve`]). Off by default,
-    /// because a carve of a large disk image has thousands of chunks.
-    pub fn chunk_provenance(mut self, chunk_provenance: bool) -> Self {
-        self.chunk_provenance = chunk_provenance;
         self
     }
 
@@ -1326,7 +1293,6 @@ impl<'a> Rebuild<'a> {
         let Rebuild {
             mut inputs,
             settings,
-            chunk_provenance,
         } = self;
         let mut index = Index::default();
         index.report.inputs = inputs.iter().map(Input::report).collect();
@@ -1334,7 +1300,7 @@ impl<'a> Rebuild<'a> {
             Err(RebuildErrorKind::TooManyInputs)
         } else {
             let seeds = index_inputs(&mut inputs, settings, limits.seeds, &mut index);
-            dedup_copies(&mut index, chunk_provenance);
+            dedup_copies(&mut index);
             assign_generations(&mut index);
             write_logs(&mut inputs, &mut index, seeds, sink, limits)
         };
@@ -2489,9 +2455,8 @@ struct Generation {
 }
 
 /// Drops the copies of each record, keeping the one from the best place (see the [module
-/// docs](self)). The record kept has the kinds of input of all its copies. With
-/// `chunk_provenance`, counts the records of each chunk of each carve.
-fn dedup_copies(index: &mut Index, chunk_provenance: bool) {
+/// docs](self)). The record kept has the kinds of input of all its copies.
+fn dedup_copies(index: &mut Index) {
     let entries = &mut index.entries;
     let reports = &mut index.report.inputs;
     // Of copies, the one from the most certain place is first, then the one in the first
@@ -2511,26 +2476,11 @@ fn dedup_copies(index: &mut Index, chunk_provenance: bool) {
     let copies = |a: &Entry, b: &Entry| {
         (a.log, a.id, a.filetime, a.hash) == (b.log, b.id, b.filetime, b.hash)
     };
-    let count_chunks = chunk_provenance
-        && reports
-            .iter()
-            .any(|report| matches!(report.kind, InputKind::Carve { .. }));
-    // The records of each chunk of each carve, and those of them that no EVTX input has.
-    let mut carved: HashMap<(u16, u64), (u64, u64)> = HashMap::new();
     for group in entries.chunk_by_mut(copies) {
         let kinds = group
             .iter()
             .fold(Flags::default(), |kinds, e| kinds | e.flags)
             .kinds();
-        if count_chunks {
-            let carve_only = u64::from(!kinds.contains(Flags::EVTX));
-            // Each copy's own kind of input, before the one kept takes all of them.
-            for e in group.iter().filter(|e| e.flags.contains(Flags::CARVE)) {
-                let counts = carved.entry((e.input, e.chunk)).or_default();
-                counts.0 += 1;
-                counts.1 += carve_only;
-            }
-        }
         group[0].flags |= kinds;
         for copy in &group[1..] {
             reports[usize::from(copy.input)].count(Fate::Duplicate, 1);
@@ -2551,20 +2501,6 @@ fn dedup_copies(index: &mut Index, chunk_provenance: bool) {
             e.binxml_offset,
         )
     });
-    let mut carved: Vec<_> = carved.into_iter().collect();
-    carved.sort_unstable_by_key(|&(place, _)| place);
-    for ((input, chunk), (records, carve_only)) in carved {
-        if let InputKind::Carve {
-            chunk_provenance, ..
-        } = &mut reports[usize::from(input)].kind
-        {
-            chunk_provenance.push(CarvedChunkRecords {
-                chunk,
-                records,
-                carve_only,
-            });
-        }
-    }
 }
 
 /// Gives each record its generation (see the [module docs](self)), and sorts the records by
@@ -3585,7 +3521,7 @@ mod tests {
             index.report.inputs = vec![inputs[0].report()];
             let seeds = index_inputs(&mut inputs, ParserSettings::new(), 0, &mut index);
             index.entries.retain(|entry| !gone.contains(&entry.id));
-            dedup_copies(&mut index, false);
+            dedup_copies(&mut index);
             assign_generations(&mut index);
             let limits = Limits {
                 chunks: 2,

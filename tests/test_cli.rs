@@ -960,7 +960,12 @@ fn rebuild_refuses_inputs_and_options_that_would_be_ignored() {
         &["samples/security.evtx", "rebuild"][..],
         &["--validate-checksums", "rebuild"],
         &["--events", "7", "rebuild"],
-        &["rebuild", "--chunk-provenance"],
+        &[
+            "rebuild",
+            "--carve",
+            "samples/security.evtx",
+            "--chunk-provenance",
+        ],
     ] {
         let output = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
             .args(args)
