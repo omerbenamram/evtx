@@ -62,13 +62,32 @@ struct Field {
     mask: u64,
 }
 
+/// What the plan holds for the shape in `descriptors` and `after_brace`: a program with those
+/// descriptors before its payload, and that output before the record.
+///
+/// A shape records on its second root instance in a row, so records whose shapes alternate,
+/// or that each fall back between two, don't pay for a recording that never replays. With one
+/// shape throughout, the first instance is `Seen`, the second records and the third replays.
+#[derive(Clone, Copy, Default)]
+enum State {
+    #[default]
+    Empty,
+    /// One instance had this shape and qualified.
+    Seen(usize),
+    /// The instance with this shape is recording, until [`Plan::finish`]. If the next one
+    /// still finds it, the recording made no plan, such as for a payload that renders as a
+    /// value or text longer than [`MAX_TEXT`], and the rest of the shape's run doesn't record.
+    Recording(usize),
+    /// The plan covers this shape.
+    Ready(usize),
+}
+
 /// The start of the last record a program rendered, kept by the program cache whose indices it
 /// holds, so that it never applies to another cache's programs. Its size is bounded: see
 /// [`MAX_VALUES`], [`MAX_TEXT`] and [`MAX_RAW`].
 #[derive(Default)]
 pub(super) struct Plan {
-    /// The program it covers.
-    prog: Option<usize>,
+    state: State,
     /// All descriptors but the payload's.
     descriptors: Vec<[u8; 4]>,
     /// Whether the output before the record ended with `{`.
@@ -79,18 +98,6 @@ pub(super) struct Plan {
     /// The recorded values before the payload.
     raw: Vec<u8>,
     fields: Vec<Field>,
-    /// The program of the last instance that ended with a payload and had no plan to replay.
-    /// An instance of another shape resets it. A program records only when it follows itself
-    /// here, so records that alternate between templates, or between a template and records
-    /// without a payload, don't pay for a recording that never replays.
-    seen: Option<usize>,
-    /// A program whose record rendered without its recording making a plan, such as a payload
-    /// that renders as a value or text longer than [`MAX_TEXT`]. It records no more with the
-    /// same descriptors, which are still in `descriptors`, because only a recording replaces
-    /// them and starting one clears this.
-    refused: Option<usize>,
-    /// The program being recorded, until [`Plan::finish`] or [`Plan::clear`].
-    pending: Option<usize>,
     /// While recording, where the record's output started and where its first value starts.
     origin: usize,
     base: u32,
@@ -112,22 +119,24 @@ fn count(what: usize) {
 }
 
 impl Plan {
-    /// Drops the plan and any recording. A record that fails while recording leaves its program
-    /// free to record the next.
+    /// Drops the plan, any recording and the run of instances seen, as after a record that this
+    /// lane didn't render or that failed.
     pub(super) fn clear(&mut self) {
-        self.prog = None;
-        self.pending = None;
+        self.state = State::Empty;
     }
 
     /// The program the plan covers.
     #[cfg(test)]
     pub(super) fn covers(&self) -> Option<usize> {
-        self.prog
+        match self.state {
+            State::Ready(prog) => Some(prog),
+            _ => None,
+        }
     }
 
     /// A root instance of `prog` starts, with `slots` and `descriptors` from its preflight.
     /// Writes the plan's text when it matches the instance; otherwise drops it, and records
-    /// when the instance qualifies.
+    /// when the instance qualifies and follows one of its shape.
     #[inline(always)]
     pub(super) fn start(
         &mut self,
@@ -138,9 +147,6 @@ impl Plan {
         vr: &mut ValueRenderer,
         out: &mut Vec<u8>,
     ) -> Result<Start> {
-        if let Some(pending) = self.pending.take() {
-            self.refused = Some(pending);
-        }
         let shape = (|| {
             let (payload, before) = slots.split_last()?;
             // The preflight makes a slot per descriptor, so the length check is only a guard.
@@ -156,36 +162,40 @@ impl Plan {
         })();
         let Some((before, base, values, leading)) = shape else {
             self.clear();
-            self.seen = None;
             return Ok(Start::Skipped);
         };
         let after_brace = out.last() == Some(&b'{');
-        if self.prog == Some(prog) && self.after_brace == after_brace && self.descriptors == leading
-        {
-            if let Err(err) = self.replay(values, vr, out) {
-                self.clear();
-                return Err(err);
+        let same = |plan: &Self, p: usize| {
+            p == prog && plan.after_brace == after_brace && plan.descriptors == leading
+        };
+        let seen = match self.state {
+            State::Ready(p) if same(self, p) => {
+                if let Err(err) = self.replay(values, vr, out) {
+                    self.clear();
+                    return Err(err);
+                }
+                return Ok(Start::Replayed(self.cut));
             }
-            return Ok(Start::Replayed(self.cut));
-        }
-        self.clear();
-        let seen = self.seen.replace(prog);
+            // The last instance of this shape recorded without making a plan.
+            State::Recording(p) if same(self, p) => return Ok(Start::Skipped),
+            State::Seen(p) => same(self, p),
+            _ => false,
+        };
         // NULL's class is `Sized`, but it has no text.
         let fixed =
             |s: &RawSlot| s.ty == value_ty::NULL || TY_CLASS[usize::from(s.ty)].plain_fixed_width();
-        if seen != Some(prog)
-            || (self.refused == Some(prog) && self.descriptors == leading)
-            || values.len() > MAX_RAW
-            || !before.iter().all(fixed)
-        {
+        if values.len() > MAX_RAW || !before.iter().all(fixed) {
+            self.clear();
             return Ok(Start::Skipped);
         }
-        // The descriptors that `refused` refers to are replaced below.
-        self.refused = None;
-        self.pending = Some(prog);
-        self.descriptors.clear();
-        self.descriptors.extend_from_slice(leading);
-        self.after_brace = after_brace;
+        if !seen {
+            self.state = State::Seen(prog);
+            self.descriptors.clear();
+            self.descriptors.extend_from_slice(leading);
+            self.after_brace = after_brace;
+            return Ok(Start::Skipped);
+        }
+        self.state = State::Recording(prog);
         self.raw.clear();
         self.raw.extend_from_slice(values);
         self.fields.clear();
@@ -234,8 +244,11 @@ impl Plan {
     }
 
     /// The recording reached op `cut`, which renders the payload, with the record's output in
-    /// `out`. Without a plan, the program records no more with these descriptors.
+    /// `out`. Without a plan, the rest of the shape's run doesn't record.
     pub(super) fn finish(&mut self, cut: usize, out: &[u8]) {
+        let State::Recording(prog) = self.state else {
+            return;
+        };
         let Some(text) = out.get(self.origin..) else {
             return;
         };
@@ -245,7 +258,7 @@ impl Plan {
         self.text.clear();
         self.text.extend_from_slice(text);
         self.cut = cut;
-        self.prog = self.pending.take();
+        self.state = State::Ready(prog);
     }
 
     /// Writes the text for the values in `values`, the bytes before the payload. They have the
@@ -305,10 +318,11 @@ mod tests {
     use super::super::{NO_AUX, NO_NESTED};
     use super::*;
 
-    /// A recording that ends without a plan refuses its program only with the same
-    /// descriptors, and a record without a payload resets which program was seen.
+    /// A shape records on its second instance in a row and replays from its third. A recording
+    /// without a plan stops only the rest of its shape's run, and anything that breaks a run
+    /// (another shape, a record without a payload, or `clear`) makes the next shape start over.
     #[test]
-    fn a_refused_recording_blocks_only_its_descriptors() {
+    fn a_shape_records_on_its_second_instance_in_a_row() {
         use Start::*;
         use value_ty::{BIN_XML, HEX_INT32, UINT32};
         let data: [u8; 6] = [1, 0, 0, 0, 0xAA, 0xBB];
@@ -325,27 +339,64 @@ mod tests {
         let s2 = [slot(0, 4, HEX_INT32), slot(4, 2, BIN_XML)];
         let mut plan = Plan::default();
         let mut vr = ValueRenderer::new();
-        let mut start = |plan: &mut Plan, slots: &[RawSlot], descriptors: &[[u8; 4]]| {
-            let mut out = Vec::new();
-            let s = plan.start(7, slots, descriptors, &data, &mut vr, &mut out);
-            (s.unwrap(), out)
-        };
-        // A program records on its second record in a row.
-        assert_eq!(start(&mut plan, &s1, &d1).0, Skipped);
-        assert_eq!(start(&mut plan, &s1, &d1).0, Recording);
-        // That recording never reached the payload, so the same descriptors stay refused.
-        assert_eq!(start(&mut plan, &s1, &d1).0, Skipped);
-        assert_eq!(start(&mut plan, &s1, &d1).0, Skipped);
-        // Other descriptors record, and their plan replays.
-        assert_eq!(start(&mut plan, &s2, &d2).0, Recording);
+        let mut start =
+            |plan: &mut Plan, prog: usize, slots: &[RawSlot], descriptors: &[[u8; 4]]| {
+                let mut out = Vec::new();
+                let s = plan.start(prog, slots, descriptors, &data, &mut vr, &mut out);
+                (s.unwrap(), out)
+            };
+        // One shape: observed, recorded, then replayed.
+        assert_eq!(start(&mut plan, 7, &s1, &d1).0, Skipped);
+        assert_eq!(start(&mut plan, 7, &s1, &d1).0, Recording);
         plan.finish(3, b"abc");
-        assert_eq!(start(&mut plan, &s2, &d2), (Replayed(3), b"abc".to_vec()));
-        // That recording ended the refusal.
-        assert_eq!(start(&mut plan, &s1, &d1).0, Recording);
+        assert_eq!(
+            start(&mut plan, 7, &s1, &d1),
+            (Replayed(3), b"abc".to_vec())
+        );
+        assert_eq!(start(&mut plan, 7, &s1, &d1).0, Replayed(3));
+        // New descriptors drop the plan and are observed before they record.
+        assert_eq!(start(&mut plan, 7, &s2, &d2).0, Skipped);
+        assert_eq!(plan.covers(), None);
+        assert_eq!(start(&mut plan, 7, &s2, &d2).0, Recording);
+        // That recording never reached the payload, so the rest of the run doesn't record.
+        assert_eq!(start(&mut plan, 7, &s2, &d2).0, Skipped);
+        assert_eq!(start(&mut plan, 7, &s2, &d2).0, Skipped);
+        // That refusal doesn't block other descriptors.
+        assert_eq!(start(&mut plan, 7, &s1, &d1).0, Skipped);
+        assert_eq!(start(&mut plan, 7, &s1, &d1).0, Recording);
         plan.finish(3, b"abc");
-        // A record without a payload drops the plan and resets `seen`.
-        assert_eq!(start(&mut plan, &s1[..1], &d1[..1]).0, Skipped);
-        assert_eq!(start(&mut plan, &s1, &d1).0, Skipped);
-        assert_eq!(start(&mut plan, &s1, &d1).0, Recording);
+        assert_eq!(start(&mut plan, 7, &s1, &d1).0, Replayed(3));
+        // Nor a new run of the refused ones, which records again on its second instance.
+        assert_eq!(start(&mut plan, 7, &s2, &d2).0, Skipped);
+        assert_eq!(start(&mut plan, 7, &s2, &d2).0, Recording);
+        plan.finish(3, b"xyz");
+        assert_eq!(
+            start(&mut plan, 7, &s2, &d2),
+            (Replayed(3), b"xyz".to_vec())
+        );
+        // Another program with the same descriptors is another shape.
+        assert_eq!(start(&mut plan, 8, &s2, &d2).0, Skipped);
+        assert_eq!(start(&mut plan, 8, &s2, &d2).0, Recording);
+        // Alternating shapes never record.
+        for _ in 0..4 {
+            assert_eq!(start(&mut plan, 7, &s1, &d1).0, Skipped);
+            assert_eq!(start(&mut plan, 7, &s2, &d2).0, Skipped);
+        }
+        // A record without a payload breaks the run.
+        assert_eq!(start(&mut plan, 7, &s1, &d1).0, Skipped);
+        assert_eq!(start(&mut plan, 7, &s1[..1], &d1[..1]).0, Skipped);
+        assert_eq!(start(&mut plan, 7, &s1, &d1).0, Skipped);
+        // So does a fallback or an error, before or during a recording.
+        plan.clear();
+        assert_eq!(start(&mut plan, 7, &s1, &d1).0, Skipped);
+        assert_eq!(start(&mut plan, 7, &s1, &d1).0, Recording);
+        plan.clear();
+        assert_eq!(start(&mut plan, 7, &s1, &d1).0, Skipped);
+        assert_eq!(start(&mut plan, 7, &s1, &d1).0, Recording);
+        plan.finish(3, b"abc");
+        assert_eq!(plan.covers(), Some(7));
+        plan.clear();
+        assert_eq!(start(&mut plan, 7, &s1, &d1).0, Skipped);
+        assert_eq!(start(&mut plan, 7, &s1, &d1).0, Recording);
     }
 }
