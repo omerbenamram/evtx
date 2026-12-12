@@ -2306,6 +2306,35 @@ fn checking_crc32s_leaves_out_an_evtx_chunk_whose_crc32_does_not_match() {
     }
 }
 
+/// Reopen the input on different bytes when rebuild writes the records.
+fn rebuild_changed(log: &[u8], changed: &[u8]) -> MemoryRebuild {
+    let mut opened = 0;
+    let rebuilt = Rebuild::new()
+        .evtx(EvtxInput::open_with("log", || {
+            opened += 1;
+            Ok(Cursor::new(if opened == 1 { log } else { changed }))
+        }))
+        .write_to_memory()
+        .unwrap();
+    assert!(opened >= 2);
+    check_balance(&rebuilt.report);
+    rebuilt
+}
+
+#[test]
+fn a_record_with_the_same_header_but_a_changed_body_is_not_written() {
+    let log = log_naming(&[("pc", "Security")]);
+    let changed = log_naming(&[("pd", "Security")]);
+    let start = EVTX_FILE_HEADER_SIZE + EVTX_CHUNK_HEADER_SIZE;
+    assert_eq!(log[start..start + 24], changed[start..start + 24]);
+    assert_ne!(log[start + 24..], changed[start + 24..]);
+    let rebuilt = rebuild_changed(&log, &changed);
+    let input = &rebuilt.report.inputs[0];
+    assert_eq!(input.losses.not_rewritten, 1, "{input:?}");
+    assert!(rebuilt.files.is_empty());
+    assert!(rebuilt.report.is_incomplete());
+}
+
 #[test]
 fn a_record_that_changed_between_the_two_reads_is_not_written() {
     // The second time the log is opened, the records of its second chunk are zeros: they are
@@ -2315,21 +2344,8 @@ fn a_record_that_changed_between_the_two_reads_is_not_written() {
     let mut changed = log.clone();
     let second = EVTX_FILE_HEADER_SIZE + EVTX_CHUNK_SIZE;
     changed[second + EVTX_CHUNK_HEADER_SIZE..second + EVTX_CHUNK_SIZE].fill(0);
-    let opened = std::cell::Cell::new(0);
-    let rebuilt = Rebuild::new()
-        .evtx(EvtxInput::open_with("log", || {
-            opened.set(opened.get() + 1);
-            Ok(Cursor::new(if opened.get() == 1 {
-                log.clone()
-            } else {
-                changed.clone()
-            }))
-        }))
-        .write_to_memory()
-        .unwrap();
-    assert!(opened.get() >= 2);
+    let rebuilt = rebuild_changed(&log, &changed);
     let report = &rebuilt.report;
-    check_balance(report);
     let input = &report.inputs[0];
     assert_eq!(
         input.losses.not_rewritten,

@@ -101,7 +101,7 @@ use std::fmt;
 use std::fs::File;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU8, NonZeroU32};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -137,6 +137,7 @@ const UNKNOWN_LOG: &str = "unknown-log";
 const MAX_GENERATIONS: usize = 128;
 /// How many generations all logs may have, which is how many files are written but for parts.
 const MAX_FILES: usize = 16384;
+const _: () = assert!(MAX_GENERATIONS <= u8::MAX as usize && MAX_FILES < u16::MAX as usize);
 /// The most chunks that a file header can count.
 const MAX_CHUNKS: u64 = u16::MAX as u64;
 /// How many inputs a rebuild takes: each record's input is kept in 16 bits.
@@ -1247,12 +1248,14 @@ impl Sink for MemorySink {
 /// One record found: which log, where, and what.
 #[derive(Debug, Clone, Copy)]
 struct Entry {
-    /// Its log, by index in [`Index::logs`].
-    log: u32,
+    /// Its log number, including the unknown log.
+    log: u16,
     /// Its generation, once known, by number in its log; `None` for a record left out.
-    generation: Option<NonZeroU32>,
+    generation: Option<NonZeroU8>,
     id: u64,
     filetime: u64,
+    /// First-pass checksum of the source chunk, including shared templates and names.
+    chunk_crc: u32,
     /// What it renders, hashed (see [`RenderHash`]): copies have the same.
     hash: RenderHash,
     /// The input it is in, the chunk of the input, and where its BinXML is in the chunk.
@@ -1270,8 +1273,8 @@ struct Entry {
 #[derive(Default)]
 struct Index {
     entries: Vec<Entry>,
-    by_name: HashMap<LogName, u32>,
-    unknown: Option<u32>,
+    by_name: HashMap<LogName, u16>,
+    unknown: Option<u16>,
     report: RebuildReport,
 }
 
@@ -1280,7 +1283,7 @@ impl Index {
         self.by_name.len() + usize::from(self.unknown.is_some())
     }
 
-    fn log(&mut self, name: LogName) -> u32 {
+    fn log(&mut self, name: LogName) -> u16 {
         if let Some(&log) = self.by_name.get(&name) {
             return log;
         }
@@ -1289,13 +1292,13 @@ impl Index {
         if self.by_name.len() >= self.report.inputs.len().clamp(4096, MAX_FILES) {
             return self.unknown_log();
         }
-        let log = self.log_count() as u32;
+        let log = self.log_count() as u16;
         self.by_name.insert(name, log);
         log
     }
 
-    fn unknown_log(&mut self) -> u32 {
-        *self.unknown.get_or_insert(self.by_name.len() as u32)
+    fn unknown_log(&mut self) -> u16 {
+        *self.unknown.get_or_insert(self.by_name.len() as u16)
     }
 }
 
@@ -1341,7 +1344,7 @@ impl Originals {
 #[derive(PartialEq)]
 struct CopyContext {
     bytes: Vec<u8>,
-    log: u32,
+    log: u16,
     hash: RenderHash,
     templates: Vec<u64>,
 }
@@ -1456,6 +1459,7 @@ struct ChunkIndex {
     tag: ChunkTag,
     number: u64,
     damaged_header: bool,
+    crc: u32,
     records: Vec<Found>,
     /// A matching record with no validated context rules out the comparison.
     copies: Vec<(RecordKey, Option<Candidate>)>,
@@ -1843,7 +1847,7 @@ fn add_chunk(index: &mut Index, chunk: ChunkIndex, isolated: &mut Isolated) {
         InputKind::Evtx { .. } => Flags::EVTX,
         InputKind::Carve { .. } => Flags::CARVE,
     };
-    let logs: Vec<u32> = chunk
+    let logs: Vec<u16> = chunk
         .names
         .into_iter()
         .map(|name| index.log(name))
@@ -1868,6 +1872,7 @@ fn add_chunk(index: &mut Index, chunk: ChunkIndex, isolated: &mut Isolated) {
             hash: found.hash,
             input,
             chunk: chunk.number,
+            chunk_crc: chunk.crc,
             binxml_offset: found.binxml_offset,
             binxml_len: found.binxml_len,
             source: if found.recovered {
@@ -1899,6 +1904,7 @@ fn index_chunk(
         tag,
         number,
         damaged_header: false,
+        crc: crate::checksum_ieee(data),
         records: Vec::new(),
         copies: Vec::new(),
         names: Vec::new(),
@@ -2198,7 +2204,7 @@ fn assign_generations(index: &mut Index) {
         // Numbered from 1 in the order of their first records' timestamps.
         let mut order: Vec<usize> = (0..generations.len()).collect();
         order.sort_by_key(|&g| (generations[g].first_filetime, g));
-        let mut number = vec![NonZeroU32::MIN; generations.len()];
+        let mut number = vec![NonZeroU8::MIN; generations.len()];
         for (n, &g) in order.iter().enumerate() {
             number[g] = generation_number(n);
         }
@@ -2223,8 +2229,8 @@ fn assign_generations(index: &mut Index) {
 }
 
 /// The generation numbered `index + 1`.
-fn generation_number(index: usize) -> NonZeroU32 {
-    NonZeroU32::new(index as u32 + 1).expect("at most MAX_GENERATIONS")
+fn generation_number(index: usize) -> NonZeroU8 {
+    NonZeroU8::new(index as u8 + 1).expect("at most MAX_GENERATIONS")
 }
 
 /// Places records of one log with the same ID on generations, numbered from 1 by the index in
@@ -2316,6 +2322,7 @@ impl ChunkPlace {
 
 struct CachedChunk {
     place: ChunkPlace,
+    crc: u32,
     data: Vec<u8>,
     /// The lone records that a carve left out of it on this read.
     left_out: LeftOutRecords,
@@ -2346,6 +2353,7 @@ impl ChunkCache {
             cache.by_place.insert(seed.place, cache.slots.len());
             cache.slots.push(CachedChunk {
                 place: seed.place,
+                crc: crate::checksum_ieee(&seed.data),
                 data: seed.data,
                 left_out: seed.left_out,
                 used: 0,
@@ -2367,6 +2375,7 @@ impl ChunkCache {
         let (data, left_out) = self.read(inputs, place)?;
         let chunk = CachedChunk {
             place,
+            crc: crate::checksum_ieee(&data),
             data,
             left_out,
             used: self.clock,
@@ -2849,7 +2858,11 @@ impl LogWriter<'_, '_> {
                 self.report.inputs[input].lose(Loss::LoneRecord(loss), None);
                 return Ok(Offered::Taken);
             }
-            if !record_header_matches(&chunk.data, entry) {
+            // A body or its template can change while the record header stays
+            // identical. Regenerated lone records have their own per-record checks.
+            if (entry.source != RecordSource::LoneRecord && chunk.crc != entry.chunk_crc)
+                || !record_header_matches(&chunk.data, entry)
+            {
                 self.report.inputs[input].lose(
                     Loss::NotRewritten,
                     Some(format_args!(
@@ -2948,7 +2961,7 @@ impl LogWriter<'_, '_> {
             let naming = &mut self.naming;
             let generation = *file.generation.get_or_insert_with(|| {
                 naming.generations += 1;
-                generation_number(naming.generations as usize - 1)
+                generation_number(naming.generations as usize - 1).into()
             });
             let log = self.report.logs.last().and_then(|log| log.name.as_ref());
             let base = naming.base.get_or_insert_with(|| self.names.base(log));
