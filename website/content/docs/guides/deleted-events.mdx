@@ -94,7 +94,7 @@ evtx_dump --carve -o jsonl damaged.raw > carved.jsonl
 ```text
 Carved 77 chunks from damaged.raw
 Found 176 records outside the carved chunks
-Missing templates left 24 records with unnamed values
+Missing templates left 24 isolated records with unnamed values
 ```
 
 A record is only its values. Their names and the shape of the event are in a template, which Windows writes once in each chunk, in the first record that uses it. `--carve` looks for a record's template in this order:
@@ -105,7 +105,7 @@ A record is only its values. Their names and the shape of the event are in a tem
 4. In the cache of `--wevt-cache`, built from the provider binaries of the machine (see [Event messages](/docs/guides/event-messages)).
 5. In the provider binaries that the input itself holds (see below).
 
-All the records in the damaged Security chunk still have field names. The Application chunk lost three records and some template definitions. Of the 24 records with unnamed values, 20 use a synthetic template for the whole event and four need one only for a nested value. This count by channel checks only the outer event.
+All the records in the damaged Security chunk still have field names. The Application chunk lost three records and some template definitions. Of the 24 records with unnamed values, 20 use a synthetic template for the whole event and 4 need one only for a nested value. This count by channel checks only the outer event.
 
 ```bash
 jq -r 'if .Event.UnknownTemplate then "UnknownTemplate" else .Event.System.Channel end' carved.jsonl | sort | uniq -c
@@ -140,7 +140,7 @@ evtx_dump --carve -o jsonl system32.raw > carved.jsonl
 Carved 0 chunks from system32.raw
 Found 4 template manifests (620 templates) of event providers in system32.raw
 Found 72 records outside the carved chunks
-Missing templates left 72 records with unnamed values
+Missing templates left 72 isolated records with unnamed values
 ```
 
 The outer template of each record, which holds the System element, is written by the event log service and is in no manifest: it was in the lost 4 KiB, so it is synthetic. The event data is a value of its own with its own template, which the manifest of `adtschema.dll` has. So 69 of the 72 records come out with their event data (`EventData` or `UserData`) named, as in the intact log:

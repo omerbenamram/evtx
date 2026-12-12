@@ -375,7 +375,10 @@ fn carve_reports_a_single_fragmented_chunk_and_a_single_lone_record() {
         stderr.contains("Found 1 record outside the carved chunks"),
         "{stderr}"
     );
-    assert!(stderr.contains("1 record with unnamed values"), "{stderr}");
+    assert!(
+        stderr.contains("Missing templates left 1 isolated record with unnamed values"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -438,7 +441,10 @@ fn a_lone_record_too_large_to_write_is_counted_as_missing() {
         stderr.contains("Left out 1 record outside the carved chunks"),
         "{stderr}"
     );
-    assert!(stderr.contains("could not read 1 record(s)"), "{stderr}");
+    assert!(
+        stderr.contains("could not read 1 record, 0 chunks and 0 bytes"),
+        "{stderr}"
+    );
     assert!(carved.stdout.is_empty());
 }
 
@@ -638,7 +644,7 @@ fn a_run_that_could_not_read_everything_says_so_in_its_exit_status() {
     let (status, stdout, stderr) = dump_jsonl(&[sample.as_os_str()]);
     assert_eq!(status, Some(3), "{stderr}");
     assert!(
-        stderr.contains("Error: could not read 0 record(s), 8 chunk(s)"),
+        stderr.contains("Error: could not read 0 records, 8 chunks and 0 bytes"),
         "{stderr}"
     );
     // What could be read was all written.
@@ -666,7 +672,7 @@ fn events_leaves_out_the_errors_of_the_records_it_leaves_out() {
     let (status, stdout, stderr) = events("1-3");
     assert_eq!(status, Some(3), "{stderr}");
     assert!(
-        stderr.contains("could not read 1 record(s), 0 chunk(s)"),
+        stderr.contains("could not read 1 record, 0 chunks and 0 bytes"),
         "{stderr}"
     );
     assert_eq!(stdout.lines().count(), 2);
@@ -1307,7 +1313,7 @@ fn dump_and_rebuild_report_a_damaged_chunk_even_after_recovery() {
         assert_eq!(status, Some(3), "{stderr}");
         assert_eq!(stdout.lines().count(), expected);
         assert!(
-            stderr.contains("could not read 0 record(s), 1 chunk(s)"),
+            stderr.contains("could not read 0 records, 1 chunk and 0 bytes"),
             "{stderr}"
         );
 

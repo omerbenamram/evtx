@@ -233,9 +233,10 @@ impl EvtxDump {
             let left_out = losses.total() - losses.too_large;
             if left_out > 0 {
                 eprintln!(
-                    "Left out {left_out} records outside the carved chunks: {} could not be read \
-                     again from {}, {} changed there since the scan, and {} have BinXML that \
-                     could not be read to be written into a chunk (see the warnings above)",
+                    "Left out {left_out} {} outside the carved chunks. Of those, {} could not be \
+                     read again from {}, {} changed since the scan and {} had unreadable BinXML. \
+                     See the warnings above.",
+                    plural(left_out, "record", "records"),
                     losses.unreadable,
                     self.input.display(),
                     losses.changed,
@@ -265,9 +266,13 @@ impl EvtxDump {
                 unread_bytes,
             } = self.missing;
             return Err(Incomplete(format!(
-                "could not read {records} record(s), {chunks} chunk(s) and {unread_bytes} byte(s) of the input: \
-                 they are missing from the output (see the errors above)"
-            )).into());
+                "could not read {records} {}, {chunks} {} and {unread_bytes} {} of the input. \
+                 See the errors above for what is missing from the output.",
+                plural(records, "record", "records"),
+                plural(chunks, "chunk", "chunks"),
+                plural(unread_bytes, "byte", "bytes"),
+            ))
+            .into());
         }
         Ok(())
     }
@@ -530,14 +535,14 @@ fn describe_carve<R: Read + Seek>(input: &Path, carved: &CarvedEvtx<R>) -> bool 
     }
     let manifests = carved.template_manifests();
     if !manifests.is_empty() {
+        let count = manifests.len() as u64;
         let templates: usize = manifests
             .iter()
             .map(|manifest| manifest.template_count)
             .sum();
         eprintln!(
-            "Found {} template {} ({templates} {}) of event providers in {input}",
-            manifests.len(),
-            plural(manifests.len() as u64, "manifest", "manifests"),
+            "Found {count} template {} ({templates} {}) of event providers in {input}",
+            plural(count, "manifest", "manifests"),
             plural(templates as u64, "template", "templates"),
         );
     }
@@ -555,7 +560,7 @@ fn describe_carve<R: Read + Seek>(input: &Path, carved: &CarvedEvtx<R>) -> bool 
         if synthetic > 0 {
             eprintln!(
                 "Missing templates left {synthetic} {} with unnamed values",
-                plural(synthetic, "record", "records")
+                plural(synthetic, "isolated record", "isolated records")
             );
         }
     }

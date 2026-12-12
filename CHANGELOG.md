@@ -124,9 +124,10 @@ and this project adheres to
 
 ### Fixed
 
-- `evtx_dump` reports a single carved chunk, record, template, manifest or
-  unreadable byte in the singular. Missing templates get a separate count
-  on stderr. The event stream and JSON reports are unchanged.
+- `evtx_dump` rewords the carving and incomplete output summaries on stderr.
+  Counts of one chunk, record, template, manifest or byte use the singular.
+  A separate line counts isolated records with missing templates. The event
+  stream and JSON reports are unchanged.
 - `evtx_dump` rejects input paths and options before a subcommand that would
   otherwise ignore them. Put the subcommand first.
 - Inside Rayon, `EvtxParser` and `CarvedEvtx` parse on the calling worker
