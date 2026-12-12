@@ -322,6 +322,10 @@ and this project adheres to
 
 ### Fixed
 
+- Rebuild counts chunks from the fixed 4,096-byte header boundary even if the header
+  gives the wrong size, and marks that header as damaged. It also reports a final
+  chunk cut off in its header if the complete `ElfChnk` signature is present.
+  A cut in free space after all the records still counts as a complete read.
 - Rebuild closes a file it opened as soon as a seek or length query fails. A batch
   of unreadable files can no longer keep those handles open until the rebuild ends.
 - `evtx_dump` rejects inputs and options before `rebuild` instead of silently ignoring

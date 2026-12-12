@@ -2274,6 +2274,85 @@ fn a_record_that_changed_between_the_two_reads_is_not_written() {
 }
 
 #[test]
+fn rebuild_uses_fixed_chunk_offsets_even_when_the_header_claims_a_different_size() {
+    let mut log = sample("new-user-security.evtx");
+    log.truncate(EVTX_FILE_HEADER_SIZE + EVTX_CHUNK_SIZE);
+    // A complete but invalid chunk follows the four good records. Counting chunks
+    // from the wrong offset can mistake it for unrelated bytes beyond the log.
+    log.extend(vec![0x55; EVTX_CHUNK_SIZE]);
+    for size in [u16::MAX, 4097, 0] {
+        log[40..42].copy_from_slice(&size.to_le_bytes());
+        let mut empty = log[..EVTX_FILE_HEADER_SIZE].to_vec();
+        empty[42..44].copy_from_slice(&0u16.to_le_bytes());
+        let empty = rebuild_evtx(empty).write_to_memory().unwrap().report;
+        assert!(empty.inputs[0].error.is_none(), "{empty:?}");
+
+        let report = rebuild_evtx(log.clone()).write_to_memory().unwrap().report;
+        let input = &report.inputs[0];
+        check_balance(&report);
+        assert_eq!(input.written, 4, "{size}: {input:?}");
+        assert_eq!(input.unreadable_chunks, 1, "{size}: {input:?}");
+        assert!(report.is_incomplete());
+        assert!(
+            matches!(
+                input.kind,
+                InputKind::Evtx {
+                    damaged_file_header: true,
+                    ..
+                }
+            ),
+            "{size}: {input:?}"
+        );
+    }
+}
+
+#[test]
+fn rebuild_counts_only_missing_live_data_in_a_partial_last_chunk() {
+    let log = sample("new-user-security.evtx");
+    let chunk = chunks_of(&log)[0];
+    let last = u32_at(chunk, 44) as usize;
+    let free = u32_at(chunk, 48) as usize;
+    for (end, written, lost) in [
+        (EVTX_CHUNK_SIZE - 1, 4, 0),
+        (free, 4, 0),
+        (last + 16, 3, 1),
+        (last, 3, 1),
+    ] {
+        let log = log[..EVTX_FILE_HEADER_SIZE + end].to_vec();
+        let report = rebuild_evtx(log).write_to_memory().unwrap().report;
+        let input = &report.inputs[0];
+        check_balance(&report);
+        assert_eq!(input.written, written, "{end}: {input:?}");
+        assert_eq!(input.losses.unreadable, lost, "{end}: {input:?}");
+        assert_eq!(input.unreadable_chunks, 0);
+        assert_eq!(report.is_incomplete(), lost != 0);
+    }
+}
+
+#[test]
+fn rebuild_reports_a_cut_off_chunk_header_but_not_unrelated_trailing_bytes() {
+    let log = sample("new-user-security.evtx");
+    let complete = &log[..EVTX_FILE_HEADER_SIZE + EVTX_CHUNK_SIZE];
+    for (tail, unreadable) in [
+        (b"unrelated bytes".as_slice(), 0),
+        (b"ElfChnk", 0),
+        (b"ElfChnkX", 0),
+        (&[0; 511], 0),
+        (&log[EVTX_FILE_HEADER_SIZE..][..511], 1),
+    ] {
+        let report = rebuild_evtx([complete, tail].concat())
+            .write_to_memory()
+            .unwrap()
+            .report;
+        let input = &report.inputs[0];
+        check_balance(&report);
+        assert_eq!(input.written, 4);
+        assert_eq!(input.unreadable_chunks, unreadable, "{input:?}");
+        assert_eq!(report.is_incomplete(), unreadable != 0);
+    }
+}
+
+#[test]
 fn an_input_that_is_not_an_evtx_file_is_an_error() {
     for data in [b"some notes\n".to_vec(), Vec::new(), vec![0; 70_000]] {
         let report = rebuild_evtx(data.clone()).write_to_memory().unwrap().report;

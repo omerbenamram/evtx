@@ -398,9 +398,8 @@ pub enum InputKind {
     /// An EVTX file ([`EvtxInput`]).
     #[non_exhaustive]
     Evtx {
-        /// Whether the file header could not be read. The chunks of an EVTX file are at fixed
-        /// offsets after its header, so they were read anyway. The header contains no
-        /// records.
+        /// Whether the file header was unreadable or gave the wrong header block size.
+        /// Rebuild still reads the chunks at their fixed offsets after the header.
         damaged_file_header: bool,
     },
     /// A carve ([`CarveInput`]).
@@ -1505,10 +1504,10 @@ struct EvtxReading {
     next: u64,
     /// The whole chunks after its file header.
     whole_chunks: u64,
-    /// Its file header could not be read.
+    /// Its file header could not be read or gave the wrong header block size.
     damaged: bool,
-    /// A chunk was found in it.
-    found: bool,
+    /// Either a file header or a chunk was found.
+    recognized: bool,
 }
 
 struct CarveReading {
@@ -1577,18 +1576,10 @@ impl FirstRead<'_, '_> {
     fn start(&mut self, number: usize) -> Option<Reading> {
         let report = &mut self.index.report.inputs[number];
         let started = match &mut self.inputs[number] {
-            Input::Evtx(input) => start_evtx(input)
+            Input::Evtx(input) => start_evtx(input, number)
                 // A failed start has no Reading for finish() to close.
                 .inspect_err(|_| input.close())
-                .map(|(whole_chunks, damaged)| {
-                    Reading::Evtx(EvtxReading {
-                        input: number,
-                        next: 0,
-                        whole_chunks,
-                        damaged,
-                        found: false,
-                    })
-                }),
+                .map(Reading::Evtx),
             Input::Carve(input) => {
                 let carved = input.carve()?;
                 report.kind = InputKind::Carve {
@@ -1625,9 +1616,23 @@ impl FirstRead<'_, '_> {
             reading.whole_chunks,
             validate_checksums,
             buffer,
-        )?;
+        )
+        .or_else(|| {
+            // The parser stops on a short header and leaves its bytes in the read
+            // buffer. Count it only when the complete chunk signature survived.
+            let number = reading.whole_chunks;
+            (reading.next <= number
+                && buffer.len() < crate::EVTX_CHUNK_HEADER_SIZE
+                && buffer.starts_with(b"ElfChnk\0"))
+            .then(|| {
+                (
+                    Err(EvtxError::chunk(number, ChunkError::IncompleteChunk)),
+                    number,
+                )
+            })
+        })?;
         reading.next = number.saturating_add(1);
-        reading.found = true;
+        reading.recognized = true;
         let tag = ChunkTag {
             input: reading.input as u16,
             source: RecordSource::Chunk,
@@ -1692,9 +1697,9 @@ impl FirstRead<'_, '_> {
         }
         if reading.damaged {
             let report = &mut self.index.report.inputs[reading.input];
-            if reading.found {
+            if reading.recognized {
                 log::warn!(
-                    "rebuild: {}: the file header can't be read; reading the chunks after it",
+                    "rebuild: {}: the file header is damaged; reading chunks at their fixed offsets",
                     report.label
                 );
                 report.kind = InputKind::Evtx {
@@ -1738,15 +1743,14 @@ impl ChunkInput<ChunkTag> for FirstRead<'_, '_> {
     }
 }
 
-/// Opens an EVTX input and reads its file header. Returns how many whole chunks follow the
-/// header, and whether the header could not be read: then the chunks are read anyway at their
-/// fixed offsets after where the header would be.
-fn start_evtx(input: &mut EvtxInput<'_>) -> EvtxResult<(u64, bool)> {
+/// Both reads start at the fixed chunk boundary even if the file header disagrees.
+fn start_evtx(input: &mut EvtxInput<'_>, number: usize) -> EvtxResult<EvtxReading> {
     let mut reader = input.reader()?;
     reader.seek(SeekFrom::Start(0))?;
     let header = EvtxFileHeader::from_stream(&mut reader);
     let stream_len = ReadSeek::stream_len(&mut reader)?;
-    let (header_size, damaged) = match header {
+    let recognized = header.is_ok();
+    let damaged = match header {
         Ok(header) => {
             if !header.validate_checksum() {
                 log::warn!(
@@ -1754,28 +1758,24 @@ fn start_evtx(input: &mut EvtxInput<'_>) -> EvtxResult<(u64, bool)> {
                     input.label
                 );
             }
-            (u64::from(header.header_block_size), false)
+            usize::from(header.header_block_size) != EVTX_FILE_HEADER_SIZE
         }
         Err(err) => {
             log::debug!(
                 "rebuild: {}: the file header can't be read ({err}); reading the chunks anyway",
                 input.label
             );
-            (EVTX_FILE_HEADER_SIZE as u64, true)
+            true
         }
     };
-    let chunk_data = match stream_len.checked_sub(header_size) {
-        Some(len) => len,
-        None if damaged => 0,
-        None => {
-            return Err(EvtxError::calculation_error(format!(
-                "Could not calculate valid chunk count because stream size is less than evtx \
-                 header block size. (stream_size: {stream_len}, header_block_size: \
-                 {header_size})"
-            )));
-        }
-    };
-    Ok((chunk_data / EVTX_CHUNK_SIZE as u64, damaged))
+    let chunk_data = stream_len.saturating_sub(EVTX_FILE_HEADER_SIZE as u64);
+    Ok(EvtxReading {
+        input: number,
+        next: 0,
+        whole_chunks: chunk_data / EVTX_CHUNK_SIZE as u64,
+        damaged,
+        recognized,
+    })
 }
 
 /// `err` and each error under it, joined with `: `.
