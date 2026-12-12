@@ -145,9 +145,9 @@ and this project adheres to
   file opened with `EvtxParser::from_path` or `EvtxParser::from_file` themselves, at their
   offsets, instead of waiting for one thread to read each chunk. They read through the parser's
   own handle to the file without moving its position, and the parser opens no other handle to
-  it. `evtx_dump` reads its input
-  this way, also when it copies stdin to a temporary file. Records and errors come in the same
-  order as before. Other readers and platforms read as before.
+  it. `evtx_dump` reads its input this way, also when it copies stdin to a temporary file.
+  Records and errors come in the same order as before. Other readers and platforms read
+  as before.
 - The XML and JSON record iterators now render repeated templates directly from the
   record bytes when the same chunk already has a compiled template. The decoder also
   checks the types of complete substitution descriptors together.

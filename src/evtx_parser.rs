@@ -218,24 +218,11 @@ fn allocate_chunk(
 }
 
 /// The input buffer and parse arena for one chunk in flight.
+#[derive(Default)]
 struct Scratch {
     data: Vec<u8>,
-    arena: Bump,
-}
-
-impl Scratch {
-    /// `data` with a new arena.
-    fn new(data: Vec<u8>) -> Self {
-        Scratch {
-            data,
-            arena: Bump::with_capacity(EVTX_CHUNK_SIZE),
-        }
-    }
-
-    /// Memory from `pool`, or new memory.
-    fn take(pool: &mut Vec<Scratch>) -> Self {
-        pool.pop().unwrap_or_else(|| Scratch::new(Vec::new()))
-    }
+    /// Allocate the arena only when there is a nonempty chunk to parse.
+    arena: Option<Bump>,
 }
 
 /// One processed chunk's payload plus its memory, for the next chunk to reuse.
@@ -1064,7 +1051,9 @@ impl<T: ReadSeek> EvtxParser<T> {
                 &chunk_data.data,
                 &chunk_data.header,
                 Arc::clone(&settings),
-                scratch.arena,
+                scratch
+                    .arena
+                    .unwrap_or_else(|| Bump::with_capacity(EVTX_CHUNK_SIZE)),
                 Arc::clone(&program_store),
                 Some(chunk_number),
             );
@@ -1073,7 +1062,7 @@ impl<T: ReadSeek> EvtxParser<T> {
             ChunkBatch {
                 payload,
                 scratch: Scratch {
-                    arena: chunk.arena,
+                    arena: Some(chunk.arena),
                     data: chunk_data.data,
                 },
             }
@@ -1112,7 +1101,8 @@ impl<T: ReadSeek> EvtxParser<T> {
             if num_threads == 1 {
                 // Single-threaded: process inline; a cross-thread round-trip per
                 // chunk costs ~3% wall time for no benefit.
-                let (chunk_res, chunk_number, scratch) = chunks.next_with_scratch(&mut pool)?;
+                let mut scratch = pool.pop().unwrap_or_default();
+                let (chunk_res, chunk_number) = chunks.next_numbered(&mut scratch.data)?;
                 let batch = work(chunk_res, chunk_number, scratch);
                 pool.push(batch.scratch);
                 return Some(batch.payload);
@@ -1124,23 +1114,17 @@ impl<T: ReadSeek> EvtxParser<T> {
                 // Keep the pipeline full. The consumer thread walks the chunks and reads
                 // those that workers don't; parsing + serialization go to the rayon pool.
                 while !exhausted && in_flight < max_in_flight {
-                    let claimed = chunk_file.as_ref().and_then(|file| {
-                        let chunk_number = chunks.claim_whole_chunk()?;
-                        Some((ChunkSource::File(Arc::clone(file)), chunk_number))
-                    });
-                    let (source, chunk_number, mut scratch) = match claimed {
-                        Some((source, chunk_number)) => {
-                            (source, chunk_number, Scratch::take(&mut pool))
-                        }
-                        None => {
-                            let Some((chunk_res, chunk_number, scratch)) =
-                                chunks.next_with_scratch(&mut pool)
-                            else {
-                                exhausted = true;
-                                break;
-                            };
-                            (ChunkSource::Read(chunk_res), chunk_number, scratch)
-                        }
+                    let mut scratch = pool.pop().unwrap_or_default();
+                    let (source, chunk_number) = if let Some(file) = &chunk_file
+                        && let Some(number) = chunks.claim_whole_chunk()
+                    {
+                        (ChunkSource::File(Arc::clone(file)), number)
+                    } else {
+                        let Some((res, number)) = chunks.next_numbered(&mut scratch.data) else {
+                            exhausted = true;
+                            break;
+                        };
+                        (ChunkSource::Read(res), number)
                     };
                     let seq = next_seq;
                     next_seq += 1;
@@ -1364,24 +1348,6 @@ impl<T: ReadSeek> IterChunks<'_, T> {
     /// The chunk is read into `buffer`, which it takes (see `allocate_chunk`).
     fn next_numbered(&mut self, buffer: &mut Vec<u8>) -> Option<(Result<EvtxChunkData>, u64)> {
         self.parser.next_chunk(&mut self.cursor, buffer)
-    }
-
-    /// [`Self::next_numbered`], reading into memory from `pool` or new memory. Allocates an
-    /// arena only after it finds a chunk.
-    fn next_with_scratch(
-        &mut self,
-        pool: &mut Vec<Scratch>,
-    ) -> Option<(Result<EvtxChunkData>, u64, Scratch)> {
-        let (mut data, arena) = match pool.pop() {
-            Some(scratch) => (scratch.data, Some(scratch.arena)),
-            None => (Vec::new(), None),
-        };
-        let (chunk_res, chunk_number) = self.next_numbered(&mut data)?;
-        let scratch = match arena {
-            Some(arena) => Scratch { data, arena },
-            None => Scratch::new(data),
-        };
-        Some((chunk_res, chunk_number, scratch))
     }
 
     /// The number of the next chunk, without reading it, when that is a whole chunk: one that
@@ -1858,13 +1824,30 @@ mod tests {
         }
     }
 
+    /// The parser keeps the file it was given. The extra reference lets the tests observe
+    /// the position of that same open file.
+    #[cfg(all(unix, feature = "multithreading"))]
+    fn shared_parser(file: File, threads: usize) -> (EvtxParser<File>, Arc<File>) {
+        use std::os::fd::AsRawFd;
+
+        let fd = file.as_raw_fd();
+        let parser = EvtxParser::from_file(file)
+            .unwrap()
+            .with_configuration(ParserSettings::new().num_threads(threads));
+        let Reader::Shared(shared) = &parser.data else {
+            panic!("a regular file isn't shared with the workers");
+        };
+        assert_eq!(shared.as_raw_fd(), fd);
+        let probe = Arc::clone(shared);
+        (parser, probe)
+    }
+
     /// The worker threads read whole chunks at their offsets, through the parser's only handle
     /// to the file, without moving its position.
     #[cfg(all(unix, feature = "multithreading"))]
     #[test]
     fn workers_read_whole_chunks_at_their_offsets() {
         use std::io::Write;
-        use std::os::fd::AsRawFd;
 
         ensure_env_logger_initialized();
         let evtx_file = include_bytes!("../samples/security.evtx");
@@ -1879,19 +1862,7 @@ mod tests {
             .collect();
         assert!(expected.is_sorted() && expected[0] == 1, "{expected:?}");
 
-        let handle = file.reopen().unwrap();
-        let fd = handle.as_raw_fd();
-        let settings = ParserSettings::new().num_threads(2);
-        let mut parser = EvtxParser::from_file(handle)
-            .unwrap()
-            .with_configuration(settings);
-        let Reader::Shared(shared) = &parser.data else {
-            panic!("a regular file isn't shared with the workers");
-        };
-        // The parser keeps the file it was given.
-        assert_eq!(shared.as_raw_fd(), fd);
-        // Another reference to the same file, which sees its position.
-        let probe = Arc::clone(shared);
+        let (mut parser, probe) = shared_parser(file.reopen().unwrap(), 2);
         let position = || (&*probe).stream_position().unwrap();
 
         let mut records = parser.records();
@@ -1917,20 +1888,8 @@ mod tests {
     #[cfg(all(unix, feature = "multithreading"))]
     #[test]
     fn one_thread_and_chunks_need_no_other_handle() {
-        use std::os::fd::AsRawFd;
-
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples/security.evtx");
-        let handle = File::open(path).unwrap();
-        let fd = handle.as_raw_fd();
-        let settings = ParserSettings::new().num_threads(1);
-        let mut parser = EvtxParser::from_file(handle)
-            .unwrap()
-            .with_configuration(settings);
-        let Reader::Shared(shared) = &parser.data else {
-            panic!("a regular file isn't shared");
-        };
-        assert_eq!(shared.as_raw_fd(), fd);
-        let probe = Arc::clone(shared);
+        let (mut parser, probe) = shared_parser(File::open(path).unwrap(), 1);
 
         let mut records = parser.records();
         assert_eq!(records.next().unwrap().unwrap().event_record_id, 1);
