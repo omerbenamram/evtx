@@ -53,7 +53,7 @@ evtx_dump --carve -o jsonl disk.raw > carved.jsonl
 Carved 41 chunks from disk.raw
 ```
 
-`--carve` reads the file from start to end and parses the chunks it finds as one log. A chunk carries its own templates and strings. When two chunks have the same header and live records, the carver keeps the fuller one. It keeps both complete chunks if their slack differs, since either may hold deleted records. Use `rebuild` to remove duplicate events.
+`--carve` reads the file from start to end and parses the chunks it finds as one log. A chunk carries its own templates and strings. When chunks have the same header and live records, the carver usually keeps the fuller one. It keeps distinct slack from complete copies and from shorter copies that still contain a whole deleted record. Use `rebuild` to remove duplicate events.
 
 The 2,138,112-byte test image contains `samples/security.evtx` without its file header or its third chunk, followed by the NTFS-compressed `post-Security.evtx`. Random bytes precede and separate the two logs.
 
@@ -199,7 +199,7 @@ jq -r '.Event.System.Channel' carved.jsonl | sort | uniq -c
 - Any cluster size that NTFS compresses with works: 512 bytes to 4 KiB. A chunk is checked with its CRC32, so a decoded chunk is the log's chunk.
 - NTFS stores a growing file in pieces, and a chunk can be cut by the end of a piece. `--carve` looks for the rest of such a chunk: see [Chunks in pieces](#chunks-in-pieces). On a 256 MB test volume with 512-byte clusters, holding six copies of all the sample logs, 72 of the 168 logs were in pieces. Before that search, 1,663 of 100,025 distinct records were lost or wrong; with it, 35 chunks are put together and 1 record is missing, which was missing before too. With 4 KiB clusters, 14 logs were in pieces: 5 records were lost before, 1 now.
 - A cut chunk whose rest is not found, and a damaged one, fails its CRC32, and its records are then checked one by one: each must be whole and have a record ID in the chunk's range. Before the search for the rest of cut chunks, 29 records on the same test volume passed that check with some values from another copy of the same log stored after the piece. Records of a chunk whose CRC32 matches are the log's.
-- Of the slack after a chunk's records, only the part in the same 16-cluster compression unit comes back, so `--recover-records` finds fewer old records in a compressed log than in the same log uncompressed. If an uncompressed copy holds more bytes, the carver keeps that copy.
+- Of the slack after a chunk's records, only the part in the same 16-cluster compression unit comes back, so `--recover-records` finds fewer old records in a compressed log than in the same log uncompressed. A shorter compressed copy can still contribute deleted records that are missing from the uncompressed copy.
 - A chunk whose records all end in the first compression unit of more than one cluster size keeps only what those cluster sizes decode the same, since nothing shows which is right for the rest: its first 4 KiB when its records end there, and its first 12 or 28 KiB when they end within those. `-v` then says `cluster size unknown, only what decodes the same with each`.
 
 ### Chunks in pieces

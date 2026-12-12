@@ -15,9 +15,9 @@
 //! log.
 //!
 //! - A chunk is carved where the source contains `ElfChnk\0` followed by a plausible chunk
-//!   header. For matching headers and live records, the fuller copy takes the first
-//!   copy's place. Complete chunks with different slack are kept separately because
-//!   each may contain different deleted records.
+//!   header. For matching headers and live records, the carver keeps the fuller copy.
+//!   It also keeps distinct slack from complete copies and from shorter copies that
+//!   still hold a whole deleted record.
 //! - A chunk of a log that NTFS compressed is decoded from its LZNT1 data (see
 //!   [Logs that NTFS compressed](#logs-that-ntfs-compressed)).
 //! - A chunk whose file is fragmented is reassembled from its pieces when the bytes prove the
@@ -142,7 +142,7 @@ use crate::evtx_chunk::{
     chunk_header_crc, verdict, verdict_after_crc,
 };
 use crate::evtx_parser::{EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE};
-use crate::evtx_record::{EVTX_RECORD_HEADER_SIZE, EVTX_RECORD_MAGIC};
+use crate::evtx_record::{EVTX_RECORD_HEADER_SIZE, EVTX_RECORD_MAGIC, whole_record_end};
 use crate::utils::bytes;
 use crate::wevt_templates::WevtCache;
 
@@ -836,7 +836,7 @@ struct Found {
     next_record_id: u64,
     /// The chunks kept, by [`chunk_identity`].
     seen: HashMap<Identity, usize>,
-    /// Other complete copies with distinct slack, by first entry and slack CRC32.
+    /// Other copies with distinct slack, by first entry and slack CRC32.
     other_slack: HashSet<(usize, u32)>,
     /// Where the bytes of the source that could not be read are, in order.
     holes: Vec<Range<u64>>,
@@ -849,7 +849,7 @@ struct Found {
 struct Entry {
     carved: Carved,
     identity: Identity,
-    /// Slack in a complete chunk can hold deleted records absent from another copy.
+    /// Slack that can distinguish this copy from another with the same live data.
     slack_crc: Option<u32>,
     /// The CRC32 of its header: copies of a chunk have the same header.
     head_crc: u32,
@@ -894,8 +894,7 @@ impl Found {
         Entry {
             carved: Carved { held, stored },
             identity: chunk_identity(chunk, header, verdict),
-            slack_crc: (held == EVTX_CHUNK_SIZE && !verdict.is_cut(header))
-                .then(|| checksum_ieee(&chunk[header.free_space_offset as usize..])),
+            slack_crc: slack_crc(chunk, held, header, verdict),
             head_crc: checksum_ieee(&chunk[..EVTX_CHUNK_HEADER_SIZE]),
             header: header.clone(),
             verdict: *verdict,
@@ -909,7 +908,7 @@ impl Found {
     }
 
     /// Replaces `replacing` or appends a chunk. Of copies with identical live data,
-    /// keep the fuller one in the first slot, plus complete copies with distinct slack.
+    /// prefer copies with recoverable slack, then the one with more bytes.
     /// Returns the slot where this chunk was kept.
     fn store(&mut self, entry: Entry, replacing: Option<usize>) -> usize {
         let identity = entry.identity;
@@ -924,8 +923,7 @@ impl Found {
             .filter(|&n| Some(n) != replacing);
         let at = match copy {
             Some(n) => {
-                // Both copies have their full slack. Keep each distinct version
-                // once. Complete entries never need reassembly or replacement.
+                // Keep each distinct version of the slack once.
                 if let (Some(first), Some(other)) = (self.entries[n].slack_crc, entry.slack_crc)
                     && first != other
                     && self.other_slack.insert((n, other))
@@ -933,7 +931,8 @@ impl Found {
                     self.entries.push(entry);
                     return self.entries.len() - 1;
                 }
-                if self.entries[n].carved.held < entry.carved.held {
+                let rank = |e: &Entry| (e.slack_crc.is_some(), e.carved.held);
+                if rank(&self.entries[n]) < rank(&entry) {
                     self.entries[n] = entry;
                 }
                 if let Some(old) = replacing {
@@ -1584,6 +1583,29 @@ fn looks_like_a_chunk(chunk: &[u8]) -> Option<EvtxChunkHeader> {
     (chunk_header_crc(chunk) == header.header_chunk_checksum
         || chunk[EVTX_CHUNK_HEADER_SIZE..].starts_with(EVTX_RECORD_MAGIC))
     .then_some(header)
+}
+
+/// Compare full copies' slack, and shorter copies' slack only when a whole
+/// deleted record survives. A fragment join ends at `free` and has no slack.
+fn slack_crc(
+    chunk: &[u8],
+    held: usize,
+    header: &EvtxChunkHeader,
+    verdict: &Verdict,
+) -> Option<u32> {
+    let free = header.free_space_offset as usize;
+    if held <= free || verdict.is_cut(header) {
+        return None;
+    }
+    let slack = &chunk[free..held];
+    if held < EVTX_CHUNK_SIZE
+        && !memchr::memmem::find_iter(slack, EVTX_RECORD_MAGIC)
+            .any(|at| whole_record_end(slack, at, slack.len(), &(0..=u64::MAX)).is_some())
+    {
+        return None;
+    }
+    // Compare what the parser will see. `add` zeroes the bytes beyond `held`.
+    Some(checksum_ieee(&chunk[free..]))
 }
 
 /// Groups matching live data by record range and the CRC32 through the last record.

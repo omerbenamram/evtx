@@ -111,9 +111,9 @@ and this project adheres to
 - `evtx_dump --separate-json-attributes` and the matching library setting now render
   simple templates directly in JSON. Records with ambiguous keys, arrays or complex
   nesting still use the record tree. The output and resource limits stay the same.
-- Carving keeps the fuller copy of chunks with matching live data when one is
-  partial. Complete copies with different slack stay separate so deleted records
-  remain recoverable. A cut copy must match up to the break and on every whole
+- Carving collapses copies with matching live records. It keeps distinct slack
+  from complete chunks and from shorter copies that still contain a whole
+  deleted record. A cut copy must match up to the break and on every whole
   record after it.
   The virtual file appends chunks for lone records and includes them in its size
   and header. These chunks include template tables and Windows record alignment.
