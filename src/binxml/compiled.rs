@@ -33,7 +33,7 @@ use crate::binxml::tokens::{
     Stream, TokenSink, ends_stream, read_template_instance_header, single_instance_offset,
     starts_with_element, walk_tokens,
 };
-use crate::binxml::value_render::{StringEscapeMode, ValueRenderer};
+use crate::binxml::value_render::{SHORT_ASCII_BYTES, StringEscapeMode, ValueRenderer};
 use crate::binxml::value_variant::{BinXmlValue, BinXmlValueType, decode_ansi_value, value_ty};
 use crate::err::{EvtxError, Result};
 use crate::evtx_chunk::{EvtxChunk, RawRecord};
@@ -4317,8 +4317,8 @@ impl<'a> ValueSource<'a> for RawValues<'_, 'a> {
         mode: StringEscapeMode,
     ) -> Result<()> {
         let from = out.len();
-        // Past 16 bytes a string misses the formatter's short path, and may repeat (see `text`).
-        if s.ty == value_ty::UTF16_STRING && s.len > 16 {
+        // Leave short strings to the formatter's ASCII path.
+        if s.ty == value_ty::UTF16_STRING && usize::from(s.len) > SHORT_ASCII_BYTES {
             self.pf.text.write(s.bytes(self.data), vr, out, mode)?;
         } else {
             vr.write_raw_value_text(
@@ -5820,19 +5820,19 @@ mod tests {
         assert_eq!(off, 100);
     }
 
-    /// `RawValues::write` writes each value as the formatter does. Only UTF-16 strings past 16
-    /// bytes, beyond the formatter's short path, go through the text cache.
+    /// Only UTF-16 strings beyond the formatter's short path use the text cache.
     #[test]
     fn raw_values_write_long_strings_through_the_text_cache() {
+        use super::text::utf16_str;
         use value_ty::*;
-        let units = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+
         let mut data = Vec::new();
         let mut slots = Vec::new();
         for (ty, bytes) in [
-            (UTF16_STRING, units("abcdefgh")),
-            (UTF16_STRING, units("abcd<f\"h")),
-            (UTF16_STRING, units("abcdefghi")),
-            (UTF16_STRING, units("a<c\0defghi")),
+            (UTF16_STRING, utf16_str("abcdefgh")),
+            (UTF16_STRING, utf16_str("abcd<f\"h")),
+            (UTF16_STRING, utf16_str("abcdefghi")),
+            (UTF16_STRING, utf16_str("a<c\0defghi")),
             (UINT32, 7u32.to_le_bytes().to_vec()),
         ] {
             slots.push(RawSlot {
@@ -5857,15 +5857,7 @@ mod tests {
             recording: Cell::new(false),
         };
         let mut vr = ValueRenderer::new();
-        let modes = [
-            StringEscapeMode::Json,
-            StringEscapeMode::Xml {
-                in_attribute: false,
-            },
-            StringEscapeMode::Xml { in_attribute: true },
-            StringEscapeMode::Plain,
-        ];
-        for mode in modes {
+        for mode in StringEscapeMode::ALL {
             for round in 0..2 {
                 for s in &pf.slots {
                     let before = pf.text.misses();
@@ -5875,7 +5867,7 @@ mod tests {
                         .unwrap();
                     assert_eq!(out, expected, "{mode:?}");
                     let misses = pf.text.misses();
-                    if s.ty != UTF16_STRING || s.len <= 16 {
+                    if s.ty != UTF16_STRING || usize::from(s.len) <= SHORT_ASCII_BYTES {
                         assert_eq!(misses, before, "the cache is not looked up");
                     } else if round == 1 {
                         assert_eq!(misses, 0, "a repeat hits");

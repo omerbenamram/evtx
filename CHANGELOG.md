@@ -165,10 +165,8 @@ and this project adheres to
   renderer copies the earlier record's text up to the event data and formats again only the
   values that changed. The output is unchanged.
 
-- Compiled XML and JSON templates can reuse the text of repeated UTF-16 strings, such as
-  paths, when the bytes and escaping rules match. Each chunk can keep up to 16 strings of
-  9 to 96 code units, with up to 96 bytes of rendered text each. Lookups stop after 16
-  consecutive misses. The output is unchanged.
+- Compiled XML and JSON templates reuse the rendered text of UTF-16 strings, such
+  as paths, that repeat within a chunk. The output is unchanged.
 
 - XML and JSON rendering is faster for short ASCII values that need no escaping
   and for templates with many short pieces of fixed text.

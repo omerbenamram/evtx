@@ -28,7 +28,8 @@ const MAX_TEXT: usize = 96;
 const MAX_RAW: usize = 2 * MAX_TEXT;
 
 /// Stop looking up strings for the rest of this chunk after a table's worth of misses
-/// in a row. Logs with distinct strings would otherwise pay for a copy on every miss.
+/// in a row. This avoids copying every distinct string in a log, at the cost of missing
+/// later repeats if the first values in a chunk are all different.
 const MAX_MISSES: u8 = 16;
 
 const _: () = assert!(MAX_TEXT <= u8::MAX as usize);
@@ -108,25 +109,13 @@ impl<'a> TextCache<'a> {
 }
 
 #[cfg(test)]
+pub(super) fn utf16_str(s: &str) -> Vec<u8> {
+    s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    const MODES: [StringEscapeMode; 4] = [
-        StringEscapeMode::Json,
-        StringEscapeMode::Xml {
-            in_attribute: false,
-        },
-        StringEscapeMode::Xml { in_attribute: true },
-        StringEscapeMode::Plain,
-    ];
-
-    fn utf16(units: impl IntoIterator<Item = u16>) -> Vec<u8> {
-        units.into_iter().flat_map(u16::to_le_bytes).collect()
-    }
-
-    fn utf16_str(s: &str) -> Vec<u8> {
-        utf16(s.encode_utf16())
-    }
 
     /// What the formatter writes for `bytes`.
     fn expected(bytes: &[u8], mode: StringEscapeMode) -> Vec<u8> {
@@ -167,10 +156,13 @@ mod tests {
             utf16_str("\0nothing before the NUL"),
         ];
         // Lone surrogates, high then low, and a reversed pair.
-        samples.push(utf16([
-            0x61, 0xD800, 0x62, 0xDC00, 0x63, 0xDC00, 0xD800, 0x64, 0x65,
-        ]));
-        for mode in MODES {
+        samples.push(
+            [0x61, 0xD800, 0x62, 0xDC00, 0x63, 0xDC00, 0xD800, 0x64, 0x65]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+        );
+        for mode in StringEscapeMode::ALL {
             for bytes in &samples {
                 let cache = TextCache::default();
                 write(&cache, bytes, mode);
@@ -192,7 +184,7 @@ mod tests {
         let mut c = a.clone();
         c[last] = 1; // its high byte
         let d = utf16_str("abcdefghijklmnopqrstuvwxyz0123456"); // 33 units: same entry as 17
-        for mode in MODES {
+        for mode in StringEscapeMode::ALL {
             let cache = TextCache::default();
             for bytes in [&a, &b, &c, &d, &a] {
                 write(&cache, bytes, mode);
@@ -207,11 +199,17 @@ mod tests {
     fn modes_are_part_of_the_key() {
         let bytes = utf16_str("\"quoted\" 'single' <tag> & \\");
         let cache = TextCache::default();
-        for mode in MODES.into_iter().chain(MODES) {
+        for mode in StringEscapeMode::ALL
+            .into_iter()
+            .chain(StringEscapeMode::ALL)
+        {
             write(&cache, &bytes, mode);
         }
         assert_eq!(cache.misses(), 8);
-        let outputs: Vec<_> = MODES.iter().map(|&m| expected(&bytes, m)).collect();
+        let outputs: Vec<_> = StringEscapeMode::ALL
+            .iter()
+            .map(|&m| expected(&bytes, m))
+            .collect();
         for (i, a) in outputs.iter().enumerate() {
             for b in &outputs[i + 1..] {
                 assert_ne!(a, b, "each mode writes a different text");
@@ -224,7 +222,7 @@ mod tests {
         let at_max = utf16_str(&"x".repeat(MAX_RAW / 2));
         let past_max = utf16_str(&"x".repeat(MAX_RAW / 2 + 1));
         let short = utf16_str("abcdefgh");
-        for mode in MODES {
+        for mode in StringEscapeMode::ALL {
             let cache = TextCache::default();
             // The longest value it looks up fits.
             write(&cache, &at_max, mode);
@@ -246,7 +244,7 @@ mod tests {
         // 32 and 48 units: the same entry. The second's UTF-8 is 144 bytes.
         let kept = utf16_str(&"k".repeat(32));
         let long = utf16_str(&"中".repeat(48));
-        for mode in MODES {
+        for mode in StringEscapeMode::ALL {
             assert!(expected(&long, mode).len() > MAX_TEXT);
             let cache = TextCache::default();
             write(&cache, &kept, mode);

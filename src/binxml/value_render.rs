@@ -25,6 +25,18 @@ pub(crate) enum StringEscapeMode {
     Plain,
 }
 
+#[cfg(test)]
+impl StringEscapeMode {
+    pub(super) const ALL: [Self; 4] = [
+        Self::Json,
+        Self::Xml { in_attribute: true },
+        Self::Xml {
+            in_attribute: false,
+        },
+        Self::Plain,
+    ];
+}
+
 /// Stateful BinXmlValue formatter (owns reusable scratch buffers).
 pub(crate) struct ValueRenderer {
     float_buf: ZmijBuffer,
@@ -447,10 +459,13 @@ impl ValueRenderer {
     }
 }
 
-/// Return the text before the first NUL and its length for strings of at most
-/// eight UTF-16LE units that need no escaping in either XML or JSON.
+/// Maximum input size of the short ASCII path, in UTF-16LE bytes.
+pub(super) const SHORT_ASCII_BYTES: usize = 16;
+
+/// Return the text before the first NUL and its length for short UTF-16LE
+/// strings that need no escaping in either XML or JSON.
 #[inline(always)]
-fn short_unescaped_ascii(bytes: &[u8]) -> Option<([u8; 8], usize)> {
+fn short_unescaped_ascii(bytes: &[u8]) -> Option<([u8; SHORT_ASCII_BYTES / 2], usize)> {
     // Reject bytes outside printable ASCII and any character that either format escapes.
     const REJECT: [u8; 256] = {
         let mut table = [1; 256];
@@ -462,11 +477,11 @@ fn short_unescaped_ascii(bytes: &[u8]) -> Option<([u8; 8], usize)> {
         table
     };
 
-    if bytes.len() > 16 {
+    if bytes.len() > SHORT_ASCII_BYTES {
         return None;
     }
     let units = bytes.as_chunks::<2>().0;
-    let mut text = [0; 8];
+    let mut text = [0; SHORT_ASCII_BYTES / 2];
     let mut len = units.len();
     // Check the accumulated flag even when the loop stops at NUL. Any earlier
     // nonzero high byte or rejected low byte still requires the escaping writer.
@@ -536,17 +551,9 @@ mod tests {
     /// Check that the raw UTF-16 value path writes `units` as the escaping writer does in
     /// every mode, up to the first NUL.
     fn assert_raw_utf16_matches_escaped(units: &[u16]) {
-        let modes = [
-            StringEscapeMode::Json,
-            StringEscapeMode::Xml { in_attribute: true },
-            StringEscapeMode::Xml {
-                in_attribute: false,
-            },
-            StringEscapeMode::Plain,
-        ];
         let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
         let nul = units.iter().position(|&u| u == 0).unwrap_or(units.len());
-        for mode in modes {
+        for mode in StringEscapeMode::ALL {
             let (mut raw, mut escaped) = (Vec::new(), Vec::new());
             let mut renderer = ValueRenderer::new();
             renderer
