@@ -2036,6 +2036,7 @@ mod tests {
 
     /// What putting the cut chunks of a source together did.
     struct Searched {
+        joined: usize,
         limited: usize,
         /// How many records and chunks found elsewhere it looked at.
         looked: u64,
@@ -2066,6 +2067,7 @@ mod tests {
         let scanned = source.bytes;
         let outcome = fragments::reassemble(&mut source, len, &mut found, after, &[]);
         Searched {
+            joined: outcome.joined,
             limited: outcome.limited,
             looked: outcome.looked,
             read: source.bytes - scanned,
@@ -2098,6 +2100,23 @@ mod tests {
             "{} looked at for {count} cut chunks",
             searched.looked
         );
+    }
+
+    #[test]
+    fn a_proven_join_survives_the_last_search_attempt() {
+        let log = include_bytes!("../samples/security.evtx");
+        let chunks = &log[EVTX_FILE_HEADER_SIZE..][..2 * EVTX_CHUNK_SIZE];
+        let header = EvtxChunkHeader::from_bytes(chunks).unwrap();
+        // One possible splice, at the last sector of chunk 0. The following
+        // chunk locates its tail after a gap.
+        let cut = EVTX_CHUNK_SIZE - 512;
+        let image = [&chunks[..cut], &[0u8; 4096], &chunks[cut..]].concat();
+        // Exactly enough for the initial read and the trial that proves the join.
+        let budget = 2 * u64::from(header.free_space_offset);
+        let short = search_in(image.clone(), Some(budget - 1));
+        assert_eq!((short.joined, short.limited), (0, 1));
+        let enough = search_in(image, Some(budget));
+        assert_eq!((enough.joined, enough.limited), (1, 0));
     }
 
     #[test]

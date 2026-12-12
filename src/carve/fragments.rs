@@ -142,7 +142,9 @@ fn install<R: Read + Seek>(
     header: &EvtxChunkHeader,
 ) -> Option<usize> {
     let held = header.free_space_offset as usize;
-    if !search.read_chunk(&stored, held) {
+    // The successful trial has paid for this join. Confirm its exact extents
+    // once (a search read may fill holes with zeros), even on the last try.
+    if !search.read_exact_chunk(&stored, held) {
         return None;
     }
     let chunk = &search.scratch.chunk;
@@ -171,8 +173,9 @@ pub(super) fn reassemble<R: Read + Seek>(
     lone: &[FoundRecord],
 ) -> Outcome {
     let mut outcome = Outcome::default();
-    let cut: Vec<usize> = (0..found.entries.len())
+    let mut cut: Vec<_> = (0..found.entries.len())
         .filter(|&n| is_cut(found, n))
+        .map(|index| (index, false))
         .collect();
     if cut.is_empty() {
         return outcome;
@@ -181,7 +184,7 @@ pub(super) fn reassemble<R: Read + Seek>(
     // that come after them in their logs.
     let mut wanted: [Vec<RangeInclusive<u64>>; 2] = [Vec::new(), Vec::new()];
     let mut after_cut = HashSet::new();
-    for &n in &cut {
+    for &(n, _) in &cut {
         let entry = &found.entries[n];
         if let Some(ids) = entry.header.record_id_range() {
             after_cut.insert(ids.end().wrapping_add(1));
@@ -239,7 +242,8 @@ pub(super) fn reassemble<R: Read + Seek>(
             proven.entry(entry.head_crc).or_default().push(n);
         }
     }
-    for &index in &cut {
+    for (n, limited) in &mut cut {
+        let index = *n;
         if found.entries[index].dropped {
             continue;
         }
@@ -268,15 +272,22 @@ pub(super) fn reassemble<R: Read + Seek>(
             if !twins.contains(&kept) {
                 twins.push(kept);
             }
-        } else if search.limited {
-            outcome.limited += 1;
+        } else {
+            *limited = search.limited;
         }
     }
-    // The cut chunks before a copy of theirs that was put together.
-    for &index in &cut {
-        if is_cut(found, index) && copy_of_proven(found, &proven, &mut search, index) {
+    // A later join may prove an earlier copy. Count each unresolved cut once,
+    // even when both searches ran out of budget.
+    for (index, limited) in cut {
+        if !is_cut(found, index) {
+            continue;
+        }
+        search.limited = limited;
+        if outcome.joined != 0 && copy_of_proven(found, &proven, &mut search, index) {
             found.remove(index);
             outcome.copies += 1;
+        } else if search.limited {
+            outcome.limited += 1;
         }
     }
     outcome.looked = search.units.looked.get()
@@ -305,6 +316,8 @@ fn copy_of_proven<R: Read + Seek>(
     let Some(candidates) = proven.get(&entry.head_crc) else {
         return false;
     };
+    // Only cut entries can be removed during a join. Proven entries stay
+    // in place. Bound the lookups as well as the reads on colliding headers.
     let mut twins = candidates
         .iter()
         .take(MAX_PLACES)
@@ -314,7 +327,7 @@ fn copy_of_proven<R: Read + Seek>(
     if twins.peek().is_none() || !search.read_chunk(&entry.carved.stored, entry.carved.held) {
         return false;
     }
-    // Keep the cut chunk in the spare buffer while reading each proven copy.
+    // Both buffers are resized before reuse. Keep the cut in the spare one.
     std::mem::swap(&mut search.scratch.chunk, &mut search.scratch.window);
     let end = entry.verdict.chain.end;
     twins.any(|twin| {
@@ -447,16 +460,16 @@ impl<R: Read + Seek> Search<'_, R> {
         len
     }
 
-    /// A proof needs an exact read. Charge for the chunk and, if larger, the
-    /// compressed source data the decoder must inspect.
+    /// Charge each candidate comparison before doing any I/O.
     fn read_chunk(&mut self, stored: &Stored, held: usize) -> bool {
         let cost = stored
             .layout()
             .map_or(0, |layout| layout.read_len)
             .max(EVTX_CHUNK_SIZE);
-        if !self.charge(cost as u64) {
-            return false;
-        }
+        self.charge(cost as u64) && self.read_exact_chunk(stored, held)
+    }
+
+    fn read_exact_chunk(&mut self, stored: &Stored, held: usize) -> bool {
         let scratch = &mut self.scratch;
         scratch.chunk.resize(EVTX_CHUNK_SIZE, 0);
         stored
