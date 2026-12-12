@@ -86,6 +86,8 @@ The command writes one log per computer and channel. Different events that reuse
 
 `logs/rebuild-report.json` lists the files, gaps in record IDs and the counts for each input. `--json` also prints this run's report to stdout, including on failure. Diagnostics go to stderr. Exit 0 means the run completed, 3 means some input or data was lost, 1 means the run stopped and 2 means invalid arguments.
 
+Use a snapshot or other stable input. Rebuild can read a chunk twice and skip records if its checksum changes.
+
 Use a fresh output directory. Existing logs with matching names and an existing report stop the rebuild unless you pass `--overwrite`. Inputs, their hard links and the template cache stay protected. Other files stay untouched.
 
 In Rust, pass `EvtxInput::from_path` and `CarveInput::from_path` to `Rebuild::new().evtx(…).carve(…)`. Use `write_to(&OutputDir)` for files or `write_to_memory()` for bytes.

@@ -243,6 +243,8 @@ The next release of `evtx` adds `evtx_dump rebuild`.
 
 Use `rebuild` when the next tool needs EVTX files. For a raw image, give it `--carve` and an output directory. It searches for chunks, isolated records and template manifests in one scan. Add `--recover-records` to include records from cleared chunks and slack.
 
+Work from a snapshot or another stable copy. Rebuild can read a chunk twice. If its checksum changes between reads, records that need the second read count as lost, even when only slack changed.
+
 ```bash
 evtx_dump rebuild --carve disk.raw -o logs
 ```

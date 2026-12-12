@@ -10,250 +10,55 @@ and this project adheres to
 
 ### Added
 
-- `ParserSettings::recover_records(true)`, `Rebuild::recover_records(true)` and
-  `evtx_dump --recover-records` also look for records in a full EVTX chunk whose header
-  signature is damaged. They still report the chunk error. For example, overwriting
-  only the second chunk header of `security.evtx` leaves 86 records recoverable.
-  The rebuild counts them in `sources.slack`. With `--validate-checksums` these chunks
-  remain skipped.
-
-- `evtx_dump --overwrite` replaces the file named by `-f` without prompting. The original
-  `--no-confirm-overwrite` spelling still works.
-- `EvtxParser::from_file` loads a log from a `File` that is already open, as
-  `EvtxParser::from_read_seek` does, and lets its worker threads read the file (see Changed).
-  It reads the file header at the file's position but every chunk at its offset from the start
-  of the file, so pass a file that is positioned at its start.
-- With default features disabled, the library can read and write `.wevtcache` files,
-  parse WEVT manifests, render templates and use `WevtCache` in the parser and carver.
-  Enable `wevt_templates` for PE extraction and provider messages. Only `evtx_dump`
-  needs `glob` for command-line patterns.
-- `evtx_dump --carve` and `CarvedEvtx` put together a chunk that is split across fragments of
-  its file, raw or NTFS-compressed, when the join is proven. Before, such a chunk kept only its
-  records up to the break, and the rest came out, if at all, as lone records without their
-  chunk. The rest of a cut chunk is looked for anywhere in the source: by the record ID and
-  place of the record after the break (among the lone records for a raw chunk, among the
-  compression units that start at a 512-byte sector for a compressed one, with the break
-  between units or inside one), or before the next chunk of the log. A chunk put together is
-  kept only when its events CRC32 matches, or, for a chunk flagged as having no CRC32, when
-  its records follow each other to its free space with record IDs one apart; a chunk whose
-  CRC32 is stale is not put together. It is kept up to its free space, without its slack, and
-  its cut copies and the lone records that it holds are dropped, so its records come out once.
-  A copy of a chunk cut short in its records is now dropped too when the chunk is found whole
-  elsewhere in the source, before or after the copy. The bytes up to the cut and every
-  whole record beyond it must match. A record with an out-of-sequence ID can break the
-  chain without making the rest of the chunk unreadable.
-  `CarvedEvtx::chunk_origins()` and `CarvedEvtx::chunk_origin(n)` give the extents of each
-  chunk, where its bytes are in the source: one range for a chunk in one place, more for one put together. `evtx_dump --carve`
-  prints how many on stderr, and `-v` where. On test NTFS volumes that hold 28 sample logs compressed and
-  fragmented, a carve with 512-byte clusters missed 1,660 of 100,025 records before and 1
-  after (35 chunks put together), and one with 1 KiB clusters 327 before and 1 after; the
-  record still missed was missed before as well.
-  The search uses what the decoding budget leaves and a few dozen joins for each cut chunk, so
-  a carve still takes time linear in the source. A warning gives the number of cut chunks
-  whose search reached its byte or attempt limit. On 32-bit targets, damaged record sizes
-  and template offsets cannot wrap around into the chunk. A raw chunk is put together from the lone
-  record after each break, so only with lone records on, or, when the break cuts its last
-  record, from the next chunk of the log, which needs no lone records.
-- `evtx_dump rebuild` writes the records of EVTX files and carves back out as `.evtx` files,
-  a set of files for each log, with a report: `evtx_dump rebuild [INPUT]... [--carve
-  SOURCE]... -o DIR [--json] [--overwrite]`. Each positional `INPUT` is an EVTX file.
-  If the file header is damaged, the rebuild reads the chunks at their fixed offsets
-  and notes the damage in the report. Each `--carve SOURCE` scans raw data for logs
-  in a disk image or a damaged file, just like `evtx_dump --carve`. Each record
-  renders as `evtx_dump` would print it from the input. The report counts records left
-  out when this is impossible. A log is the records of one computer and
-  channel, as the parser renders their `Computer` and `Channel`
-  (`Security_WIN-03DLIIOFRRA.evtx`; a `/` in a channel name becomes `%4`, as Windows names its
-  own files). When record IDs of one log repeat with other contents, as after the log was
-  cleared or the computer set up again, each run of IDs is a file of its own, numbered by
-  time: the first keeps the log's name, and later ones get `_gen2`, `_gen3` and on. A
-  generation none of whose records can be written has no file and no number, and the report
-  counts it. A copy of a record (same log, ID and time, rendering the same, as a 64-bit hash
-  of the rendering under a key chosen for each run says) is written once, from the most
-  certain place it was found, across all inputs. A lone record missing template definitions
-  can also match a record in a complete chunk by its exact original bytes. All matching
-  chunks must agree on the log, rendering and every template, including nested definitions
-  and any the carve recovered. A matching record that fails to parse or render leaves
-  the lone record separate. This comparison covers records without a known chunk and
-  with at most 16 template instances. Above 16,384 such records or 8 MiB of them the rebuild
-  uses only the usual rendered comparison. Records with the same ID and other contents
-  are all kept. Which copy is kept, which generation each record goes on, and so every byte
-  written, depend only on the inputs and options: two runs write the same files. When two
-  logs would have the same file name, the second gets `~2` once, before `_gen` and `_part`, in
-  all its files. Records whose `System` does not name both as text go to `unknown-log.evtx`,
-  and so do the records of a log first seen after 4,096 others (`evtx::rebuild::MAX_LOGS`),
-  which the report counts as `past_log_limit`.
-  Each file is a complete log with its file header, chunk headers, string and template tables
-  and CRC32s, and its records keep their record IDs, in order; its chunks are new, so the
-  records of a file can come from many chunks and inputs. `rebuild-report.json` in `DIR` is
-  the library's `RebuildReport` as JSON. Under `logs`, for each log its name, `generations`,
-  the generations not written, `past_log_limit`, and its `files`: for each file its
-  `file_name`, generation and part (numbered from 1), records, chunks, first and last record
-  ID and time, each run of missing IDs (`first_id`, `last_id`, `count`, and the records on
-  either side, whose timestamps are what those records say, not bounds on when the missing
-  ones were written), how many records came from whole chunks, NTFS-compressed chunks, chunk
-  slack and records outside every chunk (`sources`), how many were found only in EVTX inputs,
-  only in carves, or in both (`found_in`), and how many came from each input. Under `inputs`,
-  for each input its label (its path), `kind` (`evtx` or `carve`), the error if it could not
-  be read at all (with each error under it), and its records: `records` = `written` +
-  `duplicates` + `losses`, with the losses by reason (unreadable, not rewritten, too large,
-  over the file limit, and the lone records that the carve left out, also those of a chunk
-  that can't be parsed). An EVTX input also has `damaged_file_header`. A carve also has
-  `unreadable_bytes`, the number of unreadable source bytes. The rebuild counts a record
-  as lost if its ID or time changes on the second read or the carve leaves it out.
-  Then `records_lost`, `incomplete`, and `error` when the rebuild stopped.
-  `--json` also writes the same report to stdout, including the error report if the
-  rebuild fails before it can save one. The summary on stderr lists only nonzero losses
-  and warns about other `.evtx` files in `DIR`. A completed run exits with 3 if an input
-  could not be read or records, chunks or source bytes were lost. Missing IDs alone do
-  not change the exit status. An input that can't be read does not stop the others. Neither does
-  an input that is not an EVTX file (a damaged header and no chunk after it), or a `--carve`
-  source that can't be opened or carved: each is reported with its error.
-  `rebuild` stops without prompting if a log or report would replace an existing file.
-  `--overwrite` lets it replace those files. Other files in the directory stay untouched.
-  With `-v`, the command warns about unreadable inputs and damaged file headers as it
-  reads the inputs. Slack recovery is off by default. The command takes `--recover-records`,
-  `--validate-checksums`, `--threads`, `--ansi-codec`, `-v`, and
-  `--wevt-cache` with `--carve`. `--validate-checksums` skips the chunks of EVTX inputs and
-  carves whose CRC32s do not match, but not the chunks that a carve writes for lone records,
-  whose CRC32s are the carve's own; `evtx_dump --carve --validate-checksums` does the same.
-  Each file is written and synced under a temporary name ending in `.partial` in `DIR`.
-  Its final name appears only once the file is complete. A new output never replaces a
-  file that appeared during the write. When replacing an existing file, the rebuild checks
-  its identity again before renaming. It never replaces a symbolic link, special file,
-  input, carve source or WEVT cache. A run that stops on an error leaves no file that
-  passes for a log, and still writes the report, with the error and the files completed; a
-  run into a directory whose report may not be replaced fails before it reads anything. It
-  reads each input twice and keeps an index of 48 bytes for each record and up to 512 chunks of
-  the inputs, not the records: rebuilding 100,107 records carved from a 2 GiB image took
-  about 1.6 s and 57 MiB here. All inputs are read through one parsing pipeline: rebuilding
-  3,000 small EVTX files takes about 85 ms, where reading them one after the other took about
-  450 ms.
-  In the library, this is the new `evtx::rebuild` module. `Rebuild::new()` takes EVTX inputs
-  with `.evtx()`: `EvtxInput::from_path(path)`, `EvtxInput::from_reader(label, reader)`, or
-  `EvtxInput::open_with(label, closure)`, which opens the input only while it is read, at most
-  64 at once. `CarveInput::from_path(path)` runs a full scan and protects the source from
-  replacement. Pass an existing carve with `CarveInput::new(label, &mut carved)` or use
-  `CarveInput::from_fn(label, closure)`, which carves when the input is read and reports an
-  error as the input's. A bare reader is not an input: each input has a label, which the
-  report and errors name. The options are setters on `Rebuild` (`recover_records`,
-  `validate_checksums`, `threads` and `ansi_codec`). The rendering that tells copies apart
-  is fixed. `.write_to(&OutputDir)` writes the logs and `rebuild-report.json`.
-  The default policy is `OnExisting::Fail`. Use `OnExisting::Replace` to replace readable
-  regular files whose identity can be checked, and `OutputDir::protect` for extra inputs.
-  To include the result in your own JSON, call `OutputDir::prepare_report` before scanning,
-  `.write_logs_to(&OutputDir)` for the logs and `PendingReport::write_json` at the end.
-  Disk output is available on native targets.
-  `.write_to_memory()` also works on WebAssembly and returns the files as
-  `MemoryFile { file_name, bytes }` with the report. All three return a `RebuildReport`, or a
-  `RebuildError` with its `kind` (`RebuildErrorKind`), the report of what was done, and, from
-  `write_to_memory`, the files that are complete (`files`). `RebuildReport` sums its inputs
-  with `records_lost()`, `duplicates()`, `unreadable_chunks()`, `unreadable_bytes()` and
-  `inputs_not_read()`. `InputReport::kind` is an `InputKind`: `Evtx { damaged_file_header }`
-  or `Carve { unreadable_bytes }`. A `MissingRange` has the fields
-  `first_id`, `last_id`, `count`, `previous` and `next`, and `ids()`. A `RebuiltLog` has
-  `name` and `generations`. With no inputs, a rebuild writes no logs and an empty report.
-
-- `evtx_dump --carve` (and `evtx::carve::CarvedEvtx`) also finds the chunks of logs that NTFS
-  compressed, as Windows often keeps `winevt\Logs`. Such a log is on disk as LZNT1 data, in
-  which a raw scan finds no chunks. Each chunk is decoded with the cluster size of its volume
-  (512 bytes to 4 KiB, found by trying each until the chunk's CRC32 matches), and is then
-  carved, deduplicated and parsed like any other, with `--recover-records` too. Raw carving is
-  as fast as before. `evtx_dump --carve -v` says which chunks were compressed, and
-  `CarvedEvtx::chunk_origins()` says where each chunk of the virtual file came from:
-  `ChunkOrigin::Carved` with a `CarvedChunk` (its offset, its extents, and for a compressed
-  chunk an `NtfsCompression` with how many compressed bytes it took and the cluster size), or
-  `ChunkOrigin::LoneRecords`. Unlike `chunk_offsets()`, it also lists the chunks of lone
-  records. A chunk whose records end in the first compression unit of
-  more than one cluster size keeps only what those decode the same (its first 4, 12 or 28 KiB),
-  and its cluster size is `None`: nothing shows which is right. When the bytes before a raw
-  chunk look like the start of compressed data, the chunk whose CRC32 matches is kept, then the
-  one with more whole records (a record is whole only with a time stamp that reads, among other
-  checks), then the chunk as it is if it has records that hold up past its first 4 KiB, and else
-  the decoded one. What chunks decode to is limited to 64 MiB plus 32 bytes for each byte of the
-  source, so that a crafted source can't make a carve take more than linear time; a volume of
-  compressed logs uses about 2 bytes for each of its own.
-  `scripts/make_ntfs_compressed_fixture.sh` builds the test data on an NTFS volume made with
-  `mkntfs` and `ntfs-3g`.
-- `evtx_dump --carve` and `CarvedEvtx` now also find records outside every carved chunk, such
-  as the records of a chunk whose header was overwritten. Before, they were skipped. Each one
-  is checked (its size and the copy of it at its end, a time between 1990 and 2100, and a body
-  that parses as one template instance), and an exact copy of a record found already, inside a
-  carved chunk or not, is dropped. Its template is taken from the record itself, from
-  elsewhere in its lost chunk (read from the image, with each name checked against its hash),
-  from a carved chunk or another such record, or from `--wevt-cache`, in that order. A record
-  whose template is found nowhere still comes out, with its ID and time, under a synthetic
-  template: `<Event><UnknownTemplate TemplateId="0x…"><Value0 Type="…">…</Value0>…`, one
-  element for each value, with the value's type. The records are written into new chunks that
-  the virtual file holds after the carved ones, so they come out after the records of the last
-  carved chunk, in every output format. When the oldest carved chunk (the one with the lowest
-  record ID, where the parser starts) is not the first one found, the records of the carved
-  chunks before it come out after the lone records. Records of a carved chunk past a byte of
-  it that can't be read, up to its free space, are found the same way, and use that chunk's
-  templates; its slack past that byte is not searched. A record with a byte in it that can't
-  be read is not taken. Neither the records nor their chunks are held in memory: a chunk is
-  written from the source when the parser reads it. What is held is a few hundred bytes for
-  each record, its templates, and each chunk's 512-byte header.
-- `CarveOptions` and `CarvedEvtx::with_options` choose what the scan looks for (`scan`:
-  `Scan::ChunksOnly`, `Scan::LoneRecords`, or `Scan::LoneRecordsAndManifests`, the default)
-  and lend a WEVT cache to find templates in (`wevt_cache(Arc<WevtCache>)`).
-  Template lookup uses a random hash key and checks the contents of each possible copy.
-  `CarvedEvtx::lone_records()` lists the records found, as
-  `LoneRecord`s: offset, size, record ID, time, the chunk of the virtual file that holds it
-  (`chunk`, `None` when it was too large for one), and for its template and each nested
-  template a `LoneTemplate`: `Defined` with the `DefinitionSite` where its definition was read
-  (in the record, in another lone record of its lost chunk, or in a carved chunk), `Matched`
-  with the `TemplateOrigin` of a template from elsewhere (a carved chunk, another lone record,
-  the WEVT cache or a manifest) and how it was matched (`MatchedBy::Guid` or
-  `MatchedBy::IdAndValueTypes`), or `Synthetic` for one built from the values.
-  `LoneRecord::has_synthetic_template` says whether any of its templates is synthetic.
-  `CarvedEvtx::lone_record_losses()` counts, by reason, the records found that the virtual file
-  does not give: too large for a chunk, unreadable or changed when read again from the source,
-  or with BinXML that could not be read. A BinXML value whose tokens can't be read counts as
-  BinXML that can't be read: its bytes name things by where they were in the record's lost
-  chunk, so written as they are into a new chunk they could render as something else.
-  The count includes losses both when planning the chunks and when writing them, once
-  per record. It is complete once the virtual file has been read.
-- `evtx_dump --carve` prints `Found N records outside the carved chunks` on standard error
-  when it writes any, and how many of them have a template that was not found. With `-v` it
-  prints one line for each, with its offset and the origin of its templates.
-  `--wevt-cache` is used to find their templates too.
-- `EvtxChunkHeader` derives `Clone`, and `ChunkFlags` derives `Clone`, `Copy`, `PartialEq` and
-  `Eq`.
-- `evtx_dump --carve` and `CarvedEvtx` also find the template manifests that the source holds
-  (the `WEVT_TEMPLATE` resource, which starts with `CRIM`, of each event provider's DLL or
-  EXE), and take the templates of records outside the carved chunks from them, after
-  `--wevt-cache`, by template GUID or by template ID and value types. A disk image with event
-  logs on it usually holds those binaries, so such records get their names with nothing to
-  supply: in a test image of a Security chunk without its first 4 KiB and the binaries of
-  `samples/dlls`, the event data of 69 of 72 records comes out named, where before it came out
-  as `Value0`, `Value1` and so on. A `CRIM` magic counts only when its header holds up, and a
-  manifest is read leniently: one cut short or damaged gives the templates that are still
-  whole. Each such magic is read, also one inside a manifest found before it, so that a
-  crafted or damaged header does not hide the manifests after it; the steps a manifest takes
-  are bounded by its bytes, and those of a block of the scan by the block's, with a warning
-  when they run out. A template is listed only when the source holds all of it and its BinXML
-  ends with its root element closed and the end-of-stream token, so that a template cut short
-  or zeroed at its end is not taken for one with fewer elements, and copies of a template that
-  do not read do not keep out one that does; templates from `--wevt-cache` for lone records
-  are checked the same way. Only the bytes outside carved chunks are searched, and
-  a binary that NTFS or WOF compressed is not decoded. Each manifest is listed while its block
-  of the source is in memory, on the thread that searches it for lone records; one that runs
-  past its block is read again after the scan. Each template is read during the scan to check
-  it, and again from the source when a record needs it. `TemplateOrigin::Manifest` says that a
-  template came from one, `CarvedEvtx::template_manifests()` lists those that list templates
-  (`CarvedManifest`: `offset`, the `size` that its header declares, and `template_count`), and
-  `CarveOptions::new().scan(Scan::LoneRecords)` turns the search off. `evtx_dump --carve`
-  prints `Found N template manifests (M templates) of event providers in …` when it finds any, and with `-v` a line for each. On a 517 MiB image with
-  2,000 manifests, 20 logs and 583 lone records, `--carve` takes 20 to 25% more CPU time than
-  without the search (about 296 against 248 ms), and 4 to 18% more wall time, the more the
-  busier the machine; on a 2 GiB image without manifests, the same wall time within noise and
-  10 to 15% more CPU time.
-- A lone record's template is looked for among up to 4 templates with its GUID from each kind
-  of source, tried in this order: carved chunks, other lone records, the WEVT cache, manifests.
-  Templates of one kind that can't be read do not keep out those of the next. Carved chunks
-  now come before other lone records, as documented: a carved chunk's definition is whole and
-  checked, while a lost chunk's is read from where a lone record says the chunk started.
+- `evtx_dump rebuild Security.evtx --carve disk.raw -o logs` combines records from
+  damaged logs and raw data into new EVTX files. List any number of logs, repeat
+  `--carve SOURCE`, or use `-` once for stdin. A carve searches for chunks, isolated
+  records and provider templates by default. Add `--recover-records` for slack.
+- Rebuild groups records by computer and channel, preserves record IDs and timestamps,
+  and separates conflicting runs of IDs into generations (`_gen2`, `_gen3`). Records
+  with no reliable log name go to `unknown-log.evtx`. The limit of 4,096 names rises
+  with the number of inputs to 16,384. The report counts records grouped under the
+  unknown log at this limit.
+- Rebuild writes one copy of events with the same log, ID, timestamp and rendered XML.
+  It can also identify a lone record missing its templates by matching its original
+  bytes to a complete record. The matching chunks must agree on the log, contents
+  and templates, including nested definitions. Ambiguous records stay separate.
+- `rebuild-report.json` lists completed files, missing IDs, where each log was found,
+  duplicates and losses by input. `--json` prints the same report on stdout. The
+  command exits with 0 on success, 3 after partial recovery, 1 on failure and 2 for
+  invalid arguments. Gaps in IDs alone do not change the exit status.
+- Rebuild writes and syncs each file under a temporary name before publishing it.
+  Pass `--overwrite` to replace matching outputs. Inputs and their hard links, the
+  template cache and unrelated files stay protected. Use a stable copy of each input.
+  If a chunk changes between reads, its checksum can prevent writing changed records.
+- `evtx::rebuild::Rebuild` accepts `EvtxInput` and `CarveInput`. Use `write_to_memory`
+  on any target, including WebAssembly. On native targets, `write_to` writes the logs
+  and report. Applications that need one combined report can use `write_logs_to`
+  with `OutputDir::prepare_report` and `PendingReport::write_json`. Errors include
+  the report and identify the files that were completed.
+- `evtx_dump --carve` and `CarvedEvtx` recover NTFS-compressed chunks and reassemble
+  fragments. A join requires a matching events checksum or, for chunks flagged as
+  having no checksum, consecutive IDs through the end of the records. Reassembled
+  chunks exclude slack. `CarvedEvtx::chunk_origins` and `-v` show the source extents.
+  The carver warns when a search reaches its byte or attempt limit.
+- The carver also recovers records outside chunks. It looks up their templates
+  in surviving bytes, other records, a `--wevt-cache` file and uncompressed provider
+  manifests in the source. An `UnknownTemplate` preserves values when names are lost.
+  `CarvedEvtx::lone_records`, `lone_record_losses` and `template_manifests` expose
+  the results. Rust callers can narrow the scan with `CarveOptions::scan`.
+- `--recover-records` and `ParserSettings::recover_records(true)` search full chunks
+  with a damaged signature at known positions in an EVTX file. The header error
+  remains visible. Rebuild counts the recovered records in `sources.slack`.
+  `--validate-checksums` skips these chunks.
+- `evtx_dump info LOG` accepts the path directly. `info -i LOG` still works.
+  `evtx_dump --overwrite` replaces the file named by `-f` without prompting.
+  The original `--no-confirm-overwrite` spelling still works.
+- `EvtxParser::from_file` accepts an open `File` positioned at its start. On Unix
+  the parser can read regular files in parallel.
+- Cache I/O, WEVT manifest parsing and rendering now work with default features
+  disabled. Enable `wevt_templates` for PE extraction and provider messages.
+  Only `evtx_dump` needs `glob`. `EvtxChunkHeader` and `ChunkFlags` implement
+  `Clone`, and `ChunkFlags` also implements `Copy`, `PartialEq` and `Eq`.
 
 ### Changed
 
@@ -300,60 +105,28 @@ and this project adheres to
 - `evtx_dump --separate-json-attributes` and the matching library setting now render
   simple templates directly in JSON. Records with ambiguous keys, arrays or complex
   nesting still use the record tree. The output and resource limits stay the same.
-
-- The chunks that `evtx_dump --carve` builds for records outside every chunk now also fill the
-  chunk's template table, pad each record to a multiple of 8 bytes, and leave the last 8 bytes of
-  the chunk free, as Windows does. The records they hold do not change. libevtx read some of the
-  records at the end of such a chunk as damaged before.
-
-- `evtx_dump --carve` (and `CarvedEvtx`) takes two chunks to be copies when their header and
-  records, up to the free space offset, are the same, whatever is in their slack after that.
-  It took them to be copies only when all 64 KiB were the same. Of two copies, the one of which
-  the source holds more is now kept, at the place of the first one found: a copy cut short in
-  its slack, by the end of the source or by the next chunk, gives way to a whole one. A copy cut
-  short in its records is still a chunk of its own. So a chunk that is in the source twice with
-  different slack is now carved once, with the slack of the copy found first.
-- `evtx_dump --carve` fails only when it finds no chunks and no records. Its message is now
-  `No EVTX chunks or records were found in …`. A record outside the carved chunks that is too
-  large to write with its templates is left out, said so on standard error, and counted as a
-  record that could not be read: the exit status is 3. So is one that could not be read again
-  from the input when its chunk was written, which it says after the output.
-- After a record of a chunk that can't be read, the parser looks for the next record by its
-  ID in the range the chunk header names. When that range is reversed (its first ID is after
-  its last), it now takes any ID, where before it found no more records in the chunk.
-- In a chunk whose header names a reversed ID range, the parser no longer ends its walk after
-  the first record whose ID is the header's last ID: it reads records on up to the chunk's
-  free space. Before, the records after that one were read only as stale records, with
-  `recover_records`.
-- The virtual file of `CarvedEvtx` has the chunks that hold these records after the
-  carved chunks, and its `len()` and the chunk count in its file header count them. Such a
-  chunk's header names an ID range whose first ID is above its last, so that the parser never
-  starts the log at it.
+- Carving compares chunks up to the start of slack, keeping the fuller copy.
+  A cut copy must match up to the break and on every whole record after it.
+  The virtual file appends chunks for lone records and includes them in its size
+  and header. These chunks include template tables and Windows record alignment.
+- `evtx_dump --carve` can succeed with only lone records. It reports records lost
+  during planning or writing once each and exits with 3 on partial recovery.
+- Rebuild uses automatic parallelism by default. `EvtxParser` still defaults to a
+  single thread. `num_threads(0)` selects the Rayon pool size when iteration starts.
 
 ### Fixed
 
-- Rebuild gives one warning per affected input with the number of records left out
-  by the generation or file limit. Its report still counts every lost record.
-- Rebuild counts chunks from the fixed 4,096-byte header boundary even if the header
-  gives the wrong size, and marks that header as damaged. It also reports a final
-  chunk cut off in its header if the complete `ElfChnk` signature is present.
-  A cut in free space after all the records still counts as a complete read.
-- Rebuild closes a file it opened as soon as a seek or length query fails. A batch
-  of unreadable files can no longer keep those handles open until the rebuild ends.
-  On the second read it closes the oldest reader before opening another, keeping
-  at most 64 inputs opened from paths or callbacks open at once.
-- `evtx_dump` rejects inputs and options before `rebuild` instead of silently ignoring
-  them. The command exits with status 2 before creating the output directory.
-- A fatal error now marks both `RebuildError::report` and the saved `rebuild-report.json`
-  as incomplete even when the rebuild stopped before it could count any losses.
-  `RebuildReport::error` includes the cause, even for a rebuild into memory or a failure
-  to write the report. The command still exits with 1.
-- `Rebuild::new()` and `Rebuild::default()` now use the same automatic parallelism as
-  `.threads(0)`. `EvtxParser` still defaults to one thread. Explicitly setting
-  `.num_threads(0)` selects automatic parallelism while iterating.
-- Inside Rayon, `EvtxParser`, `CarvedEvtx` and `Rebuild` now parse chunks on the
-  calling worker. Concurrent readers can finish even when they occupy every worker
-  in the pool. The `multithreading` feature now requires Rayon 1.7 or later.
+- `evtx_dump` rejects input paths and options before a subcommand that would
+  otherwise ignore them. Put the subcommand first.
+- Rebuild reads chunks at fixed offsets even if the file header gives the wrong
+  size. It reports a cut-off chunk header when the full signature survives.
+  Losing only the unused space after the records does not count as lost data.
+- Inside Rayon, `EvtxParser`, `CarvedEvtx` and `Rebuild` parse on the calling worker
+  so concurrent readers cannot block the entire pool. The `multithreading` feature
+  now requires Rayon 1.7 or later.
+- Damaged sizes and template offsets can no longer wrap on 32-bit targets.
+  For a reversed ID range the parser now resynchronizes without an ID restriction
+  and continues to the end of the records.
 - With `recover_records` enabled, the record iterators now look for records inside a
   recovered record that failed to render, as `evtx_dump` and rebuild already do. They
   also resume scanning after a failed string or JSON conversion or an error from a

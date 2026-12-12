@@ -2344,7 +2344,7 @@ fn read_error(err: EvtxError) -> io::Error {
 }
 
 impl ChunkCache {
-    /// A cache that holds the chunks `seeds` until they are replaced.
+    /// Start with the lone-record chunks kept from the first read.
     fn new(slots: Vec<CachedChunk>) -> Self {
         let by_place = slots
             .iter()
