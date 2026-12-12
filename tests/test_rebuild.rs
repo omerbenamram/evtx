@@ -921,7 +921,7 @@ fn many_copies_of_one_record_id_are_bounded() {
         let source = dir.path().join("image.bin");
         std::fs::write(&source, &image).unwrap();
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_evtx_dump"))
-            .args(["rebuild", "-v", "--carve"])
+            .args(["rebuild", "-v", "--from-raw"])
             .arg(source)
             .arg("-o")
             .arg(dir.path().join("logs"))

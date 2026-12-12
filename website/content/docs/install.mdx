@@ -17,6 +17,18 @@ cargo install evtx   # installs evtx_dump
 cargo install mft    # installs mft_dump
 ```
 
+### Disk image recovery
+
+<Callout title="Not in a release yet" type="warn">
+Until the next release, install `evtx-recover` from the `mft` repository with Cargo. It is a separate command from `mft_dump` and `evtx_dump`.
+</Callout>
+
+```bash
+cargo install --git https://github.com/omerbenamram/mft evtx-recover
+```
+
+[Recover event logs from a disk image](/docs/guides/deleted-events#recover-logs-from-a-disk-image).
+
 ## Python
 
 ```bash

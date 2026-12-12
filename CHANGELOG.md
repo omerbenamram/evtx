@@ -10,10 +10,12 @@ and this project adheres to
 
 ### Added
 
-- `evtx_dump rebuild Security.evtx --carve disk.raw -o logs` combines records from
-  damaged logs and raw data into new EVTX files. List any number of logs, repeat
-  `--carve SOURCE`, or use `-` once for stdin. A carve searches for chunks, isolated
-  records and provider templates by default. Add `--recover-records` for slack.
+- `evtx_dump rebuild --from-log Security.evtx --from-raw disk.raw -o logs` combines
+  records from damaged logs and raw data into new EVTX files. Use `--from-log FILE`
+  for each EVTX file and `--from-raw SOURCE` for each raw source. You can repeat
+  either option, combine them and use `-` once for stdin. Rebuild scans raw data
+  for chunks, isolated records and provider templates by default. Add
+  `--recover-records` for slack.
 - Rebuild reads chunks at fixed offsets even if the file header gives the wrong
   size. It reports a cut-off chunk header when the full signature survives.
   Losing only the unused space after the records does not count as lost data.

@@ -760,6 +760,70 @@ fn run_rebuild<S: AsRef<std::ffi::OsStr>>(out: &std::path::Path, args: &[S]) -> 
 }
 
 #[test]
+fn rebuild_requires_a_named_option_for_each_input() {
+    let d = tempdir().unwrap();
+    let out = d.path().join("logs");
+    let no_args = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+        .arg("rebuild")
+        .output()
+        .unwrap();
+    assert_eq!(no_args.status.code(), Some(2));
+    let no_inputs = run_rebuild::<&str>(&out, &[]);
+    assert_eq!(no_inputs.status, Some(2), "{}", no_inputs.stderr);
+    assert!(no_inputs.stderr.contains("--from-log"));
+    assert!(no_inputs.stderr.contains("--from-raw"));
+    assert!(!out.exists());
+
+    for args in [
+        &["Security.evtx"][..],
+        &["--carve", "disk.raw"],
+        &["--from-log", "Security.evtx", "--carve", "disk.raw"],
+        &["--from-log", "Security.evtx", "System.evtx"],
+        &["--from-raw", "disk.raw", "memory.raw"],
+        &["--from-log"],
+        &["--from-raw"],
+    ] {
+        let run = run_rebuild(&out, args);
+        assert_eq!(run.status, Some(2), "{args:?}: {}", run.stderr);
+        assert!(!out.exists(), "{args:?}");
+    }
+}
+
+#[test]
+fn rebuild_accepts_repeated_and_mixed_log_and_raw_inputs() {
+    let d = tempdir().unwrap();
+    let first = samples_dir().join("new-user-security.evtx");
+    let second = samples_dir().join("post-Security.evtx");
+    let run = run_rebuild(
+        d.path(),
+        &[
+            "--from-raw".as_ref(),
+            first.as_os_str(),
+            "--from-log".as_ref(),
+            first.as_os_str(),
+            "--from-raw".as_ref(),
+            second.as_os_str(),
+            "--from-log".as_ref(),
+            second.as_os_str(),
+        ],
+    );
+    assert_eq!(run.status, Some(0), "{}", run.stderr);
+    let report = run.report.unwrap();
+    let inputs = report["inputs"].as_array().unwrap();
+    assert_eq!(inputs.len(), 4, "{report}");
+    for path in [first, second] {
+        for kind in ["evtx", "carve"] {
+            assert!(
+                inputs.iter().any(|input| {
+                    input["kind"] == kind && input["label"] == path.to_str().unwrap()
+                }),
+                "{report}"
+            );
+        }
+    }
+}
+
+#[test]
 fn rebuild_json_matches_the_saved_report_on_complete_partial_and_failed_runs() {
     let log = samples_dir().join("new-user-security.evtx");
     for expected in [0, 3, 1] {
@@ -768,14 +832,15 @@ fn rebuild_json_matches_the_saved_report_on_complete_partial_and_failed_runs() {
         let mut args = vec![
             "--json".as_ref(),
             "-v".as_ref(),
+            "--from-log".as_ref(),
             log.as_os_str(),
-            "--carve".as_ref(),
+            "--from-raw".as_ref(),
             log.as_os_str(),
-            "--carve".as_ref(),
+            "--from-raw".as_ref(),
             log.as_os_str(),
         ];
         match expected {
-            3 => args.push(missing.as_os_str()),
+            3 => args.extend(["--from-log".as_ref(), missing.as_os_str()]),
             1 => std::fs::create_dir(d.path().join("Security_IE8Win7.evtx")).unwrap(),
             _ => {}
         }
@@ -813,7 +878,10 @@ fn rebuild_json_reports_the_current_error_when_the_disk_report_cannot_be_replace
     )
     .unwrap();
     let log = samples_dir().join("new-user-security.evtx");
-    let run = run_rebuild(d.path(), &["--json".as_ref(), log.as_os_str()]);
+    let run = run_rebuild(
+        d.path(),
+        &["--json".as_ref(), "--from-log".as_ref(), log.as_os_str()],
+    );
     assert_eq!(run.status, Some(1), "{}", run.stderr);
     assert_eq!(run.report.unwrap()["previous"], true);
     let report: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
@@ -837,7 +905,7 @@ fn rebuild_json_reports_a_bad_cache_before_changing_the_output() {
         &out,
         &[
             "--json".as_ref(),
-            "--carve".as_ref(),
+            "--from-raw".as_ref(),
             log.as_os_str(),
             "--wevt-cache".as_ref(),
             cache.as_os_str(),
@@ -858,12 +926,12 @@ fn rebuild_json_reports_a_bad_cache_before_changing_the_output() {
 #[test]
 fn rebuild_reads_stdin_only_once_as_a_log_or_a_raw_source() {
     let log = samples_dir().join("new-user-security.evtx");
-    for args in [&["-"][..], &["--carve", "-"]] {
+    for option in ["--from-log", "--from-raw"] {
         let d = tempdir().unwrap();
         let run = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
             .args(["rebuild", "--json", "-o"])
             .arg(d.path())
-            .args(args)
+            .args([option, "-"])
             .stdin(File::open(&log).unwrap())
             .output()
             .unwrap();
@@ -877,9 +945,16 @@ fn rebuild_reads_stdin_only_once_as_a_log_or_a_raw_source() {
         assert!(d.path().join("Security_IE8Win7.evtx").is_file());
     }
     let d = tempdir().unwrap();
-    let repeated = run_rebuild(d.path(), &["-", "--carve", "-"]);
-    assert_eq!(repeated.status, Some(2));
-    assert!(repeated.stderr.contains("stdin"));
+    for args in [
+        ["--from-log", "-", "--from-raw", "-"],
+        ["--from-log", "-", "--from-log", "-"],
+        ["--from-raw", "-", "--from-raw", "/dev/stdin"],
+    ] {
+        let repeated = run_rebuild(d.path(), &args);
+        assert_eq!(repeated.status, Some(2), "{args:?}");
+        assert!(repeated.stderr.contains("stdin"), "{}", repeated.stderr);
+        assert!(repeated.report.is_none());
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -889,6 +964,7 @@ fn rebuild_fails_on_full_stdout_even_for_a_partial_run() {
     let result = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
         .args(["rebuild", "--json", "-o"])
         .arg(d.path())
+        .arg("--from-log")
         .arg(d.path().join("missing.evtx"))
         .stdout(File::options().write(true).open("/dev/full").unwrap())
         .output()
@@ -917,7 +993,7 @@ fn it_rebuilds_the_logs_of_a_carve_into_a_directory() {
     std::fs::write(&image_path, &image).unwrap();
     let out = d.path().join("logs");
     let rebuild = |extra: &[&str]| {
-        let mut args = vec!["--carve", image_path.to_str().unwrap()];
+        let mut args = vec!["--from-raw", image_path.to_str().unwrap()];
         args.extend_from_slice(extra);
         run_rebuild(&out, &args)
     };
@@ -1024,8 +1100,8 @@ fn it_rebuilds_the_logs_of_a_carve_into_a_directory() {
 
 #[test]
 fn a_rebuild_that_leaves_records_out_says_so_in_its_report_and_exit_status() {
-    // The `--carve` of an image with a damaged chunk: the records it could not read are left
-    // out, the report says so, and the exit status matches it.
+    // Scanning an image with a damaged chunk leaves unreadable records out.
+    // The report and exit status should agree about the loss.
     let d = tempdir().unwrap();
     let mut log = std::fs::read(samples_dir().join("security.evtx")).unwrap();
     // Damage a record header in the first chunk past its CRC32s: the parser cannot read it.
@@ -1036,7 +1112,7 @@ fn a_rebuild_that_leaves_records_out_says_so_in_its_report_and_exit_status() {
     let image_path = d.path().join("image.bin");
     std::fs::write(&image_path, &image).unwrap();
     let out = d.path().join("logs");
-    let run = run_rebuild(&out, &["--carve".as_ref(), image_path.as_os_str()]);
+    let run = run_rebuild(&out, &["--from-raw".as_ref(), image_path.as_os_str()]);
     let report = run.report.unwrap();
     assert_eq!(report["incomplete"], true, "{report}");
     assert!(report["records_lost"].as_u64().unwrap() > 0, "{report}");
@@ -1051,17 +1127,19 @@ fn a_rebuild_that_leaves_records_out_says_so_in_its_report_and_exit_status() {
 }
 
 #[test]
-fn a_wevt_cache_needs_a_carve_to_rebuild() {
+fn rebuild_requires_a_raw_source_for_a_wevt_cache() {
     let d = tempdir().unwrap();
     let run = run_rebuild(
         &d.path().join("logs"),
         &[
             "--wevt-cache".as_ref(),
             d.path().join("cache").as_os_str(),
+            "--from-log".as_ref(),
             samples_dir().join("post-Security.evtx").as_os_str(),
         ],
     );
     assert_eq!(run.status, Some(2), "{}", run.stderr);
+    assert!(run.stderr.contains("--from-raw"), "{}", run.stderr);
     assert!(!d.path().join("logs").exists());
 }
 
@@ -1069,7 +1147,8 @@ fn a_wevt_cache_needs_a_carve_to_rebuild() {
 fn it_rebuilds_a_log_file() {
     let d = tempdir().unwrap();
     let out = d.path().join("logs");
-    let run = run_rebuild(&out, &[samples_dir().join("post-Security.evtx")]);
+    let log = samples_dir().join("post-Security.evtx");
+    let run = run_rebuild(&out, &["--from-log".as_ref(), log.as_os_str()]);
     assert_eq!(run.status, Some(0), "{}", run.stderr);
     let (_, rebuilt_a, _) = dump_jsonl(&[out.join("Security_37L4247F27-25.evtx").as_os_str()]);
     let (_, rebuilt_b, _) = dump_jsonl(&[out.join("Security_John-PC.evtx").as_os_str()]);
@@ -1093,9 +1172,11 @@ fn it_rebuilds_log_files_and_a_carve_together() {
     let run = run_rebuild(
         &out,
         &[
+            "--from-log".as_ref(),
             log.as_os_str(),
+            "--from-log".as_ref(),
             missing.as_os_str(),
-            "--carve".as_ref(),
+            "--from-raw".as_ref(),
             image_path.as_os_str(),
         ],
     );
@@ -1136,9 +1217,11 @@ fn a_rebuild_reports_an_input_that_is_not_a_log_and_a_carve_source_that_is_missi
     let run = run_rebuild(
         &out,
         &[
+            "--from-log".as_ref(),
             notes.as_os_str(),
+            "--from-log".as_ref(),
             samples_dir().join("post-Security.evtx").as_os_str(),
-            "--carve".as_ref(),
+            "--from-raw".as_ref(),
             d.path().join("missing.raw").as_os_str(),
         ],
     );
@@ -1162,20 +1245,21 @@ fn rebuild_refuses_inputs_and_options_that_would_be_ignored() {
         &["--events", "7", "rebuild"],
         &[
             "rebuild",
-            "--carve",
+            "--from-raw",
             "samples/security.evtx",
             "--scan",
             "chunks",
         ],
         &[
             "rebuild",
-            "--carve",
+            "--from-raw",
             "samples/security.evtx",
             "--chunk-provenance",
         ],
     ] {
         let output = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
             .args(args)
+            .arg("--from-log")
             .arg(regular_sample())
             .arg("-o")
             .arg(&out)
@@ -1193,18 +1277,26 @@ fn rebuild_replaces_only_conflicting_outputs_and_only_when_requested() {
     let unrelated = out.join(".DS_Store");
     std::fs::write(&unrelated, b"untouched").unwrap();
     let log = samples_dir().join("new-user-security.evtx");
-    let first = run_rebuild(out, &[&log]);
+    let args = ["--from-log".as_ref(), log.as_os_str()];
+    let first = run_rebuild(out, &args);
     assert_eq!(first.status, Some(0), "{}", first.stderr);
     let file = out.join("Security_IE8Win7.evtx");
     let expected = std::fs::read(&file).unwrap();
     std::fs::remove_file(out.join("rebuild-report.json")).unwrap();
     std::fs::write(&file, b"previous log").unwrap();
 
-    let refused = run_rebuild(out, &[&log]);
+    let refused = run_rebuild(out, &args);
     assert_eq!(refused.status, Some(1), "{}", refused.stderr);
     assert!(refused.stderr.contains("Security_IE8Win7.evtx"));
     assert_eq!(std::fs::read(&file).unwrap(), b"previous log");
-    let replaced = run_rebuild(out, &["--overwrite".as_ref(), log.as_os_str()]);
+    let replaced = run_rebuild(
+        out,
+        &[
+            "--overwrite".as_ref(),
+            "--from-log".as_ref(),
+            log.as_os_str(),
+        ],
+    );
     assert_eq!(replaced.status, Some(0), "{}", replaced.stderr);
     assert_eq!(std::fs::read(&file).unwrap(), expected);
     assert_eq!(std::fs::read(unrelated).unwrap(), b"untouched");
@@ -1216,16 +1308,12 @@ fn rebuild_never_overwrites_an_input_alias() {
     let log = d.path().join("source.evtx");
     let bytes = sample("new-user-security.evtx");
     std::fs::write(&log, &bytes).unwrap();
-    for carve in [false, true] {
-        let out = d.path().join(if carve { "carve" } else { "evtx" });
+    for option in ["--from-log", "--from-raw"] {
+        let out = d.path().join(option);
         std::fs::create_dir(&out).unwrap();
         let alias = out.join("Security_IE8Win7.evtx");
         std::fs::hard_link(&log, &alias).unwrap();
-        let mut args = vec!["--overwrite".as_ref()];
-        if carve {
-            args.push("--carve".as_ref());
-        }
-        args.push(log.as_os_str());
+        let args = ["--overwrite".as_ref(), option.as_ref(), log.as_os_str()];
         let run = run_rebuild(&out, &args);
         assert_eq!(run.status, Some(1), "{}", run.stderr);
         assert_eq!(std::fs::read(&alias).unwrap(), bytes);
@@ -1244,7 +1332,7 @@ fn rebuild_never_overwrites_an_input_alias() {
         &out,
         &[
             "--overwrite".as_ref(),
-            "--carve".as_ref(),
+            "--from-raw".as_ref(),
             log.as_os_str(),
             "--wevt-cache".as_ref(),
             cache.as_os_str(),
@@ -1281,6 +1369,7 @@ fn dump_and_rebuild_report_a_damaged_chunk_even_after_recovery() {
         );
 
         let out = tempdir().unwrap();
+        args.insert(0, "--from-log".as_ref());
         let run = run_rebuild(out.path(), &args);
         assert_eq!(run.status, Some(3), "{}", run.stderr);
         let report = run.report.unwrap();
@@ -1302,6 +1391,7 @@ fn dump_and_rebuild_only_read_chunk_slack_when_requested() {
         let expected = if recover { 2 } else { 0 };
         assert_eq!(stdout.lines().count(), expected);
         let d = tempdir().unwrap();
+        args.insert(0, "--from-log".as_ref());
         let run = run_rebuild(d.path(), &args);
         assert_eq!(run.status, Some(0), "{}", run.stderr);
         assert_eq!(run.report.unwrap()["inputs"][0]["written"], expected);

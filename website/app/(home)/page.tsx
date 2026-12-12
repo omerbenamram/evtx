@@ -22,12 +22,11 @@ const paths = [
   },
 ];
 
-const session = `$ evtx_dump -o jsonl Security.evtx > security.jsonl
-$ jq -r 'select(.Event.System.EventID == 4720) | .Event
-    | [.System.TimeCreated["#attributes"].SystemTime,
-       .EventData.SubjectUserName, "created", .EventData.TargetUserName] | @tsv' security.jsonl
-2016-07-08T18:15:23.3980262Z\tWIN-03DLIIOFRRA$\tcreated\tfsir
-2016-07-08T22:23:19.2919383Z\tfsir\tcreated\tarchir`;
+const eventLogs = [
+  ['Event log', 'Parsed events', 'evtx_dump Security.evtx', '/docs/cli/evtx-dump'],
+  ['Raw bytes', 'Recovered events', 'evtx_dump --carve disk.raw', '/docs/guides/deleted-events#no-log-file---carve'],
+  ['Disk image', 'Reconstructed logs', 'evtx-recover disk.E01 -o logs', '/docs/guides/deleted-events#recover-logs-from-a-disk-image'],
+];
 
 export default function HomePage() {
   return (
@@ -37,14 +36,38 @@ export default function HomePage() {
           Read Windows event logs and NTFS metadata, on any OS.
         </h1>
         <p className="max-w-2xl text-lg text-fd-muted-foreground">
-          <code>evtx_dump</code> and <code>mft_dump</code> turn <code>.evtx</code> logs, the{' '}
-          <code>$MFT</code>, the change journal and other NTFS files into JSON, CSV or XML. The
-          same parsers are Python packages and Rust crates. A 30 MB Security log takes a fraction
-          of a second.
+          Read a log, search raw bytes for surviving events or reconstruct logs from a disk image.
+          Use <code>mft_dump</code> for the <code>$MFT</code>, change journal and other NTFS files.
+          The parsers are also available in Python and Rust.
         </p>
-        <pre className="overflow-x-auto rounded-xl border bg-fd-card p-4 font-mono text-xs leading-relaxed">
-          <code>{session}</code>
-        </pre>
+        <div className="rounded-xl border bg-fd-card">
+          <table className="w-full text-left text-sm" aria-label="Windows event log commands">
+            <thead className="text-fd-muted-foreground">
+              <tr className="max-sm:grid max-sm:grid-cols-2">
+                <th scope="col" className="p-3">What I have</th>
+                <th scope="col" className="p-3">What I want</th>
+                <th scope="col" className="p-3 max-sm:sr-only">Command</th>
+              </tr>
+            </thead>
+            <tbody>
+              {eventLogs.map(([input, goal, command, href]) => (
+                <tr key={input} className="border-t max-sm:grid max-sm:grid-cols-2">
+                  <td className="p-3">{input}</td>
+                  <td className="p-3">
+                    <Link href={href} className="underline underline-offset-4">{goal}</Link>
+                  </td>
+                  <td className="p-3 max-sm:col-span-2 max-sm:pt-0"><code className="select-all">{command}</code></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <p className="text-sm text-fd-muted-foreground">
+          <Link href="/docs/install#disk-image-recovery" className="underline">
+            Install <code>evtx-recover</code> from source
+          </Link>{' '}
+          to read disk images. It is separate from <code>evtx_dump</code>.
+        </p>
         <div className="flex flex-wrap gap-3">
           <Link
             href="/docs"
