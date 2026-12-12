@@ -56,7 +56,12 @@ and this project adheres to
   generation none of whose records can be written has no file and no number, and the report
   counts it. A copy of a record (same log, ID and time, rendering the same, as a 64-bit hash
   of the rendering under a key chosen for each run says) is written once, from the most
-  certain place it was found, across all inputs; records with the same ID and other contents
+  certain place it was found, across all inputs. A lone record missing template definitions
+  can also match a record in a complete chunk by its exact original bytes. All matching
+  chunks must agree on the log, rendering and every template, including nested definitions
+  and any the carve recovered. This comparison covers records without a known chunk and
+  with at most 16 template instances. Above 16,384 such records or 8 MiB of them the rebuild
+  uses only the usual rendered comparison. Records with the same ID and other contents
   are all kept. Which copy is kept, which generation each record goes on, and so every byte
   written, depend only on the inputs and options: two runs write the same files. When two
   logs would have the same file name, the second gets `~2` once, before `_gen` and `_part`, in
@@ -96,9 +101,11 @@ and this project adheres to
   `--wevt-cache` with `--carve`. `--validate-checksums` skips the chunks of EVTX inputs and
   carves whose CRC32s do not match, but not the chunks that a carve writes for lone records,
   whose CRC32s are the carve's own; `evtx_dump --carve --validate-checksums` does the same.
-  Each new file's name is reserved first by creating an empty file. The command writes
-  a temporary file in `DIR` and renames it when it is complete. It never replaces
-  an input, a carve source or the WEVT cache. A run that stops on an error leaves no file that
+  Each file is written and synced under a temporary name ending in `.partial` in `DIR`.
+  Its final name appears only once the file is complete. A new output never replaces a
+  file that appeared during the write. When replacing an existing file, the rebuild checks
+  its identity again before renaming. It never replaces a symbolic link, special file,
+  input, carve source or WEVT cache. A run that stops on an error leaves no file that
   passes for a log, and still writes the report, with the error and the files completed; a
   run into a directory whose report may not be replaced fails before it reads anything. It
   reads each input twice and keeps an index of 48 bytes for each record and up to 512 chunks of
@@ -119,7 +126,8 @@ and this project adheres to
   `OutputDir::protect` names more files never to replace, and `OutputDir::write_json` writes
   another JSON file the same way). Applications that include the report in their own JSON
   can check their report name with `OutputDir::check_destination` and use `.write_logs_to(&OutputDir)`
-  to write just the logs. `.write_to_memory()` returns the files as
+  to write just the logs. Disk output is available on native targets.
+  `.write_to_memory()` also works on WebAssembly and returns the files as
   `MemoryFile { file_name, bytes }` with the report. All three return a `RebuildReport`, or a
   `RebuildError` with its `kind` (`RebuildErrorKind`), the report of what was done, and, from
   `write_to_memory`, the files that are complete (`files`). `RebuildReport` sums its inputs
@@ -314,7 +322,7 @@ and this project adheres to
   to write the report. The command still exits with 1.
 - `Rebuild::new()` and `Rebuild::default()` now use the same automatic parallelism as
   `.threads(0)`. `EvtxParser` still defaults to one thread. Explicitly setting
-  `.num_threads(0)` selects automatic parallelism when iteration starts.
+  `.num_threads(0)` selects automatic parallelism while iterating.
 - Inside Rayon, `EvtxParser`, `CarvedEvtx` and `Rebuild` now parse chunks on the
   calling worker. Concurrent readers can finish even when they occupy every worker
   in the pool. The `multithreading` feature now requires Rayon 1.7 or later.

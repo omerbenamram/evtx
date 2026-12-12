@@ -887,7 +887,7 @@ struct Added {
 /// and the names and template definitions it holds, with their offsets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Footprint {
-    size: u32,
+    pub(crate) size: u32,
     names: Box<[(Name, u32)]>,
     templates: Box<[(usize, u32)]>,
 }

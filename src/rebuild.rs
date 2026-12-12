@@ -5,8 +5,8 @@
 //! [`Rebuild`] takes one or more inputs: EVTX files, which can be damaged ([`EvtxInput`]), and
 //! carves ([`CarveInput`]). It reads every record that the parser yields from them, sorts the
 //! records into the logs that they name, drops copies, and writes each log as EVTX files that
-//! Event Viewer and other EVTX tools open. The files go into a directory
-//! ([`Rebuild::write_to`]) or into memory ([`Rebuild::write_to_memory`]).
+//! Event Viewer and other EVTX tools open. The files go into memory
+//! ([`Rebuild::write_to_memory`]) or, on native targets, a directory ([`Rebuild::write_to`]).
 //!
 //! # Logs, generations and files
 //!
@@ -34,6 +34,12 @@
 //!   lone record. Among equals, the copy from the earliest input and chunk is written.
 //!   [`InputReport::duplicates`] counts the copies dropped, and [`RebuiltFile::found_in`]
 //!   counts the written records by the kinds of input that held a copy.
+//! - A lone record with no known chunk and a synthetic template can also be an exact copy
+//!   of a record in a complete chunk. The rebuild checks the original bytes and requires
+//!   all copies in chunks to agree on the log, rendering and every template, including
+//!   nested templates and any the carve recovered. It compares up to 16 templates per
+//!   record. If more than 16,384 eligible records or 8 MiB of them need comparison, the
+//!   rebuild uses only the usual rendered comparison.
 //!
 //! # File contents
 //!
@@ -63,10 +69,10 @@
 //!
 //! # Writing to a directory
 //!
-//! [`Rebuild::write_to`] reserves the name of each file, writes the file under a temporary
-//! name in the same directory, `<name>.<random>.partial`, and renames it over the reserved
-//! name once it is complete (see [`OutputDir`]). It writes a report, [`REPORT_FILE_NAME`],
-//! whether the rebuild succeeds or fails. After a failure, the report contains the error and
+//! [`Rebuild::write_to`] writes each file under a temporary name in the same directory
+//! and gives it its final name only when complete (see [`OutputDir`]).
+//! It writes a report, [`REPORT_FILE_NAME`], whether the rebuild succeeds or fails.
+//! After a failure, the report contains the error and
 //! lists only the files that are complete. Use [`Rebuild::write_logs_to`] to include that
 //! report in an application's own report instead.
 //!
@@ -96,7 +102,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::num::NonZeroU32;
 use std::ops::{BitOr, BitOrAssign, RangeInclusive};
 use std::path::{Path, PathBuf};
@@ -108,7 +114,8 @@ use crate::binxml::compiled::ChunkBudget;
 use crate::binxml::ir::{RecordContent, ValidatedValue};
 use crate::binxml::value_variant::BinXmlValue;
 use crate::carve::{
-    CarvedEvtx, ChunkOrigin, ChunkRead, LeftOutRecords, LoneLoss, LoneRecordLosses,
+    CarvedEvtx, ChunkOrigin, ChunkRead, IsolatedRecord, LeftOutRecords, LoneLoss, LoneRecordLosses,
+    RecordKey,
 };
 use crate::err::{ChunkError, EvtxError, Result as EvtxResult};
 use crate::evtx_chunk::EvtxChunkData;
@@ -145,6 +152,9 @@ const OPEN_INPUTS: usize = 64;
 /// chunk's records need far less: this bounds what records that could not be written leave
 /// behind.
 const MAX_CHUNK_CONTEXT: usize = 16 << 20;
+/// The isolated records a rebuild can compare with whole chunks across inputs.
+const MAX_ISOLATED_RECORDS: usize = 16_384;
+const MAX_ISOLATED_BYTES: usize = 8 << 20;
 /// A `Computer` or `Channel` longer than this, in characters, is not a name that Windows
 /// writes: the record's log is taken to be unknown.
 const MAX_NAME_LEN: usize = 1024;
@@ -156,8 +166,10 @@ const MAX_CHANNEL_PART: usize = 128;
 /// many others go to the unknown log, and [`RebuiltLog::past_log_limit`] counts them.
 pub const MAX_LOGS: usize = 4096;
 
-/// The name of the report that [`Rebuild::write_to`] writes into its directory.
-pub const REPORT_FILE_NAME: &str = "rebuild-report.json";
+#[cfg(not(target_arch = "wasm32"))]
+mod output;
+#[cfg(not(target_arch = "wasm32"))]
+pub use output::{OnExisting, OutputDir, REPORT_FILE_NAME};
 
 /// Where a record that went into a rebuilt file was found. Of the copies of one record, the
 /// one found in the first of these is written.
@@ -718,94 +730,6 @@ pub enum RebuildErrorKind {
     TooManyInputs,
 }
 
-/// What to do when an output file already exists.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum OnExisting {
-    /// Fail, and leave the file as it was.
-    #[default]
-    Fail,
-    /// Replace the file, unless it is one that [`OutputDir::protect`] names.
-    Replace,
-}
-
-/// A directory to write rebuilt files into, and what may happen to the files there.
-///
-/// Each file is written in three steps. First, its name is reserved. With
-/// [`OnExisting::Fail`], an empty file is created under the name, which fails if the name is
-/// taken, in one step on every file system. With [`OnExisting::Replace`], an empty file is
-/// created unless a file is there. Then the file is written under a temporary name in the
-/// directory, `<name>.<random>.partial`. Last, that file is renamed over the reserved name,
-/// which replaces it in one step on Unix and Windows. A file that fails before then is
-/// removed, with its reservation. If the process is killed mid-write, the `.partial` file
-/// remains, and the final name holds either an empty file or the old file, never a partly
-/// written log.
-#[derive(Debug, Clone)]
-pub struct OutputDir {
-    path: PathBuf,
-    on_existing: OnExisting,
-    protected: Vec<PathBuf>,
-}
-
-impl OutputDir {
-    /// Creates a description of the directory at `path`. The directory is created when the
-    /// first file is written if it does not exist. Existing files are not replaced
-    /// ([`OnExisting::Fail`]).
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        OutputDir {
-            path: path.into(),
-            on_existing: OnExisting::Fail,
-            protected: Vec::new(),
-        }
-    }
-
-    /// Sets what to do when an output file already exists.
-    pub fn on_existing(mut self, on_existing: OnExisting) -> Self {
-        self.on_existing = on_existing;
-        self
-    }
-
-    /// Adds files that are never replaced, under any of their names (a hard link, another
-    /// spelling), such as the source of a carve. The files of inputs created with
-    /// [`EvtxInput::from_path`] are protected without this.
-    pub fn protect<P: Into<PathBuf>>(mut self, paths: impl IntoIterator<Item = P>) -> Self {
-        self.protected.extend(paths.into_iter().map(Into::into));
-        self
-    }
-
-    /// Returns the directory's path.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Checks for a name conflict before reading inputs for [`Rebuild::write_logs_to`].
-    /// This neither creates the directory nor reserves the name. [`Self::write_json`]
-    /// checks again when writing the file.
-    ///
-    /// # Errors
-    ///
-    /// Fails if `name` is not a single file name, the destination cannot be checked, or
-    /// an existing file may not be replaced.
-    pub fn check_destination(&self, name: &str) -> io::Result<()> {
-        Publisher::new(self, &[]).check_destination(name).map(drop)
-    }
-
-    /// Writes `value` as JSON into the file `name` in the directory, as the rebuilt files are
-    /// written: under the same policy for existing files, never over a protected file, and
-    /// renamed into place once complete. Returns the file's path.
-    ///
-    /// # Errors
-    ///
-    /// Fails if `name` is not a single file name, if the file exists and may not be replaced,
-    /// or if it cannot be written.
-    pub fn write_json(&self, name: &str, value: &impl Serialize) -> io::Result<PathBuf> {
-        std::fs::create_dir_all(&self.path)?;
-        let mut publisher = Publisher::new(self, &[]);
-        let file = publisher.begin(name)?;
-        publisher.write_json(file, value)
-    }
-}
-
 /// An EVTX file used as a rebuild input: a path, an open reader, or a closure that opens it.
 ///
 /// An input created from a path or a closure is opened when the rebuild reads it, and closed
@@ -952,7 +876,7 @@ impl<'a> CarveInput<'a> {
     ) -> Self {
         CarveInput {
             label: label.into(),
-            carve: CarveSlot::Open(Box::new(carved)),
+            carve: CarveSlot::Borrowed(carved),
         }
     }
 
@@ -999,6 +923,7 @@ impl<'a> CarveInput<'a> {
     fn carve(&mut self) -> Option<&mut (dyn Carve + 'a)> {
         match &mut self.carve {
             CarveSlot::Open(carve) => Some(&mut **carve),
+            CarveSlot::Borrowed(carve) => Some(*carve),
             CarveSlot::Pending(_) | CarveSlot::Failed => None,
         }
     }
@@ -1009,12 +934,19 @@ enum CarveSlot<'a> {
     /// Not created yet.
     Pending(CarveFn<'a>),
     Open(Box<dyn Carve + 'a>),
+    Borrowed(&'a mut (dyn Carve + 'a)),
     /// Its closure failed.
     Failed,
 }
 
 /// What the rebuild needs of a carve.
 trait Carve {
+    fn isolated_records(
+        &self,
+        key: &std::hash::RandomState,
+        visit: &mut dyn FnMut(IsolatedRecord) -> bool,
+    );
+    fn matches_original(&mut self, offset: u64, bytes: &[u8]) -> bool;
     fn read_chunk(&mut self, index: usize, buffer: &mut Vec<u8>) -> EvtxResult<ChunkRead>;
     /// Where the records of each chunk were found, unless they are in its slack.
     fn chunk_sources(&self) -> Vec<RecordSource>;
@@ -1024,6 +956,18 @@ trait Carve {
 }
 
 impl<R: Read + Seek> Carve for CarvedEvtx<R> {
+    fn isolated_records(
+        &self,
+        key: &std::hash::RandomState,
+        visit: &mut dyn FnMut(IsolatedRecord) -> bool,
+    ) {
+        CarvedEvtx::isolated_records(self, key, visit);
+    }
+
+    fn matches_original(&mut self, offset: u64, bytes: &[u8]) -> bool {
+        CarvedEvtx::matches_original(self, offset, bytes)
+    }
+
     fn read_chunk(&mut self, index: usize, buffer: &mut Vec<u8>) -> EvtxResult<ChunkRead> {
         CarvedEvtx::read_chunk(self, index, buffer)
     }
@@ -1046,24 +990,6 @@ impl<R: Read + Seek> Carve for CarvedEvtx<R> {
 
     fn planning_losses(&self) -> LoneRecordLosses {
         CarvedEvtx::planning_losses(self)
-    }
-}
-
-impl<C: Carve + ?Sized> Carve for &mut C {
-    fn read_chunk(&mut self, index: usize, buffer: &mut Vec<u8>) -> EvtxResult<ChunkRead> {
-        (**self).read_chunk(index, buffer)
-    }
-
-    fn chunk_sources(&self) -> Vec<RecordSource> {
-        (**self).chunk_sources()
-    }
-
-    fn unreadable_bytes(&self) -> u64 {
-        (**self).unreadable_bytes()
-    }
-
-    fn planning_losses(&self) -> LoneRecordLosses {
-        (**self).planning_losses()
     }
 }
 
@@ -1222,88 +1148,6 @@ impl<'a> Rebuild<'a> {
         self
     }
 
-    /// Writes the files into `dir`, which is created if it does not exist, and then the
-    /// report, [`REPORT_FILE_NAME`]. Returns the report.
-    ///
-    /// The report's name is reserved before any input is read. So a rebuild into a directory
-    /// that already contains a report fails at once, unless `dir` allows replacing it.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the directory or a file cannot be written, or if an input that was read once
-    /// cannot be read again. The error contains the report of the files that are complete.
-    /// That report is also written into the directory when that is possible.
-    pub fn write_to(self, dir: &OutputDir) -> Result<RebuildReport, RebuildError> {
-        let mut publisher = self.publisher(dir)?;
-        let report_path = dir.path.join(REPORT_FILE_NAME);
-        let report_file = publisher.begin(REPORT_FILE_NAME).map_err(|source| {
-            RebuildReport::default().failed(RebuildErrorKind::Write {
-                path: report_path.clone(),
-                source,
-            })
-        })?;
-        let result = self.run(&mut publisher, LIMITS);
-        let report = result.as_ref().unwrap_or_else(|err| &err.report);
-        let written = publisher.write_json(report_file, report);
-        // Keep the original failure if writing the partial report failed too.
-        let report = result?;
-        if let Err(source) = written {
-            return Err(report.failed(RebuildErrorKind::Write {
-                path: report_path,
-                source,
-            }));
-        }
-        Ok(report)
-    }
-
-    /// Writes the same logs as [`Self::write_to`] and returns the report without writing
-    /// [`REPORT_FILE_NAME`]. Use this when including the report in your own JSON file.
-    ///
-    /// Check your report name with [`OutputDir::check_destination`] before reading inputs.
-    /// Pass any source paths to [`OutputDir::protect`] for the separate JSON write.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the directory or a log cannot be written, or an input cannot be read again.
-    /// [`RebuildError::report`] contains the error and the files that are complete.
-    ///
-    /// ```no_run
-    /// use evtx::rebuild::{EvtxInput, OutputDir, Rebuild};
-    ///
-    /// let dir = OutputDir::new("out").protect(["input.evtx"]);
-    /// dir.check_destination("summary.json")?;
-    /// let result = Rebuild::new()
-    ///     .evtx(EvtxInput::from_path("input.evtx"))
-    ///     .write_logs_to(&dir);
-    /// let report = result.as_ref().unwrap_or_else(|err| &err.report);
-    /// let saved = dir.write_json("summary.json", &serde_json::json!({"rebuild": report}));
-    /// result?;
-    /// saved?;
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    pub fn write_logs_to(self, dir: &OutputDir) -> Result<RebuildReport, RebuildError> {
-        let mut publisher = self.publisher(dir)?;
-        self.run(&mut publisher, LIMITS)
-    }
-
-    fn publisher<'d>(&self, dir: &'d OutputDir) -> Result<Publisher<'d>, RebuildError> {
-        std::fs::create_dir_all(&dir.path).map_err(|source| {
-            RebuildReport::default().failed(RebuildErrorKind::CreateDir {
-                path: dir.path.clone(),
-                source,
-            })
-        })?;
-        let paths: Vec<&Path> = self
-            .inputs
-            .iter()
-            .filter_map(|input| match input {
-                Input::Evtx(input) => input.path.as_deref(),
-                Input::Carve(_) => None,
-            })
-            .collect();
-        Ok(Publisher::new(dir, &paths))
-    }
-
     /// Writes the files into memory. Returns them with the report.
     ///
     /// # Errors
@@ -1383,14 +1227,15 @@ pub struct MemoryFile {
 
 /// Where rebuilt files go. A file is begun under its name, and is kept only once it is
 /// committed: a pending file dropped before that is removed.
-trait Sink {
-    type Pending: Write + Seek;
+trait Sink: Sized {
+    type Writer: Write + Seek;
+    type Target;
 
     /// Begins a new, empty file to be named `name`, which is one safe file name.
-    fn begin(&mut self, name: &str) -> io::Result<Self::Pending>;
+    fn begin(&mut self, name: &str) -> io::Result<Pending<Self>>;
 
     /// Completes `file`: it gets its name.
-    fn commit(&mut self, file: Self::Pending) -> io::Result<()>;
+    fn commit(&mut self, file: Pending<Self>) -> io::Result<()>;
 
     /// Where the file `name` is, for an error about it.
     fn path(&self, name: &str) -> PathBuf {
@@ -1398,292 +1243,10 @@ trait Sink {
     }
 }
 
-/// A file's identity, without holding it open: on Unix the device and inode, elsewhere an
-/// open handle.
-#[cfg(unix)]
-#[derive(Debug, PartialEq, Eq)]
-struct FileId(u64, u64);
-
-#[cfg(not(unix))]
-#[derive(Debug, PartialEq, Eq)]
-struct FileId(same_file::Handle);
-
-impl FileId {
-    #[cfg(unix)]
-    fn of(path: &Path) -> io::Result<FileId> {
-        use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::metadata(path)?;
-        Ok(FileId(meta.dev(), meta.ino()))
-    }
-
-    #[cfg(not(unix))]
-    fn of(path: &Path) -> io::Result<FileId> {
-        same_file::Handle::from_path(path).map(FileId)
-    }
-}
-
-/// Writes files into an [`OutputDir`], never over a protected file.
-struct Publisher<'d> {
-    dir: &'d OutputDir,
-    /// The files that may not be replaced, with a path of each.
-    protected: Vec<(FileId, PathBuf)>,
-    random: std::hash::RandomState,
-    attempt: u64,
-}
-
-impl<'d> Publisher<'d> {
-    /// A publisher into `dir` that protects its files and `inputs`, which are found now: a
-    /// file that does not exist can't be replaced. With [`OnExisting::Fail`] no file is
-    /// replaced, so none needs to be found (on Windows, finding one holds it open).
-    fn new(dir: &'d OutputDir, inputs: &[&Path]) -> Self {
-        let protected = match dir.on_existing {
-            OnExisting::Fail => Vec::new(),
-            OnExisting::Replace => dir
-                .protected
-                .iter()
-                .map(PathBuf::as_path)
-                .chain(inputs.iter().copied())
-                .filter_map(|path| Some((FileId::of(path).ok()?, path.to_path_buf())))
-                .collect(),
-        };
-        Publisher {
-            dir,
-            protected,
-            random: std::hash::RandomState::new(),
-            attempt: 0,
-        }
-    }
-
-    fn check_destination(&self, name: &str) -> io::Result<PathBuf> {
-        if !is_safe_file_name(name) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("`{name}` is not a safe file name"),
-            ));
-        }
-        let target = self.dir.path.join(name);
-        match std::fs::symlink_metadata(&target) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
-            Ok(meta) if self.dir.on_existing == OnExisting::Fail || meta.is_dir() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("{} exists already", target.display()),
-                ));
-            }
-            Ok(_) => self.check_protected(&target)?,
-        }
-        Ok(target)
-    }
-
-    /// Fails if the file at `target` is a protected file.
-    fn check_protected(&self, target: &Path) -> io::Result<()> {
-        let Ok(id) = FileId::of(target) else {
-            return Ok(());
-        };
-        match self
-            .protected
-            .iter()
-            .find(|(protected, _)| *protected == id)
-        {
-            Some((_, path)) => Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!(
-                    "{} is {}, which may not be replaced",
-                    target.display(),
-                    path.display()
-                ),
-            )),
-            None => Ok(()),
-        }
-    }
-
-    /// Writes `value` as JSON into `file` and commits it. Returns its path.
-    fn write_json(&mut self, file: StagedFile, value: &impl Serialize) -> io::Result<PathBuf> {
-        let mut writer = BufWriter::new(file);
-        serde_json::to_writer_pretty(&mut writer, value)?;
-        writer.write_all(b"\n")?;
-        let file = writer
-            .into_inner()
-            .map_err(io::IntoInnerError::into_error)?;
-        let path = file.target.clone();
-        self.commit(file)?;
-        Ok(path)
-    }
-}
-
-/// A file being written under a temporary name in its directory, whose name is reserved (see
-/// [`OutputDir`]). Dropped before it is committed, it is removed, and so is its reservation.
-struct StagedFile {
-    file: File,
-    staging: PathBuf,
-    target: PathBuf,
-    /// The empty file that reserves the name, if this created it: the file it replaces
-    /// otherwise, or `None`.
-    reserved: Option<FileId>,
-    committed: bool,
-}
-
-impl Sink for Publisher<'_> {
-    type Pending = StagedFile;
-
-    fn begin(&mut self, name: &str) -> io::Result<StagedFile> {
-        let target = self.check_destination(name)?;
-        // The reservation: a new, empty file, or the one to replace.
-        let reserved = match File::options().write(true).create_new(true).open(&target) {
-            Ok(file) => {
-                drop(file);
-                match FileId::of(&target) {
-                    Ok(id) => Some(id),
-                    Err(err) => {
-                        // The file is new and empty: it is no longer reserved.
-                        let _ = std::fs::remove_file(&target);
-                        return Err(err);
-                    }
-                }
-            }
-            Err(err)
-                if err.kind() == io::ErrorKind::AlreadyExists
-                    && self.dir.on_existing == OnExisting::Replace =>
-            {
-                self.check_protected(&target)?;
-                None
-            }
-            Err(err) => return Err(err),
-        };
-        let mut staged = None;
-        for _ in 0..16 {
-            self.attempt += 1;
-            let staging = self.dir.path.join(format!(
-                "{name}.{:016x}.partial",
-                self.random.hash_one(self.attempt)
-            ));
-            match File::options()
-                .write(true)
-                .read(true)
-                .create_new(true)
-                .open(&staging)
-            {
-                Ok(file) => {
-                    staged = Some((file, staging));
-                    break;
-                }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(err) => {
-                    remove_reservation(&target, reserved.as_ref());
-                    return Err(err);
-                }
-            }
-        }
-        let Some((file, staging)) = staged else {
-            remove_reservation(&target, reserved.as_ref());
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("no free temporary name for {}", target.display()),
-            ));
-        };
-        Ok(StagedFile {
-            file,
-            staging,
-            target,
-            reserved,
-            committed: false,
-        })
-    }
-
-    fn commit(&mut self, mut file: StagedFile) -> io::Result<()> {
-        file.file.flush()?;
-        file.file.sync_all()?;
-        // On Windows a `FileId` holds its file open, and a file that is open can't be renamed
-        // over: the reservation is let go of before the rename.
-        let reserved = file.reserved.take();
-        match &reserved {
-            // Still the empty file that reserved the name. (A file put in its place can get
-            // its inode number: one that is not empty is not ours either.)
-            Some(reserved) => {
-                if !is_reservation(&file.target, reserved) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        format!(
-                            "{} was replaced while it was written",
-                            file.target.display()
-                        ),
-                    ));
-                }
-            }
-            None => self.check_protected(&file.target)?,
-        }
-        let had_reservation = reserved.is_some();
-        drop(reserved);
-        if let Err(err) = std::fs::rename(&file.staging, &file.target) {
-            // The reservation was there a moment ago: remove it if it is still an empty file.
-            if had_reservation
-                && std::fs::symlink_metadata(&file.target)
-                    .is_ok_and(|meta| meta.is_file() && meta.len() == 0)
-            {
-                let _ = std::fs::remove_file(&file.target);
-            }
-            return Err(err);
-        }
-        file.committed = true;
-        Ok(())
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.dir.path.join(name)
-    }
-}
-
-/// Whether `target` is still the empty file `reserved` that reserved its name.
-fn is_reservation(target: &Path, reserved: &FileId) -> bool {
-    FileId::of(target).ok().as_ref() == Some(reserved)
-        && std::fs::symlink_metadata(target).is_ok_and(|meta| meta.is_file() && meta.len() == 0)
-}
-
-/// Removes the empty file that reserved `target`, if it is still the one created.
-fn remove_reservation(target: &Path, reserved: Option<&FileId>) {
-    if let Some(reserved) = reserved
-        && is_reservation(target, reserved)
-        && let Err(err) = std::fs::remove_file(target)
-    {
-        log::warn!(
-            "rebuild: the empty file {}, which reserved its name, could not be removed: {err}",
-            target.display()
-        );
-    }
-}
-
-impl Write for StagedFile {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.file.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
-    }
-}
-
-impl Seek for StagedFile {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.file.seek(pos)
-    }
-}
-
-impl Drop for StagedFile {
-    fn drop(&mut self) {
-        if self.committed {
-            return;
-        }
-        if let Err(err) = std::fs::remove_file(&self.staging)
-            && err.kind() != io::ErrorKind::NotFound
-        {
-            log::warn!(
-                "rebuild: {}, which could not be written whole, is still there: {err}",
-                self.staging.display()
-            );
-        }
-        remove_reservation(&self.target, self.reserved.as_ref());
-    }
+/// A file that has not been committed. Dropping its writer discards the pending output.
+struct Pending<S: Sink> {
+    writer: S::Writer,
+    target: S::Target,
 }
 
 /// Keeps the files written in memory.
@@ -1693,43 +1256,22 @@ struct MemorySink {
 }
 
 impl Sink for MemorySink {
-    type Pending = MemoryPending;
+    type Writer = Cursor<Vec<u8>>;
+    type Target = String;
 
-    fn begin(&mut self, name: &str) -> io::Result<MemoryPending> {
-        Ok(MemoryPending {
-            name: name.to_string(),
-            data: Cursor::new(Vec::new()),
+    fn begin(&mut self, name: &str) -> io::Result<Pending<Self>> {
+        Ok(Pending {
+            target: name.to_string(),
+            writer: Cursor::new(Vec::new()),
         })
     }
 
-    fn commit(&mut self, file: MemoryPending) -> io::Result<()> {
+    fn commit(&mut self, file: Pending<Self>) -> io::Result<()> {
         self.files.push(MemoryFile {
-            file_name: file.name,
-            bytes: file.data.into_inner(),
+            file_name: file.target,
+            bytes: file.writer.into_inner(),
         });
         Ok(())
-    }
-}
-
-/// A file being written into memory.
-struct MemoryPending {
-    name: String,
-    data: Cursor<Vec<u8>>,
-}
-
-impl Write for MemoryPending {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.data.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Seek for MemoryPending {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.data.seek(pos)
     }
 }
 
@@ -1809,6 +1351,104 @@ impl RenderHash {
     }
 }
 
+/// Records worth comparing. Check the cheap ID first. Neither the ID nor the fingerprint
+/// proves a match. Compare the original bytes before counting a copy.
+#[derive(Default)]
+struct Originals {
+    ids: HashSet<u64>,
+    keys: HashSet<RecordKey>,
+}
+
+/// One rendering of a record in its original chunk. The complete sequence of templates
+/// includes the definitions used by nested instances.
+#[derive(PartialEq)]
+struct CopyContext {
+    bytes: Vec<u8>,
+    log: u32,
+    hash: RenderHash,
+    templates: Vec<u64>,
+}
+
+/// A possible copy seen by the parser, before its log has been assigned a number.
+struct Candidate {
+    record: usize,
+    key: RecordKey,
+    bytes: Vec<u8>,
+    templates: Option<Vec<u64>>,
+}
+
+#[derive(Default)]
+struct Isolated {
+    /// Each isolated record by its place in its own carve.
+    places: HashMap<(u16, u64, u16), IsolatedRecord>,
+    /// The only known context for these bytes. A conflict or a definition that failed
+    /// validation rules it out permanently.
+    matches: HashMap<RecordKey, Option<CopyContext>>,
+}
+
+impl Isolated {
+    fn observe(&mut self, candidate: Candidate, entry: &Entry) {
+        let context = candidate.templates.map(|templates| CopyContext {
+            bytes: candidate.bytes,
+            log: entry.log,
+            hash: entry.hash,
+            templates,
+        });
+        self.matches
+            .entry(candidate.key)
+            .and_modify(|known| {
+                if *known != context {
+                    *known = None;
+                }
+            })
+            .or_insert(context);
+    }
+
+    /// Give verified copies the same comparison key. Leave their place and source alone.
+    /// dedup_copies prefers the complete record and counts each copy where it was found.
+    fn apply(self, inputs: &mut [Input<'_>], entries: &mut [Entry]) {
+        if self.matches.is_empty() {
+            return;
+        }
+        for entry in entries
+            .iter_mut()
+            .filter(|e| e.source == RecordSource::LoneRecord)
+        {
+            let place = (entry.input, entry.chunk, entry.binxml_offset);
+            if let Some(own) = self.places.get(&place)
+                && let Some(Some(known)) = self.matches.get(&own.key)
+                && own.agrees_with(&known.templates)
+                && let Some(carve) = inputs[usize::from(entry.input)].carve()
+                && carve.matches_original(own.offset, &known.bytes)
+            {
+                entry.log = known.log;
+                entry.hash = known.hash;
+            }
+        }
+    }
+}
+
+/// The GUID and contents of every template of a possible copy. A template ID alone is
+/// just 32 bits. Check the names too and bound the number of definitions a record can
+/// make us read. A record past the bound simply keeps its synthetic copy.
+fn template_hashes(record: &EvtxRecord<'_>, key: &std::hash::RandomState) -> Option<Vec<u64>> {
+    let instances = record.template_instances().ok()?;
+    if instances.is_empty() || instances.len() > IsolatedRecord::MAX_INSTANCES {
+        return None;
+    }
+    let mut names = Names::checked();
+    instances
+        .into_iter()
+        .map(|instance| {
+            let template =
+                read_chunk_template(record.chunk.data, instance.template_def_offset, &mut names)
+                    .ok()?;
+            (template.guid[..4] == instance.template_id.to_le_bytes())
+                .then(|| key.hash_one(template))
+        })
+        .collect()
+}
+
 /// A record of one chunk that the first read found.
 struct Found {
     id: u64,
@@ -1835,6 +1475,7 @@ struct ChunkIndex {
     tag: ChunkTag,
     number: u64,
     records: Vec<Found>,
+    copies: Vec<Candidate>,
     /// The logs that its records name, each once.
     names: Vec<LogName>,
     /// The records lost, and why.
@@ -1870,8 +1511,8 @@ struct Seed {
 }
 
 /// The chunks of the inputs, one input after the other, read on the caller's thread for the
-/// first read. An input given by its path or a closure is opened when its turn comes and
-/// closed after.
+/// first read. Carves are opened up front. An EVTX file given by its path or a closure is
+/// opened when its turn comes and closed after.
 struct FirstRead<'i, 'a> {
     inputs: &'i mut [Input<'a>],
     notes: Vec<InputNote>,
@@ -1909,6 +1550,51 @@ struct CarveReading {
 type ReadChunk = (EvtxResult<EvtxChunkData>, u64, ChunkTag);
 
 impl FirstRead<'_, '_> {
+    /// Carves stay open for the second read. Open them now so that a chunk can supply
+    /// the context of an isolated record even if the chunk comes first in the input list.
+    fn open_carves(
+        &mut self,
+        key: &std::hash::RandomState,
+        mut budget: usize,
+    ) -> (Isolated, Arc<Originals>) {
+        let mut isolated = Isolated::default();
+        let mut originals = Originals::default();
+        let mut enabled = self.inputs.len() > 1;
+        for (number, input) in self.inputs.iter_mut().enumerate() {
+            let Input::Carve(input) = input else { continue };
+            let carved = match input.open() {
+                Ok(carved) => carved,
+                Err(err) => {
+                    self.notes.push(InputNote::Error {
+                        input: number,
+                        error: error_chain(&EvtxError::from(err)),
+                    });
+                    continue;
+                }
+            };
+            if enabled {
+                carved.isolated_records(key, &mut |record| {
+                    // Bound both the number of entries and the candidate bytes they
+                    // might retain. Discard an oversized set in full so input order
+                    // cannot pick a winner.
+                    if isolated.places.len() == MAX_ISOLATED_RECORDS || record.key.len > budget {
+                        isolated = Isolated::default();
+                        originals = Originals::default();
+                        enabled = false;
+                        return false;
+                    }
+                    budget -= record.key.len;
+                    originals.ids.insert(record.id);
+                    originals.keys.insert(record.key);
+                    let place = (number as u16, record.chunk, record.binxml_offset);
+                    isolated.places.insert(place, record);
+                    true
+                });
+            }
+        }
+        (isolated, Arc::new(originals))
+    }
+
     /// Starts reading input `number`, or notes why it can't be read.
     fn start(&mut self, number: usize) -> Option<Reading> {
         let started = match &mut self.inputs[number] {
@@ -1921,18 +1607,19 @@ impl FirstRead<'_, '_> {
                     found: false,
                 })
             }),
-            Input::Carve(input) => input.open().map_err(EvtxError::from).map(|carved| {
+            Input::Carve(input) => {
+                let carved = input.carve()?;
                 self.notes.push(InputNote::Carved {
                     input: number,
                     unreadable_bytes: carved.unreadable_bytes(),
                     lost: carved.planning_losses(),
                 });
-                Reading::Carve(CarveReading {
+                Ok(Reading::Carve(CarveReading {
                     input: number,
                     next: 0,
                     sources: carved.chunk_sources(),
-                })
-            }),
+                }))
+            }
         };
         started
             .map_err(|err| {
@@ -2141,6 +1828,8 @@ fn index_inputs(
     index: &mut Index,
 ) -> Vec<Seed> {
     let kinds: Vec<Flags> = inputs.iter().map(Input::flags).collect();
+    // One key for every thread and input, so that copies hash the same. Another for each run.
+    let key = std::hash::RandomState::new();
     let mut read = FirstRead {
         validate_checksums: settings.validate_checksums,
         inputs,
@@ -2150,17 +1839,16 @@ fn index_inputs(
         next_input: 0,
         reading: None,
     };
-    // One key for every thread and input, so that copies hash the same; another for each run.
-    let key = std::hash::RandomState::new();
+    let (mut isolated, originals) = read.open_carves(&key, MAX_ISOLATED_BYTES);
     let chunks = chunk_pipeline_over(
         Arc::new(settings),
         |buffer: &mut Vec<u8>| read.next_chunk(buffer),
         |err, tag: ChunkTag| Err((err, tag)),
-        move |chunk, tag| Ok(index_chunk(chunk, &key, tag)),
+        move |chunk, tag| Ok(index_chunk(chunk, &key, tag, &originals)),
     );
     for chunk in chunks {
         match chunk {
-            Ok(chunk) => add_chunk(index, chunk, &kinds),
+            Ok(chunk) => add_chunk(index, chunk, &kinds, &mut isolated),
             Err((err, tag)) => {
                 let report = &mut index.report.inputs[usize::from(tag.input)];
                 log::warn!("rebuild: {}: a chunk is left out: {err}", report.label);
@@ -2169,6 +1857,7 @@ fn index_inputs(
             }
         }
     }
+    isolated.apply(read.inputs, &mut index.entries);
     for note in read.notes {
         match note {
             InputNote::Error { input, error } => {
@@ -2218,7 +1907,8 @@ fn index_inputs(
 }
 
 /// Adds what the first read found in `chunk` to `index`.
-fn add_chunk(index: &mut Index, chunk: ChunkIndex, kinds: &[Flags]) {
+fn add_chunk(index: &mut Index, chunk: ChunkIndex, kinds: &[Flags], isolated: &mut Isolated) {
+    let first = index.entries.len();
     let input = chunk.tag.input;
     let report = &mut index.report.inputs[usize::from(input)];
     report.lose_left_out(&chunk.tag.left_out);
@@ -2261,6 +1951,10 @@ fn add_chunk(index: &mut Index, chunk: ChunkIndex, kinds: &[Flags]) {
             flags,
         });
     }
+    for candidate in chunk.copies {
+        let entry = &index.entries[first + candidate.record];
+        isolated.observe(candidate, entry);
+    }
 }
 
 /// Indexes the records of `chunk` that the parser yields, as it prints them: a record carved
@@ -2271,6 +1965,7 @@ fn index_chunk(
     chunk: &mut EvtxChunk<'_>,
     key: &std::hash::RandomState,
     tag: ChunkTag,
+    originals: &Originals,
 ) -> ChunkIndex {
     let number = chunk.number.unwrap_or_default();
     let data = chunk.data;
@@ -2278,6 +1973,7 @@ fn index_chunk(
         tag,
         number,
         records: Vec::new(),
+        copies: Vec::new(),
         names: Vec::new(),
         lost: Vec::new(),
     };
@@ -2337,6 +2033,22 @@ fn index_chunk(
                 next
             })
         });
+        if !originals.ids.is_empty()
+            && index.tag.source != RecordSource::LoneRecord
+            && originals.ids.contains(&record.event_record_id)
+            && let Some(raw) =
+                data.get(start - EVTX_RECORD_HEADER_SIZE..start + usize::from(binxml_len) + 4)
+        {
+            let fingerprint = RecordKey::of(raw);
+            if originals.keys.contains(&fingerprint) {
+                index.copies.push(Candidate {
+                    record: index.records.len(),
+                    key: fingerprint,
+                    bytes: raw.to_vec(),
+                    templates: template_hashes(&record, key),
+                });
+            }
+        }
         index.records.push(Found {
             id: record.event_record_id,
             filetime,
@@ -3066,8 +2778,8 @@ impl FileStats {
 
 /// A file being written, and the chunk being filled. The file is begun with its first chunk,
 /// so that a generation with no record that can be written has no file.
-struct FileInProgress<P> {
-    file: Option<P>,
+struct FileInProgress<S: Sink> {
+    file: Option<Pending<S>>,
     /// Its name, once it is begun.
     name: String,
     chunks: u64,
@@ -3081,7 +2793,7 @@ struct FileInProgress<P> {
     stats: FileStats,
 }
 
-impl<P> FileInProgress<P> {
+impl<S: Sink> FileInProgress<S> {
     /// Part `part` of the generation numbered `generation` (`None` until it has a file), after
     /// the part whose last record was `previous`.
     fn new(
@@ -3125,7 +2837,7 @@ enum Offered {
 /// Writes `chunk` into `file`, which is begun as `name()` if this is its first chunk.
 fn write_chunk_bytes<S: Sink>(
     sink: &mut S,
-    file: &mut Option<S::Pending>,
+    file: &mut Option<Pending<S>>,
     chunk: &[u8],
     name: impl FnOnce() -> io::Result<String>,
 ) -> io::Result<()> {
@@ -3134,23 +2846,23 @@ fn write_chunk_bytes<S: Sink>(
         None => {
             let mut out = sink.begin(&name()?)?;
             // The file header, once the chunks are known.
-            out.write_all(&[0; EVTX_FILE_HEADER_SIZE])?;
+            out.writer.write_all(&[0; EVTX_FILE_HEADER_SIZE])?;
             file.insert(out)
         }
     };
-    out.write_all(chunk)
+    out.writer.write_all(chunk)
 }
 
 /// Writes the file header of `file`, of `chunks` chunks, and commits the file.
 fn commit_file<S: Sink>(
     sink: &mut S,
-    mut file: S::Pending,
+    mut file: Pending<S>,
     chunks: u64,
     next_record_id: u64,
 ) -> io::Result<()> {
     let header = file_header(chunks as usize, next_record_id, false);
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(&header)?;
+    file.writer.seek(SeekFrom::Start(0))?;
+    file.writer.write_all(&header)?;
     sink.commit(file)
 }
 
@@ -3160,7 +2872,7 @@ impl LogWriter<'_, '_> {
     fn write_file<S: Sink>(
         &mut self,
         sink: &mut S,
-        file: &mut FileInProgress<S::Pending>,
+        file: &mut FileInProgress<S>,
         entries: &[Entry],
     ) -> Result<usize, RebuildErrorKind> {
         let mut taken = entries.len();
@@ -3180,7 +2892,7 @@ impl LogWriter<'_, '_> {
     fn offer<S: Sink>(
         &mut self,
         sink: &mut S,
-        file: &mut FileInProgress<S::Pending>,
+        file: &mut FileInProgress<S>,
         entry: &Entry,
     ) -> Result<Offered, RebuildErrorKind> {
         let limit = self.limits.context;
@@ -3274,7 +2986,7 @@ impl LogWriter<'_, '_> {
     fn flush<S: Sink>(
         &mut self,
         sink: &mut S,
-        file: &mut FileInProgress<S::Pending>,
+        file: &mut FileInProgress<S>,
     ) -> Result<Offered, RebuildErrorKind> {
         let full = std::mem::replace(&mut file.chunk, ChunkWriter::new());
         self.write_chunk(sink, file, full)
@@ -3286,7 +2998,7 @@ impl LogWriter<'_, '_> {
     fn write_chunk<S: Sink>(
         &mut self,
         sink: &mut S,
-        file: &mut FileInProgress<S::Pending>,
+        file: &mut FileInProgress<S>,
         chunk: ChunkWriter,
     ) -> Result<Offered, RebuildErrorKind> {
         let first_number = file.records + 1;
@@ -3321,7 +3033,7 @@ impl LogWriter<'_, '_> {
     fn finish_file<S: Sink>(
         &mut self,
         sink: &mut S,
-        file: FileInProgress<S::Pending>,
+        file: FileInProgress<S>,
     ) -> Result<(), RebuildErrorKind> {
         let FileInProgress {
             file: out,
@@ -3633,14 +3345,18 @@ mod tests {
     }
 
     impl Sink for FailingSink {
-        type Pending = FailingFile;
+        type Writer = FailingFile;
+        type Target = ();
 
-        fn begin(&mut self, _: &str) -> io::Result<FailingFile> {
+        fn begin(&mut self, _: &str) -> io::Result<Pending<Self>> {
             self.begun += 1;
-            Ok(FailingFile(self.dropped.clone()))
+            Ok(Pending {
+                writer: FailingFile(self.dropped.clone()),
+                target: (),
+            })
         }
 
-        fn commit(&mut self, _: FailingFile) -> io::Result<()> {
+        fn commit(&mut self, _: Pending<Self>) -> io::Result<()> {
             panic!("a file that failed is not committed")
         }
     }
@@ -3698,6 +3414,61 @@ mod tests {
     }
 
     #[test]
+    fn the_isolated_record_budget_never_selects_a_prefix() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples/new-user-security.evtx");
+        let log = std::fs::read(path).unwrap();
+        let record = &log[6912..9160];
+        for (budget, expected) in [(2 * record.len(), 2), (2 * record.len() - 1, 0)] {
+            let inputs = || {
+                Input::Carve(CarveInput::from_fn("copy", || {
+                    CarvedEvtx::new(Cursor::new(record))
+                }))
+            };
+            let mut inputs = [inputs(), inputs()];
+            let mut read = FirstRead {
+                inputs: &mut inputs,
+                notes: Vec::new(),
+                seeds: Vec::new(),
+                max_seeds: 0,
+                next_input: 0,
+                reading: None,
+                validate_checksums: false,
+            };
+            let (isolated, originals) = read.open_carves(&std::hash::RandomState::new(), budget);
+            assert_eq!(isolated.places.len(), expected);
+            assert_eq!(originals.keys.len(), expected.min(1));
+        }
+    }
+
+    #[test]
+    fn an_isolated_copy_is_verified_against_the_original_bytes() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples/new-user-security.evtx");
+        let log = std::fs::read(path).unwrap();
+        for (seeds, changed) in [(CHUNK_CACHE, 0), (0, 1)] {
+            let flip = Rc::new(std::cell::Cell::new(None));
+            let mut carved = CarvedEvtx::new(Flipping {
+                data: log[6912..9160].to_vec(),
+                pos: 0,
+                flip: flip.clone(),
+            })
+            .unwrap();
+            // Change a byte after rendering the lone record, when comparing the original
+            // with the complete record. A cached chunk still holds the first rendering.
+            flip.set(Some((200, 1)));
+            let report = Rebuild::new()
+                .evtx(EvtxInput::from_reader("log", Cursor::new(&log)))
+                .carve(CarveInput::new("image", &mut carved))
+                .run(&mut MemorySink::default(), Limits { seeds, ..LIMITS })
+                .unwrap();
+            let input = &report.inputs[1];
+            assert!(flip.get().is_none());
+            assert_eq!(input.duplicates, 0);
+            assert_eq!(input.losses.lone_records.changed, changed, "{input:?}");
+            assert_eq!(input.written + input.losses.total(), 1);
+        }
+    }
+
+    #[test]
     fn a_lone_record_is_checked_when_its_chunk_is_read_again() {
         // The second chunk of the log lost its header: its records are lone records. One of
         // them changes in the source after the first read. A chunk of lone records kept from
@@ -3733,88 +3504,6 @@ mod tests {
             // Read again only when it was not kept.
             assert_eq!(flip.get().is_none(), changed == 1, "{flip:?}");
         }
-    }
-
-    fn names_in(dir: &Path) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
-        names
-    }
-
-    #[test]
-    fn a_staged_file_that_fails_leaves_nothing_behind() {
-        let dir = tempfile::tempdir().unwrap();
-        let out = OutputDir::new(dir.path());
-        let mut publisher = Publisher::new(&out, &[]);
-        let mut file = publisher.begin("a.evtx").unwrap();
-        // The name is reserved while the file is written under another.
-        assert_eq!(names_in(dir.path()).len(), 2);
-        assert_eq!(std::fs::read(dir.path().join("a.evtx")).unwrap(), b"");
-        file.write_all(b"half").unwrap();
-        drop(file);
-        assert!(names_in(dir.path()).is_empty());
-    }
-
-    #[test]
-    fn a_staged_file_is_not_begun_over_an_existing_one() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.evtx"), b"theirs").unwrap();
-        let out = OutputDir::new(dir.path());
-        let mut publisher = Publisher::new(&out, &[]);
-        let err = publisher.begin("a.evtx").err().unwrap();
-        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(names_in(dir.path()), ["a.evtx"]);
-
-        let out = out.on_existing(OnExisting::Replace);
-        let mut publisher = Publisher::new(&out, &[]);
-        let mut file = publisher.begin("a.evtx").unwrap();
-        file.write_all(b"new").unwrap();
-        // The file replaced is there until the new one is complete.
-        assert_eq!(std::fs::read(dir.path().join("a.evtx")).unwrap(), b"theirs");
-        publisher.commit(file).unwrap();
-        assert_eq!(std::fs::read(dir.path().join("a.evtx")).unwrap(), b"new");
-        assert_eq!(names_in(dir.path()), ["a.evtx"]);
-    }
-
-    #[test]
-    fn a_staged_file_does_not_replace_one_that_took_its_reserved_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let out = OutputDir::new(dir.path());
-        let mut publisher = Publisher::new(&out, &[]);
-        let mut file = publisher.begin("a.evtx").unwrap();
-        file.write_all(b"new").unwrap();
-        // Another file is put in the reserved name's place.
-        std::fs::remove_file(dir.path().join("a.evtx")).unwrap();
-        std::fs::write(dir.path().join("a.evtx"), b"theirs").unwrap();
-        let err = publisher.commit(file).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(std::fs::read(dir.path().join("a.evtx")).unwrap(), b"theirs");
-        // Its staged copy is gone.
-        assert_eq!(names_in(dir.path()), ["a.evtx"]);
-    }
-
-    #[test]
-    fn a_protected_file_is_not_replaced() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("input.evtx");
-        std::fs::write(&input, b"evidence").unwrap();
-        std::fs::hard_link(&input, dir.path().join("a.evtx")).unwrap();
-        let out = OutputDir::new(dir.path())
-            .on_existing(OnExisting::Replace)
-            .protect([&input]);
-        let mut publisher = Publisher::new(&out, &[]);
-        assert!(publisher.begin("a.evtx").is_err());
-        let file = publisher.begin("b.evtx").unwrap();
-        publisher.commit(file).unwrap();
-        // An input given by its path is protected as well.
-        let out = OutputDir::new(dir.path()).on_existing(OnExisting::Replace);
-        let mut publisher = Publisher::new(&out, &[&input]);
-        assert!(publisher.begin("a.evtx").is_err());
-        assert_eq!(std::fs::read(&input).unwrap(), b"evidence");
-        assert_eq!(names_in(dir.path()), ["a.evtx", "b.evtx", "input.evtx"]);
     }
 
     #[test]
