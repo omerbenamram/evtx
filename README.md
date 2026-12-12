@@ -12,6 +12,14 @@
 
 `evtx` reads `.evtx` event logs without Windows. It comes as a command-line tool, `evtx_dump`, and as a Rust library. Python bindings are in [pyevtx-rs](https://github.com/omerbenamram/pyevtx-rs) (`pip install evtx`).
 
+| What I have | What I want | Command |
+| --- | --- | --- |
+| Event log | Parsed events | `evtx_dump Security.evtx` |
+| Raw bytes | Recovered events | `evtx_dump --carve disk.raw` |
+| Disk image | Reconstructed logs | `evtx-recover disk.E01 -o logs` |
+
+`evtx_dump` prints events as XML by default. Add `-o jsonl` to pipe them to `jq`. [`evtx-recover`](https://github.com/omerbenamram/mft/tree/master/crates/evtx-recover) reads the disk image directly and writes new `.evtx` files and `recover-report.json` in `logs/`. [Install it separately](#install).
+
 ```console
 $ evtx_dump -o jsonl samples/security.evtx | jq -c 'select(.Event.System.EventID == 4720) | .Event.EventData | {SubjectUserName, TargetUserName}'
 {"SubjectUserName":"WIN-03DLIIOFRRA$","TargetUserName":"fsir"}
@@ -30,7 +38,8 @@ What it does:
 ## Install
 
 - Download `evtx_dump` for Windows, macOS or Linux (64-bit) from the [releases page](https://github.com/omerbenamram/evtx/releases).
-- Or build it: `cargo install evtx`.
+- Or build it with `cargo install evtx`.
+- The disk image tool `evtx-recover` is available from source. Install it with `cargo install --git https://github.com/omerbenamram/mft evtx-recover`.
 
 ## `evtx_dump`
 
@@ -74,13 +83,18 @@ A record can survive the loss of its chunk header. `--carve` looks for these lon
 
 ### Rebuild event logs
 
-Combine an intact log with records recovered from raw data, or give `rebuild` just the sources you have.
+From evtx 0.17, use `evtx_dump rebuild` when you need new `.evtx` files from a damaged log, raw bytes or several overlapping sources. It leaves the inputs alone. For a whole disk image, [`evtx-recover`](https://github.com/omerbenamram/mft/tree/master/crates/evtx-recover) also finds allocated and deleted logs through NTFS.
+
+Give each input its own flag. Use `--from-log` for a log file and `--from-raw` to search raw bytes for chunks, isolated records and provider templates. Each example below is a separate run.
 
 ```bash
-evtx_dump rebuild Security.evtx --carve disk.raw -o logs
+evtx_dump rebuild --from-log Security.evtx -o logs
+evtx_dump rebuild --from-raw disk.raw -o logs
+evtx_dump rebuild --from-log System.evtx --from-log Security.evtx -o logs
+evtx_dump rebuild --from-log Security.evtx --from-raw disk.raw --from-raw memory.dmp -o logs
 ```
 
-Put inputs and options after `rebuild`. List any number of EVTX files, including damaged logs. Repeat `--carve SOURCE` for each raw source. Each scan looks for chunks, isolated records and template manifests. Use `-` once to read either kind of input from stdin.
+Repeat either flag as needed. Use `-` once with either flag for stdin. The `-o` argument names the output directory.
 
 The command writes one log per computer and channel. Different events that reuse record IDs start new generations (`_gen2`, `_gen3`). It drops verified duplicates. Events with no reliable channel or computer go to `unknown-log.evtx`. Use `-v` for byte offsets and the extents of reassembled chunks. Add `--recover-records` to search cleared chunks and slack.
 

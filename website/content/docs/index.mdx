@@ -3,22 +3,34 @@ title: Start here
 description: Which tool reads the file you have, and where to go next.
 ---
 
-Two command-line tools, `evtx_dump` and `mft_dump`, and the same parsers as Python packages and Rust crates. They read files you have already collected, with KAPE, Velociraptor, FTK Imager, The Sleuth Kit or anything else. They run on Linux, macOS and Windows, and none of them needs Windows to read a Windows artifact.
+Start with the file you have and the output you need. These tools run on Linux, macOS and Windows.
 
-## What did you collect?
+## Windows event logs
 
-| You have | Run | Then read |
+| What I have | What I want | Command |
 | --- | --- | --- |
-| A Windows event log (`.evtx`) | `evtx_dump -o jsonl Security.evtx` | [evtx_dump](/docs/cli/evtx-dump) |
-| An `$MFT` | `mft_dump -o csv '$MFT'` | [mft_dump](/docs/cli/mft-dump) |
-| `$UsnJrnl:$J`, `$I30`, `$LogFile`, `$Boot` or `$Secure:$SDS` | `mft_dump -o jsonl '$J'` | [NTFS files](/docs/cli/ntfs-files) |
-| A disk image, unallocated space or a memory dump, and you want the event logs in it | `evtx_dump --carve -o jsonl disk.raw` | [Deleted and damaged logs](/docs/guides/deleted-events) |
+| Event log | Parsed events | `evtx_dump Security.evtx` |
+| Raw bytes | Recovered events | `evtx_dump --carve disk.raw` |
+| Disk image | Reconstructed logs | `evtx-recover disk.E01 -o logs` |
 
-The single quotes matter in a Unix shell: without them `$MFT` is an empty variable.
+[`evtx_dump`](/docs/cli/evtx-dump) prints events. Use [`--carve`](/docs/guides/deleted-events#no-log-file---carve) to search raw bytes even when the file system is gone. [`evtx-recover`](/docs/guides/deleted-events#recover-logs-from-a-disk-image) reads a disk image directly and writes new `.evtx` files and a report in `logs/`.
+
+<Callout title="Not in a release yet" type="warn">
+`evtx-recover` is a separate tool in the `mft` repository. [Install it from source](/docs/install#disk-image-recovery).
+</Callout>
+
+## NTFS metadata
+
+| What I have | What I want | Command |
+| --- | --- | --- |
+| `$MFT` | [File and directory records](/docs/cli/mft-dump) | `mft_dump -o csv '$MFT'` |
+| `$UsnJrnl:$J` | [Change journal records](/docs/cli/ntfs-files) | `mft_dump -o jsonl '$J'` |
+
+The single quotes keep a Unix shell from expanding `$MFT` and `$J` as variables. See [NTFS files](/docs/cli/ntfs-files) for `$I30`, `$LogFile`, `$Boot` and `$Secure:$SDS`.
 
 ## Working a case, or building a pipeline?
 
-If you are at a terminal with a case open, use the command-line tools. They write JSON, CSV or XML that you can `grep`, feed to `jq`, or open in Timeline Explorer. Start at [evtx_dump](/docs/cli/evtx-dump) or [mft_dump](/docs/cli/mft-dump).
+If you are at a terminal with a case open, use the command-line tools. The dump commands write JSON, CSV or XML that you can `grep`, feed to `jq`, or open in Timeline Explorer. Start at [evtx_dump](/docs/cli/evtx-dump) or [mft_dump](/docs/cli/mft-dump).
 
 If the parser is a step in something that runs unattended, such as a SIEM ingest job or a collection pipeline, use the [Python packages](/docs/python/evtx) or the [Rust crates](/docs/rust/evtx), and read [Feeding a SIEM or pipeline](/docs/guides/siem-pipelines) before you choose settings.
 

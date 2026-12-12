@@ -150,17 +150,18 @@ A log copied from a running system is marked dirty, and often has a half-written
 Keep stderr next to the output when a run exits with 3.
 
 <Callout title="Not in a release yet" type="warn">
-The next release adds `evtx_dump rebuild`. A partial rebuild exits with 3. A fatal error exits with 1 and can leave complete files from earlier in the run. Both mark the report `"incomplete": true`. Add `--json` to get this run's report on stdout even when the command cannot save it.
+`evtx` 0.17 adds `evtx_dump rebuild`. A partial rebuild exits with 3. A fatal error exits with 1 and can leave complete files from earlier in the run. Both mark the report `"incomplete": true`. Add `--json` to get this run's report on stdout even when the command cannot save it.
 </Callout>
 
 ## When you need more
 
-| Situation | Flag | Read |
+| Situation | Option or command | Read |
 | --- | --- | --- |
 | You want the sentence Event Viewer shows ("An account was successfully logged on...") | `--mta` or `--messages` | [Event messages](/docs/guides/event-messages) |
 | The log was cleared, or you want the old records still inside the file | `--recover-records` | [Deleted and damaged logs](/docs/guides/deleted-events) |
-| You have a disk image or unallocated space, not a `.evtx` | `--carve` | [Deleted and damaged logs](/docs/guides/deleted-events) |
-| You want carved records, or the records of damaged logs, back as `.evtx` files, one set for each log | `evtx_dump rebuild [LOG]... [--carve IMAGE]... -o DIR` | [Deleted and damaged logs](/docs/guides/deleted-events) |
+| You want events from raw bytes, such as unallocated space or a memory dump | `evtx_dump --carve disk.raw` | [Carve events](/docs/guides/deleted-events#no-log-file---carve) |
+| You need new `.evtx` files from a damaged log | `evtx_dump rebuild --from-log Security.evtx -o logs` | [Rebuild examples](/docs/guides/deleted-events#rebuild-event-logs) |
+| You want reconstructed logs from a disk image | `evtx-recover disk.E01 -o logs` | [Disk image recovery](/docs/guides/deleted-events#recover-logs-from-a-disk-image) |
 | Your SIEM rejects a field that is a number in one event and an object in the next | `--separate-json-attributes` | [Feeding a SIEM](/docs/guides/siem-pipelines) |
 | Text from a system with a non-Western code page comes out garbled | `--ansi-codec windows-1251` (or `gbk`, `shift_jis`, ...) | |
 | A log looks damaged and you want to see its chunks before parsing it | `evtx_dump info Security.evtx` | [Deleted and damaged logs](/docs/guides/deleted-events) |
