@@ -2423,6 +2423,13 @@ impl TyClass {
             Self::Fixed(_) | Self::Utf16 | Self::Sized | Self::SizeT
         )
     }
+
+    /// The preflight checked the value's width against its type (a SID's against its
+    /// sub-authority count), and its text never needs escaping. A plan in `prefix` covers
+    /// only such values, and NULLs.
+    const fn plain_fixed_width(self) -> bool {
+        matches!(self, Self::Fixed(_) | Self::SizeT | Self::Sid)
+    }
 }
 
 /// The declarative wire-facts table the descriptor scan runs on.
@@ -4320,9 +4327,9 @@ impl<'a> ValueSource<'a> for RawValues<'_, 'a> {
     }
     #[inline(always)]
     fn nested(&self, s: &RawSlot) -> Option<Instance> {
-        // A guard so that no plan covers an element. `start` already takes only fixed-width
-        // values before the payload.
-        self.recording.set(false);
+        // Every caller calls `reached_payload` first, which ends any recording, so no plan
+        // covers an element.
+        debug_assert!(!self.recording.get());
         s.nested_idx().map(|i| self.pf.nested[i])
     }
     #[inline(always)]
@@ -4685,6 +4692,7 @@ fn exec_json<'a, V: ValueSource<'a>>(
                 if *dependent && null(*slot) {
                     continue;
                 }
+                let before = out.len();
                 prefix.write(lits, out);
                 match slot_at(*slot) {
                     None => empty.write(lits, out),
@@ -4716,7 +4724,6 @@ fn exec_json<'a, V: ValueSource<'a>>(
                             empty.write(lits, out);
                         } else if pf.element(s) {
                             // A plan ends before this op's key.
-                            let before = out.len() - prefix.of(lits).len();
                             pf.reached_payload(prog.ops.len() - ops.len() - 1, &out[..before]);
                             let Some(inst) = pf.nested(s) else {
                                 return Err(unresolved_nested_json());
@@ -5806,10 +5813,11 @@ mod tests {
 
     const PREFIX: &[u8] = b"earlier output";
 
-    fn security_chunk() -> crate::evtx_chunk::EvtxChunkData {
-        use crate::evtx_parser::{EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE};
-        let file = include_bytes!("../../samples/security.evtx");
-        let data = file[EVTX_FILE_HEADER_SIZE..][..EVTX_CHUNK_SIZE].to_vec();
+    /// The first chunk of `samples/{sample}`.
+    fn first_chunk(sample: &str) -> crate::evtx_chunk::EvtxChunkData {
+        let path = format!("{}/samples/{sample}", env!("CARGO_MANIFEST_DIR"));
+        let mut file = std::fs::File::open(path).unwrap();
+        let data = crate::evtx_parser::read_chunk_bytes(&mut file, 0).unwrap();
         crate::evtx_chunk::EvtxChunkData::new(data, false).unwrap()
     }
 
@@ -5847,7 +5855,7 @@ mod tests {
 
     #[test]
     fn cached_records_reuse_decoded_programs_and_miss_for_free() {
-        let mut data = security_chunk();
+        let mut data = first_chunk("security.evtx");
         let mut chunk = data.parse(Arc::new(ParserSettings::default())).unwrap();
         for json in [false, true] {
             assert!(!cached_output(&chunk, json, MAX_RENDER_NODES).0);
@@ -5868,7 +5876,7 @@ mod tests {
     fn separate_attribute_programs_charge_what_building_the_tree_does() {
         use crate::binxml::ir::{RecordContent, build_tree_from_binxml_bytes_direct};
 
-        let mut data = security_chunk();
+        let mut data = first_chunk("security.evtx");
         let settings = ParserSettings::default().separate_json_attributes(true);
         let mut chunk = data.parse(Arc::new(settings)).unwrap();
         let record = chunk.iter().next().unwrap().unwrap();
@@ -6024,21 +6032,11 @@ mod tests {
         results
     }
 
-    /// The first chunk of `security_big_sample.evtx`. Its values before the payload are
-    /// fixed-width, unlike `security.evtx`'s, which has strings there.
-    fn security_big_chunk() -> crate::evtx_chunk::EvtxChunkData {
-        let mut file = std::fs::File::open(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/samples/security_big_sample.evtx",
-        ))
-        .unwrap();
-        let data = crate::evtx_parser::read_chunk_bytes(&mut file, 0).unwrap();
-        crate::evtx_chunk::EvtxChunkData::new(data, false).unwrap()
-    }
-
+    /// `security.evtx` has strings before the payload, unlike `security_big_sample.evtx`, whose
+    /// values there are fixed-width.
     #[test]
     fn records_with_strings_before_the_payload_run_the_whole_program() {
-        let mut data = security_chunk();
+        let mut data = first_chunk("security.evtx");
         let chunk = data.parse(Arc::new(ParserSettings::default())).unwrap();
         let steps = [
             (0, false),
@@ -6060,7 +6058,7 @@ mod tests {
     fn patched_security_chunk(
         patch: fn(usize, &[RawSlot], &mut [u8]),
     ) -> crate::evtx_chunk::EvtxChunkData {
-        let mut data = security_big_chunk();
+        let mut data = first_chunk("security_big_sample.evtx");
         let mut slots = Vec::new();
         {
             let chunk = data.parse(Arc::new(ParserSettings::default())).unwrap();
@@ -6149,7 +6147,7 @@ mod tests {
                 let mut data = if patched {
                     patched_security_chunk(vary_values)
                 } else {
-                    security_big_chunk()
+                    first_chunk("security_big_sample.evtx")
                 };
                 let chunk = data.parse(Arc::new(settings())).unwrap();
                 let n = chunk.iter_raw().count();

@@ -1396,17 +1396,18 @@ fn rendered_alike(
         };
         let mut rendered = Vec::new();
         for chunk in &chunks {
-            let mut start = 0;
+            // The bytes of each record that rendered, in order; a failed item takes none.
+            let mut records = chunk.records();
             for item in &chunk.items {
                 rendered.push(match item {
-                    evtx::RenderedChunkItem::Record { end, .. } => {
-                        let record = &chunk.data[start..end - 1];
-                        start = *end;
+                    evtx::RenderedChunkItem::Record { .. } => {
+                        let (_, record) = records.next().unwrap();
                         Some(String::from_utf8(record.to_vec()).unwrap())
                     }
                     evtx::RenderedChunkItem::Failed(_) => None,
                 });
             }
+            assert!(records.next().is_none());
         }
         let expected: Vec<_> = decoded.iter().map(|r| r.as_ref().ok().cloned()).collect();
         assert_eq!(rendered, expected, "json: {json}");

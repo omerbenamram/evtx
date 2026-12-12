@@ -15,10 +15,11 @@
 //! as it would there. The preceding output is the only other input to those ops (a JSON comma
 //! after `{`), and the plan checks it.
 
-use super::{RawSlot, TY_CLASS, TyClass};
 use crate::binxml::value_render::{StringEscapeMode, ValueRenderer};
 use crate::binxml::value_variant::value_ty;
 use crate::err::{EvtxError, Result};
+
+use super::{RawSlot, TY_CLASS};
 
 /// Most values before the payload, and most it rewrites. The `System` element has 17.
 const MAX_VALUES: usize = 64;
@@ -29,10 +30,8 @@ const MAX_TEXT: usize = 4096;
 /// Most bytes of values before the payload that a plan keeps a copy of.
 const MAX_RAW: usize = 4096;
 
-/// No program.
-const NONE: usize = usize::MAX;
-
 /// What the executor did with a root instance (see [`Plan::start`]).
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) enum Start {
     /// It wrote the plan's text, which covers this many ops.
     Replayed(usize),
@@ -66,9 +65,10 @@ struct Field {
 /// The start of the last record a program rendered, kept by the program cache whose indices it
 /// holds, so that it never applies to another cache's programs. Its size is bounded: see
 /// [`MAX_VALUES`], [`MAX_TEXT`] and [`MAX_RAW`].
+#[derive(Default)]
 pub(super) struct Plan {
-    /// The program it covers, or [`NONE`].
-    prog: usize,
+    /// The program it covers.
+    prog: Option<usize>,
     /// All descriptors but the payload's.
     descriptors: Vec<[u8; 4]>,
     /// Whether the output before the record ended with `{`.
@@ -80,37 +80,20 @@ pub(super) struct Plan {
     raw: Vec<u8>,
     fields: Vec<Field>,
     /// The program of the last instance that ended with a payload and had no plan to replay.
-    /// Instances of other shapes leave it as it is. A program records only when it follows
-    /// itself here, so records that alternate between templates don't pay for recording each.
-    seen: usize,
+    /// An instance of another shape resets it. A program records only when it follows itself
+    /// here, so records that alternate between templates, or between a template and records
+    /// without a payload, don't pay for a recording that never replays.
+    seen: Option<usize>,
     /// A program whose record rendered without its recording making a plan, such as a payload
-    /// that renders as a value or text longer than [`MAX_TEXT`]. It records no more until
-    /// another program takes its place here.
-    refused: usize,
+    /// that renders as a value or text longer than [`MAX_TEXT`]. It records no more with the
+    /// same descriptors, which are still in `descriptors`, because only a recording replaces
+    /// them and starting one clears this.
+    refused: Option<usize>,
     /// The program being recorded, until [`Plan::finish`] or [`Plan::clear`].
-    pending: usize,
+    pending: Option<usize>,
     /// While recording, where the record's output started and where its first value starts.
     origin: usize,
     base: u32,
-}
-
-impl Default for Plan {
-    fn default() -> Self {
-        Plan {
-            prog: NONE,
-            descriptors: Vec::new(),
-            after_brace: false,
-            cut: 0,
-            text: Vec::new(),
-            raw: Vec::new(),
-            fields: Vec::new(),
-            seen: NONE,
-            refused: NONE,
-            pending: NONE,
-            origin: 0,
-            base: 0,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -132,14 +115,14 @@ impl Plan {
     /// Drops the plan and any recording. A record that fails while recording leaves its program
     /// free to record the next.
     pub(super) fn clear(&mut self) {
-        self.prog = NONE;
-        self.pending = NONE;
+        self.prog = None;
+        self.pending = None;
     }
 
     /// The program the plan covers.
     #[cfg(test)]
     pub(super) fn covers(&self) -> Option<usize> {
-        (self.prog != NONE).then_some(self.prog)
+        self.prog
     }
 
     /// A root instance of `prog` starts, with `slots` and `descriptors` from its preflight.
@@ -155,8 +138,8 @@ impl Plan {
         vr: &mut ValueRenderer,
         out: &mut Vec<u8>,
     ) -> Result<Start> {
-        if self.pending != NONE {
-            self.refused = std::mem::replace(&mut self.pending, NONE);
+        if let Some(pending) = self.pending.take() {
+            self.refused = Some(pending);
         }
         let shape = (|| {
             let (payload, before) = slots.split_last()?;
@@ -173,10 +156,12 @@ impl Plan {
         })();
         let Some((before, base, values, leading)) = shape else {
             self.clear();
+            self.seen = None;
             return Ok(Start::Skipped);
         };
         let after_brace = out.last() == Some(&b'{');
-        if self.prog == prog && self.after_brace == after_brace && self.descriptors == leading {
+        if self.prog == Some(prog) && self.after_brace == after_brace && self.descriptors == leading
+        {
             if let Err(err) = self.replay(values, vr, out) {
                 self.clear();
                 return Err(err);
@@ -184,24 +169,20 @@ impl Plan {
             return Ok(Start::Replayed(self.cut));
         }
         self.clear();
-        let seen = std::mem::replace(&mut self.seen, prog);
-        // The preflight checked each value's width against its type, a SID's against its
-        // sub-authority count.
-        let fixed = |s: &RawSlot| {
-            s.ty == value_ty::NULL
-                || matches!(
-                    TY_CLASS[usize::from(s.ty)],
-                    TyClass::Fixed(_) | TyClass::SizeT | TyClass::Sid
-                )
-        };
-        if seen != prog
-            || prog == self.refused
+        let seen = self.seen.replace(prog);
+        // NULL's class is `Sized`, but it has no text.
+        let fixed =
+            |s: &RawSlot| s.ty == value_ty::NULL || TY_CLASS[usize::from(s.ty)].plain_fixed_width();
+        if seen != Some(prog)
+            || (self.refused == Some(prog) && self.descriptors == leading)
             || values.len() > MAX_RAW
             || !before.iter().all(fixed)
         {
             return Ok(Start::Skipped);
         }
-        self.pending = prog;
+        // The descriptors that `refused` refers to are replaced below.
+        self.refused = None;
+        self.pending = Some(prog);
         self.descriptors.clear();
         self.descriptors.extend_from_slice(leading);
         self.after_brace = after_brace;
@@ -253,7 +234,7 @@ impl Plan {
     }
 
     /// The recording reached op `cut`, which renders the payload, with the record's output in
-    /// `out`. Without a plan, the program records no more.
+    /// `out`. Without a plan, the program records no more with these descriptors.
     pub(super) fn finish(&mut self, cut: usize, out: &[u8]) {
         let Some(text) = out.get(self.origin..) else {
             return;
@@ -264,7 +245,7 @@ impl Plan {
         self.text.clear();
         self.text.extend_from_slice(text);
         self.cut = cut;
-        self.prog = std::mem::replace(&mut self.pending, NONE);
+        self.prog = self.pending.take();
     }
 
     /// Writes the text for the values in `values`, the bytes before the payload. They have the
@@ -317,4 +298,54 @@ impl Plan {
 #[cold]
 pub(super) fn stale() -> EvtxError {
     EvtxError::FailedToCreateRecordModel("compiled prefix does not fit its record")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{NO_AUX, NO_NESTED};
+    use super::*;
+
+    /// A recording that ends without a plan refuses its program only with the same
+    /// descriptors, and a record without a payload resets which program was seen.
+    #[test]
+    fn a_refused_recording_blocks_only_its_descriptors() {
+        use Start::*;
+        use value_ty::{BIN_XML, HEX_INT32, UINT32};
+        let data: [u8; 6] = [1, 0, 0, 0, 0xAA, 0xBB];
+        let slot = |off, len, ty| RawSlot {
+            off,
+            len,
+            ty,
+            nested: NO_NESTED,
+            aux: NO_AUX,
+        };
+        let d1 = [[4, 0, UINT32, 0], [2, 0, BIN_XML, 0]];
+        let d2 = [[4, 0, HEX_INT32, 0], [2, 0, BIN_XML, 0]];
+        let s1 = [slot(0, 4, UINT32), slot(4, 2, BIN_XML)];
+        let s2 = [slot(0, 4, HEX_INT32), slot(4, 2, BIN_XML)];
+        let mut plan = Plan::default();
+        let mut vr = ValueRenderer::new();
+        let mut start = |plan: &mut Plan, slots: &[RawSlot], descriptors: &[[u8; 4]]| {
+            let mut out = Vec::new();
+            let s = plan.start(7, slots, descriptors, &data, &mut vr, &mut out);
+            (s.unwrap(), out)
+        };
+        // A program records on its second record in a row.
+        assert_eq!(start(&mut plan, &s1, &d1).0, Skipped);
+        assert_eq!(start(&mut plan, &s1, &d1).0, Recording);
+        // That recording never reached the payload, so the same descriptors stay refused.
+        assert_eq!(start(&mut plan, &s1, &d1).0, Skipped);
+        assert_eq!(start(&mut plan, &s1, &d1).0, Skipped);
+        // Other descriptors record, and their plan replays.
+        assert_eq!(start(&mut plan, &s2, &d2).0, Recording);
+        plan.finish(3, b"abc");
+        assert_eq!(start(&mut plan, &s2, &d2), (Replayed(3), b"abc".to_vec()));
+        // That recording ended the refusal.
+        assert_eq!(start(&mut plan, &s1, &d1).0, Recording);
+        plan.finish(3, b"abc");
+        // A record without a payload drops the plan and resets `seen`.
+        assert_eq!(start(&mut plan, &s1[..1], &d1[..1]).0, Skipped);
+        assert_eq!(start(&mut plan, &s1, &d1).0, Skipped);
+        assert_eq!(start(&mut plan, &s1, &d1).0, Recording);
+    }
 }
