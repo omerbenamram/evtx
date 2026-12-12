@@ -145,6 +145,9 @@ and this project adheres to
   for nested elements when a template instance contains only scalar values. The chunk renderer
   also reuses checks on repeated value descriptors while reading each record's own values.
 
+- The renderer formats single-digit integers, hexadecimal values and short ASCII strings
+  faster. It also finds the end of UTF-16 strings four code units at a time.
+
 - The chunks that `evtx_dump --carve` builds for records outside every chunk now also fill the
   chunk's template table, pad each record to a multiple of 8 bytes, and leave the last 8 bytes of
   the chunk free, as Windows does. The records they hold do not change. libevtx read some of the
