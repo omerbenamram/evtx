@@ -904,7 +904,7 @@ fn many_copies_of_one_record_id_are_bounded() {
         log.extend(chunk);
         image.extend_from_slice(&log[EVTX_FILE_HEADER_SIZE..]);
     }
-    let mut carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let mut carved = CarvedEvtx::new(Cursor::new(&image)).unwrap();
     let report = rebuild_carve(&mut carved).write_to_memory().unwrap().report;
     check_balance(&report);
     assert_eq!(report.files().count(), 128);
@@ -913,6 +913,25 @@ fn many_copies_of_one_record_id_are_bounded() {
     assert_eq!(written + over, 3000);
     assert_eq!(over, 3000 - 1280);
     assert_eq!(report.records_lost(), over);
+
+    // A verbose rebuild summarizes the loss instead of printing thousands of warnings.
+    #[cfg(feature = "evtx_dump")]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("image.bin");
+        std::fs::write(&source, &image).unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_evtx_dump"))
+            .args(["rebuild", "-v", "--carve"])
+            .arg(source)
+            .arg("-o")
+            .arg(dir.path().join("logs"))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        let warnings = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(warnings.matches("128 generations").count(), 1);
+        assert!(warnings.contains(&format!("{over} left out")));
+    }
 }
 
 /// A one-record log whose `System` element `system` writes in the template, with `values`.
@@ -1869,6 +1888,73 @@ fn an_input_that_cannot_be_opened_is_lost_alone() {
 }
 
 #[test]
+fn a_reader_that_fails_to_start_is_closed_before_the_next_input() {
+    use std::io::{self, Read, Seek, SeekFrom};
+
+    struct NoLength(Counted);
+
+    impl Read for NoLength {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl Seek for NoLength {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            match pos {
+                SeekFrom::End(_) => Err(io::Error::other("no length")),
+                _ => self.0.seek(pos),
+            }
+        }
+    }
+
+    let open = std::rc::Rc::new(std::cell::Cell::new(0));
+    let mut rebuild = Rebuild::new();
+    for _ in 0..2 {
+        rebuild = rebuild.evtx(EvtxInput::open_with("no length", || {
+            assert_eq!(open.get(), 0, "the previous failed reader is still open");
+            open.set(open.get() + 1);
+            Ok(NoLength(Counted {
+                inner: Cursor::new(vec![0; EVTX_FILE_HEADER_SIZE].into()),
+                open: open.clone(),
+            }))
+        }));
+    }
+    let report = rebuild.write_to_memory().unwrap().report;
+    assert_eq!(report.inputs_not_read(), 2);
+    assert!(
+        report
+            .inputs
+            .iter()
+            .all(|input| input.error.as_deref().unwrap().contains("no length"))
+    );
+    assert_eq!(open.get(), 0);
+}
+
+#[test]
+fn an_input_is_closed_before_the_sixty_fifth_is_reopened() {
+    // Give each log a distinct name so that deduplication keeps a record from every input.
+    let open = std::rc::Rc::new(std::cell::Cell::new(0));
+    let mut rebuild = Rebuild::new();
+    for n in 0..65 {
+        let open = open.clone();
+        let name = format!("pc-{n}");
+        let log: std::sync::Arc<[u8]> = log_naming(&[(&name, "Security")]).into();
+        rebuild = rebuild.evtx(EvtxInput::open_with(name, move || {
+            assert!(open.get() < 64, "the next open would exceed the limit");
+            open.set(open.get() + 1);
+            Ok(Counted {
+                inner: Cursor::new(log.clone()),
+                open: open.clone(),
+            })
+        }));
+    }
+    let rebuilt = rebuild.write_to_memory().unwrap();
+    assert_eq!(rebuilt.files.len(), 65);
+    assert_eq!(open.get(), 0);
+}
+
+#[test]
 fn many_inputs_that_open_themselves_are_not_all_held_open() {
     // 300 copies of a log, each opened when it is read: they are rebuilt as one copy is, and
     // at most 64 are open at once.
@@ -2254,6 +2340,85 @@ fn a_record_that_changed_between_the_two_reads_is_not_written() {
     let files = parse_files(&rebuilt, encoding_rs::WINDOWS_1252);
     let written: usize = files.values().map(Vec::len).sum();
     assert_eq!(written as u64, input.written);
+}
+
+#[test]
+fn rebuild_uses_fixed_chunk_offsets_even_when_the_header_claims_a_different_size() {
+    let mut log = sample("new-user-security.evtx");
+    log.truncate(EVTX_FILE_HEADER_SIZE + EVTX_CHUNK_SIZE);
+    // A complete but invalid chunk follows the four good records. Counting chunks
+    // from the wrong offset can mistake it for unrelated bytes beyond the log.
+    log.extend(vec![0x55; EVTX_CHUNK_SIZE]);
+    for size in [u16::MAX, 4097, 0] {
+        log[40..42].copy_from_slice(&size.to_le_bytes());
+        let mut empty = log[..EVTX_FILE_HEADER_SIZE].to_vec();
+        empty[42..44].copy_from_slice(&0u16.to_le_bytes());
+        let empty = rebuild_evtx(empty).write_to_memory().unwrap().report;
+        assert!(empty.inputs[0].error.is_none(), "{empty:?}");
+
+        let report = rebuild_evtx(log.clone()).write_to_memory().unwrap().report;
+        let input = &report.inputs[0];
+        check_balance(&report);
+        assert_eq!(input.written, 4, "{size}: {input:?}");
+        assert_eq!(input.unreadable_chunks, 1, "{size}: {input:?}");
+        assert!(report.is_incomplete());
+        assert!(
+            matches!(
+                input.kind,
+                InputKind::Evtx {
+                    damaged_file_header: true,
+                    ..
+                }
+            ),
+            "{size}: {input:?}"
+        );
+    }
+}
+
+#[test]
+fn rebuild_counts_only_missing_live_data_in_a_partial_last_chunk() {
+    let log = sample("new-user-security.evtx");
+    let chunk = chunks_of(&log)[0];
+    let last = u32_at(chunk, 44) as usize;
+    let free = u32_at(chunk, 48) as usize;
+    for (end, written, lost) in [
+        (EVTX_CHUNK_SIZE - 1, 4, 0),
+        (free, 4, 0),
+        (last + 16, 3, 1),
+        (last, 3, 1),
+    ] {
+        let log = log[..EVTX_FILE_HEADER_SIZE + end].to_vec();
+        let report = rebuild_evtx(log).write_to_memory().unwrap().report;
+        let input = &report.inputs[0];
+        check_balance(&report);
+        assert_eq!(input.written, written, "{end}: {input:?}");
+        assert_eq!(input.losses.unreadable, lost, "{end}: {input:?}");
+        assert_eq!(input.unreadable_chunks, 0);
+        assert_eq!(report.is_incomplete(), lost != 0);
+    }
+}
+
+#[test]
+fn rebuild_reports_a_cut_off_chunk_header_but_not_unrelated_trailing_bytes() {
+    let log = sample("new-user-security.evtx");
+    let complete = &log[..EVTX_FILE_HEADER_SIZE + EVTX_CHUNK_SIZE];
+    for (tail, unreadable) in [
+        (b"unrelated bytes".as_slice(), 0),
+        (b"ElfChnk", 0),
+        (b"ElfChnkX", 0),
+        (&[0; 511], 0),
+        (&log[EVTX_FILE_HEADER_SIZE..][..511], 1),
+    ] {
+        let report = rebuild_evtx([complete, tail].concat())
+            .write_to_memory()
+            .unwrap()
+            .report;
+        let input = &report.inputs[0];
+        check_balance(&report);
+        assert_eq!(input.written, 4);
+        assert_eq!(input.unreadable_chunks, unreadable, "{input:?}");
+        assert_eq!(report.is_incomplete(), unreadable != 0);
+    }
 }
 
 #[test]

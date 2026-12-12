@@ -396,9 +396,8 @@ pub enum InputKind {
     /// An EVTX file ([`EvtxInput`]).
     #[non_exhaustive]
     Evtx {
-        /// Whether the file header could not be read. The chunks of an EVTX file are at fixed
-        /// offsets after its header, so they were read anyway. The header contains no
-        /// records.
+        /// Whether the file header was unreadable or gave the wrong header block size.
+        /// Rebuild still reads the chunks at their fixed offsets after the header.
         damaged_file_header: bool,
     },
     /// A carve ([`CarveInput`]).
@@ -1499,10 +1498,10 @@ struct EvtxReading {
     next: u64,
     /// The whole chunks after its file header.
     whole_chunks: u64,
-    /// Its file header could not be read.
+    /// Its file header could not be read or gave the wrong header block size.
     damaged: bool,
-    /// A chunk was found in it.
-    found: bool,
+    /// Either a file header or a chunk was found.
+    recognized: bool,
 }
 
 struct CarveReading {
@@ -1571,15 +1570,10 @@ impl FirstRead<'_, '_> {
     fn start(&mut self, number: usize) -> Option<Reading> {
         let report = &mut self.index.report.inputs[number];
         let started = match &mut self.inputs[number] {
-            Input::Evtx(input) => start_evtx(input).map(|(whole_chunks, damaged)| {
-                Reading::Evtx(EvtxReading {
-                    input: number,
-                    next: 0,
-                    whole_chunks,
-                    damaged,
-                    found: false,
-                })
-            }),
+            Input::Evtx(input) => start_evtx(input, number)
+                // A failed start has no Reading for finish() to close.
+                .inspect_err(|_| input.close())
+                .map(Reading::Evtx),
             Input::Carve(input) => {
                 let carved = input.carve()?;
                 report.kind = InputKind::Carve {
@@ -1616,9 +1610,23 @@ impl FirstRead<'_, '_> {
             reading.whole_chunks,
             mode,
             buffer,
-        )?;
+        )
+        .or_else(|| {
+            // The parser stops on a short header and leaves its bytes in the read
+            // buffer. Count it only when the complete chunk signature survived.
+            let number = reading.whole_chunks;
+            (reading.next <= number
+                && buffer.len() < crate::EVTX_CHUNK_HEADER_SIZE
+                && buffer.starts_with(b"ElfChnk\0"))
+            .then(|| {
+                (
+                    Err(EvtxError::chunk(number, ChunkError::IncompleteChunk)),
+                    number,
+                )
+            })
+        })?;
         reading.next = number.saturating_add(1);
-        reading.found = true;
+        reading.recognized = true;
         let tag = ChunkTag {
             input: reading.input as u16,
             source: RecordSource::Chunk,
@@ -1667,9 +1675,7 @@ impl FirstRead<'_, '_> {
                 return Some((chunk, place.chunk, tag));
             }
             // No chunk goes to the workers, so account for the losses here.
-            if !left_out.is_empty() {
-                self.index.report.inputs[reading.input].lose_left_out(&left_out);
-            }
+            self.index.report.inputs[reading.input].lose_left_out(&left_out);
         }
     }
 
@@ -1683,9 +1689,9 @@ impl FirstRead<'_, '_> {
         }
         if reading.damaged {
             let report = &mut self.index.report.inputs[reading.input];
-            if reading.found {
+            if reading.recognized {
                 log::warn!(
-                    "rebuild: {}: the file header can't be read; reading the chunks after it",
+                    "rebuild: {}: the file header is damaged; reading chunks at their fixed offsets",
                     report.label
                 );
                 report.kind = InputKind::Evtx {
@@ -1727,15 +1733,14 @@ impl ChunkInput<ChunkTag> for FirstRead<'_, '_> {
     }
 }
 
-/// Opens an EVTX input and reads its file header. Returns how many whole chunks follow the
-/// header, and whether the header could not be read: then the chunks are read anyway at their
-/// fixed offsets after where the header would be.
-fn start_evtx(input: &mut EvtxInput<'_>) -> EvtxResult<(u64, bool)> {
+/// Both reads start at the fixed chunk boundary even if the file header disagrees.
+fn start_evtx(input: &mut EvtxInput<'_>, number: usize) -> EvtxResult<EvtxReading> {
     let mut reader = input.reader()?;
     reader.seek(SeekFrom::Start(0))?;
     let header = EvtxFileHeader::from_stream(&mut reader);
     let stream_len = ReadSeek::stream_len(&mut reader)?;
-    let (header_size, damaged) = match header {
+    let recognized = header.is_ok();
+    let damaged = match header {
         Ok(header) => {
             if !header.validate_checksum() {
                 log::warn!(
@@ -1743,28 +1748,24 @@ fn start_evtx(input: &mut EvtxInput<'_>) -> EvtxResult<(u64, bool)> {
                     input.label
                 );
             }
-            (u64::from(header.header_block_size), false)
+            usize::from(header.header_block_size) != EVTX_FILE_HEADER_SIZE
         }
         Err(err) => {
             log::debug!(
                 "rebuild: {}: the file header can't be read ({err}); reading the chunks anyway",
                 input.label
             );
-            (EVTX_FILE_HEADER_SIZE as u64, true)
+            true
         }
     };
-    let chunk_data = match stream_len.checked_sub(header_size) {
-        Some(len) => len,
-        None if damaged => 0,
-        None => {
-            return Err(EvtxError::calculation_error(format!(
-                "Could not calculate valid chunk count because stream size is less than evtx \
-                 header block size. (stream_size: {stream_len}, header_block_size: \
-                 {header_size})"
-            )));
-        }
-    };
-    Ok((chunk_data / EVTX_CHUNK_SIZE as u64, damaged))
+    let chunk_data = stream_len.saturating_sub(EVTX_FILE_HEADER_SIZE as u64);
+    Ok(EvtxReading {
+        input: number,
+        next: 0,
+        whole_chunks: chunk_data / EVTX_CHUNK_SIZE as u64,
+        damaged,
+        recognized,
+    })
 }
 
 /// `err` and each error under it, joined with `: `.
@@ -2070,17 +2071,10 @@ fn log_name_in(tree: &IrTree<'_>, values: &[ValidatedValue<'_>]) -> Option<LogFi
         computer: named("Computer"),
         channel: named("Channel"),
     };
-    match fields {
-        LogFields {
-            computer: Field::NeedsTree,
-            ..
-        }
-        | LogFields {
-            channel: Field::NeedsTree,
-            ..
-        } => None,
-        fields => Some(fields),
+    if matches!(fields.computer, Field::NeedsTree) || matches!(fields.channel, Field::NeedsTree) {
+        return None;
     }
+    Some(fields)
 }
 
 /// What [`child`] found.
@@ -2216,6 +2210,16 @@ fn assign_generations(index: &mut Index) {
         // Keep records that exceeded the file limit at the end of their log.
         log.sort_unstable_by_key(|e| (e.generation.is_none(), e.generation, e.id));
     }
+    for report in reports {
+        let over = report.losses.over_file_limit;
+        if over != 0 {
+            log::warn!(
+                "rebuild: {}: {over} left out at the limit of {MAX_GENERATIONS} generations \
+                 per log or {MAX_FILES} across all logs",
+                report.label
+            );
+        }
+    }
 }
 
 /// The generation numbered `index + 1`.
@@ -2279,14 +2283,7 @@ fn place_group(
             entry.generation = Some(generation_number(generations.len() - 1));
             *files += 1;
         } else {
-            reports[usize::from(entry.input)].lose(
-                Loss::OverFileLimit,
-                Some(format_args!(
-                    "record {} is left out: its log has {MAX_GENERATIONS} generations, or all \
-                     logs have {MAX_FILES}",
-                    entry.id
-                )),
-            );
+            reports[usize::from(entry.input)].lose(Loss::OverFileLimit, None);
         }
     }
 }
@@ -2401,6 +2398,19 @@ impl ChunkCache {
             chunk: place.chunk,
             source,
         };
+        if let Input::Evtx(evtx) = &inputs[number]
+            && matches!(evtx.opener, Opener::Open(_))
+        {
+            // Make room before opening another reader. Caller-owned readers stay open.
+            self.open.retain(|&open| open != number);
+            if self.open.len() == OPEN_INPUTS {
+                let oldest = self.open.remove(0);
+                if let Input::Evtx(input) = &mut inputs[oldest] {
+                    input.close();
+                }
+            }
+            self.open.push(number);
+        }
         let evtx = match &mut inputs[number] {
             Input::Evtx(evtx) => evtx,
             input @ Input::Carve(_) => {
@@ -2426,15 +2436,6 @@ impl ChunkCache {
             }
         };
         let data = read_chunk_bytes(reader, place.chunk);
-        // The least recently used input that can be opened again is closed.
-        self.open.retain(|&open| open != number);
-        self.open.push(number);
-        if self.open.len() > OPEN_INPUTS {
-            let oldest = self.open.remove(0);
-            if let Input::Evtx(input) = &mut inputs[oldest] {
-                input.close();
-            }
-        }
         data.map(|data| (data, LeftOutRecords::default()))
             .map_err(|err| read_error(EvtxError::chunk(place.chunk, err)))
             .map_err(|source| read_err(&inputs[number], source))
@@ -2773,17 +2774,17 @@ enum Offered {
     FileFull,
 }
 
-/// Writes `chunk` into `file`, which is begun as `name()` if this is its first chunk.
+/// Writes `chunk` into `file`, which is begun as `name` if this is its first chunk.
 fn write_chunk_bytes<S: Sink>(
     sink: &mut S,
     file: &mut Option<Pending<S>>,
     chunk: &[u8],
-    name: impl FnOnce() -> io::Result<String>,
+    name: &str,
 ) -> io::Result<()> {
     let out = match file {
         Some(out) => out,
         None => {
-            let mut out = sink.begin(&name()?)?;
+            let mut out = sink.begin(name)?;
             // The file header, once the chunks are known.
             out.writer.write_all(&[0; EVTX_FILE_HEADER_SIZE])?;
             file.insert(out)
@@ -2943,21 +2944,21 @@ impl LogWriter<'_, '_> {
         let first_number = file.records + 1;
         file.records += chunk.records();
         let bytes = chunk.finish_numbered(first_number);
-        let (names, naming) = (&mut self.names, &mut self.naming);
-        let log = self.report.logs.last().and_then(|log| log.name.as_ref());
-        let (name, generation, part) = (&mut file.name, &mut file.generation, file.part);
-        let written = write_chunk_bytes(sink, &mut file.file, &bytes, || {
-            let generation = *generation.get_or_insert_with(|| {
+        if file.file.is_none() {
+            let naming = &mut self.naming;
+            let generation = *file.generation.get_or_insert_with(|| {
                 naming.generations += 1;
                 generation_number(naming.generations as usize - 1)
             });
-            let base = naming.base.get_or_insert_with(|| names.base(log));
-            *name = names.file(base, generation, part);
-            Ok(name.clone())
-        });
-        written.map_err(|source| RebuildErrorKind::Write {
-            path: sink.path(&file.name),
-            source,
+            let log = self.report.logs.last().and_then(|log| log.name.as_ref());
+            let base = naming.base.get_or_insert_with(|| self.names.base(log));
+            file.name = self.names.file(base, generation, file.part);
+        }
+        write_chunk_bytes(sink, &mut file.file, &bytes, &file.name).map_err(|source| {
+            RebuildErrorKind::Write {
+                path: sink.path(&file.name),
+                source,
+            }
         })?;
         file.chunks += 1;
         Ok(if file.chunks == self.limits.chunks {
