@@ -8,28 +8,38 @@ description: Get records back from cleared logs, chunk slack, disk images and un
 | An event log | Old records left in the file | `evtx_dump --recover-records Security.evtx` |
 | Raw bytes | Recovered events | [`evtx_dump --carve disk.raw`](#no-log-file---carve) |
 | A disk image | Reconstructed logs | [`evtx-recover disk.E01 -o logs`](#recover-logs-from-a-disk-image) |
-| Damaged logs or several sources | New EVTX files | [`evtx_dump rebuild`](#rebuild-event-logs) |
-| A suspicious log | File and chunk headers | `evtx_dump info -i Security.evtx` |
+| Damaged event log | New EVTX files | [`evtx_dump rebuild --from-log Security.evtx -o restored`](#rebuild-event-logs) |
+| A suspicious log | File and chunk headers | `evtx_dump info Security.evtx` |
 
 ## Recover logs from a disk image
 
 <Callout title="Not in a release yet" type="warn">
-`evtx-recover` is a separate tool in the `mft` repository. [Build it from source](/docs/install#disk-image-recovery) until the next release.
+`evtx-recover` is a separate tool in the `mft` repository. [Install it from source](/docs/install#disk-image-recovery) to use it with `evtx_dump` or on its own.
 </Callout>
 
 Start with the image itself. You don't need to extract `Security.evtx` first. The command reads allocated and deleted logs through NTFS, scans the image for surviving records and writes new `.evtx` files and `recover-report.json` in `logs/`. Use a fresh output directory.
 
 ```bash
 evtx-recover disk.E01 -o logs > summary.txt
-grep '^Written:' summary.txt
+echo $?
 ```
 
 ```text
 evtx-recover: incomplete recovery. See recover-report.json for details.
+3
+```
+
+Exit 3 means the tool wrote partial results. Check the summary and the report before using the logs.
+
+```bash
+grep '^Written:' summary.txt
+```
+
+```text
 Written: 87 records (21 from files, 66 from the carve, 16 found by both) in 8 files for 8 logs into logs
 ```
 
-This example uses the [9 MiB NTFS test disk](https://github.com/omerbenamram/mft/tree/master/testdata/evtx-recover) converted to E01. The two methods found 16 of the same records. Each counts once in the 87 written. Two other records could not be written, so the command warned on stderr and exited with 3. Check `recover.incomplete` in the report before treating a recovery as complete.
+This example uses the [9 MiB NTFS test disk](https://github.com/omerbenamram/mft/tree/master/testdata/evtx-recover) converted to E01. The tool wrote 87 records. Sixteen appeared both in files and in the scan, and each counts once. The tool lost two other records. The report shows `recover.incomplete` as `true` and `rebuild.records_lost` as `2`.
 
 `evtx-recover` reads raw, E01, AFF, VMDK, VHD and VHDX images directly. See [the recovery tool's guide](https://github.com/omerbenamram/mft/tree/master/crates/evtx-recover) for the report fields and options.
 
@@ -371,7 +381,7 @@ jq 'del(.logs)' carved/rebuild-report.json
 }
 ```
 
-On a completed run, `records` equals `written` plus `duplicates` plus the losses for that input. A carve also reports unreadable source bytes. An EVTX input reports whether the file header was damaged.
+On a completed run, `records` equals `written` plus `duplicates` plus the losses for that input. A `--from-raw` input has `"kind": "carve"` and reports unreadable source bytes. A `--from-log` input has `"kind": "evtx"` and reports whether the file header was damaged.
 
 ### Fill a gap with a separately collected log
 

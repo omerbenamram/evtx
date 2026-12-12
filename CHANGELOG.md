@@ -14,8 +14,8 @@ and this project adheres to
   records from damaged logs and raw data into new EVTX files. Use `--from-log FILE`
   for each EVTX file and `--from-raw SOURCE` for each raw source. You can repeat
   either option, combine them and use `-` once for stdin. Rebuild scans raw data
-  for chunks, isolated records and provider templates by default. Add
-  `--recover-records` for slack.
+  for chunks, isolated records and provider templates. Add `--recover-records`
+  for slack.
 - Rebuild reads chunks at fixed offsets even if the file header gives the wrong
   size. It reports a cut-off chunk header when the full signature survives.
   Losing only the unused space after the records does not count as lost data.

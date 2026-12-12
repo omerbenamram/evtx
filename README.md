@@ -83,7 +83,7 @@ A record can survive the loss of its chunk header. `--carve` looks for these lon
 
 ### Rebuild event logs
 
-The next release adds `evtx_dump rebuild`. Use it when you need new `.evtx` files from a damaged log, raw bytes or several overlapping sources. It leaves the inputs alone. For a whole disk image, [`evtx-recover`](https://github.com/omerbenamram/mft/tree/master/crates/evtx-recover) also finds allocated and deleted logs through NTFS.
+From evtx 0.17, use `evtx_dump rebuild` when you need new `.evtx` files from a damaged log, raw bytes or several overlapping sources. It leaves the inputs alone. For a whole disk image, [`evtx-recover`](https://github.com/omerbenamram/mft/tree/master/crates/evtx-recover) also finds allocated and deleted logs through NTFS.
 
 Give each input its own flag. Use `--from-log` for a log file and `--from-raw` to search raw bytes for chunks, isolated records and provider templates. Each example below is a separate run.
 

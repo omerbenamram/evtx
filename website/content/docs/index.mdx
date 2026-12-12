@@ -3,7 +3,7 @@ title: Start here
 description: Which tool reads the file you have, and where to go next.
 ---
 
-Start with the file you have and the output you need. These tools run on Linux, macOS and Windows.
+Start with the file you have and the output you need. These tools run on Linux, macOS and Windows. They read files collected with KAPE, Velociraptor, FTK Imager, The Sleuth Kit or other tools.
 
 ## Windows event logs
 
@@ -16,17 +16,17 @@ Start with the file you have and the output you need. These tools run on Linux, 
 [`evtx_dump`](/docs/cli/evtx-dump) prints events. Use [`--carve`](/docs/guides/deleted-events#no-log-file---carve) to search raw bytes even when the file system is gone. [`evtx-recover`](/docs/guides/deleted-events#recover-logs-from-a-disk-image) reads a disk image directly and writes new `.evtx` files and a report in `logs/`.
 
 <Callout title="Not in a release yet" type="warn">
-`evtx-recover` is a separate tool in the `mft` repository. [Build it from source](/docs/install#disk-image-recovery) until the next release.
+`evtx-recover` is a separate tool in the `mft` repository. [Install it from source](/docs/install#disk-image-recovery) to use it with `evtx_dump` or on its own.
 </Callout>
 
 ## NTFS metadata
 
-| What I have | What I want | Command |
+| You have | Run | Then read |
 | --- | --- | --- |
-| `$MFT` | [File and directory records](/docs/cli/mft-dump) | `mft_dump -o csv '$MFT'` |
-| `$UsnJrnl:$J` | [Change journal records](/docs/cli/ntfs-files) | `mft_dump -o jsonl '$J'` |
+| An `$MFT` | `mft_dump -o csv '$MFT'` | [mft_dump](/docs/cli/mft-dump) |
+| `$UsnJrnl:$J`, `$I30`, `$LogFile`, `$Boot` or `$Secure:$SDS` | `mft_dump -o jsonl '$J'` | [NTFS files](/docs/cli/ntfs-files) |
 
-The single quotes keep a Unix shell from expanding `$MFT` and `$J` as variables. See [NTFS files](/docs/cli/ntfs-files) for `$I30`, `$LogFile`, `$Boot` and `$Secure:$SDS`.
+The single quotes keep a Unix shell from expanding `$MFT` and `$J` as variables.
 
 ## Working a case, or building a pipeline?
 

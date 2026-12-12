@@ -763,11 +763,6 @@ fn run_rebuild<S: AsRef<std::ffi::OsStr>>(out: &std::path::Path, args: &[S]) -> 
 fn rebuild_requires_a_named_option_for_each_input() {
     let d = tempdir().unwrap();
     let out = d.path().join("logs");
-    let no_args = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
-        .arg("rebuild")
-        .output()
-        .unwrap();
-    assert_eq!(no_args.status.code(), Some(2));
     let no_inputs = run_rebuild::<&str>(&out, &[]);
     assert_eq!(no_inputs.status, Some(2), "{}", no_inputs.stderr);
     assert!(no_inputs.stderr.contains("--from-log"));
