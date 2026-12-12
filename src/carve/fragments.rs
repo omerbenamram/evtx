@@ -38,8 +38,8 @@
 //! CRC32 is wrong (stale, as in a log that was not closed) is not put together, as a piece that
 //! fits its records but not its CRC32 could be another chunk's. A chunk put together is kept up
 //! to its free space: its slack is not. A cut chunk that is a copy of a chunk that is proven,
-//! found whole or put together, is dropped. A cut chunk that is not put together keeps its
-//! records up to the break, as before.
+//! found whole or put together, is dropped only if its whole records also agree past the
+//! break. A cut chunk that is not put together keeps the records that can still be read.
 //!
 //! Each lone record comes out once: one in the bytes of a chunk that is kept stored as it is
 //! (its pieces, put together or not) is that chunk's, and is dropped (see
@@ -132,25 +132,19 @@ pub(super) struct Outcome {
 /// when its bytes there prove it (see [`Verdict`](crate::evtx_chunk::Verdict)): in the place of
 /// the entry, or dropped with it when it is a copy of a chunk kept (see [`Found::store`]). Gives
 /// where the chunk is kept, when it was proven. A read error is not a proof.
-pub(super) fn install<R: Read + Seek>(
+fn install<R: Read + Seek>(
     found: &mut Found,
-    source: &mut R,
+    search: &mut Search<'_, R>,
     index: usize,
     stored: Stored,
     header: &EvtxChunkHeader,
 ) -> Option<usize> {
     let held = header.free_space_offset as usize;
-    let mut chunk = vec![0u8; EVTX_CHUNK_SIZE];
-    if let Err(error) =
-        stored.materialize(source, held, EVTX_CHUNK_SIZE, &mut Vec::new(), &mut chunk)
-    {
-        log::warn!(
-            "carving: the pieces of the chunk at offset {} could not be read: {error}",
-            stored.offset()
-        );
+    if !search.read_chunk(&stored, held) {
         return None;
     }
-    let verdict = verdict(&chunk, header);
+    let chunk = &search.scratch.chunk;
+    let verdict = verdict(chunk, header);
     if !verdict.proven {
         return None;
     }
@@ -160,7 +154,7 @@ pub(super) fn install<R: Read + Seek>(
         stored.extents().len(),
         stored.extents()
     );
-    let entry = found.entry(stored, held, &chunk, header, &verdict);
+    let entry = found.entry(stored, held, chunk, header, &verdict);
     Some(found.store(entry, Some(index)))
 }
 
@@ -246,15 +240,7 @@ pub(super) fn reassemble<R: Read + Seek>(
         if found.entries[index].dropped {
             continue;
         }
-        // A copy of a chunk found whole adds nothing: its records up to the cut are that
-        // chunk's.
-        if copy_of_proven(
-            found,
-            &proven,
-            search.source,
-            &mut search.copies_looked,
-            index,
-        ) {
+        if copy_of_proven(found, &proven, &mut search, index) {
             found.remove(index);
             outcome.copies += 1;
             continue;
@@ -270,7 +256,7 @@ pub(super) fn reassemble<R: Read + Seek>(
         ) else {
             continue;
         };
-        if let Some(kept) = install(found, search.source, index, stored, &header) {
+        if let Some(kept) = install(found, &mut search, index, stored, &header) {
             if found.entries[index].dropped {
                 outcome.copies += 1;
             } else {
@@ -284,15 +270,7 @@ pub(super) fn reassemble<R: Read + Seek>(
     }
     // The cut chunks before a copy of theirs that was put together.
     for &index in &cut {
-        if is_cut(found, index)
-            && copy_of_proven(
-                found,
-                &proven,
-                search.source,
-                &mut search.copies_looked,
-                index,
-            )
-        {
+        if is_cut(found, index) && copy_of_proven(found, &proven, &mut search, index) {
             found.remove(index);
             outcome.copies += 1;
         }
@@ -310,44 +288,42 @@ fn is_cut(found: &Found, n: usize) -> bool {
     !entry.dropped && entry.verdict.is_cut(&entry.header)
 }
 
-/// Whether the cut chunk of entry `index` of `found` is a copy of a proven chunk kept: one with
-/// the same header whose bytes up to where the cut one's records stop are the same. `proven`
-/// are the entries that are proven, by the CRC32 of their header; up to [`MAX_PLACES`] of them
-/// are compared, as a crafted source can hold any number of chunks with one header.
+/// A cut copy must agree with a proven one up to the break and on every whole
+/// record after it. Damage or an out-of-sequence ID can break the chain even
+/// when the parser can still read records past it.
 fn copy_of_proven<R: Read + Seek>(
     found: &Found,
     proven: &HashMap<u32, Vec<usize>>,
-    source: &mut R,
-    looked: &mut u64,
+    search: &mut Search<'_, R>,
     index: usize,
 ) -> bool {
     let entry = &found.entries[index];
-    let end = entry.verdict.chain.end;
-    let candidates = proven.get(&entry.head_crc).map_or(&[][..], Vec::as_slice);
+    let Some(candidates) = proven.get(&entry.head_crc) else {
+        return false;
+    };
     let mut twins = candidates
         .iter()
-        .map(|&n| (n, &found.entries[n]))
-        .inspect(|_| *looked += 1)
-        .filter(|&(n, twin)| n != index && !twin.dropped && twin.verdict.proven)
-        .take(MAX_PLACES);
-    let Some(first) = twins.next() else {
+        .take(MAX_PLACES)
+        .map(|&n| &found.entries[n])
+        .filter(|twin| !twin.dropped && twin.verdict.proven)
+        .peekable();
+    if twins.peek().is_none() || !search.read_chunk(&entry.carved.stored, entry.carved.held) {
         return false;
-    };
-    let mut input = Vec::new();
-    let mut read = |carved: &super::Carved| {
-        let mut chunk = vec![0u8; EVTX_CHUNK_SIZE];
-        carved
-            .stored
-            .materialize(source, carved.held, end, &mut input, &mut chunk)
-            .ok()
-            .map(|()| chunk)
-    };
-    let Some(cut) = read(&entry.carved) else {
-        return false;
-    };
-    std::iter::once(first)
-        .chain(twins)
-        .any(|(_, twin)| read(&twin.carved).is_some_and(|chunk| chunk[..end] == cut[..end]))
+    }
+    // Keep the cut chunk in the spare buffer while reading each proven copy.
+    std::mem::swap(&mut search.scratch.chunk, &mut search.scratch.window);
+    let end = entry.verdict.chain.end;
+    twins.any(|twin| {
+        search.copies_looked += 1;
+        if !search.read_chunk(&twin.carved.stored, twin.carved.held) {
+            return false;
+        }
+        let cut = &search.scratch.window;
+        let whole = &search.scratch.chunk;
+        cut[..end] == whole[..end]
+            && compressed::whole_records(cut, &entry.header)
+                .all(|r| r.end <= end || cut[r.clone()] == whole[r])
+    })
 }
 
 /// `ranges` in order, with those that overlap or touch made one.
@@ -463,6 +439,35 @@ impl<R: Read + Seek> Search<'_, R> {
         let _ = read_or_zero(self.source, offset, &mut buf[..len]);
         buf[len..].fill(0);
         len
+    }
+
+    /// A proof needs an exact read. Charge for the chunk and, if larger, the
+    /// compressed source data the decoder must inspect.
+    fn read_chunk(&mut self, stored: &Stored, held: usize) -> bool {
+        let cost = stored
+            .layout()
+            .map_or(0, |layout| layout.read_len)
+            .max(EVTX_CHUNK_SIZE);
+        if !self.charge(cost as u64) {
+            return false;
+        }
+        let scratch = &mut self.scratch;
+        scratch.chunk.resize(EVTX_CHUNK_SIZE, 0);
+        stored
+            .materialize(
+                self.source,
+                held,
+                EVTX_CHUNK_SIZE,
+                &mut scratch.trial.input,
+                &mut scratch.chunk,
+            )
+            .inspect_err(|error| {
+                log::warn!(
+                    "carving: the chunk at offset {} could not be read again: {error}",
+                    stored.offset()
+                );
+            })
+            .is_ok()
     }
 
     /// Takes `cost` from the budget. False when it is spent.

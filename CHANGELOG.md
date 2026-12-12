@@ -26,8 +26,9 @@ and this project adheres to
   CRC32 is stale is not put together. It is kept up to its free space, without its slack, and
   its cut copies and the lone records that it holds are dropped, so its records come out once.
   A copy of a chunk cut short in its records is now dropped too when the chunk is found whole
-  elsewhere in the source, before or after the copy: its records up to the cut are the whole
-  chunk's.
+  elsewhere in the source, before or after the copy. The bytes up to the cut and every
+  whole record beyond it must match. A record with an out-of-sequence ID can break the
+  chain without making the rest of the chunk unreadable.
   `CarvedEvtx::chunk_origins()` and `CarvedEvtx::chunk_origin(n)` give the extents of each
   chunk, where its bytes are in the source: one range for a chunk in one place, more for one put together. `evtx_dump --carve`
   prints how many on stderr, and `-v` where. On test NTFS volumes that hold 28 sample logs compressed and

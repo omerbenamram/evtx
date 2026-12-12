@@ -2086,6 +2086,15 @@ mod tests {
     }
 
     #[test]
+    fn comparing_a_cut_chunk_with_a_whole_one_obeys_the_read_budget() {
+        let log = include_bytes!("../samples/security.evtx");
+        let chunk = &log[EVTX_FILE_HEADER_SIZE..][..EVTX_CHUNK_SIZE];
+        let searched = search_in([chunk, &chunk[..8192]].concat(), Some(0));
+        assert_eq!(searched.cut, 1);
+        assert_eq!(searched.read, 0);
+    }
+
+    #[test]
     fn many_cut_compressed_chunks_and_units_holding_their_next_record_stay_linear() {
         let log = include_bytes!("../samples/ntfs_compressed/post-Security_c512.bin");
         // The first compressed chunk cut in its third unit, 50 times, each a little different.
