@@ -165,8 +165,9 @@ and this project adheres to
   renderer copies the earlier record's text up to the event data and formats again only the
   values that changed. The output is unchanged.
 
-- Compiled XML and JSON templates reuse the rendered text of UTF-16 strings, such
-  as paths, that repeat within a chunk. The output is unchanged.
+- Compiled XML and JSON templates now use a small cache in each chunk to reuse the
+  rendered text of some repeated UTF-16 strings. Long strings skip the cache. The output
+  is unchanged.
 
 - XML and JSON rendering is faster for short ASCII values that need no escaping
   and for templates with many short pieces of fixed text.
