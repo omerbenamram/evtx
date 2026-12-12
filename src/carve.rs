@@ -2120,6 +2120,36 @@ mod tests {
     }
 
     #[test]
+    fn an_unrelated_join_does_not_charge_for_the_same_comparison_twice() {
+        let chunks = &include_bytes!("../samples/security.evtx")[EVTX_FILE_HEADER_SIZE..];
+        let third = &chunks[2 * EVTX_CHUNK_SIZE..3 * EVTX_CHUNK_SIZE];
+        let mut different = third.to_vec();
+        different[520..528].copy_from_slice(&179u64.to_le_bytes());
+        // The third chunk starts at ID 178. Its copy starts at 179 and
+        // disagrees with it on a whole record. Only the first chunk joins.
+        let cut = EVTX_CHUNK_SIZE - 512;
+        let image = [
+            third,
+            &different,
+            &chunks[..cut],
+            &[0; 4096],
+            &chunks[cut..2 * EVTX_CHUNK_SIZE],
+        ]
+        .concat();
+        let live = |chunk| {
+            u64::from(
+                EvtxChunkHeader::from_bytes(chunk)
+                    .unwrap()
+                    .free_space_offset,
+            )
+        };
+        let budget = 2 * EVTX_CHUNK_SIZE as u64 + live(third) + 2 * live(chunks);
+        let searched = search_in(image, Some(budget));
+        assert_eq!(searched.joined, 1);
+        assert_eq!(searched.limited, 0);
+    }
+
+    #[test]
     fn comparing_a_cut_chunk_with_a_whole_one_obeys_the_read_budget() {
         let log = include_bytes!("../samples/security.evtx");
         let chunk = &log[EVTX_FILE_HEADER_SIZE..][..EVTX_CHUNK_SIZE];

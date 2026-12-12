@@ -175,7 +175,11 @@ pub(super) fn reassemble<R: Read + Seek>(
     let mut outcome = Outcome::default();
     let mut cut: Vec<_> = (0..found.entries.len())
         .filter(|&n| is_cut(found, n))
-        .map(|index| (index, false))
+        .map(|index| Cut {
+            index,
+            compared: 0,
+            limited: false,
+        })
         .collect();
     if cut.is_empty() {
         return outcome;
@@ -184,8 +188,8 @@ pub(super) fn reassemble<R: Read + Seek>(
     // that come after them in their logs.
     let mut wanted: [Vec<RangeInclusive<u64>>; 2] = [Vec::new(), Vec::new()];
     let mut after_cut = HashSet::new();
-    for &(n, _) in &cut {
-        let entry = &found.entries[n];
+    for cut in &cut {
+        let entry = &found.entries[cut.index];
         if let Some(ids) = entry.header.record_id_range() {
             after_cut.insert(ids.end().wrapping_add(1));
             wanted[usize::from(entry.carved.stored.layout().is_some())].push(ids);
@@ -235,20 +239,24 @@ pub(super) fn reassemble<R: Read + Seek>(
         search.units = index_units(&mut search, &starts, &compressed_ids);
     }
 
-    // The proven chunks, by the CRC32 of their header.
+    // Only the first MAX_PLACES proven chunks per header are ever compared.
+    // Bound insertion as well as reads when many headers share one CRC32.
     let mut proven: HashMap<u32, Vec<usize>> = HashMap::new();
     for (n, entry) in found.entries.iter().enumerate() {
         if !entry.dropped && entry.verdict.proven {
-            proven.entry(entry.head_crc).or_default().push(n);
+            let twins = proven.entry(entry.head_crc).or_default();
+            if twins.len() < MAX_PLACES {
+                twins.push(n);
+            }
         }
     }
-    for (n, limited) in &mut cut {
-        let index = *n;
+    for cut in &mut cut {
+        let index = cut.index;
         if found.entries[index].dropped {
             continue;
         }
         search.limited = false;
-        if copy_of_proven(found, &proven, &mut search, index) {
+        if copy_of_proven(found, &proven, &mut search, cut) {
             found.remove(index);
             outcome.copies += 1;
             continue;
@@ -269,22 +277,22 @@ pub(super) fn reassemble<R: Read + Seek>(
                 outcome.joined += 1;
             }
             let twins = proven.entry(found.entries[kept].head_crc).or_default();
-            if !twins.contains(&kept) {
+            if twins.len() < MAX_PLACES && !twins.contains(&kept) {
                 twins.push(kept);
             }
         } else {
-            *limited = search.limited;
+            cut.limited = search.limited;
         }
     }
     // A later join may prove an earlier copy. Count each unresolved cut once,
     // even when both searches ran out of budget.
-    for (index, limited) in cut {
-        if !is_cut(found, index) {
+    for mut cut in cut {
+        if !is_cut(found, cut.index) {
             continue;
         }
-        search.limited = limited;
-        if outcome.joined != 0 && copy_of_proven(found, &proven, &mut search, index) {
-            found.remove(index);
+        search.limited = cut.limited;
+        if copy_of_proven(found, &proven, &mut search, &mut cut) {
+            found.remove(cut.index);
             outcome.copies += 1;
         } else if search.limited {
             outcome.limited += 1;
@@ -303,6 +311,13 @@ fn is_cut(found: &Found, n: usize) -> bool {
     !entry.dropped && entry.verdict.is_cut(&entry.header)
 }
 
+struct Cut {
+    index: usize,
+    /// Proven copies already checked. Later joins only append to this list.
+    compared: usize,
+    limited: bool,
+}
+
 /// A cut copy must agree with a proven one up to the break and on every whole
 /// record after it. Damage or an out-of-sequence ID can break the chain even
 /// when the parser can still read records past it.
@@ -310,17 +325,16 @@ fn copy_of_proven<R: Read + Seek>(
     found: &Found,
     proven: &HashMap<u32, Vec<usize>>,
     search: &mut Search<'_, R>,
-    index: usize,
+    cut: &mut Cut,
 ) -> bool {
-    let entry = &found.entries[index];
+    let entry = &found.entries[cut.index];
     let Some(candidates) = proven.get(&entry.head_crc) else {
         return false;
     };
-    // Only cut entries can be removed during a join. Proven entries stay
-    // in place. Bound the lookups as well as the reads on colliding headers.
-    let mut twins = candidates
+    let fresh = &candidates[cut.compared..];
+    cut.compared = candidates.len();
+    let mut twins = fresh
         .iter()
-        .take(MAX_PLACES)
         .map(|&n| &found.entries[n])
         .filter(|twin| !twin.dropped && twin.verdict.proven)
         .peekable();

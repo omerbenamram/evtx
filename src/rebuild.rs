@@ -42,6 +42,13 @@
 //!   record. If more than 16,384 eligible records or 8 MiB of them need comparison, the
 //!   rebuild uses only the usual rendered comparison.
 //!
+//! # Input stability
+//!
+//! Use a snapshot or another stable source. A rebuild may read a chunk twice.
+//! If its CRC32 changes, the rebuild leaves out the records that need that
+//! second read, even if only slack changed. This catches accidental changes.
+//! It cannot authenticate the source.
+//!
 //! # File contents
 //!
 //! A file contains the records of its generation in the order of their IDs, in as few chunks
@@ -2229,7 +2236,10 @@ fn assign_generations(index: &mut Index) {
 
 /// The generation numbered `index + 1`.
 fn generation_number(index: usize) -> NonZeroU8 {
-    NonZeroU8::new(index as u8 + 1).expect("at most MAX_GENERATIONS")
+    u8::try_from(index + 1)
+        .ok()
+        .and_then(NonZeroU8::new)
+        .expect("at most MAX_GENERATIONS")
 }
 
 /// Places records of one log with the same ID on generations, numbered from 1 by the index in
@@ -2960,7 +2970,7 @@ impl LogWriter<'_, '_> {
             let naming = &mut self.naming;
             let generation = *file.generation.get_or_insert_with(|| {
                 naming.generations += 1;
-                generation_number(naming.generations as usize - 1).into()
+                NonZeroU32::new(naming.generations).expect("counted this generation")
             });
             let log = self.report.logs.last().and_then(|log| log.name.as_ref());
             let base = naming.base.get_or_insert_with(|| self.names.base(log));
