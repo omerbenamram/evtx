@@ -5,8 +5,8 @@
 //! [`Rebuild`] takes one or more inputs: EVTX files, which can be damaged ([`EvtxInput`]), and
 //! carves ([`CarveInput`]). It reads every record that the parser yields from them, sorts the
 //! records into the logs that they name, drops copies, and writes each log as EVTX files that
-//! Event Viewer and other EVTX tools open. The files go into a directory
-//! ([`Rebuild::write_to`]) or into memory ([`Rebuild::write_to_memory`]).
+//! Event Viewer and other EVTX tools open. The files go into memory
+//! ([`Rebuild::write_to_memory`]) or, on native targets, a directory ([`Rebuild::write_to`]).
 //!
 //! # Logs, generations and files
 //!
@@ -63,10 +63,10 @@
 //!
 //! # Writing to a directory
 //!
-//! [`Rebuild::write_to`] reserves the name of each file, writes the file under a temporary
-//! name in the same directory, `<name>.<random>.partial`, and renames it over the reserved
-//! name once it is complete (see [`OutputDir`]). It writes a report, [`REPORT_FILE_NAME`],
-//! whether the rebuild succeeds or fails. After a failure, the report contains the error and
+//! [`Rebuild::write_to`] writes each file under a temporary name in the same directory
+//! and gives it its final name only when complete (see [`OutputDir`]).
+//! It writes a report, [`REPORT_FILE_NAME`], whether the rebuild succeeds or fails.
+//! After a failure, the report contains the error and
 //! lists only the files that are complete. Use [`Rebuild::write_logs_to`] to include that
 //! report in an application's own report instead.
 //!
@@ -96,7 +96,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::num::NonZeroU32;
 use std::ops::{BitOr, BitOrAssign, RangeInclusive};
 use std::path::{Path, PathBuf};
@@ -156,8 +156,10 @@ const MAX_CHANNEL_PART: usize = 128;
 /// many others go to the unknown log, and [`RebuiltLog::past_log_limit`] counts them.
 pub const MAX_LOGS: usize = 4096;
 
-/// The name of the report that [`Rebuild::write_to`] writes into its directory.
-pub const REPORT_FILE_NAME: &str = "rebuild-report.json";
+#[cfg(not(target_arch = "wasm32"))]
+mod output;
+#[cfg(not(target_arch = "wasm32"))]
+pub use output::{OnExisting, OutputDir, REPORT_FILE_NAME};
 
 /// Where a record that went into a rebuilt file was found. Of the copies of one record, the
 /// one found in the first of these is written.
@@ -718,94 +720,6 @@ pub enum RebuildErrorKind {
     TooManyInputs,
 }
 
-/// What to do when an output file already exists.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum OnExisting {
-    /// Fail, and leave the file as it was.
-    #[default]
-    Fail,
-    /// Replace the file, unless it is one that [`OutputDir::protect`] names.
-    Replace,
-}
-
-/// A directory to write rebuilt files into, and what may happen to the files there.
-///
-/// Each file is written in three steps. First, its name is reserved. With
-/// [`OnExisting::Fail`], an empty file is created under the name, which fails if the name is
-/// taken, in one step on every file system. With [`OnExisting::Replace`], an empty file is
-/// created unless a file is there. Then the file is written under a temporary name in the
-/// directory, `<name>.<random>.partial`. Last, that file is renamed over the reserved name,
-/// which replaces it in one step on Unix and Windows. A file that fails before then is
-/// removed, with its reservation. If the process is killed mid-write, the `.partial` file
-/// remains, and the final name holds either an empty file or the old file, never a partly
-/// written log.
-#[derive(Debug, Clone)]
-pub struct OutputDir {
-    path: PathBuf,
-    on_existing: OnExisting,
-    protected: Vec<PathBuf>,
-}
-
-impl OutputDir {
-    /// Creates a description of the directory at `path`. The directory is created when the
-    /// first file is written if it does not exist. Existing files are not replaced
-    /// ([`OnExisting::Fail`]).
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        OutputDir {
-            path: path.into(),
-            on_existing: OnExisting::Fail,
-            protected: Vec::new(),
-        }
-    }
-
-    /// Sets what to do when an output file already exists.
-    pub fn on_existing(mut self, on_existing: OnExisting) -> Self {
-        self.on_existing = on_existing;
-        self
-    }
-
-    /// Adds files that are never replaced, under any of their names (a hard link, another
-    /// spelling), such as the source of a carve. The files of inputs created with
-    /// [`EvtxInput::from_path`] are protected without this.
-    pub fn protect<P: Into<PathBuf>>(mut self, paths: impl IntoIterator<Item = P>) -> Self {
-        self.protected.extend(paths.into_iter().map(Into::into));
-        self
-    }
-
-    /// Returns the directory's path.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Checks for a name conflict before reading inputs for [`Rebuild::write_logs_to`].
-    /// This neither creates the directory nor reserves the name. [`Self::write_json`]
-    /// checks again when writing the file.
-    ///
-    /// # Errors
-    ///
-    /// Fails if `name` is not a single file name, the destination cannot be checked, or
-    /// an existing file may not be replaced.
-    pub fn check_destination(&self, name: &str) -> io::Result<()> {
-        Publisher::new(self, &[]).check_destination(name).map(drop)
-    }
-
-    /// Writes `value` as JSON into the file `name` in the directory, as the rebuilt files are
-    /// written: under the same policy for existing files, never over a protected file, and
-    /// renamed into place once complete. Returns the file's path.
-    ///
-    /// # Errors
-    ///
-    /// Fails if `name` is not a single file name, if the file exists and may not be replaced,
-    /// or if it cannot be written.
-    pub fn write_json(&self, name: &str, value: &impl Serialize) -> io::Result<PathBuf> {
-        std::fs::create_dir_all(&self.path)?;
-        let mut publisher = Publisher::new(self, &[]);
-        let file = publisher.begin(name)?;
-        publisher.write_json(file, value)
-    }
-}
-
 /// An EVTX file used as a rebuild input: a path, an open reader, or a closure that opens it.
 ///
 /// An input created from a path or a closure is opened when the rebuild reads it, and closed
@@ -1222,88 +1136,6 @@ impl<'a> Rebuild<'a> {
         self
     }
 
-    /// Writes the files into `dir`, which is created if it does not exist, and then the
-    /// report, [`REPORT_FILE_NAME`]. Returns the report.
-    ///
-    /// The report's name is reserved before any input is read. So a rebuild into a directory
-    /// that already contains a report fails at once, unless `dir` allows replacing it.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the directory or a file cannot be written, or if an input that was read once
-    /// cannot be read again. The error contains the report of the files that are complete.
-    /// That report is also written into the directory when that is possible.
-    pub fn write_to(self, dir: &OutputDir) -> Result<RebuildReport, RebuildError> {
-        let mut publisher = self.publisher(dir)?;
-        let report_path = dir.path.join(REPORT_FILE_NAME);
-        let report_file = publisher.begin(REPORT_FILE_NAME).map_err(|source| {
-            RebuildReport::default().failed(RebuildErrorKind::Write {
-                path: report_path.clone(),
-                source,
-            })
-        })?;
-        let result = self.run(&mut publisher, LIMITS);
-        let report = result.as_ref().unwrap_or_else(|err| &err.report);
-        let written = publisher.write_json(report_file, report);
-        // Keep the original failure if writing the partial report failed too.
-        let report = result?;
-        if let Err(source) = written {
-            return Err(report.failed(RebuildErrorKind::Write {
-                path: report_path,
-                source,
-            }));
-        }
-        Ok(report)
-    }
-
-    /// Writes the same logs as [`Self::write_to`] and returns the report without writing
-    /// [`REPORT_FILE_NAME`]. Use this when including the report in your own JSON file.
-    ///
-    /// Check your report name with [`OutputDir::check_destination`] before reading inputs.
-    /// Pass any source paths to [`OutputDir::protect`] for the separate JSON write.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the directory or a log cannot be written, or an input cannot be read again.
-    /// [`RebuildError::report`] contains the error and the files that are complete.
-    ///
-    /// ```no_run
-    /// use evtx::rebuild::{EvtxInput, OutputDir, Rebuild};
-    ///
-    /// let dir = OutputDir::new("out").protect(["input.evtx"]);
-    /// dir.check_destination("summary.json")?;
-    /// let result = Rebuild::new()
-    ///     .evtx(EvtxInput::from_path("input.evtx"))
-    ///     .write_logs_to(&dir);
-    /// let report = result.as_ref().unwrap_or_else(|err| &err.report);
-    /// let saved = dir.write_json("summary.json", &serde_json::json!({"rebuild": report}));
-    /// result?;
-    /// saved?;
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    pub fn write_logs_to(self, dir: &OutputDir) -> Result<RebuildReport, RebuildError> {
-        let mut publisher = self.publisher(dir)?;
-        self.run(&mut publisher, LIMITS)
-    }
-
-    fn publisher<'d>(&self, dir: &'d OutputDir) -> Result<Publisher<'d>, RebuildError> {
-        std::fs::create_dir_all(&dir.path).map_err(|source| {
-            RebuildReport::default().failed(RebuildErrorKind::CreateDir {
-                path: dir.path.clone(),
-                source,
-            })
-        })?;
-        let paths: Vec<&Path> = self
-            .inputs
-            .iter()
-            .filter_map(|input| match input {
-                Input::Evtx(input) => input.path.as_deref(),
-                Input::Carve(_) => None,
-            })
-            .collect();
-        Ok(Publisher::new(dir, &paths))
-    }
-
     /// Writes the files into memory. Returns them with the report.
     ///
     /// # Errors
@@ -1383,14 +1215,15 @@ pub struct MemoryFile {
 
 /// Where rebuilt files go. A file is begun under its name, and is kept only once it is
 /// committed: a pending file dropped before that is removed.
-trait Sink {
-    type Pending: Write + Seek;
+trait Sink: Sized {
+    type Writer: Write + Seek;
+    type Target;
 
     /// Begins a new, empty file to be named `name`, which is one safe file name.
-    fn begin(&mut self, name: &str) -> io::Result<Self::Pending>;
+    fn begin(&mut self, name: &str) -> io::Result<Pending<Self>>;
 
     /// Completes `file`: it gets its name.
-    fn commit(&mut self, file: Self::Pending) -> io::Result<()>;
+    fn commit(&mut self, file: Pending<Self>) -> io::Result<()>;
 
     /// Where the file `name` is, for an error about it.
     fn path(&self, name: &str) -> PathBuf {
@@ -1398,292 +1231,10 @@ trait Sink {
     }
 }
 
-/// A file's identity, without holding it open: on Unix the device and inode, elsewhere an
-/// open handle.
-#[cfg(unix)]
-#[derive(Debug, PartialEq, Eq)]
-struct FileId(u64, u64);
-
-#[cfg(not(unix))]
-#[derive(Debug, PartialEq, Eq)]
-struct FileId(same_file::Handle);
-
-impl FileId {
-    #[cfg(unix)]
-    fn of(path: &Path) -> io::Result<FileId> {
-        use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::metadata(path)?;
-        Ok(FileId(meta.dev(), meta.ino()))
-    }
-
-    #[cfg(not(unix))]
-    fn of(path: &Path) -> io::Result<FileId> {
-        same_file::Handle::from_path(path).map(FileId)
-    }
-}
-
-/// Writes files into an [`OutputDir`], never over a protected file.
-struct Publisher<'d> {
-    dir: &'d OutputDir,
-    /// The files that may not be replaced, with a path of each.
-    protected: Vec<(FileId, PathBuf)>,
-    random: std::hash::RandomState,
-    attempt: u64,
-}
-
-impl<'d> Publisher<'d> {
-    /// A publisher into `dir` that protects its files and `inputs`, which are found now: a
-    /// file that does not exist can't be replaced. With [`OnExisting::Fail`] no file is
-    /// replaced, so none needs to be found (on Windows, finding one holds it open).
-    fn new(dir: &'d OutputDir, inputs: &[&Path]) -> Self {
-        let protected = match dir.on_existing {
-            OnExisting::Fail => Vec::new(),
-            OnExisting::Replace => dir
-                .protected
-                .iter()
-                .map(PathBuf::as_path)
-                .chain(inputs.iter().copied())
-                .filter_map(|path| Some((FileId::of(path).ok()?, path.to_path_buf())))
-                .collect(),
-        };
-        Publisher {
-            dir,
-            protected,
-            random: std::hash::RandomState::new(),
-            attempt: 0,
-        }
-    }
-
-    fn check_destination(&self, name: &str) -> io::Result<PathBuf> {
-        if !is_safe_file_name(name) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("`{name}` is not a safe file name"),
-            ));
-        }
-        let target = self.dir.path.join(name);
-        match std::fs::symlink_metadata(&target) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
-            Ok(meta) if self.dir.on_existing == OnExisting::Fail || meta.is_dir() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("{} exists already", target.display()),
-                ));
-            }
-            Ok(_) => self.check_protected(&target)?,
-        }
-        Ok(target)
-    }
-
-    /// Fails if the file at `target` is a protected file.
-    fn check_protected(&self, target: &Path) -> io::Result<()> {
-        let Ok(id) = FileId::of(target) else {
-            return Ok(());
-        };
-        match self
-            .protected
-            .iter()
-            .find(|(protected, _)| *protected == id)
-        {
-            Some((_, path)) => Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!(
-                    "{} is {}, which may not be replaced",
-                    target.display(),
-                    path.display()
-                ),
-            )),
-            None => Ok(()),
-        }
-    }
-
-    /// Writes `value` as JSON into `file` and commits it. Returns its path.
-    fn write_json(&mut self, file: StagedFile, value: &impl Serialize) -> io::Result<PathBuf> {
-        let mut writer = BufWriter::new(file);
-        serde_json::to_writer_pretty(&mut writer, value)?;
-        writer.write_all(b"\n")?;
-        let file = writer
-            .into_inner()
-            .map_err(io::IntoInnerError::into_error)?;
-        let path = file.target.clone();
-        self.commit(file)?;
-        Ok(path)
-    }
-}
-
-/// A file being written under a temporary name in its directory, whose name is reserved (see
-/// [`OutputDir`]). Dropped before it is committed, it is removed, and so is its reservation.
-struct StagedFile {
-    file: File,
-    staging: PathBuf,
-    target: PathBuf,
-    /// The empty file that reserves the name, if this created it: the file it replaces
-    /// otherwise, or `None`.
-    reserved: Option<FileId>,
-    committed: bool,
-}
-
-impl Sink for Publisher<'_> {
-    type Pending = StagedFile;
-
-    fn begin(&mut self, name: &str) -> io::Result<StagedFile> {
-        let target = self.check_destination(name)?;
-        // The reservation: a new, empty file, or the one to replace.
-        let reserved = match File::options().write(true).create_new(true).open(&target) {
-            Ok(file) => {
-                drop(file);
-                match FileId::of(&target) {
-                    Ok(id) => Some(id),
-                    Err(err) => {
-                        // The file is new and empty: it is no longer reserved.
-                        let _ = std::fs::remove_file(&target);
-                        return Err(err);
-                    }
-                }
-            }
-            Err(err)
-                if err.kind() == io::ErrorKind::AlreadyExists
-                    && self.dir.on_existing == OnExisting::Replace =>
-            {
-                self.check_protected(&target)?;
-                None
-            }
-            Err(err) => return Err(err),
-        };
-        let mut staged = None;
-        for _ in 0..16 {
-            self.attempt += 1;
-            let staging = self.dir.path.join(format!(
-                "{name}.{:016x}.partial",
-                self.random.hash_one(self.attempt)
-            ));
-            match File::options()
-                .write(true)
-                .read(true)
-                .create_new(true)
-                .open(&staging)
-            {
-                Ok(file) => {
-                    staged = Some((file, staging));
-                    break;
-                }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(err) => {
-                    remove_reservation(&target, reserved.as_ref());
-                    return Err(err);
-                }
-            }
-        }
-        let Some((file, staging)) = staged else {
-            remove_reservation(&target, reserved.as_ref());
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("no free temporary name for {}", target.display()),
-            ));
-        };
-        Ok(StagedFile {
-            file,
-            staging,
-            target,
-            reserved,
-            committed: false,
-        })
-    }
-
-    fn commit(&mut self, mut file: StagedFile) -> io::Result<()> {
-        file.file.flush()?;
-        file.file.sync_all()?;
-        // On Windows a `FileId` holds its file open, and a file that is open can't be renamed
-        // over: the reservation is let go of before the rename.
-        let reserved = file.reserved.take();
-        match &reserved {
-            // Still the empty file that reserved the name. (A file put in its place can get
-            // its inode number: one that is not empty is not ours either.)
-            Some(reserved) => {
-                if !is_reservation(&file.target, reserved) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        format!(
-                            "{} was replaced while it was written",
-                            file.target.display()
-                        ),
-                    ));
-                }
-            }
-            None => self.check_protected(&file.target)?,
-        }
-        let had_reservation = reserved.is_some();
-        drop(reserved);
-        if let Err(err) = std::fs::rename(&file.staging, &file.target) {
-            // The reservation was there a moment ago: remove it if it is still an empty file.
-            if had_reservation
-                && std::fs::symlink_metadata(&file.target)
-                    .is_ok_and(|meta| meta.is_file() && meta.len() == 0)
-            {
-                let _ = std::fs::remove_file(&file.target);
-            }
-            return Err(err);
-        }
-        file.committed = true;
-        Ok(())
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.dir.path.join(name)
-    }
-}
-
-/// Whether `target` is still the empty file `reserved` that reserved its name.
-fn is_reservation(target: &Path, reserved: &FileId) -> bool {
-    FileId::of(target).ok().as_ref() == Some(reserved)
-        && std::fs::symlink_metadata(target).is_ok_and(|meta| meta.is_file() && meta.len() == 0)
-}
-
-/// Removes the empty file that reserved `target`, if it is still the one created.
-fn remove_reservation(target: &Path, reserved: Option<&FileId>) {
-    if let Some(reserved) = reserved
-        && is_reservation(target, reserved)
-        && let Err(err) = std::fs::remove_file(target)
-    {
-        log::warn!(
-            "rebuild: the empty file {}, which reserved its name, could not be removed: {err}",
-            target.display()
-        );
-    }
-}
-
-impl Write for StagedFile {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.file.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
-    }
-}
-
-impl Seek for StagedFile {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.file.seek(pos)
-    }
-}
-
-impl Drop for StagedFile {
-    fn drop(&mut self) {
-        if self.committed {
-            return;
-        }
-        if let Err(err) = std::fs::remove_file(&self.staging)
-            && err.kind() != io::ErrorKind::NotFound
-        {
-            log::warn!(
-                "rebuild: {}, which could not be written whole, is still there: {err}",
-                self.staging.display()
-            );
-        }
-        remove_reservation(&self.target, self.reserved.as_ref());
-    }
+/// A file that has not been committed. Dropping its writer discards the pending output.
+struct Pending<S: Sink> {
+    writer: S::Writer,
+    target: S::Target,
 }
 
 /// Keeps the files written in memory.
@@ -1693,43 +1244,22 @@ struct MemorySink {
 }
 
 impl Sink for MemorySink {
-    type Pending = MemoryPending;
+    type Writer = Cursor<Vec<u8>>;
+    type Target = String;
 
-    fn begin(&mut self, name: &str) -> io::Result<MemoryPending> {
-        Ok(MemoryPending {
-            name: name.to_string(),
-            data: Cursor::new(Vec::new()),
+    fn begin(&mut self, name: &str) -> io::Result<Pending<Self>> {
+        Ok(Pending {
+            target: name.to_string(),
+            writer: Cursor::new(Vec::new()),
         })
     }
 
-    fn commit(&mut self, file: MemoryPending) -> io::Result<()> {
+    fn commit(&mut self, file: Pending<Self>) -> io::Result<()> {
         self.files.push(MemoryFile {
-            file_name: file.name,
-            bytes: file.data.into_inner(),
+            file_name: file.target,
+            bytes: file.writer.into_inner(),
         });
         Ok(())
-    }
-}
-
-/// A file being written into memory.
-struct MemoryPending {
-    name: String,
-    data: Cursor<Vec<u8>>,
-}
-
-impl Write for MemoryPending {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.data.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Seek for MemoryPending {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.data.seek(pos)
     }
 }
 
@@ -3066,8 +2596,8 @@ impl FileStats {
 
 /// A file being written, and the chunk being filled. The file is begun with its first chunk,
 /// so that a generation with no record that can be written has no file.
-struct FileInProgress<P> {
-    file: Option<P>,
+struct FileInProgress<S: Sink> {
+    file: Option<Pending<S>>,
     /// Its name, once it is begun.
     name: String,
     chunks: u64,
@@ -3081,7 +2611,7 @@ struct FileInProgress<P> {
     stats: FileStats,
 }
 
-impl<P> FileInProgress<P> {
+impl<S: Sink> FileInProgress<S> {
     /// Part `part` of the generation numbered `generation` (`None` until it has a file), after
     /// the part whose last record was `previous`.
     fn new(
@@ -3125,7 +2655,7 @@ enum Offered {
 /// Writes `chunk` into `file`, which is begun as `name()` if this is its first chunk.
 fn write_chunk_bytes<S: Sink>(
     sink: &mut S,
-    file: &mut Option<S::Pending>,
+    file: &mut Option<Pending<S>>,
     chunk: &[u8],
     name: impl FnOnce() -> io::Result<String>,
 ) -> io::Result<()> {
@@ -3134,23 +2664,23 @@ fn write_chunk_bytes<S: Sink>(
         None => {
             let mut out = sink.begin(&name()?)?;
             // The file header, once the chunks are known.
-            out.write_all(&[0; EVTX_FILE_HEADER_SIZE])?;
+            out.writer.write_all(&[0; EVTX_FILE_HEADER_SIZE])?;
             file.insert(out)
         }
     };
-    out.write_all(chunk)
+    out.writer.write_all(chunk)
 }
 
 /// Writes the file header of `file`, of `chunks` chunks, and commits the file.
 fn commit_file<S: Sink>(
     sink: &mut S,
-    mut file: S::Pending,
+    mut file: Pending<S>,
     chunks: u64,
     next_record_id: u64,
 ) -> io::Result<()> {
     let header = file_header(chunks as usize, next_record_id, false);
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(&header)?;
+    file.writer.seek(SeekFrom::Start(0))?;
+    file.writer.write_all(&header)?;
     sink.commit(file)
 }
 
@@ -3160,7 +2690,7 @@ impl LogWriter<'_, '_> {
     fn write_file<S: Sink>(
         &mut self,
         sink: &mut S,
-        file: &mut FileInProgress<S::Pending>,
+        file: &mut FileInProgress<S>,
         entries: &[Entry],
     ) -> Result<usize, RebuildErrorKind> {
         let mut taken = entries.len();
@@ -3180,7 +2710,7 @@ impl LogWriter<'_, '_> {
     fn offer<S: Sink>(
         &mut self,
         sink: &mut S,
-        file: &mut FileInProgress<S::Pending>,
+        file: &mut FileInProgress<S>,
         entry: &Entry,
     ) -> Result<Offered, RebuildErrorKind> {
         let limit = self.limits.context;
@@ -3274,7 +2804,7 @@ impl LogWriter<'_, '_> {
     fn flush<S: Sink>(
         &mut self,
         sink: &mut S,
-        file: &mut FileInProgress<S::Pending>,
+        file: &mut FileInProgress<S>,
     ) -> Result<Offered, RebuildErrorKind> {
         let full = std::mem::replace(&mut file.chunk, ChunkWriter::new());
         self.write_chunk(sink, file, full)
@@ -3286,7 +2816,7 @@ impl LogWriter<'_, '_> {
     fn write_chunk<S: Sink>(
         &mut self,
         sink: &mut S,
-        file: &mut FileInProgress<S::Pending>,
+        file: &mut FileInProgress<S>,
         chunk: ChunkWriter,
     ) -> Result<Offered, RebuildErrorKind> {
         let first_number = file.records + 1;
@@ -3321,7 +2851,7 @@ impl LogWriter<'_, '_> {
     fn finish_file<S: Sink>(
         &mut self,
         sink: &mut S,
-        file: FileInProgress<S::Pending>,
+        file: FileInProgress<S>,
     ) -> Result<(), RebuildErrorKind> {
         let FileInProgress {
             file: out,
@@ -3633,14 +3163,18 @@ mod tests {
     }
 
     impl Sink for FailingSink {
-        type Pending = FailingFile;
+        type Writer = FailingFile;
+        type Target = ();
 
-        fn begin(&mut self, _: &str) -> io::Result<FailingFile> {
+        fn begin(&mut self, _: &str) -> io::Result<Pending<Self>> {
             self.begun += 1;
-            Ok(FailingFile(self.dropped.clone()))
+            Ok(Pending {
+                writer: FailingFile(self.dropped.clone()),
+                target: (),
+            })
         }
 
-        fn commit(&mut self, _: FailingFile) -> io::Result<()> {
+        fn commit(&mut self, _: Pending<Self>) -> io::Result<()> {
             panic!("a file that failed is not committed")
         }
     }
@@ -3733,88 +3267,6 @@ mod tests {
             // Read again only when it was not kept.
             assert_eq!(flip.get().is_none(), changed == 1, "{flip:?}");
         }
-    }
-
-    fn names_in(dir: &Path) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
-        names
-    }
-
-    #[test]
-    fn a_staged_file_that_fails_leaves_nothing_behind() {
-        let dir = tempfile::tempdir().unwrap();
-        let out = OutputDir::new(dir.path());
-        let mut publisher = Publisher::new(&out, &[]);
-        let mut file = publisher.begin("a.evtx").unwrap();
-        // The name is reserved while the file is written under another.
-        assert_eq!(names_in(dir.path()).len(), 2);
-        assert_eq!(std::fs::read(dir.path().join("a.evtx")).unwrap(), b"");
-        file.write_all(b"half").unwrap();
-        drop(file);
-        assert!(names_in(dir.path()).is_empty());
-    }
-
-    #[test]
-    fn a_staged_file_is_not_begun_over_an_existing_one() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.evtx"), b"theirs").unwrap();
-        let out = OutputDir::new(dir.path());
-        let mut publisher = Publisher::new(&out, &[]);
-        let err = publisher.begin("a.evtx").err().unwrap();
-        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(names_in(dir.path()), ["a.evtx"]);
-
-        let out = out.on_existing(OnExisting::Replace);
-        let mut publisher = Publisher::new(&out, &[]);
-        let mut file = publisher.begin("a.evtx").unwrap();
-        file.write_all(b"new").unwrap();
-        // The file replaced is there until the new one is complete.
-        assert_eq!(std::fs::read(dir.path().join("a.evtx")).unwrap(), b"theirs");
-        publisher.commit(file).unwrap();
-        assert_eq!(std::fs::read(dir.path().join("a.evtx")).unwrap(), b"new");
-        assert_eq!(names_in(dir.path()), ["a.evtx"]);
-    }
-
-    #[test]
-    fn a_staged_file_does_not_replace_one_that_took_its_reserved_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let out = OutputDir::new(dir.path());
-        let mut publisher = Publisher::new(&out, &[]);
-        let mut file = publisher.begin("a.evtx").unwrap();
-        file.write_all(b"new").unwrap();
-        // Another file is put in the reserved name's place.
-        std::fs::remove_file(dir.path().join("a.evtx")).unwrap();
-        std::fs::write(dir.path().join("a.evtx"), b"theirs").unwrap();
-        let err = publisher.commit(file).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(std::fs::read(dir.path().join("a.evtx")).unwrap(), b"theirs");
-        // Its staged copy is gone.
-        assert_eq!(names_in(dir.path()), ["a.evtx"]);
-    }
-
-    #[test]
-    fn a_protected_file_is_not_replaced() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("input.evtx");
-        std::fs::write(&input, b"evidence").unwrap();
-        std::fs::hard_link(&input, dir.path().join("a.evtx")).unwrap();
-        let out = OutputDir::new(dir.path())
-            .on_existing(OnExisting::Replace)
-            .protect([&input]);
-        let mut publisher = Publisher::new(&out, &[]);
-        assert!(publisher.begin("a.evtx").is_err());
-        let file = publisher.begin("b.evtx").unwrap();
-        publisher.commit(file).unwrap();
-        // An input given by its path is protected as well.
-        let out = OutputDir::new(dir.path()).on_existing(OnExisting::Replace);
-        let mut publisher = Publisher::new(&out, &[&input]);
-        assert!(publisher.begin("a.evtx").is_err());
-        assert_eq!(std::fs::read(&input).unwrap(), b"evidence");
-        assert_eq!(names_in(dir.path()), ["a.evtx", "b.evtx", "input.evtx"]);
     }
 
     #[test]
