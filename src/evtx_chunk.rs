@@ -135,7 +135,7 @@ impl EvtxChunkData {
     }
 
     pub fn validate_data_checksum(&self) -> bool {
-        if &self.header.magic != CHUNK_MAGIC {
+        if self.header.is_lost() {
             return false;
         }
         self.header.flags.contains(ChunkFlags::NO_CRC32)
@@ -143,7 +143,7 @@ impl EvtxChunkData {
     }
 
     pub fn validate_header_checksum(&self) -> bool {
-        if &self.header.magic != CHUNK_MAGIC {
+        if self.header.is_lost() {
             return false;
         }
         self.header.flags.contains(ChunkFlags::NO_CRC32)
@@ -151,7 +151,7 @@ impl EvtxChunkData {
     }
 
     pub fn validate_checksum(&self) -> bool {
-        &self.header.magic == CHUNK_MAGIC && self.checksum_error().is_none()
+        !self.header.is_lost() && self.checksum_error().is_none()
     }
 
     /// The first check `validate_checksum` fails: the header's CRC32, then the records'.
@@ -429,9 +429,10 @@ impl<'a> Iterator for IterRawRecords<'a> {
             let offset = self.walk?;
             if offset >= self.live_end() {
                 self.skip_to(offset, None);
-                let magic = self.chunk.header.magic;
-                if &magic != CHUNK_MAGIC {
-                    let err = DeserializationError::InvalidEvtxChunkMagic { magic };
+                if self.chunk.header.is_lost() {
+                    let err = DeserializationError::InvalidEvtxChunkMagic {
+                        magic: self.chunk.header.magic,
+                    };
                     return Some(Err(EvtxError::chunk(
                         self.chunk.number.unwrap_or_default(),
                         err.into(),
@@ -642,6 +643,10 @@ impl EvtxChunkHeader {
     /// buckets: 0 for an empty bucket.
     pub(crate) fn template_offsets(&self) -> &[u32; 32] {
         &self.template_offsets
+    }
+
+    pub(crate) fn is_lost(&self) -> bool {
+        &self.magic != CHUNK_MAGIC
     }
 
     /// The header of a chunk that lost its own: no live records (the free space starts right

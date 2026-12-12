@@ -2,7 +2,7 @@
 //! set of files for each log, with a report.
 
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -138,7 +138,11 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
             // Reopen the spool for the second pass without consuming stdin again.
             let mut spool: Option<File> = None;
             EvtxInput::open_with(path.display().to_string(), move || match &spool {
-                Some(file) => file.try_clone(),
+                Some(file) => {
+                    let mut reader = file.try_clone()?;
+                    reader.rewind()?;
+                    Ok(reader)
+                }
                 None => spool.insert(open_input(path)?).try_clone(),
             })
         } else {

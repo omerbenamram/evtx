@@ -116,7 +116,7 @@ use crate::carve::{
     RecordKey,
 };
 use crate::err::{ChunkError, EvtxError, Result as EvtxResult};
-use crate::evtx_chunk::{ChunkMode, EvtxChunkData, RawRecord};
+use crate::evtx_chunk::{CHUNK_MAGIC, ChunkMode, EvtxChunkData, RawRecord};
 use crate::evtx_parser::{
     ChunkInput, EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE, ReadSeek, find_next_chunk,
     next_chunk_batch, read_chunk_bytes,
@@ -1621,7 +1621,7 @@ impl FirstRead<'_, '_> {
             let number = reading.whole_chunks;
             (reading.next <= number
                 && buffer.len() < crate::EVTX_CHUNK_HEADER_SIZE
-                && buffer.starts_with(b"ElfChnk\0"))
+                && buffer.starts_with(CHUNK_MAGIC))
             .then(|| {
                 (
                     Err(EvtxError::chunk(number, ChunkError::IncompleteChunk)),
@@ -1903,7 +1903,7 @@ fn index_chunk(
     let mut index = ChunkIndex {
         tag,
         number,
-        damaged_header: false,
+        damaged_header: chunk.header.is_lost(),
         crc: crate::checksum_ieee(data),
         records: Vec::new(),
         copies: Vec::new(),
@@ -1935,11 +1935,8 @@ fn index_chunk(
     ) {
         let record = match record {
             Ok(record) => record,
-            Err(EvtxError::FailedToParseChunk { .. }) => {
-                // Header recovery reports one chunk error before yielding records.
-                index.damaged_header = true;
-                continue;
-            }
+            // The detector reports the missing header before the first record.
+            Err(EvtxError::FailedToParseChunk { .. }) if index.damaged_header => continue,
             Err(err) if index.tag.left_out.explains(&err) => continue,
             Err(err) => {
                 index
