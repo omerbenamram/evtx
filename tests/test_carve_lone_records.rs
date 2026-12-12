@@ -1535,6 +1535,8 @@ fn copies_with_different_slack_keep_deleted_records() {
         ),
         ([chunk, short].concat(), vec![0, chunk.len() as u64]),
         ([short, chunk].concat(), vec![0, short.len() as u64]),
+        ([short, chunk, chunk].concat(), vec![0, short.len() as u64]),
+        ([chunk, short, short].concat(), vec![0, chunk.len() as u64]),
         ([short, &longer].concat(), vec![0]),
         ([&longer, short].concat(), vec![longer.len() as u64]),
     ] {

@@ -127,7 +127,7 @@
 //! ```
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::sync::Arc;
@@ -837,7 +837,7 @@ struct Found {
     /// The chunks kept, by [`chunk_identity`].
     seen: HashMap<Identity, usize>,
     /// Other copies with distinct slack, by first entry and slack CRC32.
-    other_slack: HashSet<(usize, u32)>,
+    other_slack: HashMap<(usize, u32), usize>,
     /// Where the bytes of the source that could not be read are, in order.
     holes: Vec<Range<u64>>,
     /// Whether lone records are looked for: then each chunk's template table is kept, for
@@ -870,7 +870,7 @@ impl Found {
             entries: Vec::new(),
             next_record_id: 1,
             seen: HashMap::new(),
-            other_slack: HashSet::new(),
+            other_slack: HashMap::new(),
             holes: Vec::new(),
             want_tables,
         }
@@ -922,14 +922,18 @@ impl Found {
             .copied()
             .filter(|&n| Some(n) != replacing);
         let at = match copy {
-            Some(n) => {
-                // Keep each distinct version of the slack once.
+            Some(mut n) => {
+                // A repeated version competes only with its own slot. A
+                // longer copy must never evict a different deleted record.
                 if let (Some(first), Some(other)) = (self.entries[n].slack_crc, entry.slack_crc)
                     && first != other
-                    && self.other_slack.insert((n, other))
                 {
-                    self.entries.push(entry);
-                    return self.entries.len() - 1;
+                    let next_slot = self.entries.len();
+                    n = *self.other_slack.entry((n, other)).or_insert(next_slot);
+                    if n == next_slot {
+                        self.entries.push(entry);
+                        return n;
+                    }
                 }
                 let rank = |e: &Entry| (e.slack_crc.is_some(), e.carved.held);
                 if rank(&self.entries[n]) < rank(&entry) {
@@ -1609,7 +1613,7 @@ fn slack_crc(
 }
 
 /// Groups matching live data by record range and the CRC32 through the last record.
-/// Reuse a verified events checksum. [`Found::store`] also checks complete copies' slack.
+/// Reuse a verified events checksum. [`Found::store`] also compares [`slack_crc`].
 fn chunk_identity(chunk: &[u8], header: &EvtxChunkHeader, verdict: &Verdict) -> Identity {
     let mut range = [0u8; 32];
     range.copy_from_slice(&chunk[8..40]);
