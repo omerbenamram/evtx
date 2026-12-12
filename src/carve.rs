@@ -15,9 +15,9 @@
 //! log.
 //!
 //! - A chunk is carved where the source contains `ElfChnk\0` followed by a plausible chunk
-//!   header. Two chunks are copies when their header and records, up to the chunk's free
-//!   space, are the same (the same log in a volume shadow copy or a backup). Of two copies, the
-//!   one with more bytes in the source is kept, at the place of the first one found.
+//!   header. For matching headers and live records, the fuller copy takes the first
+//!   copy's place. Complete chunks with different slack are kept separately because
+//!   each may contain different deleted records.
 //! - A chunk of a log that NTFS compressed is decoded from its LZNT1 data (see
 //!   [Logs that NTFS compressed](#logs-that-ntfs-compressed)).
 //! - A chunk whose file is fragmented is reassembled from its pieces when the bytes prove the
@@ -127,7 +127,7 @@
 //! ```
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::sync::Arc;
@@ -289,7 +289,8 @@ pub struct NtfsCompression {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Scan {
-    /// Chunks only.
+    /// Skip lone records and manifests. This also skips most raw fragment
+    /// joins, which need a lone record after the break.
     ChunksOnly,
     /// Chunks and lone records, with templates from the carved chunks, the other lone records
     /// and the WEVT cache.
@@ -835,6 +836,8 @@ struct Found {
     next_record_id: u64,
     /// The chunks kept, by [`chunk_identity`].
     seen: HashMap<Identity, usize>,
+    /// Other complete copies with distinct slack, by first entry and slack CRC32.
+    other_slack: HashSet<(usize, u32)>,
     /// Where the bytes of the source that could not be read are, in order.
     holes: Vec<Range<u64>>,
     /// Whether lone records are looked for: then each chunk's template table is kept, for
@@ -846,6 +849,8 @@ struct Found {
 struct Entry {
     carved: Carved,
     identity: Identity,
+    /// Slack in a complete chunk can hold deleted records absent from another copy.
+    slack_crc: Option<u32>,
     /// The CRC32 of its header: copies of a chunk have the same header.
     head_crc: u32,
     header: EvtxChunkHeader,
@@ -865,6 +870,7 @@ impl Found {
             entries: Vec::new(),
             next_record_id: 1,
             seen: HashMap::new(),
+            other_slack: HashSet::new(),
             holes: Vec::new(),
             want_tables,
         }
@@ -888,6 +894,8 @@ impl Found {
         Entry {
             carved: Carved { held, stored },
             identity: chunk_identity(chunk, header, verdict),
+            slack_crc: (held == EVTX_CHUNK_SIZE && !verdict.is_cut(header))
+                .then(|| checksum_ieee(&chunk[header.free_space_offset as usize..])),
             head_crc: checksum_ieee(&chunk[..EVTX_CHUNK_HEADER_SIZE]),
             header: header.clone(),
             verdict: *verdict,
@@ -900,11 +908,9 @@ impl Found {
         }
     }
 
-    /// Keeps `entry` in the place of entry `replacing`, or after the others, unless it is a
-    /// copy of a chunk kept already (see [`chunk_identity`]): the same chunk in a copy of the
-    /// log (a volume shadow copy, a backup) adds nothing, whether it was compressed or not,
-    /// unless it holds more of the chunk. Of two copies, the one that holds more is kept, in
-    /// the place of the first one; `replacing` is dropped then. Gives where the chunk is kept.
+    /// Replaces `replacing` or appends a chunk. Of copies with identical live data,
+    /// keep the fuller one in the first slot, plus complete copies with distinct slack.
+    /// Returns the slot where this chunk was kept.
     fn store(&mut self, entry: Entry, replacing: Option<usize>) -> usize {
         let identity = entry.identity;
         let next = entry
@@ -918,6 +924,15 @@ impl Found {
             .filter(|&n| Some(n) != replacing);
         let at = match copy {
             Some(n) => {
+                // Both copies have their full slack. Keep each distinct version
+                // once. Complete entries never need reassembly or replacement.
+                if let (Some(first), Some(other)) = (self.entries[n].slack_crc, entry.slack_crc)
+                    && first != other
+                    && self.other_slack.insert((n, other))
+                {
+                    self.entries.push(entry);
+                    return self.entries.len() - 1;
+                }
                 if self.entries[n].carved.held < entry.carved.held {
                     self.entries[n] = entry;
                 }
@@ -1571,10 +1586,8 @@ fn looks_like_a_chunk(chunk: &[u8]) -> Option<EvtxChunkHeader> {
     .then_some(header)
 }
 
-/// Tells chunks apart: two chunks whose header and records, up to the free space, have the same
-/// CRC32 and whose record range is the same are taken to be the same chunk. Their slack, after
-/// the free space offset, is not compared. When the chunk's events CRC32 matches (`verdict`),
-/// that is the CRC32 of its records, which is not computed again.
+/// Groups matching live data by record range and the CRC32 through the last record.
+/// Reuse a verified events checksum. [`Found::store`] also checks complete copies' slack.
 fn chunk_identity(chunk: &[u8], header: &EvtxChunkHeader, verdict: &Verdict) -> Identity {
     let mut range = [0u8; 32];
     range.copy_from_slice(&chunk[8..40]);
@@ -1875,7 +1888,7 @@ mod tests {
     }
 
     #[test]
-    fn copies_of_a_chunk_with_other_slack_are_one_chunk_and_the_fuller_copy_is_kept() {
+    fn a_full_copy_replaces_one_cut_short_in_its_slack() {
         let log = include_bytes!("../samples/security.evtx");
         let chunk =
             |n: usize| &log[EVTX_FILE_HEADER_SIZE + n * EVTX_CHUNK_SIZE..][..EVTX_CHUNK_SIZE];
@@ -2180,6 +2193,24 @@ mod tests {
             assert_eq!(outcome.copies, 1, "{offset}");
             assert_eq!(outcome.limited, 0);
         }
+
+        // Three chunks have the same header, but different first timestamps.
+        // A failed read of the first must not charge twice for the second.
+        let mut first = chunk.to_vec();
+        first[120] |= crate::evtx_chunk::ChunkFlags::NO_CRC32.bits() as u8;
+        let mut second = first.clone();
+        second[528] ^= 1;
+        let mut cut = first[..8192].to_vec();
+        cut[528] ^= 2;
+        let image = [first, second, cut].concat();
+        let len = image.len() as u64;
+        let mut cursor = Cursor::new(image);
+        let (mut found, after) = find_chunks(&mut cursor, len, None).unwrap();
+        let mut source = FailOnce(cursor, Some(0));
+        let outcome = fragments::reassemble(&mut source, len, &mut found, after, &[]);
+        assert_eq!(source.1, None);
+        assert_eq!(outcome.copies, 0);
+        assert_eq!(outcome.looked, 3); // first, second, first again
     }
 
     #[test]

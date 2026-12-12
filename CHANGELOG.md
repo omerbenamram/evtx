@@ -14,6 +14,9 @@ and this project adheres to
   damaged logs and raw data into new EVTX files. List any number of logs, repeat
   `--carve SOURCE`, or use `-` once for stdin. A carve searches for chunks, isolated
   records and provider templates by default. Add `--recover-records` for slack.
+- Rebuild reads chunks at fixed offsets even if the file header gives the wrong
+  size. It reports a cut-off chunk header when the full signature survives.
+  Losing only the unused space after the records does not count as lost data.
 - Rebuild groups records by computer and channel, preserves record IDs and timestamps,
   and separates conflicting runs of IDs into generations (`_gen2`, `_gen3`). Records
   with no reliable log name go to `unknown-log.evtx`. The limit of 4,096 names rises
@@ -29,13 +32,15 @@ and this project adheres to
   invalid arguments. Gaps in IDs alone do not change the exit status.
 - Rebuild writes and syncs each file under a temporary name before publishing it.
   Pass `--overwrite` to replace matching outputs. Inputs and their hard links, the
-  template cache and unrelated files stay protected. Use a stable copy of each input.
-  If a chunk changes between reads, its checksum can prevent writing changed records.
+  template cache and unrelated files stay protected. Work from a stable copy.
+  If the CRC32 of a whole chunk changes between reads, records that need the
+  second read count as lost, even when only slack changed.
 - `evtx::rebuild::Rebuild` accepts `EvtxInput` and `CarveInput`. Use `write_to_memory`
   on any target, including WebAssembly. On native targets, `write_to` writes the logs
   and report. Applications that need one combined report can use `write_logs_to`
   with `OutputDir::prepare_report` and `PendingReport::write_json`. Errors include
-  the report and identify the files that were completed.
+  the report and identify the files that were completed. Rebuild selects the worker
+  count automatically and runs inline when called from a Rayon worker.
 - `evtx_dump --carve` and `CarvedEvtx` recover NTFS-compressed chunks and reassemble
   fragments. A join requires a matching events checksum or, for chunks flagged as
   having no checksum, consecutive IDs through the end of the records. Reassembled
@@ -46,6 +51,7 @@ and this project adheres to
   manifests in the source. An `UnknownTemplate` preserves values when names are lost.
   `CarvedEvtx::lone_records`, `lone_record_losses` and `template_manifests` expose
   the results. Rust callers can narrow the scan with `CarveOptions::scan`.
+  `Scan::ChunksOnly` skips the lone records needed for most raw fragment joins.
 - `--recover-records` and `ParserSettings::recover_records(true)` search full chunks
   with a damaged signature at known positions in an EVTX file. The header error
   remains visible. Rebuild counts the recovered records in `sources.slack`.
@@ -105,23 +111,22 @@ and this project adheres to
 - `evtx_dump --separate-json-attributes` and the matching library setting now render
   simple templates directly in JSON. Records with ambiguous keys, arrays or complex
   nesting still use the record tree. The output and resource limits stay the same.
-- Carving compares chunks up to the start of slack, keeping the fuller copy.
-  A cut copy must match up to the break and on every whole record after it.
+- Carving keeps the fuller copy of chunks with matching live data when one is
+  partial. Complete copies with different slack stay separate so deleted records
+  remain recoverable. A cut copy must match up to the break and on every whole
+  record after it.
   The virtual file appends chunks for lone records and includes them in its size
   and header. These chunks include template tables and Windows record alignment.
 - `evtx_dump --carve` can succeed with only lone records. It reports records lost
   during planning or writing once each and exits with 3 on partial recovery.
-- Rebuild uses automatic parallelism by default. `EvtxParser` still defaults to a
-  single thread. `num_threads(0)` selects the Rayon pool size when iteration starts.
+- `EvtxParser` still defaults to a single thread. `num_threads(0)` selects the Rayon
+  pool size when iteration starts.
 
 ### Fixed
 
 - `evtx_dump` rejects input paths and options before a subcommand that would
   otherwise ignore them. Put the subcommand first.
-- Rebuild reads chunks at fixed offsets even if the file header gives the wrong
-  size. It reports a cut-off chunk header when the full signature survives.
-  Losing only the unused space after the records does not count as lost data.
-- Inside Rayon, `EvtxParser`, `CarvedEvtx` and `Rebuild` parse on the calling worker
+- Inside Rayon, `EvtxParser` and `CarvedEvtx` parse on the calling worker
   so concurrent readers cannot block the entire pool. The `multithreading` feature
   now requires Rayon 1.7 or later.
 - Damaged sizes and template offsets can no longer wrap on 32-bit targets.

@@ -79,7 +79,8 @@ const MAX_FRAGMENTS: usize = 8;
 const MAX_TRIES: usize = 64;
 /// How many places that may go on with a cut chunk are tried for each record that shows where,
 /// of those at a cluster boundary of the chunk: a crafted source can hold a record ID anywhere.
-const MAX_PLACES: usize = 16;
+/// One bit per candidate in `Cut::compared`.
+const MAX_PLACES: usize = u16::BITS as usize;
 /// How many records found in units are looked at, at most, for one way that a cut chunk could
 /// go on: copies of a log can hold the same records many times, and a crafted source can hold
 /// them without end.
@@ -313,8 +314,8 @@ fn is_cut(found: &Found, n: usize) -> bool {
 
 struct Cut {
     index: usize,
-    /// Proven copies already checked. Later joins only append to this list.
-    compared: usize,
+    /// One bit per successful read. Joins only append to the candidate list.
+    compared: u16,
     limited: bool,
 }
 
@@ -331,10 +332,11 @@ fn copy_of_proven<R: Read + Seek>(
     let Some(candidates) = proven.get(&entry.head_crc) else {
         return false;
     };
+    let compared = cut.compared;
     let mut twins = candidates
         .iter()
         .enumerate()
-        .skip(cut.compared)
+        .filter(|(i, _)| compared & (1 << i) == 0)
         .map(|(i, &n)| (i, &found.entries[n]))
         .filter(|(_, twin)| !twin.dropped && twin.verdict.proven)
         .peekable();
@@ -344,19 +346,17 @@ fn copy_of_proven<R: Read + Seek>(
     // Both buffers are resized before reuse. Keep the cut in the spare one.
     std::mem::swap(&mut search.scratch.chunk, &mut search.scratch.window);
     let end = entry.verdict.chain.end;
-    cut.compared = candidates.len();
     twins.any(|(i, twin)| {
         search.copies_looked += 1;
         if !search.read_chunk(&twin.carved.stored, twin.carved.held) {
-            // The last pass can retry from the first unread candidate.
-            cut.compared = cut.compared.min(i);
             return false;
         }
-        let cut = &search.scratch.window;
+        cut.compared |= 1 << i;
+        let cut_bytes = &search.scratch.window;
         let whole = &search.scratch.chunk;
-        cut[..end] == whole[..end]
-            && compressed::whole_records(cut, &entry.header)
-                .all(|r| r.end <= end || cut[r.clone()] == whole[r])
+        cut_bytes[..end] == whole[..end]
+            && compressed::whole_records(cut_bytes, &entry.header)
+                .all(|r| r.end <= end || cut_bytes[r.clone()] == whole[r])
     })
 }
 

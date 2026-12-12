@@ -1514,3 +1514,27 @@ fn a_rebuild_that_checks_crc32s_keeps_a_chunk_of_lone_records_with_one_left_out(
     assert_eq!(input.written, 9, "{input:?}");
     assert_eq!(input.losses.lone_records.changed, 1, "{input:?}");
 }
+
+#[test]
+fn complete_copies_with_different_slack_keep_deleted_records() {
+    let log = sample("security.evtx");
+    let chunk = chunk_of(&log, 25);
+    let free = u32::from_le_bytes(chunk[48..52].try_into().unwrap()) as usize;
+    let &(start, end, _) = records_of_chunk(&log, 25).last().unwrap();
+    let mut other = chunk.to_vec();
+    other[free..free + end - start].copy_from_slice(&chunk[start..end]);
+    other[free + 8..free + 16].copy_from_slice(&999_999u64.to_le_bytes());
+    let image = [chunk, &other, chunk, &other].concat();
+    let carved = CarvedEvtx::new(Cursor::new(image)).unwrap();
+    let offsets = carved.chunk_offsets().to_vec();
+    let mut parser = EvtxParser::from_read_seek(carved)
+        .unwrap()
+        .with_configuration(ParserSettings::new().recover_records(true));
+    let recovered = parser
+        .records()
+        .map(Result::unwrap)
+        .filter(|record| record.event_record_id == 999_999)
+        .count();
+    assert_eq!(recovered, 1);
+    assert_eq!(offsets, [0, EVTX_CHUNK_SIZE as u64]);
+}
