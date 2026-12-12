@@ -38,7 +38,8 @@ What it does:
 evtx_dump Security.evtx                        # XML, as Event Viewer shows it
 evtx_dump -o jsonl Security.evtx               # one JSON object per line
 evtx_dump -o json Security.evtx                # the same, with a "Record <id>" line before each
-evtx_dump -o jsonl -f out.jsonl Security.evtx  # to a file (asks before it overwrites one)
+evtx_dump -o jsonl -f out.jsonl Security.evtx  # asks before replacing the file
+evtx_dump --overwrite -f out.xml Security.evtx # replaces the file without prompting
 zcat Security.evtx.gz | evtx_dump -o jsonl -   # from stdin
 evtx_dump --events 100-200,950 Security.evtx   # only these EventRecordIDs
 evtx_dump info -i Security.evtx                # the file and chunk headers, without parsing records
@@ -77,7 +78,9 @@ A record can survive the loss of its chunk header. `--carve` looks for these lon
 - `evtx_dump rebuild damaged.evtx -o logs/` does the same for a damaged log file, even one whose file header is gone.
 - `evtx_dump rebuild Security.evtx System.evtx --carve unallocated.bin -o logs/` merges the logs of both.
 
-Put all inputs and options after `rebuild`. Use `-v` to see the byte offsets of carved chunks and the extents of each reassembled chunk.
+Put all inputs and options after `rebuild`. Repeat `--carve SOURCE` to scan several raw sources for chunks, lone records and template manifests. Use `-v` to see their byte offsets and the extents of each reassembled chunk. Both dumping and rebuilding leave chunk slack alone unless you add `--recover-records`.
+
+Rebuilding leaves unrelated files alone. If an output log or `rebuild-report.json` already exists, the command stops without prompting. Use `--overwrite` to replace matching outputs. Inputs, their hard links and the template cache stay protected.
 
 In the library, this is the `evtx::rebuild` module: `Rebuild::new().evtx(EvtxInput::from_path("Security.evtx")).carve(CarveInput::new("disk.raw", &mut carved))`, then `.write_to(&OutputDir::new("logs"))` or `.write_to_memory()`.
 

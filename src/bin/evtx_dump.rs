@@ -138,7 +138,7 @@ impl EvtxDump {
             let read = (!Self::is_stdin_input(&input)).then_some(input.as_path());
             Self::check_output_file(
                 output_file,
-                !matches.get_flag("no-confirm-overwrite"),
+                !matches.get_flag("overwrite"),
                 read.into_iter()
                     .chain(wevt_cache_path)
                     .chain(mta_path)
@@ -819,8 +819,37 @@ fn is_broken_pipe(error: &anyhow::Error) -> bool {
     })
 }
 
+/// Parsing options shared by the dump and rebuild commands.
+fn parser_args() -> [Arg; 5] {
+    [
+        Arg::new("num-threads")
+            .short('t')
+            .long("threads")
+            .default_value("0")
+            .value_parser(clap::value_parser!(u32))
+            .help("Use 0 for automatic parallelism or 1 for serial parsing. Higher values control how many chunks the parser queues on the shared pool."),
+        Arg::new("validate-checksums")
+            .long("validate-checksums")
+            .action(ArgAction::SetTrue)
+            .help("Skip chunks with invalid checksums. This can omit records from logs that were not closed cleanly."),
+        Arg::new("recover-records")
+            .long("recover-records")
+            .action(ArgAction::SetTrue)
+            .help("Also read deleted or stale records in cleared chunks and chunk slack. Off by default."),
+        Arg::new("ansi-codec")
+            .long("ansi-codec")
+            .value_parser(parse_ansi_codec)
+            .default_value(encoding_rs::WINDOWS_1252.name())
+            .help("Code page for ANSI strings, such as windows-1252, windows-1251 or gbk."),
+        Arg::new("verbose")
+            .short('v')
+            .action(ArgAction::Count)
+            .help("Show warnings and carved record locations. Use -vv for debug logs or -vvv for tracing in debug builds."),
+    ]
+}
+
 fn run_cli() -> Result<()> {
-    let cmd = Command::new("EVTX Parser")
+    let matches = Command::new("EVTX Parser")
         .version(env!("CARGO_PKG_VERSION"))
         .author("Omer B. <omerbenamram@gmail.com>")
         .about("Utility to parse EVTX files")
@@ -829,14 +858,7 @@ fn run_cli() -> Result<()> {
                 .required(false)
                 .help("Input EVTX file path, or '-' to read from stdin. Required unless using a subcommand."),
         )
-        .arg(
-            Arg::new("num-threads")
-                .short('t')
-                .long("threads")
-                .default_value("0")
-                .value_parser(clap::value_parser!(u32).range(0..))
-                .help("Sets the number of worker threads, defaults to number of CPU cores."),
-        )
+        .args(parser_args())
         .arg(
             Arg::new("output-format")
                 .short('o')
@@ -856,15 +878,14 @@ fn run_cli() -> Result<()> {
                 .long("output")
                 .short('f')
                 .action(ArgAction::Set)
-                .help(indoc!("Writes output to the file specified instead of stdout, errors will still be printed to stderr.
-                       Will ask for confirmation before overwriting files, to allow overwriting, pass `--no-confirm-overwrite`
-                       Will create parent directories if needed.")),
+                .help("Write records to this file and create its parent directories if needed. Ask before replacing an existing file."),
         )
         .arg(
-            Arg::new("no-confirm-overwrite")
-                .long("no-confirm-overwrite")
+            Arg::new("overwrite")
+                .long("overwrite")
+                .alias("no-confirm-overwrite")
                 .action(ArgAction::SetTrue)
-                .help(indoc!("When set, will not ask for confirmation before overwriting files, useful for automation")),
+                .help("Replace the output file without asking."),
         )
         .arg(
             Arg::new("event-ranges")
@@ -877,19 +898,6 @@ fn run_cli() -> Result<()> {
                     --events=1 outputs the record whose ID is 1.
                     --events=0-10,20-30 outputs the records with IDs 0 to 10 and 20 to 30.
                 ")),
-        )
-        .arg(
-            Arg::new("validate-checksums")
-                .long("validate-checksums")
-                .action(ArgAction::SetTrue)
-                .help(indoc!("When set, chunks with invalid checksums will not be parsed. \
-                Usually dirty files have bad checksums, so using this flag will result in fewer records.")),
-        )
-        .arg(
-            Arg::new("recover-records")
-                .long("recover-records")
-                .action(ArgAction::SetTrue)
-                .help("Also carve deleted/stale records from unallocated chunk space (cleared chunks, chunk slack)."),
         )
         .arg(
             Arg::new("carve")
@@ -930,15 +938,6 @@ fn run_cli() -> Result<()> {
                 .action(ArgAction::SetTrue)
                 .help("When set, `Record <id>` will not be printed."),
         )
-        .arg(
-            Arg::new("ansi-codec")
-                .long("ansi-codec")
-                .value_parser(parse_ansi_codec)
-                .default_value(encoding_rs::WINDOWS_1252.name())
-                .help("Code page for ANSI strings. An Encoding Standard label such as windows-1252 (the default), windows-1251, or gbk."),
-        );
-
-    let matches = cmd
         // Offline WEVT template cache: fallback for records whose embedded EVTX templates are
         // missing/corrupt (common in carved/dirty logs).
         .arg(
@@ -975,16 +974,6 @@ fn run_cli() -> Result<()> {
                 .action(ArgAction::SetTrue)
                 .help("When set, will exit after any failure of reading a record, also one that --events leaves out. Useful for debugging."),
         )
-        .arg(Arg::new("verbose")
-            .short('v')
-            .action(ArgAction::Count)
-            .help(indoc!(r#"
-            Sets debug prints level for the application:
-                -v   - info
-                -vv  - debug
-                -vvv - trace
-            NOTE: trace output is only available in debug builds, as it is extremely verbose."#))
-        )
         .subcommand(extract_wevt_templates::command())
         .subcommand(dump_template_instances::command())
         .subcommand(apply_wevt_cache::command())
@@ -997,6 +986,8 @@ fn run_cli() -> Result<()> {
         Some(("dump-template-instances", m)) => return dump_template_instances::run(m),
         Some(("apply-wevt-cache", m)) => return apply_wevt_cache::run(m),
         Some(("info", m)) => return info::run(m),
+        // Clap's args_conflicts_with_subcommands would parse `rebuild` as the dump
+        // input in `--validate-checksums rebuild --output logs`. Reject that spelling.
         Some(("rebuild", _)) if matches.args_present() => clap::Error::raw(
             clap::error::ErrorKind::ArgumentConflict,
             "Put 'rebuild' first, followed by its inputs and options. See 'evtx_dump rebuild --help'.\n",

@@ -4,7 +4,7 @@
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use indoc::indoc;
 
@@ -15,39 +15,26 @@ use evtx::rebuild::{
 };
 
 use crate::{
-    Incomplete, carve_options, confirm, describe_carve, init_logging, load_wevt_cache,
-    parse_ansi_codec, plural, verbosity,
+    Incomplete, carve_options, describe_carve, init_logging, load_wevt_cache, parser_args, plural,
+    verbosity,
 };
 
 pub fn command() -> Command {
     Command::new("rebuild")
-        .about("Write the records of EVTX files and carves back out as EVTX files, one set for each log")
+        .about("Rebuild Windows event logs from EVTX files and raw data")
         .long_about(indoc!(
-            r#"
-            Write the records of EVTX files (positional INPUT) and of raw data to carve
-            (--carve) as EVTX files into DIR, a set of files for each log, with a report.
+            "
+            Rebuild Windows event logs from EVTX files and raw data. Give EVTX files as
+            inputs and use --carve for each raw source. The rebuild reads chunks even if
+            the EVTX file header is damaged. If an input cannot be read, the others continue.
 
-            A log is a Channel on a Computer, as each record's System element names them:
-            Security_PC1.evtx, Microsoft-Windows-Sysmon%4Operational_PC1.evtx. Records whose
-            System element does not name both go to unknown-log.evtx. Each record renders as
-            it does when evtx_dump prints it. A log whose record IDs repeat (it was cleared and
-            started again) comes out in a file for each generation: the oldest has the log's
-            name, later ones _gen2, _gen3, ... A record found more than once, in one input or
-            in several, is written once.
+            Each computer and channel gets its own log, such as Security_PC1.evtx.
+            Repeated IDs with different contents start new generations (_gen2, _gen3, ...).
+            Copies are written once. Records without both names go to unknown-log.evtx.
 
-            Also writes rebuild-report.json: for each log and file, its records, first and
-            last record ID and time, where they were found, the kinds of input that contained
-            them, and each range of record IDs that is missing; for each input, what it
-            contained and what was lost. Prints a summary, and exits with 3 when anything was
-            lost.
-
-            An EVTX input can be damaged: if its file header can't be read, its chunks are
-            read anyway. An input that can't be read at all, or that is not an EVTX file, is
-            reported, and the others are rebuilt; so is a --carve source that can't be opened
-            or carved. DIR is created if needed; if it contains files, asks before replacing
-            those with the same names, unless --no-confirm-overwrite. It never replaces an
-            input, a --carve source or the --wevt-cache.
-        "#
+            The output directory contains the rebuilt logs and rebuild-report.json. The
+            report lists missing IDs, sources, duplicates and losses. Exit status is 0 for
+            a complete run, 3 for partial results, 1 for a fatal error and 2 for usage."
         ))
         .arg(
             Arg::new("input")
@@ -63,7 +50,7 @@ pub fn command() -> Command {
                 .value_name("SOURCE")
                 .action(ArgAction::Append)
                 .value_parser(clap::value_parser!(PathBuf))
-                .help("Raw data to carve EVTX chunks and records from (a disk image, unallocated space, a memory dump), as `evtx_dump --carve` does. Can be given more than once."),
+                .help("Scan a raw source for chunks, lone records and template manifests. Repeat for each source."),
         )
         .arg(
             Arg::new("output")
@@ -72,41 +59,15 @@ pub fn command() -> Command {
                 .value_name("DIR")
                 .required(true)
                 .value_parser(clap::value_parser!(PathBuf))
-                .help("The directory to write the files and the report into."),
+                .help("Write logs and the report here. Create the directory if needed."),
         )
         .arg(
-            Arg::new("no-confirm-overwrite")
-                .long("no-confirm-overwrite")
+            Arg::new("overwrite")
+                .long("overwrite")
                 .action(ArgAction::SetTrue)
-                .help("Replace files in DIR with the names of the files written without asking."),
+                .help("Replace existing output logs and the report. By default a matching name stops the rebuild. Inputs and the template cache are always protected."),
         )
-        .arg(
-            Arg::new("recover-records")
-                .long("recover-records")
-                .action(ArgAction::SetTrue)
-                .help("Also take deleted or stale records from unallocated chunk space (cleared chunks, chunk slack)."),
-        )
-        .arg(
-            Arg::new("validate-checksums")
-                .long("validate-checksums")
-                .action(ArgAction::SetTrue)
-                .help("Skip the records of chunks whose CRC32s do not match."),
-        )
-        .arg(
-            Arg::new("num-threads")
-                .short('t')
-                .long("threads")
-                .default_value("0")
-                .value_parser(clap::value_parser!(u32).range(0..))
-                .help("Chunk parsing parallelism. Use 0 for the Rayon pool size or 1 for serial parsing. Higher values control the number of chunks queued on the shared pool."),
-        )
-        .arg(
-            Arg::new("ansi-codec")
-                .long("ansi-codec")
-                .value_parser(parse_ansi_codec)
-                .default_value(encoding_rs::WINDOWS_1252.name())
-                .help("Code page for ANSI strings. An Encoding Standard label such as windows-1252 (the default), windows-1251, or gbk."),
-        )
+        .args(parser_args())
         .arg(
             Arg::new("wevt-cache")
                 .long("wevt-cache")
@@ -115,25 +76,19 @@ pub fn command() -> Command {
                 .requires("carve")
                 .help("A WEVT template cache file (`.wevtcache`) in which --carve looks for the templates of records outside every chunk."),
         )
-        .arg(
-            Arg::new("verbose")
-                .short('v')
-                .action(ArgAction::Count)
-                .help("Prints warnings and where each carved chunk and record is (-v); -vv and -vvv print more."),
-        )
 }
 
 pub fn run(matches: &ArgMatches) -> Result<()> {
     init_logging(verbosity(matches));
-    let evtx_paths: Vec<&PathBuf> = matches.get_many("input").into_iter().flatten().collect();
-    let carve_paths: Vec<&PathBuf> = matches.get_many("carve").into_iter().flatten().collect();
+    let evtx_paths = matches.get_many::<PathBuf>("input").into_iter().flatten();
+    let carve_paths = matches.get_many::<PathBuf>("carve").into_iter().flatten();
     let wevt_cache_path = matches.get_one::<PathBuf>("wevt-cache");
     let dir = matches.get_one::<PathBuf>("output").expect("required");
-    let on_existing = check_dir(dir, !matches.get_flag("no-confirm-overwrite"))?;
-    // The EVTX inputs are protected as inputs given by their paths.
-    let dir = OutputDir::new(dir)
-        .on_existing(on_existing)
-        .protect(carve_paths.iter().copied().chain(wevt_cache_path));
+    // EvtxInput::from_path protects EVTX inputs. Protect the paths opened by closures too.
+    let mut dir = OutputDir::new(dir).protect(carve_paths.clone().chain(wevt_cache_path));
+    if matches.get_flag("overwrite") {
+        dir = dir.on_existing(OnExisting::Replace);
+    }
 
     let wevt_cache = load_wevt_cache(wevt_cache_path.map(PathBuf::as_path))?;
     let threads: u32 = *matches.get_one("num-threads").expect("has default");
@@ -189,30 +144,6 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
         .into());
     }
     Ok(())
-}
-
-/// Refuse a directory that this run can't or mustn't write into, without touching it. A
-/// directory that contains files already is written into only when the user agrees (or passed
-/// `--no-confirm-overwrite`): files there with the names of the files written are replaced.
-fn check_dir(dir: &Path, prompt: bool) -> Result<OnExisting> {
-    if dir.exists() && !dir.is_dir() {
-        bail!("{} is not a directory", dir.display());
-    }
-    let has_files = dir.is_dir()
-        && fs::read_dir(dir)
-            .with_context(|| format!("Failed to read the directory {}", dir.display()))?
-            .next()
-            .is_some();
-    if !has_files {
-        return Ok(OnExisting::Fail);
-    }
-    if prompt {
-        confirm(format!(
-            "{} is not empty: replace the files there that have the names of the rebuilt logs?",
-            dir.display()
-        ))?;
-    }
-    Ok(OnExisting::Replace)
 }
 
 /// Prints a summary of `report` on stderr.

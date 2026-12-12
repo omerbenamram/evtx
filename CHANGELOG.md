@@ -10,6 +10,8 @@ and this project adheres to
 
 ### Added
 
+- `evtx_dump --overwrite` replaces the file named by `-f` without prompting. The original
+  `--no-confirm-overwrite` spelling still works.
 - `EvtxParser::from_file` loads a log from a `File` that is already open, as
   `EvtxParser::from_read_seek` does, and lets its worker threads read the file (see Changed).
   It reads the file header at the file's position but every chunk at its offset from the start
@@ -86,15 +88,15 @@ and this project adheres to
   An input that can't be read does not stop the others. Neither does
   an input that is not an EVTX file (a damaged header and no chunk after it), or a `--carve`
   source that can't be opened or carved: each is reported with its error.
-  `rebuild` asks before it writes into a directory that holds files, and
-  `--no-confirm-overwrite` skips the question. It takes `--recover-records`,
+  `rebuild` stops without prompting if a log or report would replace an existing file.
+  `--overwrite` lets it replace those files. Other files in the directory stay untouched.
+  Slack recovery is off by default. The command takes `--recover-records`,
   `--validate-checksums`, `--threads`, `--ansi-codec`, `-v`, and
   `--wevt-cache` with `--carve`. `--validate-checksums` skips the chunks of EVTX inputs and
   carves whose CRC32s do not match, but not the chunks that a carve writes for lone records,
   whose CRC32s are the carve's own; `evtx_dump --carve --validate-checksums` does the same.
-  Each file's name is reserved first, by creating it empty, which fails if a file
-  has the name unless replacing was confirmed; the file is written under a temporary name
-  ending in `.partial` in `DIR` and renamed over its name when it is whole. It never replaces
+  Each new file's name is reserved first by creating an empty file. The command writes
+  a temporary file in `DIR` and renames it when it is complete. It never replaces
   an input, a carve source or the WEVT cache. A run that stops on an error leaves no file that
   passes for a log, and still writes the report, with the error and the files completed; a
   run into a directory whose report may not be replaced fails before it reads anything. It
