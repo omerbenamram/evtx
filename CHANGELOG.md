@@ -183,6 +183,10 @@ Breaking changes section says what to change.
 
 ### Fixed
 
+- With `recover_records` enabled, the record iterators now also find records inside the
+  span of a recovered record that failed to render. This matches `evtx_dump` and rebuild.
+  The same applies when the callback passed to `serialized_records` returns an error.
+
 - The release build of `evtx_dump` for Linux and macOS works again. `build_pgo.sh` profiles
   `evtx_dump` on the sample logs. Since 0.16.0 `evtx_dump` exits with status 3 for a damaged
   log, and the script stopped at the first one. The script now accepts status 3, and CI runs

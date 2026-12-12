@@ -962,7 +962,9 @@ impl<T: ReadSeek> EvtxParser<T> {
     }
 
     /// Return an iterator over all the records.
-    /// Records will be mapped `f`, which must produce owned data from the records.
+    /// The callback `f` must produce owned data from each record. If it returns an
+    /// error for a recovered record, the iterator drops that result and looks for
+    /// other records inside the bytes the rejected record claimed.
     pub fn serialized_records<'a, U: Send + 'static>(
         &'a mut self,
         f: impl FnMut(Result<EvtxRecord<'_>>) -> Result<U> + Send + Sync + Clone + 'static,

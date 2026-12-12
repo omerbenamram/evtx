@@ -1023,6 +1023,19 @@ fn records_inside_slack_noise_are_rebuilt_as_they_are_printed() {
 
     let settings = ParserSettings::new().recover_records(true);
     assert_eq!(printed_by_chunks(&log, &settings), [1, 3]);
+    let mut parser = EvtxParser::from_buffer(log.clone())
+        .unwrap()
+        .with_configuration(settings.clone());
+    let id = |record: evtx::err::Result<evtx::SerializedEvtxRecord<String>>| {
+        let record = record.unwrap();
+        (record.event_record_id, record.recovered)
+    };
+    let expected = [(1, false), (3, true)];
+    assert_eq!(parser.records().map(id).collect::<Vec<_>>(), expected);
+    assert_eq!(parser.records_json().map(id).collect::<Vec<_>>(), expected);
+    let custom = parser.serialized_records(|r| r?.into_json());
+    assert_eq!(custom.map(id).collect::<Vec<_>>(), expected);
+
     let mut sink = MemorySink::default();
     let report = rebuild(Cursor::new(log), &settings, &mut sink).unwrap();
     let files = parse_files(&sink, &report, encoding_rs::WINDOWS_1252);

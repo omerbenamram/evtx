@@ -341,10 +341,11 @@ impl<'a> IterChunkRecords<'a> {
                 binxml_size: raw.bytes.len() as u32,
                 recovered: raw.recovered,
             }));
-            // Carved hits that fail to render are noise too.
             if !raw.recovered || result.is_ok() {
                 return Some(result);
             }
+            // As on a failed build, the rejected hit may contain a real record.
+            self.raw.rescan_after(&raw);
         }
     }
 }
