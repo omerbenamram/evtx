@@ -816,6 +816,7 @@ fn run_cli() -> Result<()> {
         .version(env!("CARGO_PKG_VERSION"))
         .author("Omer B. <omerbenamram@gmail.com>")
         .about("Read a Windows event log or rebuild logs from files and raw data")
+        .override_usage("evtx_dump [OPTIONS] <INPUT>\n       evtx_dump <COMMAND> [ARGS]...")
         .subcommand_negates_reqs(true)
         .arg(
             Arg::new("INPUT")

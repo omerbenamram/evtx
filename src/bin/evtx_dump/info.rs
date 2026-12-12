@@ -16,6 +16,7 @@ use crate::plural;
 
 pub fn command() -> Command {
     Command::new("info")
+        .override_usage("evtx_dump info <EVTX>")
         .about("Show an EVTX file's header and each chunk's record IDs, flags and CRC32s")
         .long_about(indoc!(
             r#"
