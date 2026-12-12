@@ -348,6 +348,37 @@ fn it_carves_chunks_from_raw_data() {
 }
 
 #[test]
+fn carve_reports_a_single_fragmented_chunk_and_a_single_lone_record() {
+    let log = std::fs::read(regular_sample()).unwrap();
+    let chunk = chunk_of(&log, 1);
+    let records = records_in(chunk);
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("image.raw");
+    let carve = || dump_jsonl(&["--carve".as_ref(), path.as_os_str()]);
+
+    // Split the chunk as in the recovery guide, with a 1 MiB gap after 20 KiB.
+    let mut image = chunk.to_vec();
+    let split = 20 * 1024;
+    image.splice(split..split, std::iter::repeat_n(0, 1024 * 1024));
+    std::fs::write(&path, image).unwrap();
+    let (status, output, stderr) = carve();
+    assert_eq!(status, Some(0), "{stderr}");
+    assert_eq!(output.lines().count(), records.len());
+    assert!(stderr.contains("Carved 1 chunk from "), "{stderr}");
+    assert!(stderr.contains("Reassembled 1 chunk from "), "{stderr}");
+
+    std::fs::write(&path, &chunk[records[1].clone()]).unwrap();
+    let (status, output, stderr) = carve();
+    assert_eq!(status, Some(0), "{stderr}");
+    assert_eq!(output.lines().count(), 1);
+    assert!(
+        stderr.contains("Found 1 record outside the carved chunks"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("1 record with unnamed values"), "{stderr}");
+}
+
+#[test]
 fn it_carves_records_whose_chunk_header_is_gone() {
     let evtx = std::fs::read(regular_sample()).unwrap();
     // The log's chunk 3, whose header sector is overwritten, in noise.
@@ -404,7 +435,7 @@ fn a_lone_record_too_large_to_write_is_counted_as_missing() {
     assert_eq!(carved.status.code(), Some(3), "{stderr}");
     assert!(!stderr.contains("Found "), "{stderr}");
     assert!(
-        stderr.contains("Left out 1 records outside the carved chunks"),
+        stderr.contains("Left out 1 record outside the carved chunks"),
         "{stderr}"
     );
     assert!(stderr.contains("could not read 1 record(s)"), "{stderr}");
