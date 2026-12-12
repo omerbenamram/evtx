@@ -787,14 +787,14 @@ impl<'scope, 'env> LoneSearch<'scope, 'env> {
 /// Tells a record's bytes from another's without keeping them: their length, CRC32 and
 /// SipHash. Two different records with the same key would need both hashes to collide at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct RecordKey {
-    len: usize,
+pub(crate) struct RecordKey {
+    pub(crate) len: usize,
     crc: u32,
     hash: u64,
 }
 
 impl RecordKey {
-    fn of(bytes: &[u8]) -> Self {
+    pub(crate) fn of(bytes: &[u8]) -> Self {
         use std::hash::{Hash, Hasher};
         // Its keys are fixed, so the same bytes give the same hash every time.
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -969,6 +969,95 @@ pub(super) struct LoneChunks {
     /// The records left out of a chunk when it was written, by their source offset: a chunk
     /// can be written more than once.
     writing_losses: HashMap<u64, LoneLoss>,
+}
+
+/// A record for which the source supplies no chunk and the carve had to invent at least
+/// one template. Only the original bytes can identify an exact copy in another input.
+pub(crate) struct IsolatedRecord {
+    pub(crate) id: u64,
+    pub(crate) chunk: u64,
+    pub(crate) binxml_offset: u16,
+    pub(crate) key: RecordKey,
+    pub(crate) offset: u64,
+    /// The templates the carve did find, in instance order, each hashed with the rebuild's key.
+    templates: Vec<Option<u64>>,
+}
+
+impl IsolatedRecord {
+    pub(crate) const MAX_INSTANCES: usize = 16;
+
+    /// Every definition the carve recovered must agree with its counterpart.
+    pub(crate) fn agrees_with(&self, templates: &[u64]) -> bool {
+        self.templates.len() == templates.len()
+            && self
+                .templates
+                .iter()
+                .zip(templates)
+                .all(|(&own, &other)| own.is_none_or(|hash| hash == other))
+    }
+}
+
+impl<R: Read + Seek> super::CarvedEvtx<R> {
+    /// Compare with the original bytes only for a possible copy. A read failure or a
+    /// changed source leaves the lone record in the rebuild.
+    pub(crate) fn matches_original(&mut self, offset: u64, bytes: &[u8]) -> bool {
+        let mut original = vec![0; bytes.len()];
+        self.source
+            .seek(SeekFrom::Start(offset))
+            .and_then(|_| self.source.read_exact(&mut original))
+            .is_ok()
+            && original == bytes
+    }
+
+    /// Offer the keys of isolated records without reading the source again. Never
+    /// change the templates or the layout of the virtual file that the caller lent us.
+    pub(crate) fn isolated_records(
+        &self,
+        key: &std::hash::RandomState,
+        visit: &mut dyn FnMut(IsolatedRecord) -> bool,
+    ) {
+        use std::hash::BuildHasher;
+
+        let mut records = self
+            .lone
+            .records
+            .iter()
+            .filter_map(|record| Some((record.chunk?, record)));
+        for plans in &self.lone.chunks {
+            let mut at = EVTX_CHUNK_HEADER_SIZE + EVTX_RECORD_HEADER_SIZE;
+            for plan in plans {
+                let Some((chunk, record)) = records.next() else {
+                    return;
+                };
+                let binxml_offset = at as u16;
+                at += plan.footprint.size as usize;
+                // Its own chunk may hold a GUID even if the rest of the definition was lost.
+                if plan.base.is_some()
+                    || plan.templates.len() > IsolatedRecord::MAX_INSTANCES
+                    || !record.has_synthetic_template()
+                {
+                    continue;
+                }
+                let templates = std::iter::once(&record.template)
+                    .chain(&record.nested_templates)
+                    .zip(&plan.templates)
+                    .map(|(origin, &i)| {
+                        (!origin.is_synthetic()).then(|| key.hash_one(&self.lone.templates[i]))
+                    })
+                    .collect();
+                if !visit(IsolatedRecord {
+                    id: record.event_record_id,
+                    chunk,
+                    binxml_offset,
+                    key: plan.record.key,
+                    offset: record.offset,
+                    templates,
+                }) {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 /// A lone record left out of its chunk when the chunk was written. Its bytes in the chunk are

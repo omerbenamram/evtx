@@ -34,6 +34,12 @@
 //!   lone record. Among equals, the copy from the earliest input and chunk is written.
 //!   [`InputReport::duplicates`] counts the copies dropped, and [`RebuiltFile::found_in`]
 //!   counts the written records by the kinds of input that held a copy.
+//! - A lone record with no known chunk and a synthetic template can also be an exact copy
+//!   of a record in a complete chunk. The rebuild checks the original bytes and requires
+//!   all copies in chunks to agree on the log, rendering and every template, including
+//!   nested templates and any the carve recovered. It compares up to 16 templates per
+//!   record. If more than 16,384 eligible records or 8 MiB of them need comparison, the
+//!   rebuild uses only the usual rendered comparison.
 //!
 //! # File contents
 //!
@@ -108,7 +114,8 @@ use crate::binxml::compiled::ChunkBudget;
 use crate::binxml::ir::{RecordContent, ValidatedValue};
 use crate::binxml::value_variant::BinXmlValue;
 use crate::carve::{
-    CarvedEvtx, ChunkOrigin, ChunkRead, LeftOutRecords, LoneLoss, LoneRecordLosses,
+    CarvedEvtx, ChunkOrigin, ChunkRead, IsolatedRecord, LeftOutRecords, LoneLoss, LoneRecordLosses,
+    RecordKey,
 };
 use crate::err::{ChunkError, EvtxError, Result as EvtxResult};
 use crate::evtx_chunk::EvtxChunkData;
@@ -145,6 +152,9 @@ const OPEN_INPUTS: usize = 64;
 /// chunk's records need far less: this bounds what records that could not be written leave
 /// behind.
 const MAX_CHUNK_CONTEXT: usize = 16 << 20;
+/// The isolated records a rebuild can compare with whole chunks across inputs.
+const MAX_ISOLATED_RECORDS: usize = 16_384;
+const MAX_ISOLATED_BYTES: usize = 8 << 20;
 /// A `Computer` or `Channel` longer than this, in characters, is not a name that Windows
 /// writes: the record's log is taken to be unknown.
 const MAX_NAME_LEN: usize = 1024;
@@ -866,7 +876,7 @@ impl<'a> CarveInput<'a> {
     ) -> Self {
         CarveInput {
             label: label.into(),
-            carve: CarveSlot::Open(Box::new(carved)),
+            carve: CarveSlot::Borrowed(carved),
         }
     }
 
@@ -913,6 +923,7 @@ impl<'a> CarveInput<'a> {
     fn carve(&mut self) -> Option<&mut (dyn Carve + 'a)> {
         match &mut self.carve {
             CarveSlot::Open(carve) => Some(&mut **carve),
+            CarveSlot::Borrowed(carve) => Some(*carve),
             CarveSlot::Pending(_) | CarveSlot::Failed => None,
         }
     }
@@ -923,12 +934,19 @@ enum CarveSlot<'a> {
     /// Not created yet.
     Pending(CarveFn<'a>),
     Open(Box<dyn Carve + 'a>),
+    Borrowed(&'a mut (dyn Carve + 'a)),
     /// Its closure failed.
     Failed,
 }
 
 /// What the rebuild needs of a carve.
 trait Carve {
+    fn isolated_records(
+        &self,
+        key: &std::hash::RandomState,
+        visit: &mut dyn FnMut(IsolatedRecord) -> bool,
+    );
+    fn matches_original(&mut self, offset: u64, bytes: &[u8]) -> bool;
     fn read_chunk(&mut self, index: usize, buffer: &mut Vec<u8>) -> EvtxResult<ChunkRead>;
     /// Where the records of each chunk were found, unless they are in its slack.
     fn chunk_sources(&self) -> Vec<RecordSource>;
@@ -938,6 +956,18 @@ trait Carve {
 }
 
 impl<R: Read + Seek> Carve for CarvedEvtx<R> {
+    fn isolated_records(
+        &self,
+        key: &std::hash::RandomState,
+        visit: &mut dyn FnMut(IsolatedRecord) -> bool,
+    ) {
+        CarvedEvtx::isolated_records(self, key, visit);
+    }
+
+    fn matches_original(&mut self, offset: u64, bytes: &[u8]) -> bool {
+        CarvedEvtx::matches_original(self, offset, bytes)
+    }
+
     fn read_chunk(&mut self, index: usize, buffer: &mut Vec<u8>) -> EvtxResult<ChunkRead> {
         CarvedEvtx::read_chunk(self, index, buffer)
     }
@@ -960,24 +990,6 @@ impl<R: Read + Seek> Carve for CarvedEvtx<R> {
 
     fn planning_losses(&self) -> LoneRecordLosses {
         CarvedEvtx::planning_losses(self)
-    }
-}
-
-impl<C: Carve + ?Sized> Carve for &mut C {
-    fn read_chunk(&mut self, index: usize, buffer: &mut Vec<u8>) -> EvtxResult<ChunkRead> {
-        (**self).read_chunk(index, buffer)
-    }
-
-    fn chunk_sources(&self) -> Vec<RecordSource> {
-        (**self).chunk_sources()
-    }
-
-    fn unreadable_bytes(&self) -> u64 {
-        (**self).unreadable_bytes()
-    }
-
-    fn planning_losses(&self) -> LoneRecordLosses {
-        (**self).planning_losses()
     }
 }
 
@@ -1339,6 +1351,104 @@ impl RenderHash {
     }
 }
 
+/// Records worth comparing. Check the cheap ID first. Neither the ID nor the fingerprint
+/// proves a match. Compare the original bytes before counting a copy.
+#[derive(Default)]
+struct Originals {
+    ids: HashSet<u64>,
+    keys: HashSet<RecordKey>,
+}
+
+/// One rendering of a record in its original chunk. The complete sequence of templates
+/// includes the definitions used by nested instances.
+#[derive(PartialEq)]
+struct CopyContext {
+    bytes: Vec<u8>,
+    log: u32,
+    hash: RenderHash,
+    templates: Vec<u64>,
+}
+
+/// A possible copy seen by the parser, before its log has been assigned a number.
+struct Candidate {
+    record: usize,
+    key: RecordKey,
+    bytes: Vec<u8>,
+    templates: Option<Vec<u64>>,
+}
+
+#[derive(Default)]
+struct Isolated {
+    /// Each isolated record by its place in its own carve.
+    places: HashMap<(u16, u64, u16), IsolatedRecord>,
+    /// The only known context for these bytes. A conflict or a definition that failed
+    /// validation rules it out permanently.
+    matches: HashMap<RecordKey, Option<CopyContext>>,
+}
+
+impl Isolated {
+    fn observe(&mut self, candidate: Candidate, entry: &Entry) {
+        let context = candidate.templates.map(|templates| CopyContext {
+            bytes: candidate.bytes,
+            log: entry.log,
+            hash: entry.hash,
+            templates,
+        });
+        self.matches
+            .entry(candidate.key)
+            .and_modify(|known| {
+                if *known != context {
+                    *known = None;
+                }
+            })
+            .or_insert(context);
+    }
+
+    /// Give verified copies the same comparison key. Leave their place and source alone.
+    /// dedup_copies prefers the complete record and counts each copy where it was found.
+    fn apply(self, inputs: &mut [Input<'_>], entries: &mut [Entry]) {
+        if self.matches.is_empty() {
+            return;
+        }
+        for entry in entries
+            .iter_mut()
+            .filter(|e| e.source == RecordSource::LoneRecord)
+        {
+            let place = (entry.input, entry.chunk, entry.binxml_offset);
+            if let Some(own) = self.places.get(&place)
+                && let Some(Some(known)) = self.matches.get(&own.key)
+                && own.agrees_with(&known.templates)
+                && let Some(carve) = inputs[usize::from(entry.input)].carve()
+                && carve.matches_original(own.offset, &known.bytes)
+            {
+                entry.log = known.log;
+                entry.hash = known.hash;
+            }
+        }
+    }
+}
+
+/// The GUID and contents of every template of a possible copy. A template ID alone is
+/// just 32 bits. Check the names too and bound the number of definitions a record can
+/// make us read. A record past the bound simply keeps its synthetic copy.
+fn template_hashes(record: &EvtxRecord<'_>, key: &std::hash::RandomState) -> Option<Vec<u64>> {
+    let instances = record.template_instances().ok()?;
+    if instances.is_empty() || instances.len() > IsolatedRecord::MAX_INSTANCES {
+        return None;
+    }
+    let mut names = Names::checked();
+    instances
+        .into_iter()
+        .map(|instance| {
+            let template =
+                read_chunk_template(record.chunk.data, instance.template_def_offset, &mut names)
+                    .ok()?;
+            (template.guid[..4] == instance.template_id.to_le_bytes())
+                .then(|| key.hash_one(template))
+        })
+        .collect()
+}
+
 /// A record of one chunk that the first read found.
 struct Found {
     id: u64,
@@ -1365,6 +1475,7 @@ struct ChunkIndex {
     tag: ChunkTag,
     number: u64,
     records: Vec<Found>,
+    copies: Vec<Candidate>,
     /// The logs that its records name, each once.
     names: Vec<LogName>,
     /// The records lost, and why.
@@ -1400,8 +1511,8 @@ struct Seed {
 }
 
 /// The chunks of the inputs, one input after the other, read on the caller's thread for the
-/// first read. An input given by its path or a closure is opened when its turn comes and
-/// closed after.
+/// first read. Carves are opened up front. An EVTX file given by its path or a closure is
+/// opened when its turn comes and closed after.
 struct FirstRead<'i, 'a> {
     inputs: &'i mut [Input<'a>],
     notes: Vec<InputNote>,
@@ -1439,6 +1550,51 @@ struct CarveReading {
 type ReadChunk = (EvtxResult<EvtxChunkData>, u64, ChunkTag);
 
 impl FirstRead<'_, '_> {
+    /// Carves stay open for the second read. Open them now so that a chunk can supply
+    /// the context of an isolated record even if the chunk comes first in the input list.
+    fn open_carves(
+        &mut self,
+        key: &std::hash::RandomState,
+        mut budget: usize,
+    ) -> (Isolated, Arc<Originals>) {
+        let mut isolated = Isolated::default();
+        let mut originals = Originals::default();
+        let mut enabled = self.inputs.len() > 1;
+        for (number, input) in self.inputs.iter_mut().enumerate() {
+            let Input::Carve(input) = input else { continue };
+            let carved = match input.open() {
+                Ok(carved) => carved,
+                Err(err) => {
+                    self.notes.push(InputNote::Error {
+                        input: number,
+                        error: error_chain(&EvtxError::from(err)),
+                    });
+                    continue;
+                }
+            };
+            if enabled {
+                carved.isolated_records(key, &mut |record| {
+                    // Bound both the number of entries and the candidate bytes they
+                    // might retain. Discard an oversized set in full so input order
+                    // cannot pick a winner.
+                    if isolated.places.len() == MAX_ISOLATED_RECORDS || record.key.len > budget {
+                        isolated = Isolated::default();
+                        originals = Originals::default();
+                        enabled = false;
+                        return false;
+                    }
+                    budget -= record.key.len;
+                    originals.ids.insert(record.id);
+                    originals.keys.insert(record.key);
+                    let place = (number as u16, record.chunk, record.binxml_offset);
+                    isolated.places.insert(place, record);
+                    true
+                });
+            }
+        }
+        (isolated, Arc::new(originals))
+    }
+
     /// Starts reading input `number`, or notes why it can't be read.
     fn start(&mut self, number: usize) -> Option<Reading> {
         let started = match &mut self.inputs[number] {
@@ -1451,18 +1607,19 @@ impl FirstRead<'_, '_> {
                     found: false,
                 })
             }),
-            Input::Carve(input) => input.open().map_err(EvtxError::from).map(|carved| {
+            Input::Carve(input) => {
+                let carved = input.carve()?;
                 self.notes.push(InputNote::Carved {
                     input: number,
                     unreadable_bytes: carved.unreadable_bytes(),
                     lost: carved.planning_losses(),
                 });
-                Reading::Carve(CarveReading {
+                Ok(Reading::Carve(CarveReading {
                     input: number,
                     next: 0,
                     sources: carved.chunk_sources(),
-                })
-            }),
+                }))
+            }
         };
         started
             .map_err(|err| {
@@ -1671,6 +1828,8 @@ fn index_inputs(
     index: &mut Index,
 ) -> Vec<Seed> {
     let kinds: Vec<Flags> = inputs.iter().map(Input::flags).collect();
+    // One key for every thread and input, so that copies hash the same. Another for each run.
+    let key = std::hash::RandomState::new();
     let mut read = FirstRead {
         validate_checksums: settings.validate_checksums,
         inputs,
@@ -1680,17 +1839,16 @@ fn index_inputs(
         next_input: 0,
         reading: None,
     };
-    // One key for every thread and input, so that copies hash the same; another for each run.
-    let key = std::hash::RandomState::new();
+    let (mut isolated, originals) = read.open_carves(&key, MAX_ISOLATED_BYTES);
     let chunks = chunk_pipeline_over(
         Arc::new(settings),
         |buffer: &mut Vec<u8>| read.next_chunk(buffer),
         |err, tag: ChunkTag| Err((err, tag)),
-        move |chunk, tag| Ok(index_chunk(chunk, &key, tag)),
+        move |chunk, tag| Ok(index_chunk(chunk, &key, tag, &originals)),
     );
     for chunk in chunks {
         match chunk {
-            Ok(chunk) => add_chunk(index, chunk, &kinds),
+            Ok(chunk) => add_chunk(index, chunk, &kinds, &mut isolated),
             Err((err, tag)) => {
                 let report = &mut index.report.inputs[usize::from(tag.input)];
                 log::warn!("rebuild: {}: a chunk is left out: {err}", report.label);
@@ -1699,6 +1857,7 @@ fn index_inputs(
             }
         }
     }
+    isolated.apply(read.inputs, &mut index.entries);
     for note in read.notes {
         match note {
             InputNote::Error { input, error } => {
@@ -1748,7 +1907,8 @@ fn index_inputs(
 }
 
 /// Adds what the first read found in `chunk` to `index`.
-fn add_chunk(index: &mut Index, chunk: ChunkIndex, kinds: &[Flags]) {
+fn add_chunk(index: &mut Index, chunk: ChunkIndex, kinds: &[Flags], isolated: &mut Isolated) {
+    let first = index.entries.len();
     let input = chunk.tag.input;
     let report = &mut index.report.inputs[usize::from(input)];
     report.lose_left_out(&chunk.tag.left_out);
@@ -1791,6 +1951,10 @@ fn add_chunk(index: &mut Index, chunk: ChunkIndex, kinds: &[Flags]) {
             flags,
         });
     }
+    for candidate in chunk.copies {
+        let entry = &index.entries[first + candidate.record];
+        isolated.observe(candidate, entry);
+    }
 }
 
 /// Indexes the records of `chunk` that the parser yields, as it prints them: a record carved
@@ -1801,6 +1965,7 @@ fn index_chunk(
     chunk: &mut EvtxChunk<'_>,
     key: &std::hash::RandomState,
     tag: ChunkTag,
+    originals: &Originals,
 ) -> ChunkIndex {
     let number = chunk.number.unwrap_or_default();
     let data = chunk.data;
@@ -1808,6 +1973,7 @@ fn index_chunk(
         tag,
         number,
         records: Vec::new(),
+        copies: Vec::new(),
         names: Vec::new(),
         lost: Vec::new(),
     };
@@ -1867,6 +2033,22 @@ fn index_chunk(
                 next
             })
         });
+        if !originals.ids.is_empty()
+            && index.tag.source != RecordSource::LoneRecord
+            && originals.ids.contains(&record.event_record_id)
+            && let Some(raw) =
+                data.get(start - EVTX_RECORD_HEADER_SIZE..start + usize::from(binxml_len) + 4)
+        {
+            let fingerprint = RecordKey::of(raw);
+            if originals.keys.contains(&fingerprint) {
+                index.copies.push(Candidate {
+                    record: index.records.len(),
+                    key: fingerprint,
+                    bytes: raw.to_vec(),
+                    templates: template_hashes(&record, key),
+                });
+            }
+        }
         index.records.push(Found {
             id: record.event_record_id,
             filetime,
@@ -3228,6 +3410,61 @@ mod tests {
                 SeekFrom::Current(delta) => self.pos.wrapping_add(delta as u64),
             };
             Ok(self.pos)
+        }
+    }
+
+    #[test]
+    fn the_isolated_record_budget_never_selects_a_prefix() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples/new-user-security.evtx");
+        let log = std::fs::read(path).unwrap();
+        let record = &log[6912..9160];
+        for (budget, expected) in [(2 * record.len(), 2), (2 * record.len() - 1, 0)] {
+            let inputs = || {
+                Input::Carve(CarveInput::from_fn("copy", || {
+                    CarvedEvtx::new(Cursor::new(record))
+                }))
+            };
+            let mut inputs = [inputs(), inputs()];
+            let mut read = FirstRead {
+                inputs: &mut inputs,
+                notes: Vec::new(),
+                seeds: Vec::new(),
+                max_seeds: 0,
+                next_input: 0,
+                reading: None,
+                validate_checksums: false,
+            };
+            let (isolated, originals) = read.open_carves(&std::hash::RandomState::new(), budget);
+            assert_eq!(isolated.places.len(), expected);
+            assert_eq!(originals.keys.len(), expected.min(1));
+        }
+    }
+
+    #[test]
+    fn an_isolated_copy_is_verified_against_the_original_bytes() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples/new-user-security.evtx");
+        let log = std::fs::read(path).unwrap();
+        for (seeds, changed) in [(CHUNK_CACHE, 0), (0, 1)] {
+            let flip = Rc::new(std::cell::Cell::new(None));
+            let mut carved = CarvedEvtx::new(Flipping {
+                data: log[6912..9160].to_vec(),
+                pos: 0,
+                flip: flip.clone(),
+            })
+            .unwrap();
+            // Change a byte after rendering the lone record, when comparing the original
+            // with the complete record. A cached chunk still holds the first rendering.
+            flip.set(Some((200, 1)));
+            let report = Rebuild::new()
+                .evtx(EvtxInput::from_reader("log", Cursor::new(&log)))
+                .carve(CarveInput::new("image", &mut carved))
+                .run(&mut MemorySink::default(), Limits { seeds, ..LIMITS })
+                .unwrap();
+            let input = &report.inputs[1];
+            assert!(flip.get().is_none());
+            assert_eq!(input.duplicates, 0);
+            assert_eq!(input.losses.lone_records.changed, changed, "{input:?}");
+            assert_eq!(input.written + input.losses.total(), 1);
         }
     }
 

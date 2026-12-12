@@ -54,7 +54,12 @@ and this project adheres to
   generation none of whose records can be written has no file and no number, and the report
   counts it. A copy of a record (same log, ID and time, rendering the same, as a 64-bit hash
   of the rendering under a key chosen for each run says) is written once, from the most
-  certain place it was found, across all inputs; records with the same ID and other contents
+  certain place it was found, across all inputs. A lone record missing template definitions
+  can also match a record in a complete chunk by its exact original bytes. All matching
+  chunks must agree on the log, rendering and every template, including nested definitions
+  and any the carve recovered. This comparison covers records without a known chunk and
+  with at most 16 template instances. Above 16,384 such records or 8 MiB of them the rebuild
+  uses only the usual rendered comparison. Records with the same ID and other contents
   are all kept. Which copy is kept, which generation each record goes on, and so every byte
   written, depend only on the inputs and options: two runs write the same files. When two
   logs would have the same file name, the second gets `~2` once, before `_gen` and `_part`, in
