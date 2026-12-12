@@ -1681,9 +1681,7 @@ impl FirstRead<'_, '_> {
                 return Some((chunk, place.chunk, tag));
             }
             // No chunk goes to the workers, so account for the losses here.
-            if !left_out.is_empty() {
-                self.index.report.inputs[reading.input].lose_left_out(&left_out);
-            }
+            self.index.report.inputs[reading.input].lose_left_out(&left_out);
         }
     }
 
@@ -2067,17 +2065,10 @@ fn log_name_in(tree: &IrTree<'_>, values: &[ValidatedValue<'_>]) -> Option<LogFi
         computer: named("Computer"),
         channel: named("Channel"),
     };
-    match fields {
-        LogFields {
-            computer: Field::NeedsTree,
-            ..
-        }
-        | LogFields {
-            channel: Field::NeedsTree,
-            ..
-        } => None,
-        fields => Some(fields),
+    if matches!(fields.computer, Field::NeedsTree) || matches!(fields.channel, Field::NeedsTree) {
+        return None;
     }
+    Some(fields)
 }
 
 /// What [`child`] found.
@@ -2768,17 +2759,17 @@ enum Offered {
     FileFull,
 }
 
-/// Writes `chunk` into `file`, which is begun as `name()` if this is its first chunk.
+/// Writes `chunk` into `file`, which is begun as `name` if this is its first chunk.
 fn write_chunk_bytes<S: Sink>(
     sink: &mut S,
     file: &mut Option<Pending<S>>,
     chunk: &[u8],
-    name: impl FnOnce() -> io::Result<String>,
+    name: &str,
 ) -> io::Result<()> {
     let out = match file {
         Some(out) => out,
         None => {
-            let mut out = sink.begin(&name()?)?;
+            let mut out = sink.begin(name)?;
             // The file header, once the chunks are known.
             out.writer.write_all(&[0; EVTX_FILE_HEADER_SIZE])?;
             file.insert(out)
@@ -2938,21 +2929,21 @@ impl LogWriter<'_, '_> {
         let first_number = file.records + 1;
         file.records += chunk.records();
         let bytes = chunk.finish_numbered(first_number);
-        let (names, naming) = (&mut self.names, &mut self.naming);
-        let log = self.report.logs.last().and_then(|log| log.name.as_ref());
-        let (name, generation, part) = (&mut file.name, &mut file.generation, file.part);
-        let written = write_chunk_bytes(sink, &mut file.file, &bytes, || {
-            let generation = *generation.get_or_insert_with(|| {
+        if file.file.is_none() {
+            let naming = &mut self.naming;
+            let generation = *file.generation.get_or_insert_with(|| {
                 naming.generations += 1;
                 generation_number(naming.generations as usize - 1)
             });
-            let base = naming.base.get_or_insert_with(|| names.base(log));
-            *name = names.file(base, generation, part);
-            Ok(name.clone())
-        });
-        written.map_err(|source| RebuildErrorKind::Write {
-            path: sink.path(&file.name),
-            source,
+            let log = self.report.logs.last().and_then(|log| log.name.as_ref());
+            let base = naming.base.get_or_insert_with(|| self.names.base(log));
+            file.name = self.names.file(base, generation, file.part);
+        }
+        write_chunk_bytes(sink, &mut file.file, &bytes, &file.name).map_err(|source| {
+            RebuildErrorKind::Write {
+                path: sink.path(&file.name),
+                source,
+            }
         })?;
         file.chunks += 1;
         Ok(if file.chunks == self.limits.chunks {

@@ -411,11 +411,6 @@ impl LeftOutRecords {
     pub(crate) fn losses(&self) -> impl Iterator<Item = LoneLoss> + '_ {
         self.0.iter().map(|left_out| left_out.loss)
     }
-
-    /// Whether no record was left out.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
 }
 
 impl<R: Read + Seek> CarvedEvtx<R> {
