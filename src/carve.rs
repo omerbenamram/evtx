@@ -152,11 +152,11 @@ pub(crate) mod manifests;
 mod stored;
 
 use lone::LeftOut;
-pub(crate) use lone::LoneLoss;
 pub use lone::{
     DefinitionSite, LoneRecord, LoneRecordLosses, LoneTemplate, MatchedBy, TemplateOrigin,
 };
 use lone::{FoundRecord, LoneSearch};
+pub(crate) use lone::{IsolatedRecord, LoneLoss, RecordKey};
 pub use manifests::CarvedManifest;
 
 const CHUNK_MAGIC: &[u8; 8] = b"ElfChnk\0";

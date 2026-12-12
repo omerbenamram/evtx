@@ -1449,6 +1449,121 @@ fn records_found_in_several_inputs_come_out_once() {
     }
 }
 
+/// A separate carve of the very same record, without the chunk's template definitions.
+/// An unresolved nested instance is enough to make its rendered XML different.
+#[test]
+fn an_isolated_copy_borrows_its_templates_from_the_complete_log() {
+    for (name, offset) in [
+        ("new-user-security.evtx", 6912),
+        ("Security_short_selected.evtx", 6880),
+        ("Microsoft-Windows-HelloForBusiness%4Operational.evtx", 6256),
+    ] {
+        let bytes = sample(name);
+        let size = u32_at(&bytes, offset + 4) as usize;
+        let record = &bytes[offset..offset + size];
+        let alone = rebuild_evtx(bytes.clone()).write_to_memory().unwrap();
+        for (reverse, threads) in [(false, 1), (true, 2)] {
+            let mut carved = CarvedEvtx::new(Cursor::new(record)).unwrap();
+            let original = carved.lone_records().to_vec();
+            assert!(original[0].has_synthetic_template());
+            let image = CarveInput::new("image", &mut carved);
+            let log = EvtxInput::from_reader(name, Cursor::new(&bytes));
+            let both = if reverse {
+                Rebuild::new().carve(image).evtx(log)
+            } else {
+                Rebuild::new().evtx(log).carve(image)
+            }
+            .threads(threads)
+            .chunk_provenance(true)
+            .write_to_memory()
+            .unwrap();
+            let report = &both.report;
+            check_balance(report);
+            let input = &report.inputs[usize::from(!reverse)];
+            assert_eq!(
+                (input.records, input.written, input.duplicates),
+                (1, 0, 1),
+                "{name}: {report:?}"
+            );
+            let InputKind::Carve {
+                chunk_provenance, ..
+            } = &input.kind
+            else {
+                panic!()
+            };
+            assert_eq!(chunk_provenance[0].carve_only, 0);
+            assert_eq!(
+                report.files().map(|file| file.found_in.both).sum::<u64>(),
+                1
+            );
+            assert_eq!(
+                parse_files(&both, encoding_rs::WINDOWS_1252),
+                parse_files(&alone, encoding_rs::WINDOWS_1252)
+            );
+            assert_eq!(carved.lone_records(), original);
+        }
+    }
+}
+
+/// Record 2 uses an external template both for the event and for its nested EventData.
+#[test]
+fn an_isolated_copy_needs_one_unambiguous_template_context() {
+    let log = sample("Microsoft-Windows-HelloForBusiness%4Operational.evtx");
+    let record = &log[6256..6656];
+    let nested = EVTX_FILE_HEADER_SIZE + u32_at(record, 375 + 6) as usize;
+    for conflict in [false, true] {
+        let mut other = log.clone();
+        if conflict {
+            // Same GUID, different definition. The event's bytes are still identical.
+            let at = nested + 24 + 23;
+            assert_eq!(other[at..at + 2], *b"E\0");
+            other[at] = b'X';
+            let hash = name_hash("XventData".encode_utf16());
+            other[at - 4..at - 2].copy_from_slice(&hash.to_le_bytes());
+        } else {
+            // A different GUID with the same short ID. The XML still matches.
+            other[nested + 4 + 15] ^= 1;
+        }
+        for (first, last) in [(&log, &other), (&other, &log)] {
+            let result = Rebuild::new()
+                .evtx(EvtxInput::from_reader("first", Cursor::new(first)))
+                .carve(CarveInput::from_fn("image", || {
+                    CarvedEvtx::new(Cursor::new(record))
+                }))
+                .evtx(EvtxInput::from_reader("last", Cursor::new(last)))
+                .write_to_memory()
+                .unwrap();
+            let report = &result.report;
+            check_balance(report);
+            assert!(!report.is_incomplete(), "{report:?}");
+            assert_eq!(report.inputs[1].written, 1, "{report:?}");
+            let files = parse_files(&result, encoding_rs::WINDOWS_1252);
+            assert!(files["unknown-log.evtx"][0].1.contains("UnknownTemplate"));
+        }
+    }
+}
+
+#[test]
+fn the_same_id_time_and_scalar_values_do_not_prove_a_copy() {
+    let log = sample("new-user-security.evtx");
+    let mut record = log[6912..9160].to_vec();
+    // Change a value inside the nested BinXML only.
+    let at = record.windows(4).rposition(|w| w == b"%\0%\0").unwrap();
+    record[at] = b'#';
+    let result = rebuild_evtx(log)
+        .carve(CarveInput::from_fn("image", || {
+            CarvedEvtx::new(Cursor::new(record))
+        }))
+        .write_to_memory()
+        .unwrap();
+    let report = &result.report;
+    check_balance(report);
+    assert_eq!(report.inputs[1].written, 1, "{report:?}");
+    assert_eq!(report.duplicates(), 0);
+    let files = parse_files(&result, encoding_rs::WINDOWS_1252);
+    assert!(files["unknown-log.evtx"][0].1.contains("UnknownTemplate"));
+}
+
 #[test]
 fn a_lone_record_that_the_parser_cannot_build_is_counted() {
     // A lone record whose GUID value has 3 bytes: the carve writes it into a chunk, and the
