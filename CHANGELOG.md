@@ -10,6 +10,8 @@ and this project adheres to
 
 ### Added
 
+- `evtx_dump --overwrite` replaces the file named by `-f` without prompting. The original
+  `--no-confirm-overwrite` spelling still works.
 - `EvtxParser::from_file` loads a log from a `File` that is already open, as
   `EvtxParser::from_read_seek` does, and lets its worker threads read the file (see Changed).
   It reads the file header at the file's position but every chunk at its offset from the start
@@ -40,12 +42,12 @@ and this project adheres to
   record, from the next chunk of the log, which needs no lone records.
 - `evtx_dump rebuild` writes the records of EVTX files and carves back out as `.evtx` files,
   a set of files for each log, with a report: `evtx_dump rebuild [INPUT]... [--carve
-  SOURCE]... -o DIR`. Each positional `INPUT` is an EVTX file, which can be damaged: when its
-  file header can't be read, its chunks are read at their fixed offsets anyway, and the report
-  says so. Each `--carve SOURCE` is raw data carved as `evtx_dump --carve` carves it: the logs
-  found in a disk image, or mixed in a damaged file. The records written are the ones that
-  `evtx_dump` would print of each input, and each renders as it did where it was found; one
-  that can't be written so is left out and counted. A log is the records of one computer and
+  SOURCE]... -o DIR [--json] [--overwrite]`. Each positional `INPUT` is an EVTX file.
+  If the file header is damaged, the rebuild reads the chunks at their fixed offsets
+  and notes the damage in the report. Each `--carve SOURCE` scans raw data for logs
+  in a disk image or a damaged file, just like `evtx_dump --carve`. Each record
+  renders as `evtx_dump` would print it from the input. The report counts records left
+  out when this is impossible. A log is the records of one computer and
   channel, as the parser renders their `Computer` and `Channel`
   (`Security_WIN-03DLIIOFRRA.evtx`; a `/` in a channel name becomes `%4`, as Windows names its
   own files). When record IDs of one log repeat with other contents, as after the log was
@@ -85,14 +87,16 @@ and this project adheres to
   `unreadable_bytes`, the number of unreadable source bytes. The rebuild counts a record
   as lost if its ID or time changes on the second read or the carve leaves it out.
   Then `records_lost`, `incomplete`, and `error` when the rebuild stopped.
-  stderr has a short summary of it, and a warning when `DIR` holds other `.evtx` files that
-  the report does not list. A completed run exits with 3 if an input could not be read or
-  records, chunks or source bytes were lost. Missing IDs alone do not change the exit status.
-  An input that can't be read does not stop the others. Neither does
+  `--json` also writes the same report to stdout, including the error report if the
+  rebuild fails before it can save one. The summary on stderr lists only nonzero losses
+  and warns about other `.evtx` files in `DIR`. A completed run exits with 3 if an input
+  could not be read or records, chunks or source bytes were lost. Missing IDs alone do
+  not change the exit status. An input that can't be read does not stop the others. Neither does
   an input that is not an EVTX file (a damaged header and no chunk after it), or a `--carve`
   source that can't be opened or carved: each is reported with its error.
-  `rebuild` asks before it writes into a directory that holds files, and
-  `--no-confirm-overwrite` skips the question. It takes `--recover-records`,
+  `rebuild` stops without prompting if a log or report would replace an existing file.
+  `--overwrite` lets it replace those files. Other files in the directory stay untouched.
+  Slack recovery is off by default. The command takes `--recover-records`,
   `--validate-checksums`, `--threads`, `--ansi-codec`, `-v`, and
   `--wevt-cache` with `--carve`. `--validate-checksums` skips the chunks of EVTX inputs and
   carves whose CRC32s do not match, but not the chunks that a carve writes for lone records,

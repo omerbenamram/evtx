@@ -5,7 +5,7 @@ use fixtures::*;
 use assert_cmd::prelude::*;
 use evtx::EvtxParser;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::process::Command;
 use tempfile::tempdir;
 
@@ -148,32 +148,21 @@ fn test_it_refuses_to_overwrite_directory() {
 }
 
 #[test]
-fn test_it_overwrites_file_anyways_if_passed_flag() {
+fn dump_overwrites_with_either_spelling() {
     let _guard = CLI_TEST_LOCK.lock().unwrap();
     let d = tempdir().unwrap();
-    let f = d.as_ref().join("test.out");
-
-    let mut file = File::create(&f).unwrap();
-    file.write_all(b"I'm a file!").unwrap();
-
-    let sample = regular_sample();
-    let mut cmd = Command::new(assert_cmd::cargo_bin!("evtx_dump"));
-    cmd.args([
-        "-f",
-        &f.to_string_lossy(),
-        "--no-confirm-overwrite",
-        sample.to_str().unwrap(),
-    ]);
-
-    cmd.assert().success();
-
-    let mut expected = vec![];
-
-    File::open(&f).unwrap().read_to_end(&mut expected).unwrap();
-    assert!(
-        !expected.is_empty(),
-        "Expected output to be printed to file"
-    )
+    let output = d.path().join("test.out");
+    let sample = samples_dir().join("new-user-security.evtx");
+    for flag in ["--overwrite", "--no-confirm-overwrite"] {
+        std::fs::write(&output, b"old").unwrap();
+        Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+            .args([flag, "-f"])
+            .arg(&output)
+            .arg(&sample)
+            .assert()
+            .success();
+        assert!(std::fs::read(&output).unwrap().starts_with(b"Record "));
+    }
 }
 
 #[test]
@@ -715,6 +704,73 @@ fn run_rebuild<S: AsRef<std::ffi::OsStr>>(out: &std::path::Path, args: &[S]) -> 
 }
 
 #[test]
+fn rebuild_json_matches_the_saved_report_on_complete_partial_and_failed_runs() {
+    let log = samples_dir().join("new-user-security.evtx");
+    for expected in [0, 3, 1] {
+        let d = tempdir().unwrap();
+        let missing = d.path().join("missing.evtx");
+        let mut args = vec![
+            "--json".as_ref(),
+            "-v".as_ref(),
+            log.as_os_str(),
+            "--carve".as_ref(),
+            log.as_os_str(),
+            "--carve".as_ref(),
+            log.as_os_str(),
+        ];
+        match expected {
+            3 => args.push(missing.as_os_str()),
+            1 => std::fs::create_dir(d.path().join("Security_IE8Win7.evtx")).unwrap(),
+            _ => {}
+        }
+        let run = run_rebuild(d.path(), &args);
+        assert_eq!(run.status, Some(expected), "{}", run.stderr);
+        assert_eq!(
+            run.stdout,
+            std::fs::read(d.path().join("rebuild-report.json")).unwrap()
+        );
+        let report = run.report.unwrap();
+        assert_eq!(report["incomplete"], expected != 0);
+        assert_eq!(report["error"].is_string(), expected == 1);
+        if expected != 1 {
+            assert!(run.stderr.contains("offset 4096"), "{}", run.stderr);
+            assert_eq!(report["logs"][0]["files"][0]["found_in"]["both"], 4);
+            assert_eq!(
+                report["inputs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|input| input["kind"] == "carve")
+                    .count(),
+                2
+            );
+        }
+    }
+}
+
+#[test]
+fn rebuild_json_reports_the_current_error_when_the_disk_report_cannot_be_replaced() {
+    let d = tempdir().unwrap();
+    std::fs::write(
+        d.path().join("rebuild-report.json"),
+        br#"{"previous":true}"#,
+    )
+    .unwrap();
+    let log = samples_dir().join("new-user-security.evtx");
+    let run = run_rebuild(d.path(), &["--json".as_ref(), log.as_os_str()]);
+    assert_eq!(run.status, Some(1), "{}", run.stderr);
+    assert_eq!(run.report.unwrap()["previous"], true);
+    let report: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(report["incomplete"], true);
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("rebuild-report.json")
+    );
+}
+
+#[test]
 fn it_rebuilds_the_logs_of_a_carve_into_a_directory() {
     // Two copies of the Security log of the same computer, one of them NTFS compressed, with
     // record IDs that start again at 1: they come out as two generations.
@@ -791,18 +847,20 @@ fn it_rebuilds_the_logs_of_a_carve_into_a_directory() {
     assert_eq!(status, Some(0), "{stderr}");
     assert_eq!(records.lines().count(), 2219);
 
-    // Again: the directory holds files now, and without a terminal to ask, nothing is replaced.
+    // Without --overwrite, the existing report stops this run before any output changes.
     let before = std::fs::read(out.join("Security_John-PC.evtx")).unwrap();
     std::fs::write(out.join("Security_John-PC.evtx"), b"changed").unwrap();
     let run = rebuild(&[]);
-    assert_ne!(run.status, Some(0));
+    assert_eq!(run.status, Some(1), "{}", run.stderr);
+    assert!(run.stderr.contains("rebuild-report.json"), "{}", run.stderr);
     assert_eq!(
         std::fs::read(out.join("Security_John-PC.evtx")).unwrap(),
         b"changed"
     );
-    // A log of another run, which the report does not list, is named on stderr.
+    // Only other log files trigger a warning, even in a directory with unrelated entries.
+    std::fs::create_dir(out.join("folder.evtx")).unwrap();
     std::fs::write(out.join("Security_Old-PC.evtx"), b"old").unwrap();
-    let run = rebuild(&["--no-confirm-overwrite"]);
+    let run = rebuild(&["--overwrite"]);
     let stderr = &run.stderr;
     assert_eq!(run.status, Some(0), "{stderr}");
     assert_eq!(
@@ -850,6 +908,13 @@ fn a_rebuild_that_leaves_records_out_says_so_in_its_report_and_exit_status() {
     let report = run.report.unwrap();
     assert_eq!(report["incomplete"], true, "{report}");
     assert!(report["records_lost"].as_u64().unwrap() > 0, "{report}");
+    assert!(run.stderr.contains("Lost 1 record from "), "{}", run.stderr);
+    assert!(run.stderr.contains(": 1 unreadable\n"), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("Incomplete rebuild: 1 record lost"),
+        "{}",
+        run.stderr
+    );
     assert_eq!(run.status, Some(3), "{}", run.stderr);
 }
 
@@ -905,7 +970,10 @@ fn it_rebuilds_log_files_and_a_carve_together() {
     let stderr = &run.stderr;
     // The input that could not be read makes the rebuild incomplete.
     assert_eq!(run.status, Some(3), "{stderr}");
-    assert!(stderr.contains("nor 1 input(s) at all"), "{stderr}");
+    assert!(
+        stderr.contains("Incomplete rebuild: 1 input skipped"),
+        "{stderr}"
+    );
     assert!(stderr.contains("Rebuilt 2 logs as 2 files in "), "{stderr}");
     let report = run.report.unwrap();
     let inputs = report["inputs"].as_array().unwrap();
@@ -964,6 +1032,13 @@ fn rebuild_refuses_inputs_and_options_that_would_be_ignored() {
             "rebuild",
             "--carve",
             "samples/security.evtx",
+            "--scan",
+            "chunks",
+        ],
+        &[
+            "rebuild",
+            "--carve",
+            "samples/security.evtx",
             "--chunk-provenance",
         ],
     ] {
@@ -977,4 +1052,109 @@ fn rebuild_refuses_inputs_and_options_that_would_be_ignored() {
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(!out.exists(), "{args:?}");
     }
+}
+
+#[test]
+fn rebuild_replaces_only_conflicting_outputs_and_only_when_requested() {
+    let d = tempdir().unwrap();
+    let out = d.path();
+    let unrelated = out.join(".DS_Store");
+    std::fs::write(&unrelated, b"untouched").unwrap();
+    let log = samples_dir().join("new-user-security.evtx");
+    let first = run_rebuild(out, &[&log]);
+    assert_eq!(first.status, Some(0), "{}", first.stderr);
+    let file = out.join("Security_IE8Win7.evtx");
+    let expected = std::fs::read(&file).unwrap();
+    std::fs::remove_file(out.join("rebuild-report.json")).unwrap();
+    std::fs::write(&file, b"previous log").unwrap();
+
+    let refused = run_rebuild(out, &[&log]);
+    assert_eq!(refused.status, Some(1), "{}", refused.stderr);
+    assert!(refused.stderr.contains("Security_IE8Win7.evtx"));
+    assert_eq!(std::fs::read(&file).unwrap(), b"previous log");
+    let replaced = run_rebuild(out, &["--overwrite".as_ref(), log.as_os_str()]);
+    assert_eq!(replaced.status, Some(0), "{}", replaced.stderr);
+    assert_eq!(std::fs::read(&file).unwrap(), expected);
+    assert_eq!(std::fs::read(unrelated).unwrap(), b"untouched");
+}
+
+#[test]
+fn rebuild_never_overwrites_an_input_alias() {
+    let d = tempdir().unwrap();
+    let log = d.path().join("source.evtx");
+    let bytes = sample("new-user-security.evtx");
+    std::fs::write(&log, &bytes).unwrap();
+    for carve in [false, true] {
+        let out = d.path().join(if carve { "carve" } else { "evtx" });
+        std::fs::create_dir(&out).unwrap();
+        let alias = out.join("Security_IE8Win7.evtx");
+        std::fs::hard_link(&log, &alias).unwrap();
+        let mut args = vec!["--overwrite".as_ref()];
+        if carve {
+            args.push("--carve".as_ref());
+        }
+        args.push(log.as_os_str());
+        let run = run_rebuild(&out, &args);
+        assert_eq!(run.status, Some(1), "{}", run.stderr);
+        assert_eq!(std::fs::read(&alias).unwrap(), bytes);
+        assert!(same_file::is_same_file(&alias, &log).unwrap());
+    }
+    let cache = d.path().join("input.wevtcache");
+    evtx::wevt_templates::WevtCacheWriter::create(&cache, false)
+        .unwrap()
+        .finish()
+        .unwrap();
+    let out = d.path().join("cache");
+    std::fs::create_dir(&out).unwrap();
+    let alias = out.join("Security_IE8Win7.evtx");
+    std::fs::hard_link(&cache, &alias).unwrap();
+    let run = run_rebuild(
+        &out,
+        &[
+            "--overwrite".as_ref(),
+            "--carve".as_ref(),
+            log.as_os_str(),
+            "--wevt-cache".as_ref(),
+            cache.as_os_str(),
+        ],
+    );
+    assert_eq!(run.status, Some(1), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("Security_IE8Win7.evtx"),
+        "{}",
+        run.stderr
+    );
+    assert!(same_file::is_same_file(&alias, &cache).unwrap());
+}
+
+#[test]
+fn dump_and_rebuild_only_read_chunk_slack_when_requested() {
+    let log = samples_dir().join("Microsoft-Windows-WorkFolders%4WHC.evtx");
+    for recover in [false, true] {
+        let mut args = vec![log.as_os_str()];
+        if recover {
+            args.push("--recover-records".as_ref());
+        }
+        let (status, stdout, stderr) = dump_jsonl(&args);
+        assert_eq!(status, Some(0), "{stderr}");
+        let expected = if recover { 2 } else { 0 };
+        assert_eq!(stdout.lines().count(), expected);
+        let d = tempdir().unwrap();
+        let run = run_rebuild(d.path(), &args);
+        assert_eq!(run.status, Some(0), "{}", run.stderr);
+        assert_eq!(run.report.unwrap()["inputs"][0]["written"], expected);
+    }
+}
+
+#[test]
+fn rebuild_rejects_dump_flags_even_when_output_looks_like_a_dump_option() {
+    let d = tempdir().unwrap();
+    let out = d.path().join("logs");
+    let result = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+        .args(["--validate-checksums", "rebuild", "--output"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2), "{result:?}");
+    assert!(!out.exists());
 }

@@ -2,9 +2,10 @@
 //! set of files for each log, with a report.
 
 use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use indoc::indoc;
 
@@ -15,39 +16,26 @@ use evtx::rebuild::{
 };
 
 use crate::{
-    Incomplete, carve_options, confirm, describe_carve, init_logging, load_wevt_cache,
-    parse_ansi_codec, plural, verbosity,
+    Incomplete, carve_options, describe_carve, init_logging, load_wevt_cache, parser_args, plural,
+    verbosity,
 };
 
 pub fn command() -> Command {
     Command::new("rebuild")
-        .about("Write the records of EVTX files and carves back out as EVTX files, one set for each log")
+        .about("Rebuild Windows event logs from EVTX files and raw data")
         .long_about(indoc!(
-            r#"
-            Write the records of EVTX files (positional INPUT) and of raw data to carve
-            (--carve) as EVTX files into DIR, a set of files for each log, with a report.
+            "
+            Rebuild Windows event logs from EVTX files and raw data. Give EVTX files as
+            inputs and use --carve for each raw source. The rebuild reads chunks even if
+            the EVTX file header is damaged. If an input cannot be read, the others continue.
 
-            A log is a Channel on a Computer, as each record's System element names them:
-            Security_PC1.evtx, Microsoft-Windows-Sysmon%4Operational_PC1.evtx. Records whose
-            System element does not name both go to unknown-log.evtx. Each record renders as
-            it does when evtx_dump prints it. A log whose record IDs repeat (it was cleared and
-            started again) comes out in a file for each generation: the oldest has the log's
-            name, later ones _gen2, _gen3, ... A record found more than once, in one input or
-            in several, is written once.
+            Each computer and channel gets its own log, such as Security_PC1.evtx.
+            Repeated IDs with different contents start new generations (_gen2, _gen3, ...).
+            Copies are written once. Records without both names go to unknown-log.evtx.
 
-            Also writes rebuild-report.json: for each log and file, its records, first and
-            last record ID and time, where they were found, the kinds of input that contained
-            them, and each range of record IDs that is missing; for each input, what it
-            contained and what was lost. Prints a summary, and exits with 3 when anything was
-            lost.
-
-            An EVTX input can be damaged: if its file header can't be read, its chunks are
-            read anyway. An input that can't be read at all, or that is not an EVTX file, is
-            reported, and the others are rebuilt; so is a --carve source that can't be opened
-            or carved. DIR is created if needed; if it contains files, asks before replacing
-            those with the same names, unless --no-confirm-overwrite. It never replaces an
-            input, a --carve source or the --wevt-cache.
-        "#
+            The output directory contains the rebuilt logs and rebuild-report.json. The
+            report lists missing IDs, sources, duplicates and losses. Exit status is 0 for
+            a complete run, 3 for partial results, 1 for a fatal error and 2 for usage."
         ))
         .arg(
             Arg::new("input")
@@ -63,7 +51,7 @@ pub fn command() -> Command {
                 .value_name("SOURCE")
                 .action(ArgAction::Append)
                 .value_parser(clap::value_parser!(PathBuf))
-                .help("Raw data to carve EVTX chunks and records from (a disk image, unallocated space, a memory dump), as `evtx_dump --carve` does. Can be given more than once."),
+                .help("Scan a raw source for chunks, lone records and template manifests. Repeat for each source."),
         )
         .arg(
             Arg::new("output")
@@ -72,41 +60,21 @@ pub fn command() -> Command {
                 .value_name("DIR")
                 .required(true)
                 .value_parser(clap::value_parser!(PathBuf))
-                .help("The directory to write the files and the report into."),
+                .help("Write logs and the report here. Create the directory if needed."),
         )
         .arg(
-            Arg::new("no-confirm-overwrite")
-                .long("no-confirm-overwrite")
+            Arg::new("overwrite")
+                .long("overwrite")
                 .action(ArgAction::SetTrue)
-                .help("Replace files in DIR with the names of the files written without asking."),
+                .help("Replace existing output logs and the report. By default a matching name stops the rebuild. Inputs and the template cache are always protected."),
         )
         .arg(
-            Arg::new("recover-records")
-                .long("recover-records")
+            Arg::new("json")
+                .long("json")
                 .action(ArgAction::SetTrue)
-                .help("Also take deleted or stale records from unallocated chunk space (cleared chunks, chunk slack)."),
+                .help("Also write the report to stdout, even if the rebuild fails. Diagnostics stay on stderr."),
         )
-        .arg(
-            Arg::new("validate-checksums")
-                .long("validate-checksums")
-                .action(ArgAction::SetTrue)
-                .help("Skip the records of chunks whose CRC32s do not match."),
-        )
-        .arg(
-            Arg::new("num-threads")
-                .short('t')
-                .long("threads")
-                .default_value("0")
-                .value_parser(clap::value_parser!(u32).range(0..))
-                .help("Chunk parsing parallelism. Use 0 for the Rayon pool size or 1 for serial parsing. Higher values control the number of chunks queued on the shared pool."),
-        )
-        .arg(
-            Arg::new("ansi-codec")
-                .long("ansi-codec")
-                .value_parser(parse_ansi_codec)
-                .default_value(encoding_rs::WINDOWS_1252.name())
-                .help("Code page for ANSI strings. An Encoding Standard label such as windows-1252 (the default), windows-1251, or gbk."),
-        )
+        .args(parser_args())
         .arg(
             Arg::new("wevt-cache")
                 .long("wevt-cache")
@@ -115,25 +83,19 @@ pub fn command() -> Command {
                 .requires("carve")
                 .help("A WEVT template cache file (`.wevtcache`) in which --carve looks for the templates of records outside every chunk."),
         )
-        .arg(
-            Arg::new("verbose")
-                .short('v')
-                .action(ArgAction::Count)
-                .help("Prints warnings and where each carved chunk and record is (-v); -vv and -vvv print more."),
-        )
 }
 
 pub fn run(matches: &ArgMatches) -> Result<()> {
     init_logging(verbosity(matches));
-    let evtx_paths: Vec<&PathBuf> = matches.get_many("input").into_iter().flatten().collect();
-    let carve_paths: Vec<&PathBuf> = matches.get_many("carve").into_iter().flatten().collect();
+    let evtx_paths = matches.get_many::<PathBuf>("input").into_iter().flatten();
+    let carve_paths = matches.get_many::<PathBuf>("carve").into_iter().flatten();
     let wevt_cache_path = matches.get_one::<PathBuf>("wevt-cache");
     let dir = matches.get_one::<PathBuf>("output").expect("required");
-    let on_existing = check_dir(dir, !matches.get_flag("no-confirm-overwrite"))?;
-    // The EVTX inputs are protected as inputs given by their paths.
-    let dir = OutputDir::new(dir)
-        .on_existing(on_existing)
-        .protect(carve_paths.iter().copied().chain(wevt_cache_path));
+    // EvtxInput::from_path protects EVTX inputs. Protect the paths opened by closures too.
+    let mut dir = OutputDir::new(dir).protect(carve_paths.clone().chain(wevt_cache_path));
+    if matches.get_flag("overwrite") {
+        dir = dir.on_existing(OnExisting::Replace);
+    }
 
     let wevt_cache = load_wevt_cache(wevt_cache_path.map(PathBuf::as_path))?;
     let threads: u32 = *matches.get_one("num-threads").expect("has default");
@@ -159,64 +121,73 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
             Ok(carved)
         }));
     }
-    let report = match rebuild.write_to(&dir) {
+    let result = rebuild.write_to(&dir);
+    if matches.get_flag("json") {
+        // Use this run's report even if we could not replace an older one on disk.
+        let report = result.as_ref().unwrap_or_else(|error| &error.report);
+        if let Err(error) = write_report(report).context("Failed to write the report to stdout") {
+            // A closed pipe must not turn a failed or incomplete rebuild into a success.
+            if !report.is_incomplete() {
+                return Err(error);
+            }
+            eprintln!("warning: {error:#}");
+        }
+    }
+    let report = match result {
         Ok(report) => report,
         Err(error) => {
-            let completed: Vec<_> = error.report.files().collect();
-            if !completed.is_empty() {
+            let completed = error.report.files().count() as u64;
+            if completed > 0 {
                 eprintln!(
-                    "Wrote {} whole {} into {} before the rebuild stopped:",
-                    completed.len(),
-                    plural(completed.len() as u64, "file", "files"),
+                    "Wrote {completed} complete {} in {} before the rebuild stopped:",
+                    plural(completed, "file", "files"),
                     dir.path().display()
                 );
-                for file in completed {
+                for file in error.report.files() {
                     eprintln!("  {}", file.file_name);
                 }
             }
             return Err(anyhow::Error::new(error).context("Failed to rebuild the logs"));
         }
     };
-    summarize(&report, dir.path())?;
-    // The exit status says what the report says.
+    summarize(&report, dir.path());
     if report.is_incomplete() {
-        return Err(Incomplete {
-            records: report.records_lost(),
-            chunks: report.unreadable_chunks(),
-            unread_bytes: report.unreadable_bytes(),
-            inputs: report.inputs_not_read() as u64,
-        }
-        .into());
+        let inputs = report.inputs_not_read() as u64;
+        let records = report.records_lost();
+        let chunks = report.unreadable_chunks();
+        let bytes = report.unreadable_bytes();
+        let missing = counts([
+            (inputs, plural(inputs, "input skipped", "inputs skipped")),
+            (records, plural(records, "record lost", "records lost")),
+            (
+                chunks,
+                plural(chunks, "unreadable chunk", "unreadable chunks"),
+            ),
+            (bytes, plural(bytes, "unreadable byte", "unreadable bytes")),
+        ]);
+        return Err(Incomplete(format!("Incomplete rebuild: {missing}")).into());
     }
     Ok(())
 }
 
-/// Refuse a directory that this run can't or mustn't write into, without touching it. A
-/// directory that contains files already is written into only when the user agrees (or passed
-/// `--no-confirm-overwrite`): files there with the names of the files written are replaced.
-fn check_dir(dir: &Path, prompt: bool) -> Result<OnExisting> {
-    if dir.exists() && !dir.is_dir() {
-        bail!("{} is not a directory", dir.display());
-    }
-    let has_files = dir.is_dir()
-        && fs::read_dir(dir)
-            .with_context(|| format!("Failed to read the directory {}", dir.display()))?
-            .next()
-            .is_some();
-    if !has_files {
-        return Ok(OnExisting::Fail);
-    }
-    if prompt {
-        confirm(format!(
-            "{} is not empty: replace the files there that have the names of the rebuilt logs?",
-            dir.display()
-        ))?;
-    }
-    Ok(OnExisting::Replace)
+fn write_report(report: &RebuildReport) -> io::Result<()> {
+    let mut writer = BufWriter::new(io::stdout().lock());
+    serde_json::to_writer_pretty(&mut writer, report)?;
+    writer.write_all(b"\n")?;
+    writer.flush()
+}
+
+fn counts<const N: usize>(counts: [(u64, &str); N]) -> String {
+    counts
+        .into_iter()
+        .filter(|(count, _)| *count != 0)
+        .map(|(count, label)| format!("{count} {label}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Prints a summary of `report` on stderr.
-fn summarize(report: &RebuildReport, dir: &Path) -> Result<()> {
+fn summarize(report: &RebuildReport, dir: &Path) {
     let files = report.files().count() as u64;
     let logs = report.logs.len() as u64;
     eprintln!(
@@ -228,26 +199,22 @@ fn summarize(report: &RebuildReport, dir: &Path) -> Result<()> {
     );
     let time = |t: evtx::Timestamp| t.strftime("%Y-%m-%d %H:%M:%S").to_string();
     for file in report.files() {
+        let ids = file.missing_records();
         let missing = match file.missing.len() as u64 {
             0 => "no IDs missing".to_string(),
             gaps => format!(
-                "{} IDs missing in {gaps} {}",
-                file.missing_records(),
+                "{ids} {} missing in {gaps} {}",
+                plural(ids, "ID", "IDs"),
                 plural(gaps, "gap", "gaps")
             ),
         };
         let sources = file.sources;
-        let found = [
+        let found = counts([
             (sources.chunk, "in chunks"),
             (sources.compressed_chunk, "in compressed chunks"),
             (sources.slack, "in chunk slack"),
             (sources.lone_record, "lone"),
-        ]
-        .iter()
-        .filter(|(count, _)| *count > 0)
-        .map(|(count, place)| format!("{count} {place}"))
-        .collect::<Vec<_>>()
-        .join(", ");
+        ]);
         eprintln!(
             "  {}: {} {}, IDs {} to {} ({} to {} UTC), {missing}; {found}",
             file.file_name,
@@ -261,23 +228,26 @@ fn summarize(report: &RebuildReport, dir: &Path) -> Result<()> {
     }
     let duplicates = report.duplicates();
     if duplicates > 0 {
-        eprintln!("Dropped {duplicates} copies of records found more than once");
+        eprintln!(
+            "Dropped {duplicates} duplicate {}",
+            plural(duplicates, "record", "records")
+        );
     }
     for log in &report.logs {
         if log.past_log_limit > 0 {
             eprintln!(
-                "{} records name a log first seen after {MAX_LOGS} others, and are in the \
-                 unknown log's file",
-                log.past_log_limit
+                "Grouped {} {} under the unknown log after reaching the limit of {MAX_LOGS} logs",
+                log.past_log_limit,
+                plural(log.past_log_limit, "record", "records")
             );
         }
         if log.generations_not_written > 0 {
             eprintln!(
-                "{} {} of the log {} had no record that could be written, and no file",
+                "Skipped {} {} of {} with no writable records",
                 log.generations_not_written,
                 plural(log.generations_not_written, "generation", "generations"),
                 log.name.as_ref().map_or_else(
-                    || "of unknown records".to_string(),
+                    || "the unknown log".to_string(),
                     |name| format!("{} on {}", name.channel, name.computer)
                 ),
             );
@@ -293,37 +263,48 @@ fn summarize(report: &RebuildReport, dir: &Path) -> Result<()> {
         } = input.kind
         {
             eprintln!(
-                "The file header of {} could not be read; its chunks were read anyway",
+                "Read the chunks of {} despite a damaged file header",
                 input.label
             );
         }
         let losses = input.losses;
-        if losses.total() > 0 {
+        let lost = losses.total();
+        if lost > 0 {
+            let reasons = counts([
+                (losses.unreadable, "unreadable"),
+                (losses.not_rewritten, "could not be rewritten unchanged"),
+                (losses.too_large, "too large for a chunk"),
+                (losses.over_file_limit, "over the file limit"),
+                (losses.lone_records.total(), "left out by the carve"),
+            ]);
             eprintln!(
-                "Lost {} records of {}: {} unreadable, {} that can't be written to render \
-                 the same, {} too large for a chunk, {} past the limit of files, {} found \
-                 outside the carved chunks that the carve could not write (see the warnings \
-                 with -v)",
-                losses.total(),
+                "Lost {lost} {} from {}: {reasons}",
+                plural(lost, "record", "records"),
                 input.label,
-                losses.unreadable,
-                losses.not_rewritten,
-                losses.too_large,
-                losses.over_file_limit,
-                losses.lone_records.total(),
             );
         }
     }
     // Files of another run, which the report does not name, would pass for this run's.
     let written: std::collections::HashSet<&str> =
         report.files().map(|file| file.file_name.as_str()).collect();
-    let others = fs::read_dir(dir)
-        .with_context(|| format!("Failed to read the directory {}", dir.display()))?
-        .filter_map(|entry| entry.ok())
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            eprintln!(
+                "warning: could not check {} for other logs: {error}",
+                dir.display()
+            );
+            return;
+        }
+    };
+    let others = entries
+        .flatten()
         .filter(|entry| {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            name.to_lowercase().ends_with(".evtx") && !written.contains(name.as_ref())
+            name.to_lowercase().ends_with(".evtx")
+                && !written.contains(name.as_ref())
+                && entry.path().is_file()
         })
         .count() as u64;
     if others > 0 {
@@ -334,5 +315,4 @@ fn summarize(report: &RebuildReport, dir: &Path) -> Result<()> {
             plural(others, "file", "files")
         );
     }
-    Ok(())
 }
