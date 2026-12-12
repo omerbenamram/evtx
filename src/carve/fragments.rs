@@ -79,8 +79,8 @@ const MAX_FRAGMENTS: usize = 8;
 const MAX_TRIES: usize = 64;
 /// How many places that may go on with a cut chunk are tried for each record that shows where,
 /// of those at a cluster boundary of the chunk: a crafted source can hold a record ID anywhere.
-/// One bit per candidate in `Cut::compared`.
-const MAX_PLACES: usize = u16::BITS as usize;
+const MAX_PLACES: usize = 16;
+const _: () = assert!(MAX_PLACES <= u16::BITS as usize); // One bit per entry in Cut::compared.
 /// How many records found in units are looked at, at most, for one way that a cut chunk could
 /// go on: copies of a log can hold the same records many times, and a crafted source can hold
 /// them without end.
@@ -244,7 +244,9 @@ pub(super) fn reassemble<R: Read + Seek>(
     // Bound insertion as well as reads when many headers share one CRC32.
     let mut proven: HashMap<u32, Vec<usize>> = HashMap::new();
     for (n, entry) in found.entries.iter().enumerate() {
-        if !entry.dropped && entry.verdict.proven {
+        // Slack is outside a join. Compare the live bytes once, even when
+        // several complete copies have different deleted records.
+        if entry.verdict.proven && found.seen.get(&entry.identity) == Some(&n) {
             let twins = proven.entry(entry.head_crc).or_default();
             if twins.len() < MAX_PLACES {
                 twins.push(n);

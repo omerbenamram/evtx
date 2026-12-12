@@ -2163,6 +2163,31 @@ mod tests {
     }
 
     #[test]
+    fn different_slack_does_not_fill_the_live_copy_search() {
+        let log = include_bytes!("../samples/security.evtx");
+        let mut chunk = log[EVTX_FILE_HEADER_SIZE..][..EVTX_CHUNK_SIZE].to_vec();
+        chunk[120] |= crate::evtx_chunk::ChunkFlags::NO_CRC32.bits() as u8;
+        let mut image = Vec::new();
+        // Fill every search slot with the same live records and different slack.
+        for b in 0..16 {
+            chunk[EVTX_CHUNK_SIZE - 1] = b;
+            image.extend_from_slice(&chunk);
+        }
+        // A different first timestamp. Only this last copy matches the cut.
+        chunk[528] ^= 1;
+        image.extend_from_slice(&chunk);
+        image.extend_from_slice(&chunk[..8192]);
+
+        let len = image.len() as u64;
+        let mut source = Cursor::new(image);
+        let (mut found, after) = find_chunks(&mut source, len, None).unwrap();
+        assert_eq!(found.entries.len(), 18);
+        let outcome = fragments::reassemble(&mut source, len, &mut found, after, &[]);
+        assert_eq!(outcome.copies, 1);
+        assert_eq!(outcome.looked, 2);
+    }
+
+    #[test]
     fn a_temporary_read_failure_does_not_prove_two_chunks_differ() {
         struct FailOnce(Cursor<Vec<u8>>, Option<u64>);
         impl Seek for FailOnce {
