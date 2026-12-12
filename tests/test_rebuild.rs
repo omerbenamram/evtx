@@ -1574,8 +1574,50 @@ fn an_isolated_copy_counts_toward_the_complete_log() {
                 parse_files(&both, encoding_rs::WINDOWS_1252),
                 parse_files(&alone, encoding_rs::WINDOWS_1252)
             );
+            assert_eq!(report.logs.len(), alone.report.logs.len());
+            assert!(report.logs.iter().all(|log| !log.files.is_empty()));
             assert_eq!(carved.lone_records(), original);
         }
+    }
+}
+
+#[test]
+fn multiple_isolated_copies_must_agree_with_the_templates_the_carve_found() {
+    let log = sample("Microsoft-Windows-HelloForBusiness%4Operational.evtx");
+    // Put records 2 and 3 before record 1, which supplies the outer definition
+    // but defines a different nested template. Neither copy has a known base.
+    let copies = &log[6256..7056];
+    let mut donor = log[4608..6256].to_vec();
+    let nested = u32_at(copies, 375 + 6) as usize - EVTX_CHUNK_HEADER_SIZE;
+    donor[nested - 8] ^= 1;
+    donor[nested + 4] ^= 1;
+    for conflict in [false, true] {
+        if conflict {
+            // The same short ID and rendering, but a different full GUID.
+            let outer = u32_at(copies, 34) as usize - EVTX_CHUNK_HEADER_SIZE;
+            donor[outer + 4 + 15] ^= 1;
+        }
+        let mut carved = CarvedEvtx::new(Cursor::new([copies, &donor].concat())).unwrap();
+        let lone = carved.lone_records();
+        assert_eq!(lone.len(), 3, "{lone:?}");
+        for copy in &lone[..2] {
+            assert_eq!(copy.chunk, Some(0));
+            assert!(!copy.template.is_synthetic());
+            assert!(copy.nested_templates[0].is_synthetic());
+        }
+        let result = Rebuild::new()
+            .evtx(EvtxInput::from_reader("log", Cursor::new(&log)))
+            .carve(CarveInput::new("image", &mut carved))
+            .write_to_memory()
+            .unwrap();
+        let report = &result.report;
+        check_balance(report);
+        assert!(!report.is_incomplete(), "{report:?}");
+        assert_eq!(
+            report.inputs[1].written,
+            if conflict { 2 } else { 0 },
+            "{report:?}"
+        );
     }
 }
 
@@ -1585,19 +1627,33 @@ fn an_isolated_copy_needs_one_unambiguous_template_context() {
     let log = sample("Microsoft-Windows-HelloForBusiness%4Operational.evtx");
     let record = &log[6256..6656];
     let nested = EVTX_FILE_HEADER_SIZE + u32_at(record, 375 + 6) as usize;
-    for conflict in [false, true] {
-        let mut other = log.clone();
-        if conflict {
-            // Same GUID, different definition. The event's bytes are still identical.
-            let at = nested + 24 + 23;
-            assert_eq!(other[at..at + 2], *b"E\0");
-            other[at] = b'X';
-            let hash = name_hash("XventData".encode_utf16());
-            other[at - 4..at - 2].copy_from_slice(&hash.to_le_bytes());
-        } else {
-            // A different GUID with the same short ID. The XML still matches.
-            other[nested + 4 + 15] ^= 1;
-        }
+    let mut guid = log.clone();
+    // A different GUID with the same short ID. The XML still matches.
+    guid[nested + 4 + 15] ^= 1;
+    // Same GUID, different definition. The event's bytes are still identical.
+    let mut definition = log.clone();
+    let at = nested + 24 + 23;
+    assert_eq!(definition[at..at + 2], *b"E\0");
+    definition[at] = b'X';
+    let hash = name_hash("XventData".encode_utf16());
+    definition[at - 4..at - 2].copy_from_slice(&hash.to_le_bytes());
+
+    let root = EVTX_FILE_HEADER_SIZE + u32_at(record, 34) as usize;
+    let end = root + 24 + u32_at(&log, root + 20) as usize;
+    // The nested EventData element cannot render as the UserID attribute.
+    let mut bad_attribute = log.clone();
+    assert_eq!(&bad_attribute[end - 12..end - 8], &[0x0e, 12, 0, 0x13]);
+    bad_attribute[end - 12..end - 8].copy_from_slice(&[0x0d, 17, 0, 0x21]);
+    // An invalid token makes the definition fail even before rendering.
+    let mut bad_token = log.clone();
+    bad_token[root + 24 + 4] = 0xff;
+
+    for (other, unreadable) in [
+        (guid, false),
+        (definition, false),
+        (bad_attribute, true),
+        (bad_token, true),
+    ] {
         for (first, last) in [(&log, &other), (&other, &log)] {
             let result = Rebuild::new()
                 .evtx(EvtxInput::from_reader("first", Cursor::new(first)))
@@ -1609,7 +1665,11 @@ fn an_isolated_copy_needs_one_unambiguous_template_context() {
                 .unwrap();
             let report = &result.report;
             check_balance(report);
-            assert!(!report.is_incomplete(), "{report:?}");
+            assert_eq!(report.is_incomplete(), unreadable, "{report:?}");
+            assert_eq!(
+                report.inputs.iter().any(|i| i.losses.unreadable > 0),
+                unreadable
+            );
             assert_eq!(report.inputs[1].written, 1, "{report:?}");
             let files = parse_files(&result, encoding_rs::WINDOWS_1252);
             assert!(files["unknown-log.evtx"][0].1.contains("UnknownTemplate"));

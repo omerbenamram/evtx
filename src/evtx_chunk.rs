@@ -283,7 +283,9 @@ impl<'a> Iterator for IterChunkRecords<'a> {
 
 impl<'a> IterChunkRecords<'a> {
     /// The next result of `Iterator::next`, passed through `finish`, unless
-    /// `direct` renders the record first.
+    /// `direct` renders the record first. It sees every raw hit, including
+    /// those that will fail to decode. Return `None` for recovered records
+    /// so the decoder can rescan past false hits.
     ///
     /// The built-in iterators use `direct` to render a live record straight
     /// from its bytes when they already know its template. When `direct`
@@ -308,9 +310,7 @@ impl<'a> IterChunkRecords<'a> {
                 Err(err) => return Some(finish(Err(err))),
             };
 
-            if !raw.recovered
-                && let Some(result) = direct(chunk, &raw)
-            {
+            if let Some(result) = direct(chunk, &raw) {
                 return Some(result);
             }
 

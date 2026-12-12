@@ -1374,6 +1374,9 @@ impl<T: ReadSeek> EvtxParser<T> {
                 std::iter::from_fn(|| {
                     iter.next_with(
                         |chunk, raw| {
+                            if raw.recovered {
+                                return None;
+                            }
                             let renderer = renderer.as_mut()?;
                             render_cached_record(chunk, raw, json, renderer)
                                 .map(|record| record.and_then(convert))

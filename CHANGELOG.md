@@ -63,7 +63,8 @@ and this project adheres to
   certain place it was found, across all inputs. A lone record missing template definitions
   can also match a record in a complete chunk by its exact original bytes. All matching
   chunks must agree on the log, rendering and every template, including nested definitions
-  and any the carve recovered. This comparison covers records without a known chunk and
+  and any the carve recovered. A matching record that fails to parse or render leaves
+  the lone record separate. This comparison covers records without a known chunk and
   with at most 16 template instances. Above 16,384 such records or 8 MiB of them the rebuild
   uses only the usual rendered comparison. Records with the same ID and other contents
   are all kept. Which copy is kept, which generation each record goes on, and so every byte

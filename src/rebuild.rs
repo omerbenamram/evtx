@@ -115,7 +115,7 @@ use crate::carve::{
     RecordKey,
 };
 use crate::err::{ChunkError, EvtxError, Result as EvtxResult};
-use crate::evtx_chunk::EvtxChunkData;
+use crate::evtx_chunk::{EvtxChunkData, RawRecord};
 use crate::evtx_parser::{
     ChunkInput, EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE, ReadSeek, find_next_chunk,
     next_chunk_batch, read_chunk_bytes,
@@ -1331,6 +1331,19 @@ struct Originals {
     keys: HashSet<RecordKey>,
 }
 
+impl Originals {
+    fn candidate<'a>(&self, data: &'a [u8], raw: &RawRecord<'_>) -> Option<(RecordKey, &'a [u8])> {
+        if !self.ids.contains(&raw.event_record_id) {
+            return None;
+        }
+        let start = raw.binxml_offset as usize;
+        let bytes =
+            data.get(start.checked_sub(EVTX_RECORD_HEADER_SIZE)?..start + raw.bytes.len() + 4)?;
+        let key = RecordKey::of(bytes);
+        self.keys.contains(&key).then_some((key, bytes))
+    }
+}
+
 /// One rendering of a record in its original chunk. The complete sequence of templates
 /// includes the definitions used by nested instances.
 #[derive(PartialEq)]
@@ -1344,9 +1357,8 @@ struct CopyContext {
 /// A possible copy seen by the parser, before its log has been assigned a number.
 struct Candidate {
     record: usize,
-    key: RecordKey,
     bytes: Vec<u8>,
-    templates: Option<Vec<u64>>,
+    templates: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -1359,15 +1371,18 @@ struct Isolated {
 }
 
 impl Isolated {
-    fn observe(&mut self, candidate: Candidate, entry: &Entry) {
-        let context = candidate.templates.map(|templates| CopyContext {
-            bytes: candidate.bytes,
-            log: entry.log,
-            hash: entry.hash,
-            templates,
+    fn observe(&mut self, key: RecordKey, candidate: Option<Candidate>, entries: &[Entry]) {
+        let context = candidate.map(|candidate| {
+            let entry = &entries[candidate.record];
+            CopyContext {
+                bytes: candidate.bytes,
+                log: entry.log,
+                hash: entry.hash,
+                templates: candidate.templates,
+            }
         });
         self.matches
-            .entry(candidate.key)
+            .entry(key)
             .and_modify(|known| {
                 if *known != context {
                     *known = None;
@@ -1388,6 +1403,8 @@ impl Isolated {
         {
             let place = (entry.input, entry.chunk, entry.binxml_offset);
             if let Some(own) = self.places.get(&place)
+                && entry.id == own.id
+                && entry.filetime == own.filetime
                 && let Some(Some(known)) = self.matches.get(&own.key)
                 && own.agrees_with(&known.templates)
                 && let Some(carve) = inputs[usize::from(entry.input)].carve()
@@ -1447,7 +1464,8 @@ struct ChunkIndex {
     tag: ChunkTag,
     number: u64,
     records: Vec<Found>,
-    copies: Vec<Candidate>,
+    /// A matching record with no validated context rules out the comparison.
+    copies: Vec<(RecordKey, Option<Candidate>)>,
     /// The logs that its records name, each once.
     names: Vec<LogName>,
     /// The records lost, and why.
@@ -1859,9 +1877,8 @@ fn add_chunk(index: &mut Index, chunk: ChunkIndex, isolated: &mut Isolated) {
             flags,
         });
     }
-    for candidate in chunk.copies {
-        let entry = &index.entries[first + candidate.record];
-        isolated.observe(candidate, entry);
+    for (key, candidate) in chunk.copies {
+        isolated.observe(key, candidate, &index.entries[first..]);
     }
 }
 
@@ -1890,8 +1907,24 @@ fn index_chunk(
     // The trees built to find log names: within a budget of their own, as the parser does not
     // build them when it prints the records.
     let naming = ChunkBudget::default();
+    let originals = (index.tag.source != RecordSource::LoneRecord && !originals.ids.is_empty())
+        .then_some(originals);
     let mut records = chunk.iter();
-    while let Some(record) = records.next() {
+    let mut copy = None;
+    while let Some(record) = records.next_with(
+        |_, raw| {
+            // Leave a veto in place unless this very record parses, renders and has
+            // readable definitions. The iterator may skip several bad hits in slack.
+            copy = originals
+                .and_then(|o| o.candidate(data, raw))
+                .map(|(key, bytes)| {
+                    index.copies.push((key, None));
+                    (index.copies.len() - 1, bytes)
+                });
+            None
+        },
+        std::convert::identity,
+    ) {
         let record = match record {
             Ok(record) => record,
             Err(err) if index.tag.left_out.explains(&err) => continue,
@@ -1941,21 +1974,14 @@ fn index_chunk(
                 next
             })
         });
-        if !originals.ids.is_empty()
-            && index.tag.source != RecordSource::LoneRecord
-            && originals.ids.contains(&record.event_record_id)
-            && let Some(raw) =
-                data.get(start - EVTX_RECORD_HEADER_SIZE..start + usize::from(binxml_len) + 4)
+        if let Some((slot, bytes)) = copy
+            && let Some(templates) = template_hashes(&record, key)
         {
-            let fingerprint = RecordKey::of(raw);
-            if originals.keys.contains(&fingerprint) {
-                index.copies.push(Candidate {
-                    record: index.records.len(),
-                    key: fingerprint,
-                    bytes: raw.to_vec(),
-                    templates: template_hashes(&record, key),
-                });
-            }
+            index.copies[slot].1 = Some(Candidate {
+                record: index.records.len(),
+                bytes: bytes.to_vec(),
+                templates,
+            });
         }
         index.records.push(Found {
             id: record.event_record_id,
