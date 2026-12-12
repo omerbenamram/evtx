@@ -233,6 +233,25 @@ fn visit_cost(element: &Element<'_>) -> usize {
 struct LitRange(u32, u32);
 
 impl LitRange {
+    /// A fixed-size copy avoids a call to memcpy for most short literals.
+    /// Only copy ahead within the literal pool and already reserved output
+    /// space. Truncate immediately so only the requested bytes are visible.
+    #[inline(always)]
+    fn write(self, lits: &[u8], out: &mut Vec<u8>) {
+        const SHORT: usize = 32;
+        let len = self.1 as usize - self.0 as usize;
+        if len <= SHORT
+            && out.capacity() - out.len() >= SHORT
+            && let Some(chunk) = lits[self.0 as usize..].first_chunk::<SHORT>()
+        {
+            let end = out.len() + len;
+            out.extend_from_slice(chunk);
+            out.truncate(end);
+        } else {
+            out.extend_from_slice(self.of(lits));
+        }
+    }
+
     /// The literal bytes (or dependencies) this range denotes.
     fn of<T>(self, items: &[T]) -> &[T] {
         &items[self.0 as usize..self.1 as usize]
@@ -3027,11 +3046,6 @@ fn exec<'a, V: ValueSource<'a>>(
         }
     };
 
-    macro_rules! write_lit {
-        ($r:expr) => {
-            out.extend_from_slice($r.of(lits))
-        };
-    }
     macro_rules! write_val {
         ($s:expr, $in_attr:expr) => {{
             let s = $s;
@@ -3050,12 +3064,12 @@ fn exec<'a, V: ValueSource<'a>>(
     let mut ops = prog.ops.iter();
     while let Some(op) = ops.next() {
         match op {
-            XOp::Lit(r) => write_lit!(*r),
+            XOp::Lit(r) => r.write(lits, out),
             XOp::Depends { slot, len, open } => {
                 if null(*slot) {
                     skip(&mut ops, *len);
                 } else {
-                    write_lit!(*open);
+                    open.write(lits, out);
                 }
             }
             XOp::LeftOut {
@@ -3065,10 +3079,10 @@ fn exec<'a, V: ValueSource<'a>>(
                 open,
             } => {
                 if deps.of(&prog.deps).iter().all(|&slot| null(slot)) {
-                    write_lit!(*empty);
+                    empty.write(lits, out);
                     skip(&mut ops, *len);
                 } else {
-                    write_lit!(*open);
+                    open.write(lits, out);
                 }
             }
             XOp::Val { slot, in_attr } => {
@@ -3086,7 +3100,7 @@ fn exec<'a, V: ValueSource<'a>>(
                     if pf.element(s) {
                         return Err(element_in_attr());
                     }
-                    write_lit!(*pre);
+                    pre.write(lits, out);
                     write_val!(s, true);
                     out.push(b'"');
                 }
@@ -3107,7 +3121,7 @@ fn exec<'a, V: ValueSource<'a>>(
                     for item in items {
                         // Each item repeats the element's indentation.
                         pf.budget().check(out.len())?;
-                        write_lit!(*prefix);
+                        prefix.write(lits, out);
                         vr.write_value_text(
                             out,
                             &BinXmlValue::StringType(item),
@@ -3115,24 +3129,24 @@ fn exec<'a, V: ValueSource<'a>>(
                                 in_attribute: false,
                             },
                         )?;
-                        write_lit!(*tail_text);
+                        tail_text.write(lits, out);
                     }
                 } else {
                     match classify(*slot, *optional, *dependent) {
                         SlotClass::LeftOut => {}
                         SlotClass::Skip => {
-                            write_lit!(*prefix);
-                            write_lit!(*tail_text);
+                            prefix.write(lits, out);
+                            tail_text.write(lits, out);
                         }
                         SlotClass::TextLike => {
-                            write_lit!(*prefix);
+                            prefix.write(lits, out);
                             if let Some(s) = slot_at(*slot) {
                                 write_val!(s, false);
                             }
-                            write_lit!(*tail_text);
+                            tail_text.write(lits, out);
                         }
                         SlotClass::Element => {
-                            write_lit!(*prefix);
+                            prefix.write(lits, out);
                             let s = slot_at(*slot).expect("element class implies present");
                             if prog.indent_on {
                                 out.push(b'\n');
@@ -3148,7 +3162,7 @@ fn exec<'a, V: ValueSource<'a>>(
                                 prog.indent_on,
                                 out,
                             )?;
-                            write_lit!(*tail_elem);
+                            tail_elem.write(lits, out);
                         }
                     }
                 }
@@ -3161,7 +3175,7 @@ fn exec<'a, V: ValueSource<'a>>(
             } => match classify(*slot, *optional, false) {
                 SlotClass::LeftOut | SlotClass::Skip => {}
                 SlotClass::TextLike => {
-                    write_lit!(*ind);
+                    ind.write(lits, out);
                     if let Some(s) = slot_at(*slot) {
                         write_val!(s, false);
                     }
@@ -4520,11 +4534,6 @@ fn exec_json<'a, V: ValueSource<'a>>(
     let slots = pf.slots(instance.slots);
     let slot_at = |id: u16| slots.get(usize::from(id));
 
-    macro_rules! write_lit {
-        ($r:expr) => {
-            out.extend_from_slice($r.of(lits))
-        };
-    }
     macro_rules! write_scalar {
         ($s:expr) => {{
             let s = $s;
@@ -4542,12 +4551,12 @@ fn exec_json<'a, V: ValueSource<'a>>(
     let mut ops = prog.ops.iter();
     while let Some(op) = ops.next() {
         match op {
-            JOp::Lit(r) => write_lit!(*r),
+            JOp::Lit(r) => r.write(lits, out),
             JOp::Depends { slot, len, open } => {
                 if null(*slot) {
                     skip(&mut ops, *len);
                 } else {
-                    write_lit!(*open);
+                    open.write(lits, out);
                 }
             }
             JOp::LeftOut {
@@ -4557,10 +4566,10 @@ fn exec_json<'a, V: ValueSource<'a>>(
                 open,
             } => {
                 if deps.of(&prog.deps).iter().all(|&slot| null(slot)) {
-                    write_lit!(*empty);
+                    empty.write(lits, out);
                     skip(&mut ops, *len);
                 } else {
-                    write_lit!(*open);
+                    open.write(lits, out);
                 }
             }
             JOp::Comma => {
@@ -4577,9 +4586,9 @@ fn exec_json<'a, V: ValueSource<'a>>(
                 if *dependent && null(*slot) {
                     continue;
                 }
-                write_lit!(*prefix);
+                prefix.write(lits, out);
                 match slot_at(*slot) {
-                    None => write_lit!(*empty),
+                    None => empty.write(lits, out),
                     Some(s) => {
                         if let Some(items) = pf.array(s) {
                             // Positional-Data aggregation: one item renders bare
@@ -4605,7 +4614,7 @@ fn exec_json<'a, V: ValueSource<'a>>(
                                 out.push(b']');
                             }
                         } else if pf.empty(s) {
-                            write_lit!(*empty);
+                            empty.write(lits, out);
                         } else if pf.element(s) {
                             let Some(inst) = pf.nested(s) else {
                                 return Err(unresolved_nested_json());
@@ -4644,13 +4653,13 @@ fn exec_json<'a, V: ValueSource<'a>>(
                     if wrote {
                         out.push(b',');
                     } else if separate {
-                        write_lit!(*key);
+                        key.write(lits, out);
                         out.extend_from_slice(b"_attributes\":{");
                     } else {
                         out.extend_from_slice(b"{\"#attributes\":{");
                     }
                     wrote = true;
-                    write_lit!(member);
+                    member.write(lits, out);
                     if let Some(s) = value {
                         write_scalar!(s);
                     }
@@ -4664,7 +4673,7 @@ fn exec_json<'a, V: ValueSource<'a>>(
                         if wrote {
                             out.push(b',');
                         }
-                        write_lit!(*key);
+                        key.write(lits, out);
                         out.extend_from_slice(b"\":");
                     } else if wrote {
                         out.extend_from_slice(b",\"#text\":");
@@ -5480,6 +5489,35 @@ mod tests {
     fn chunk_remains_send() {
         fn assert_send<T: Send>() {}
         assert_send::<EvtxChunk<'static>>();
+    }
+
+    /// `LitRange::write` appends exactly what `extend_from_slice` does, on either side of its
+    /// 32-byte fast copy, and never reallocates when `out` has room for the wanted bytes.
+    #[test]
+    fn lit_range_write_matches_extend_from_slice() {
+        // Every range around the 32-byte threshold, including those at
+        // the end of the source. A following write must see only the range.
+        let lits: Vec<u8> = (0..=65).map(|i| i ^ 0xa5).collect();
+        for start in 0..=lits.len() {
+            for end in start..=lits.len() {
+                for spare in [0, 1, 16, 31, 32, 33, 64, 100, end - start] {
+                    for prefix in [&b""[..], b"<a>"] {
+                        let mut out = Vec::with_capacity(prefix.len() + spare);
+                        out.extend_from_slice(prefix);
+                        let mut expected = prefix.to_vec();
+                        for (a, b) in [(start, end), (end, lits.len())] {
+                            let (ptr, cap) = (out.as_ptr(), out.capacity());
+                            LitRange(a as u32, b as u32).write(&lits, &mut out);
+                            expected.extend_from_slice(&lits[a..b]);
+                            assert_eq!(out, expected, "{a}..{b} with capacity {cap}");
+                            if expected.len() <= cap {
+                                assert_eq!((out.as_ptr(), out.capacity()), (ptr, cap));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn binxml_placeholder(id: u16) -> Node<'static> {

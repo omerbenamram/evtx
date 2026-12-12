@@ -148,6 +148,8 @@ and this project adheres to
 - The renderer formats single-digit integers, hexadecimal values and short ASCII strings
   faster. It also finds the end of UTF-16 strings four code units at a time.
 
+- XML and JSON rendering is faster for templates with many short pieces of fixed text.
+
 - The record iterators and `evtx_dump` now reuse a 64 KiB input buffer alongside each
   parse arena. After a full chunk passes validation, the next read can skip allocating
   and zeroing a buffer. `chunks()` and `into_chunks()` still return independently owned chunks.
