@@ -1105,10 +1105,10 @@ impl SlotConstraint {
         }
     }
 
-    fn violated(self, is_elem: bool, empty: bool) -> bool {
+    fn violated(self, is_elem: bool, empty: impl FnOnce() -> bool) -> bool {
         match self {
             Self::ForbidElem(_) => is_elem,
-            Self::ElemOrEmpty(_) => !is_elem && !empty,
+            Self::ElemOrEmpty(_) => !is_elem && !empty(),
         }
     }
 }
@@ -2298,7 +2298,10 @@ pub(crate) struct Instance<S = SlotRange> {
 
 /// Reusable per-chunk pre-flight scratch.
 #[derive(Default)]
-pub(crate) struct Preflight {
+pub(crate) struct Preflight<'a> {
+    /// The initial descriptors of the preceding outer instance that need
+    /// no payload checks or side tables. Their slots can be rebased.
+    prefix: &'a [[u8; 4]],
     slots: Vec<RawSlot>,
     nested: Vec<Instance>,
     /// Decoded ANSI values, concatenated; `ansi_spans[i]` is value `i`.
@@ -2312,23 +2315,24 @@ pub(crate) struct Preflight {
     array_items: Vec<(u32, u16)>,
 }
 
-/// Whether the fast lane can't take a record for the stream of its BinXML value `slot`.
-/// Kept out of the scan's loop, which is the hot one.
+/// The `elem_slots` index of the one place a nonempty BinXML value renders as
+/// an element (`each_slot_once`). The event payload is usually the last
+/// child, so search from that end. Bail for a stream the program never
+/// renders, which must still be read, and for one that may build nothing,
+/// which makes it NULL.
 #[inline(never)]
-fn needs_the_slow_lane(stream: &[u8], slot: usize, elem_slots: &[(u16, u16)]) -> bool {
-    if stream.is_empty() {
-        return false;
+fn element_index(
+    stream: &[u8],
+    slot: usize,
+    elem_slots: &[(u16, u16)],
+) -> std::result::Result<usize, PreflightBail> {
+    if single_instance_offset(stream).is_none() && !starts_with_element(stream) {
+        return Err(PreflightBail);
     }
-    // A stream that opens neither a template nor an element first may build nothing, which
-    // makes the value NULL and not an element: only building it tells.
-    let may_build_nothing =
-        single_instance_offset(stream).is_none() && !starts_with_element(stream);
-    // A stream the program doesn't render as an element is one the fast lane never reads,
-    // and a record with a stream that can't be read fails.
-    may_build_nothing
-        || !elem_slots
-            .iter()
-            .any(|&(rendered, _)| usize::from(rendered) == slot)
+    elem_slots
+        .iter()
+        .rposition(|&(rendered, _)| usize::from(rendered) == slot)
+        .ok_or(PreflightBail)
 }
 
 /// How the pre-flight validates a descriptor of a given type.
@@ -2353,6 +2357,22 @@ enum TyClass {
     /// UTF-16 string array: even-length payload of NUL-terminated strings;
     /// admitted only on slots the program compiled as expandable.
     StrArray,
+}
+
+impl TyClass {
+    /// The descriptor's width and type alone decide the scan's checks, and
+    /// the slot it builds holds no side table entry or nested instance. Such
+    /// a slot is the same for any payload and any program, so a later record
+    /// with the same descriptor can reuse it at a new offset.
+    /// SIDs read their payload, ANSI strings fill a side table, string arrays
+    /// fill one and are checked against the program, and BinXML values are
+    /// checked against the program and resolve nested instances.
+    const fn checked_by_descriptor(self) -> bool {
+        matches!(
+            self,
+            Self::Fixed(_) | Self::Utf16 | Self::Sized | Self::SizeT
+        )
+    }
 }
 
 /// The declarative wire-facts table the descriptor scan runs on.
@@ -2409,19 +2429,48 @@ impl From<EvtxError> for PreflightBail {
     }
 }
 
-impl Preflight {
+impl<'a> Preflight<'a> {
     fn ansi(&self, i: usize) -> &str {
         let (start, end) = self.ansi_spans[i];
         &self.ansi[start as usize..end as usize]
     }
 
-    fn clear(&mut self) {
-        self.slots.clear();
+    /// Start the outer instance. Logs often repeat the same descriptors up
+    /// to the final BinXML value. Keep the prefix's slots (see
+    /// `remember_prefix`) and point them at the new values. Nested instances
+    /// append their own slots after these and never change the prefix.
+    fn begin_record(&mut self, descriptors: &[[u8; 4]], off: &mut usize) {
         self.nested.clear();
         self.ansi.clear();
         self.ansi_spans.clear();
         self.arrays.clear();
         self.array_items.clear();
+
+        if !descriptors.starts_with(self.prefix) {
+            self.prefix = &[];
+        }
+        self.slots.truncate(self.prefix.len());
+        for slot in &mut self.slots {
+            slot.off = *off as u32;
+            *off += usize::from(slot.len);
+        }
+    }
+
+    /// Remember the leading descriptors that are `checked_by_descriptor`,
+    /// once every descriptor of the record passed. Their checks would pass
+    /// again for the same descriptors, so the prefix stays valid even when
+    /// this record later falls back for a nested instance or a constraint:
+    /// those checks, and every slot after the prefix, run again each record.
+    ///
+    /// Only an outer instance that missed the prefix needs this second pass.
+    /// Counting during validation would add work to every nested instance.
+    fn remember_prefix(&mut self, descriptors: &'a [[u8; 4]]) {
+        let count = self
+            .slots
+            .iter()
+            .take_while(|s| TY_CLASS[usize::from(s.ty)].checked_by_descriptor())
+            .count();
+        self.prefix = &descriptors[..count];
     }
 
     /// Item spans of a string-array slot (validated by the pre-flight).
@@ -2450,7 +2499,7 @@ impl Preflight {
     /// byte after the 0x0c token). Appends slots/nested entries and returns
     /// `(instance, end_pos)`. Templates it parses charge the record's `budget`.
     #[allow(clippy::too_many_arguments)]
-    fn scan_instance<'a, P: StoredProgram>(
+    fn scan_instance<P: StoredProgram>(
         &mut self,
         chunk: &'a EvtxChunk<'a>,
         pos: usize,
@@ -2484,18 +2533,36 @@ impl Preflight {
         .ok_or(PreflightBail)?;
 
         // Descriptor table: n x (u16 size, u8 type, u8 pad), then the values.
-        let descriptors = cur.take_bytes(n * 4, "descriptor table")?;
+        let table = cur.take_bytes(n * 4, "descriptor table")?;
+        let descriptors = table.as_chunks::<4>().0;
         let mut off = cur.pos();
-        let slot_start = self.slots.len() as u32;
-        for (i, desc) in descriptors.chunks_exact(4).enumerate() {
-            let &[len_lo, len_hi, ty, _pad] = desc else {
-                unreachable!("chunks_exact(4)");
-            };
+        let (slot_start, first) = if is_root {
+            self.begin_record(descriptors, &mut off);
+            // The matching prefix has the same widths, but the new record
+            // can be closer to the end of the chunk.
+            if off > data.len() {
+                return Err(PreflightBail);
+            }
+            (0, self.slots.len())
+        } else {
+            (self.slots.len() as u32, 0)
+        };
+        // The `elem_slots` entries that render nonempty BinXML values, in
+        // program order. Empty until one is found; most records have one.
+        let mut elements = usize::MAX..0;
+        for (i, &[len_lo, len_hi, ty, _]) in descriptors.iter().enumerate().skip(first) {
             let len = u16::from_le_bytes([len_lo, len_hi]);
             let end = off + usize::from(len);
             if end > data.len() {
                 return Err(PreflightBail);
             }
+            let mut slot = RawSlot {
+                off: off as u32,
+                len,
+                ty,
+                nested: NO_NESTED,
+                aux: NO_AUX,
+            };
             match TY_CLASS[usize::from(ty)] {
                 TyClass::Reject => return Err(PreflightBail),
                 TyClass::Fixed(width) => {
@@ -2529,62 +2596,58 @@ impl Preflight {
                     if len % 2 != 0 || !progs.programs[prog].expand_slots().contains(&(i as u16)) {
                         return Err(PreflightBail);
                     }
-                }
-                TyClass::BinXml => {
-                    let elem_slots = progs.programs[prog].elem_slots();
-                    if needs_the_slow_lane(&data[off..end], i, elem_slots) {
+
+                    // Split the payload into NUL-terminated item spans now so the
+                    // executor stays infallible. Mirrors the deserializer: every
+                    // NUL ends an item; the payload must end exactly on one (the
+                    // deserializer makes an item of an unterminated tail too, and
+                    // its lane renders such a value).
+                    let items_start = self.array_items.len() as u32;
+                    let mut item_off = off;
+                    for (pi, pair) in data[off..end].chunks_exact(2).enumerate() {
+                        if let &[0, 0] = pair {
+                            let nul_at = off + pi * 2;
+                            self.array_items
+                                .push((item_off as u32, (nul_at - item_off) as u16));
+                            item_off = nul_at + 2;
+                        }
+                    }
+                    let count = self.array_items.len() as u32 - items_start;
+                    if item_off != end || count == 0 {
                         return Err(PreflightBail);
                     }
+                    slot.aux = self.arrays.len() as u32;
+                    self.arrays.push((items_start, count));
                 }
-                TyClass::Sized | TyClass::Ansi => {}
-            }
-            let mut slot = RawSlot {
-                off: off as u32,
-                len,
-                ty,
-                nested: NO_NESTED,
-                aux: NO_AUX,
-            };
-            if ty == value_ty::ANSI_STRING && len > 0 {
-                // Decode ANSI now so the executor stays infallible.
-                let codec = chunk.settings.get_ansi_codec();
-                self.ansi_scratch.reset();
-                let decoded = decode_ansi_value(codec, &data[off..end], &self.ansi_scratch)?;
-                slot.aux = self.ansi_spans.len() as u32;
-                let start = self.ansi.len() as u32;
-                self.ansi.push_str(&decoded);
-                self.ansi_spans.push((start, self.ansi.len() as u32));
-            } else if ty == value_ty::STR_ARRAY {
-                // Split the payload into NUL-terminated item spans now so the
-                // executor stays infallible. Mirrors the deserializer: every
-                // NUL ends an item; the payload must end exactly on one (the
-                // deserializer makes an item of an unterminated tail too, and
-                // its lane renders such a value).
-                let items_start = self.array_items.len() as u32;
-                let mut item_off = off;
-                for (pi, pair) in data[off..end].chunks_exact(2).enumerate() {
-                    if let &[0, 0] = pair {
-                        let nul_at = off + pi * 2;
-                        self.array_items
-                            .push((item_off as u32, (nul_at - item_off) as u16));
-                        item_off = nul_at + 2;
-                    }
+                TyClass::BinXml if len > 0 => {
+                    let index =
+                        element_index(&data[off..end], i, progs.programs[prog].elem_slots())?;
+                    elements.start = elements.start.min(index);
+                    elements.end = elements.end.max(index + 1);
                 }
-                let count = self.array_items.len() as u32 - items_start;
-                if item_off != end || count == 0 {
-                    return Err(PreflightBail);
+                TyClass::Ansi if len > 0 => {
+                    // Decode ANSI now so the executor stays infallible.
+                    let codec = chunk.settings.get_ansi_codec();
+                    self.ansi_scratch.reset();
+                    let decoded = decode_ansi_value(codec, &data[off..end], &self.ansi_scratch)?;
+                    slot.aux = self.ansi_spans.len() as u32;
+                    let start = self.ansi.len() as u32;
+                    self.ansi.push_str(&decoded);
+                    self.ansi_spans.push((start, self.ansi.len() as u32));
                 }
-                slot.aux = self.arrays.len() as u32;
-                self.arrays.push((items_start, count));
+                TyClass::Sized | TyClass::Ansi | TyClass::BinXml => {}
             }
             self.slots.push(slot);
             off = end;
+        }
+        if is_root && first == 0 {
+            self.remember_prefix(descriptors);
         }
         let slot_range = (slot_start, self.slots.len() as u32);
 
         // Resolve nested instances for slots this program renders as elements.
         // Recursive scans may append programs; keep indices, not a borrow of the cache.
-        for element in 0..progs.programs[prog].elem_slots().len() {
+        for element in elements {
             let (slot_id, child_indent) = progs.programs[prog].elem_slots()[element];
             if u32::from(slot_id) >= slot_range.1 - slot_range.0 {
                 continue; // out-of-range -> Skip at exec
@@ -2632,7 +2695,7 @@ impl Preflight {
                 continue; // out-of-range resolves to Skip everywhere
             }
             let s = &self.slots[slot_start as usize + c.slot() as usize];
-            if c.violated(s.is_binxml_payload(), self.slot_empty(s, data)) {
+            if c.violated(s.is_binxml_payload(), || self.slot_empty(s, data)) {
                 return Err(PreflightBail);
             }
         }
@@ -2739,7 +2802,7 @@ pub(crate) fn try_render_compiled<'a, P: StoredProgram>(
     chunk: &'a EvtxChunk<'a>,
     cache: &mut IrTemplateCache<'a>,
     progs: &mut ProgramCache<P>,
-    pf: &mut Preflight,
+    pf: &mut Preflight<'a>,
     vr: &mut ValueRenderer,
     budget: &Budget,
     out: &mut Vec<u8>,
@@ -2752,7 +2815,6 @@ pub(crate) fn try_render_compiled<'a, P: StoredProgram>(
         return Ok(false);
     };
     let stream_offset = stream_offset as usize;
-    pf.clear();
     let Ok((instance, end)) = pf.scan_instance(
         chunk,
         stream_offset + inst_off,
@@ -3888,7 +3950,7 @@ pub(crate) trait ValueSource<'a> {
 }
 
 struct RawValues<'s, 'a> {
-    pf: &'s Preflight,
+    pf: &'s Preflight<'a>,
     data: &'a [u8],
     /// A copy of the record's budget: the executors run faster with one of their own (0.8% of
     /// the instructions on `security_big_sample.evtx`).
@@ -4141,20 +4203,23 @@ impl<'a> DecodedValues<'_, 'a> {
                 }
             }
         }
-        for item in 0..progs.programs[prog].elem_slots().len() {
-            let (id, child_indent) = progs.programs[prog].elem_slots()[item];
-            match input.values.get(usize::from(id)) {
-                Some(ValidatedValue::Template(id)) => {
-                    let child = self.prepare(*id, depth + 1, child_indent, false, chunk, progs)?;
-                    self.nested[*id] = Some(child);
+        if input.has_templates || input.has_fragments {
+            for item in 0..progs.programs[prog].elem_slots().len() {
+                let (id, child_indent) = progs.programs[prog].elem_slots()[item];
+                match input.values.get(usize::from(id)) {
+                    Some(ValidatedValue::Template(id)) => {
+                        let child =
+                            self.prepare(*id, depth + 1, child_indent, false, chunk, progs)?;
+                        self.nested[*id] = Some(child);
+                    }
+                    Some(ValidatedValue::Fragment(_)) if !P::ALLOW_GENERIC_FRAGS => return None,
+                    _ => {}
                 }
-                Some(ValidatedValue::Fragment(_)) if !P::ALLOW_GENERIC_FRAGS => return None,
-                _ => {}
             }
         }
         for &constraint in progs.programs[prog].constraints() {
             if let Some(slot) = input.values.get(usize::from(constraint.slot()))
-                && constraint.violated(self.element(slot), self.empty(slot))
+                && constraint.violated(self.element(slot), || self.empty(slot))
             {
                 return None;
             }
@@ -5296,5 +5361,54 @@ mod tests {
         assert_eq!(refs(true).key(&data, 200, &hasher), None);
         // The outside name lands inside the moved body (24..40).
         assert_eq!(refs(false).key(&data, 0, &hasher), None);
+    }
+
+    #[test]
+    fn a_prefix_keeps_the_slots_its_descriptors_check_and_moves_them() {
+        use value_ty::*;
+        for ty in [SID, ANSI_STRING, STR_ARRAY, BIN_XML] {
+            assert!(!TY_CLASS[usize::from(ty)].checked_by_descriptor(), "{ty}");
+        }
+        let slot = |len, ty| RawSlot {
+            off: 0,
+            len,
+            ty,
+            nested: NO_NESTED,
+            aux: NO_AUX,
+        };
+        let first = &[
+            [4, 0, UINT32, 0],
+            [2, 0, UTF16_STRING, 0],
+            [12, 0, SID, 0],
+            [8, 0, UINT64, 0],
+        ];
+        let mut pf = Preflight {
+            slots: vec![
+                slot(4, UINT32),
+                slot(2, UTF16_STRING),
+                slot(12, SID),
+                slot(8, UINT64),
+            ],
+            ..Preflight::default()
+        };
+        pf.remember_prefix(first);
+        // The SID reads its payload, so the prefix stops before it.
+        assert_eq!(pf.prefix, &first[..2]);
+
+        // The same leading descriptors: their slots point at the new values.
+        let mut off = 100;
+        pf.begin_record(
+            &[[4, 0, UINT32, 0], [2, 0, UTF16_STRING, 0], [0, 0, NULL, 0]],
+            &mut off,
+        );
+        assert_eq!(off, 106);
+        let slots: Vec<_> = pf.slots.iter().map(|s| (s.off, s.len, s.ty)).collect();
+        assert_eq!(slots, [(100, 4, UINT32), (104, 2, UTF16_STRING)]);
+
+        // A different width starts over.
+        let mut off = 100;
+        pf.begin_record(&[[8, 0, UINT32, 0], [2, 0, UTF16_STRING, 0]], &mut off);
+        assert!(pf.prefix.is_empty() && pf.slots.is_empty());
+        assert_eq!(off, 100);
     }
 }

@@ -564,23 +564,26 @@ fn a_numeric_array_of_one_item_is_a_number_as_the_items_of_longer_ones_are() {
     assert_eq!(record(0x94, 4, 2), two(r#""0x1""#));
 }
 
+fn pair_template(root: &mut BinXml, first_type: u8, second_type: u8) {
+    root.open("Event", true).close_start();
+    for (id, (name, ty)) in [("A", first_type), ("B", second_type)]
+        .into_iter()
+        .enumerate()
+    {
+        root.open(name, true)
+            .close_start()
+            .substitution(id as u16, ty)
+            .end_element();
+    }
+    root.end_element();
+}
+
 /// `<Event><A>%0</A><B>%1</B></Event>` with a value of type `first_type` and bytes `first`,
 /// then the UInt32 7.
 fn value_then_uint32(first_type: u8, first: &[u8]) -> Vec<u8> {
     synthetic_evtx(|record| {
         record.fragment_header().template_instance(
-            |root| {
-                root.open("Event", true).close_start();
-                for (id, (name, value_type)) in
-                    [("A", first_type), ("B", 0x08)].into_iter().enumerate()
-                {
-                    root.open(name, true)
-                        .close_start()
-                        .substitution(id as u16, value_type)
-                        .end_element();
-                }
-                root.end_element();
-            },
+            |root| pair_template(root, first_type, 0x08),
             vec![
                 value(first_type, |v| {
                     v.raw(first);
@@ -601,6 +604,212 @@ fn xml_and_json(evtx: &[u8]) -> (String, String) {
     assert_eq!(chunk_json.trim_end(), json);
     let xml = xml.split_once('\n').unwrap().1;
     (xml.split_whitespace().collect(), json)
+}
+
+#[test]
+fn repeated_descriptors_still_read_and_check_each_record() {
+    // The first three records share both descriptors. The third SID claims a
+    // sub-authority beyond its eight bytes. A fourth record changes the first
+    // value's type at the same width, then the fifth changes its width.
+    let evtx = synthetic_evtx_records(5, |i, record| {
+        let first = match i {
+            3 | 4 => value(0x01, |v| {
+                v.utf16(if i == 3 { "xy" } else { "z" });
+            }),
+            _ => value(0x08, |v| {
+                v.raw(&(i as u32 + 1).to_le_bytes());
+            }),
+        };
+        let sid = value(0x13, |v| {
+            v.raw(&[1, u8::from(i == 2), 0, 0, 0, 0, 0, 5]);
+        });
+        record.fragment_header();
+        if i == 0 {
+            record.template_instance(|root| pair_template(root, 0x08, 0x13), vec![first, sid]);
+        } else {
+            record.template_ref(vec![first, sid]);
+        }
+        record.eof();
+    });
+    let mut parser = evtx::EvtxParser::from_buffer(evtx).unwrap();
+    let xml = parser.chunks_xml_bytes(false).next().unwrap();
+    let json = parser.chunks_json_bytes(false).next().unwrap();
+    for chunk in [&xml, &json] {
+        assert_eq!(chunk.items.len(), 5);
+        let evtx::RenderedChunkItem::Failed(err) = &chunk.items[2] else {
+            panic!("the short SID must fail its record");
+        };
+        assert!(causes(err).contains("need 12 bytes, have 8"), "{err}");
+    }
+    let records: Vec<_> = json
+        .records()
+        .map(|(id, bytes)| (id, std::str::from_utf8(bytes).unwrap()))
+        .collect();
+    assert_eq!(
+        records,
+        [
+            (1, r#"{"Event":{"A":1,"B":"S-1-5"}}"#),
+            (2, r#"{"Event":{"A":2,"B":"S-1-5"}}"#),
+            (4, r#"{"Event":{"A":"xy","B":"S-1-5"}}"#),
+            (5, r#"{"Event":{"A":"z","B":"S-1-5"}}"#),
+        ]
+    );
+    let expected: Vec<_> = parser.records().flatten().collect();
+    assert_eq!(expected.len(), 4);
+    assert!(
+        xml.records().eq(expected
+            .iter()
+            .map(|r| (r.event_record_id, r.data.as_bytes())))
+    );
+}
+
+#[test]
+fn a_repeated_descriptor_with_no_bytes_left_in_the_chunk_fails_the_record() {
+    // Both records declare a UInt32 and a UInt64. The second record's UInt64 is written with
+    // no bytes, then its descriptor is patched to claim eight. The file ends with that record,
+    // so only its EOF token and size trailer, five bytes, follow the UInt32.
+    let evtx = synthetic_evtx_records(2, |i, record| {
+        let wide = value(0x0a, |v| {
+            if i == 0 {
+                v.raw(&2u64.to_le_bytes());
+            }
+        });
+        let values = vec![
+            value(0x08, |v| {
+                v.raw(&1u32.to_le_bytes());
+            }),
+            wide,
+        ];
+        record.fragment_header();
+        if i == 0 {
+            record.template_instance(|root| pair_template(root, 0x08, 0x0a), values);
+        } else {
+            record.template_ref(values);
+        }
+        record.eof();
+    });
+    let mut evtx = evtx;
+    let descriptors = [4, 0, 0x08, 0, 0, 0, 0x0a, 0];
+    let at = evtx
+        .windows(descriptors.len())
+        .position(|window| window == descriptors)
+        .expect("the second record's descriptors");
+    evtx[at + 4] = 8;
+    let chunk = EVTX_FILE_HEADER_SIZE;
+    let free_space = u32::from_le_bytes(evtx[chunk + 48..chunk + 52].try_into().unwrap());
+    evtx.truncate(chunk + free_space as usize);
+
+    let mut parser = evtx::EvtxParser::from_buffer(evtx).unwrap();
+    let xml = parser.chunks_xml_bytes(false).next().unwrap();
+    let json = parser.chunks_json_bytes(false).next().unwrap();
+    for chunk in [&xml, &json] {
+        assert_eq!(chunk.items.len(), 2);
+        let evtx::RenderedChunkItem::Failed(err) = &chunk.items[1] else {
+            panic!("the second record must fail");
+        };
+        assert!(causes(err).contains("need 8 bytes"), "{}", causes(err));
+    }
+    let records: Vec<_> = json
+        .records()
+        .map(|(id, bytes)| (id, std::str::from_utf8(bytes).unwrap()))
+        .collect();
+    assert_eq!(records, [(1, r#"{"Event":{"A":1,"B":2}}"#)]);
+    let expected: Vec<_> = parser.records().collect();
+    assert_eq!(expected.len(), 2);
+    assert!(expected[1].is_err());
+    assert!(
+        xml.records()
+            .eq([(1, expected[0].as_ref().unwrap().data.as_bytes())])
+    );
+}
+
+#[test]
+fn nested_values_render_wherever_the_template_puts_them() {
+    // `<Event><A>%3</A><B>%2</B><C>%4</C><D>%1</D><E>%0</E></Event>`: the BinXML values 1 and 3
+    // hold template instances and render in the other order from their descriptors, with a
+    // UInt32 and an empty BinXML value between them. Each record defines its own template,
+    // and the leading UInt32 of the second record is in a new place.
+    let evtx = synthetic_evtx_records(2, |i, record| {
+        let nested = |text: &'static str| {
+            value(0x21, move |fragment| {
+                fragment.fragment_header().template_instance(
+                    |inner| {
+                        inner
+                            .open("In", true)
+                            .close_start()
+                            .substitution(0, 0x01)
+                            .end_element();
+                    },
+                    vec![value(0x01, move |v| {
+                        v.utf16(text);
+                    })],
+                );
+                fragment.eof();
+            })
+        };
+        record.fragment_header().template_instance(
+            |root| {
+                root.open("Event", true).close_start();
+                for (name, id, ty) in [
+                    ("A", 3, 0x21),
+                    ("B", 2, 0x08),
+                    ("C", 4, 0x21),
+                    ("D", 1, 0x21),
+                    ("E", 0, 0x08),
+                ] {
+                    root.open(name, true)
+                        .close_start()
+                        .substitution(id, ty)
+                        .end_element();
+                }
+                root.end_element();
+            },
+            vec![
+                value(0x08, move |v| {
+                    v.raw(&(i as u32 + 1).to_le_bytes());
+                }),
+                nested(if i == 0 { "d" } else { "dd" }),
+                value(0x08, |v| {
+                    v.raw(&7u32.to_le_bytes());
+                }),
+                nested("a"),
+                value(0x21, |_| {}),
+            ],
+        );
+        record.eof();
+    });
+    let mut parser = evtx::EvtxParser::from_buffer(evtx).unwrap();
+    let xml = parser.chunks_xml_bytes(false).next().unwrap();
+    let json = parser.chunks_json_bytes(false).next().unwrap();
+    let records: Vec<_> = json
+        .records()
+        .map(|(id, bytes)| (id, std::str::from_utf8(bytes).unwrap()))
+        .collect();
+    assert_eq!(
+        records,
+        [
+            (
+                1,
+                r#"{"Event":{"A":{"In":"a"},"B":7,"C":null,"D":{"In":"d"},"E":1}}"#
+            ),
+            (
+                2,
+                r#"{"Event":{"A":{"In":"a"},"B":7,"C":null,"D":{"In":"dd"},"E":2}}"#
+            ),
+        ]
+    );
+    let expected_json: Vec<_> = parser.records_json().map(Result::unwrap).collect();
+    assert!(
+        json.records().eq(expected_json
+            .iter()
+            .map(|r| (r.event_record_id, r.data.as_bytes())))
+    );
+    let expected_xml: Vec<_> = parser.records().map(Result::unwrap).collect();
+    assert!(
+        xml.records().eq(expected_xml
+            .iter()
+            .map(|r| (r.event_record_id, r.data.as_bytes())))
+    );
 }
 
 #[test]

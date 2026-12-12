@@ -458,6 +458,8 @@ mod validated_content_tests {
                 stats: TemplateStats::of(&template).unwrap(),
                 template,
                 has_arrays: false,
+                has_templates: false,
+                has_fragments: true,
                 values: vec![ValidatedValue::Fragment(
                     bump.alloc_slice_copy(&[child, sibling]),
                 )],
@@ -521,6 +523,8 @@ mod validated_content_tests {
                 stats: TemplateStats::of(&template).unwrap(),
                 template,
                 has_arrays: true,
+                has_templates: false,
+                has_fragments: false,
                 values: vec![ValidatedValue::Scalar(BinXmlValue::StringArrayType(items))],
             },
             nested: Vec::new(),

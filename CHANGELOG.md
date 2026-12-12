@@ -137,6 +137,10 @@ and this project adheres to
 
 ### Changed
 
+- The parser does less work when rendering templates as XML and JSON. It skips the search
+  for nested elements when a template instance contains only scalar values. The chunk renderer
+  also reuses checks on repeated value descriptors while reading each record's own values.
+
 - The chunks that `evtx_dump --carve` builds for records outside every chunk now also fill the
   chunk's template table, pad each record to a multiple of 8 bytes, and leave the last 8 bytes of
   the chunk free, as Windows does. The records they hold do not change. libevtx read some of the
