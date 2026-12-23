@@ -139,9 +139,9 @@ mod wevt_templates {
 
         use tempfile::tempdir;
 
-        use crate::fixtures::CLI_TEST_LOCK;
+        use crate::fixtures::cli_test_lock;
 
-        let _guard = CLI_TEST_LOCK.lock().unwrap();
+        let _guard = cli_test_lock();
         let d = tempdir().unwrap();
         let out_file = d.path().join("cache.wevtcache");
 

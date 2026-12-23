@@ -1,3 +1,6 @@
+//! These tests have a program of their own. The last one waits, with a time limit, for chunks that
+//! it queued on the global pool, and no other test should fill that pool meanwhile.
+
 #![cfg(feature = "multithreading")]
 
 use std::fs::File;

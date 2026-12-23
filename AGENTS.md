@@ -81,7 +81,7 @@ Use plain words and full sentences: short ones, one idea each, in the active voi
 `.github/workflows/test.yml` runs all of these on every pull request. It does not run on `master`, so the last run of a pull request is the check of what merges.
 
 - `git lfs pull`, once in each checkout. Without it the WEVT template tests fail on LFS pointer files. In a cloud session `.claude/hooks/cloud-setup.sh` does this at startup.
-- When you change Rust code, tests, samples or dependencies: `cargo test`. Run one test with `cargo test <name>`, and add `RUST_LOG=debug` for logs. A new test file goes in `tests/suite/`, with a `mod` line in its `main.rs`, so that it adds no program to link.
+- When you change Rust code, tests, samples or dependencies: `cargo test`. Run one test with `cargo test <name>`, and add `RUST_LOG=debug` for logs. A new test file goes in `tests/suite/`, with a `mod` line in its `main.rs`, so that it adds no program to link. The exception is a test that needs a process of its own, as the three files directly under `tests/` do: each says why at its top.
 - When you change `utf16-simd/`: `cargo test --manifest-path utf16-simd/Cargo.toml --all-features`
 - When you change dependencies or `src/bin/`: `cargo build --bin evtx_dump --features fast-alloc`. The release builds `evtx_dump` with a different allocator on each platform. The Windows link once failed only there, and only CI can show that.
 - When you change `build_pgo.sh`, the samples, or the exit status of `evtx_dump`: `rustup component add llvm-tools`, then `./build_pgo.sh`. The release builds the Linux and macOS binaries with this script.

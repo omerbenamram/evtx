@@ -5,6 +5,7 @@
 mod fixtures;
 mod test_carve_fragments;
 mod test_carve_lone_records;
+#[cfg(feature = "evtx_dump")]
 mod test_cli;
 mod test_crafted_records;
 mod test_crafted_rendering;
@@ -21,4 +22,3 @@ mod test_wevt_cache_fallback;
 mod test_wevt_templates;
 mod test_windows_samples;
 mod test_windows_types;
-mod test_workers;

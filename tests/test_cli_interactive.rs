@@ -7,7 +7,7 @@ mod fixtures;
 #[cfg(target_os = "windows")]
 mod tests {}
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(feature = "evtx_dump", not(target_os = "windows")))]
 mod tests {
     use super::fixtures::*;
 
@@ -44,7 +44,7 @@ mod tests {
     #[test]
     #[cfg(not(target_os = "windows"))]
     fn test_it_confirms_before_overwriting_a_file() {
-        let _guard = CLI_TEST_LOCK.lock().unwrap();
+        let _guard = cli_test_lock();
         let d = tempdir().unwrap();
         let f = d.as_ref().join("test.out");
 
@@ -74,7 +74,7 @@ mod tests {
     #[test]
     #[cfg(not(target_os = "windows"))]
     fn test_it_confirms_before_overwriting_a_file_and_quits() {
-        let _guard = CLI_TEST_LOCK.lock().unwrap();
+        let _guard = cli_test_lock();
         let d = tempdir().unwrap();
         let f = d.as_ref().join("test.out");
 

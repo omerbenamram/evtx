@@ -83,8 +83,9 @@ env_logger = "0.11.0"
 roxmltree = "0.21"
 
 # Debug info for backtraces with file and line, and none for dependencies. Full debug info costs
-# a sixth of a clean build and twice the disk. A debugger needs it to show variables: build
-# with `CARGO_PROFILE_DEV_DEBUG=full`.
+# a sixth of a clean build and twice the disk. A debugger needs it to show variables:
+# `CARGO_PROFILE_DEV_DEBUG=full` builds `evtx` with it, and
+# `--config 'profile.dev.package."*".debug="full"'` builds the dependencies with it.
 [profile.dev]
 debug = "line-tables-only"
 
