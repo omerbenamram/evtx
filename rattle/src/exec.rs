@@ -418,9 +418,13 @@ impl Renderer {
         }
         // Whether a value may be an element, which is looked at after the others.
         let mut has_elements = false;
-        for i in first..count {
-            let word = u32_at(data, descriptor).ok_or(Bail)?;
-            descriptor += 4;
+        let compiled = &self.programs.programs[program as usize];
+        let values = &mut self.slots;
+        for (i, word) in data[descriptor..at + 4 + count * 4]
+            .chunks_exact(4)
+            .enumerate()
+        {
+            let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
             let ty = (word >> 16) as u8;
             let len = (word & 0xffff) as usize;
             let end = off + len;
@@ -437,17 +441,15 @@ impl Renderer {
                     return Err(Bail);
                 }
             } else if ty != ty::NULL {
-                let program = &self.programs.programs[program as usize];
-                if !is_whole(ty, &data[off..end], i, program) {
+                if !is_whole(ty, &data[off..end], first + i, compiled) {
                     return Err(Bail);
                 }
                 has_elements |= ty == ty::BINXML && len != 0;
             }
-            self.slots.push(Slot::new(word, off));
+            values.push(Slot::new(word, off));
             off = end;
         }
         let slots = Span::new(from, self.slots.len());
-        let compiled = &self.programs.programs[program as usize];
         for &slot in &compiled.only_elements {
             if let Some(slot) = self.slots[from..].get(slot as usize)
                 && slot.value.ty != ty::BINXML
@@ -809,22 +811,14 @@ fn is_text(value: &Value) -> bool {
 /// Whether two values of one size have the same bytes.
 #[inline(always)]
 fn is_same(data: &[u8], a: usize, b: usize, len: usize) -> bool {
-    let mut at = 0;
-    while at < len {
-        let (Some(x), Some(y)) = (u64_at(data, a + at), u64_at(data, b + at)) else {
-            return data[a + at..a + len] == data[b + at..b + len];
-        };
-        let left = len - at;
-        if left <= 8 {
-            // What follows the values doesn't count.
-            return (x ^ y) << (64 - left * 8) == 0;
-        }
-        if x != y {
-            return false;
-        }
-        at += 8;
+    // Most values fit in a word.
+    if len <= 8
+        && let (Some(x), Some(y)) = (u64_at(data, a), u64_at(data, b))
+    {
+        // What follows the values doesn't count.
+        return len == 0 || (x ^ y) << (64 - len * 8) == 0;
     }
-    true
+    data[a..a + len] == data[b..b + len]
 }
 
 impl Exec<'_> {
