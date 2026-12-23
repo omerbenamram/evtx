@@ -1,0 +1,19 @@
+# The same `.rs` files that Rattle compiles, for `rustc`. See README.md.
+[package]
+name = "evtx-rattle"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "evtx_dump_port"
+path = "src/main.rs"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+
+# A package of its own, apart from the parser's.
+[workspace]
