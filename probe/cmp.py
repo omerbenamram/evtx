@@ -1,0 +1,28 @@
+"""Times evtx_dump builds against each other, in turns, on several logs. Temporary: see the workflow."""
+import os, statistics as st, subprocess, sys, time
+
+bins, rounds = sys.argv[1].split(","), int(sys.argv[2])
+B = "samples/security_big_sample.evtx"
+A = "samples/Application.evtx"
+F = "samples/Archive-ForwardedEvents-test.evtx"
+S = ["-o", "jsonl", "--separate-json-attributes"]
+work = {
+    "big xml t1": ["-t", "1", "-o", "xml", B],
+    "big jsonl t1": ["-t", "1", "-o", "jsonl", B],
+    "big xml auto": ["-o", "xml", B],
+    "big sep auto": S + [B],
+    "app xml t1": ["-t", "1", "-o", "xml", A],
+    "app sep t1": ["-t", "1"] + S + [A],
+    "app xml auto": ["-o", "xml", A],
+    "fwd xml auto": ["-o", "xml", F],
+    "carve big": ["--carve", "-o", "jsonl", B],
+}
+for name, args in work.items():
+    times = {b: [] for b in bins}
+    for i in range(rounds):
+        for b in bins if i % 2 else bins[::-1]:
+            t = time.perf_counter()
+            subprocess.run([b] + args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            times[b].append(time.perf_counter() - t)
+    base = st.median(times[bins[0]])
+    print(f"{name:14}" + "  ".join(f"{os.path.basename(b)} med {st.median(times[b])*1e3:7.2f} ({(st.median(times[b])/base-1)*100:+5.1f}%) min {min(times[b])*1e3:7.2f}" for b in bins), flush=True)

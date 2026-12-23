@@ -1,0 +1,28 @@
+name: probe-allocator
+on:
+  push:
+    branches: [claude/probe-macos-allocator]
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build both
+        run: |
+          mkdir bin
+          time cargo build --release --bin evtx_dump
+          cp target/release/evtx_dump bin/system
+          time cargo build --release --bin evtx_dump --features fast-alloc
+          cp target/release/evtx_dump bin/jemalloc
+      - name: Compare
+        run: |
+          sysctl -n hw.ncpu machdep.cpu.brand_string
+          python3 probe/cmp.py bin/jemalloc,bin/system 40
+          python3 probe/cmp.py bin/jemalloc,bin/system 40
