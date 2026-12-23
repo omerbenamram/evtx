@@ -7,7 +7,7 @@ use evtx::carve::{CarveOptions, CarvedEvtx, ChunkOrigin};
 use evtx::err::EvtxError;
 use evtx::{
     AnsiCodec, EvtxParser, ParserSettings, RenderFormat, RenderOptions, RenderedChunk,
-    RenderedChunkItem,
+    RenderedChunkItem, Timestamp,
 };
 use log::Level;
 use std::fs::{self, File};
@@ -15,6 +15,7 @@ use std::io::{self, BufWriter, Read, Seek, Write};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::thread;
 use tempfile::tempfile;
 
 #[path = "evtx_dump/apply_wevt_cache.rs"]
@@ -450,12 +451,18 @@ fn init_logging(level: Option<Level>) {
     let Some(level) = level else {
         return;
     };
-    if let Err(err) = simplelog::WriteLogger::init(
-        level.to_level_filter(),
-        simplelog::Config::default(),
-        io::stderr(),
-    )
-    .context("Failed to initialize logging")
+    if let Err(err) = env_logger::Builder::new()
+        .filter_level(level.to_level_filter())
+        .format(|line, record| {
+            let time = Timestamp::now().strftime("%H:%M:%S");
+            write!(line, "{time} [{}] ", record.level())?;
+            if record.level() >= Level::Debug {
+                write!(line, "{:?} {}: ", thread::current().id(), record.target())?;
+            }
+            writeln!(line, "{}", record.args())
+        })
+        .try_init()
+        .context("Failed to initialize logging")
     {
         eprintln!("{err:?}");
     }
