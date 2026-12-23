@@ -281,6 +281,30 @@ fn it_stops_quietly_when_the_reader_closes_the_pipe() {
     }
 }
 
+/// Linux gives a pipe 64 KiB, less than one rendered chunk. `evtx_dump` makes its output's
+/// larger, and never makes one that is larger already smaller.
+#[cfg(target_os = "linux")]
+#[test]
+fn it_enlarges_the_pipe_it_writes_to() {
+    use rustix::pipe::{fcntl_getpipe_size, fcntl_setpipe_size};
+
+    for (before, after) in [(4 << 10, 256 << 10), (512 << 10, 512 << 10)] {
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        fcntl_setpipe_size(&writer, before).unwrap();
+        let mut child = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+            .args(["-o", "jsonl", "--events=1"])
+            .arg(regular_sample())
+            .stdout(writer)
+            .spawn()
+            .unwrap();
+        let mut output = String::new();
+        reader.read_to_string(&mut output).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(output.lines().count(), 1, "{output}");
+        assert_eq!(fcntl_getpipe_size(&reader).unwrap(), after);
+    }
+}
+
 /// Output still buffered at the end is written before `evtx_dump` exits, and a failure to
 /// write it is an error, not lost.
 #[cfg(target_os = "linux")]

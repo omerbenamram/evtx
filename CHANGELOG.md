@@ -8,6 +8,13 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Performance
+
+- `evtx_dump` writes to a pipe faster on Linux. It now makes the pipe hold 256 KiB instead
+  of 64 KiB, so that a whole rendered chunk fits and the program does not wait for the
+  reader several times for each one. `evtx_dump -o jsonl security_big_sample.evtx | cat`
+  takes 25% less time on one thread and 8% less on four.
+
 ## [0.17.0 - 2026-12-12]
 
 The new `evtx_dump rebuild` command combines damaged logs and raw bytes
