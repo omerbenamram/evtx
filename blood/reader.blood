@@ -249,7 +249,7 @@ fn Reader.read_node(mut r: Reader, c: Chunk, mut at: u64, token: u8, token_at: u
         0x05 | 0x45 => {
             let ty = c.u8(mut at)?
             if !is_value_type(ty) { fail Damage { fault: .BadValueType, at: token_at } }
-            Node.of_value(c.value(mut at, ty, .None)?)
+            Node { literal: true, ..Node.of_value(c.value(mut at, ty, .None)?) }
         },
         0x07 | 0x47 | 0x0b => {
             let bytes = c.u16(mut at)?.to_u64() * 2

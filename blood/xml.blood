@@ -46,7 +46,7 @@ fn Reader.layout(r: Reader, c: Chunk, e: Element) -> Layout {
 /// Compiles a template for a place in the output, or returns `.None` for one that has a shape no
 /// program covers. `root` is for a record's own template, after an XML declaration.
 pub fn Reader.compile_xml(r: Reader, c: Chunk, template: u32, indent: u16, root: bool) -> Option<Program> {
-    let w = Writer.new(move Out.with_capacity(1024), true)
+    let w = Writer.new(move Out.with_capacity(1024), true, 0)
     if root { w.text.bytes(XML_DECLARATION) }
     try { w.xml_element(r, c, template, indent.to_u64())? } catch { Damage { .. } => return .None }
     w.finish(Span {})
@@ -54,7 +54,7 @@ pub fn Reader.compile_xml(r: Reader, c: Chunk, template: u32, indent: u16, root:
 
 /// Appends a tree to `out` as XML.
 pub fn Reader.write_xml(r: Reader, c: Chunk, element: u32, indent: u64, mut out: Out) fails { Damage } {
-    let w = Writer.new(move std.mem.replace(mut out, Out.empty()), false)
+    let w = Writer.new(move std.mem.replace(mut out, Out.empty()), false, 0)
     defer out = std.mem.replace(mut w.text, Out.empty())
     w.xml_element(r, c, element, indent)?
     w.check()?

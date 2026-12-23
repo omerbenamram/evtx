@@ -123,7 +123,8 @@ pub fn Renderer.record(mut t: Renderer, c: Chunk, from: u64, len: u64, mut out: 
     t.recording = false
     t.plan.clear()
     let root = t.reader.read_record(c, from, len)?
-    if !t.json { out.bytes(XML_DECLARATION) }
+    if t.json { return t.reader.write_json(c, root, t.store.seed, mut out)? }
+    out.bytes(XML_DECLARATION)
     t.reader.write_xml(c, root, 0, mut out)?
 }
 
@@ -151,7 +152,7 @@ fn Renderer.fast(mut t: Renderer, c: Chunk, from: u64, len: u64, mut out: Out) -
     let instance = try { t.scan(c, mut at, 0, 0, true)? } catch { Damage { .. } => return false }
     // After the instance there may only be the stream's end.
     if at > from + len || (at < from + len && c.data[at] != TOKEN_END) { return false }
-    try { t.run_xml(c, instance, mut out)? } catch { Damage { .. } => return false }
+    try { t.run(c, instance, mut out)? } catch { Damage { .. } => return false }
     true
 }
 
@@ -313,8 +314,8 @@ fn Chunk.fill_of(c: Chunk, s: Slot, optional: bool, dependent: bool) -> Fill {
     if optional { .Nothing } else { .Text }
 }
 
-/// Writes an instance that [[Renderer.scan]] checked, as XML.
-fn Renderer.run_xml(mut t: Renderer, c: Chunk, x: Instance, mut out: Out) fails { Damage } {
+/// Writes an instance that [[Renderer.scan]] checked.
+fn Renderer.run(mut t: Renderer, c: Chunk, x: Instance, mut out: Out) fails { Damage } {
     let p = x.program.to_u64()
     let first = x.first.to_u64()
     let count = x.count.to_u64()
@@ -390,7 +391,7 @@ fn Renderer.run_xml(mut t: Renderer, c: Chunk, x: Instance, mut out: Out) fails 
                 out.literal(t.store.programs[p].text.padded(), before.from.to_u64(), before.len.to_u64())
                 if fill == .Element {
                     out.byte('\n')
-                    t.run_xml_value(c, s, indent + INDENT.to_u16(), mut out)?
+                    t.run_elements(c, s, indent + INDENT.to_u16(), mut out)?
                     out.literal(t.store.programs[p].text.padded(), after_element.from.to_u64(), after_element.len.to_u64())
                 } else {
                     if fill == .Text { t.write_slot(c, s, .Text, mut out) }
@@ -403,7 +404,7 @@ fn Renderer.run_xml(mut t: Renderer, c: Chunk, x: Instance, mut out: Out) fails 
                 match c.fill_of(s, optional, false) {
                     .Element => {
                         t.end_recording(i - 1, out)
-                        t.run_xml_value(c, s, indent, mut out)?
+                        t.run_elements(c, s, indent, mut out)?
                     },
                     .Text => {
                         out.literal(t.store.programs[p].text.padded(), margin.from.to_u64(), margin.len.to_u64())
@@ -413,9 +414,114 @@ fn Renderer.run_xml(mut t: Renderer, c: Chunk, x: Instance, mut out: Out) fails 
                     .Nothing | .LeftOut => {},
                 }
             },
-            .Comma | .Leaf { .. } | .Object { .. } | .Member { .. } => {},
+            .Comma => if out.last() != '{' { out.byte(',') },
+            .Leaf { slot, dependent, before, empty } => {
+                let present = slot.to_u64() < count
+                let s = if present { t.slots[first + slot.to_u64()] } else { missing }
+                if dependent && present && s.is_null() { continue }
+                if s.is_element() { t.end_recording(i - 1, out) }
+                out.literal(t.store.programs[p].text.padded(), before.from.to_u64(), before.len.to_u64())
+                if s.is_element() {
+                    let nested = t.nested[s.nested.to_u64()]
+                    out.byte('{')
+                    t.write_root_key(nested, 0, mut out)
+                    t.run(c, nested, mut out)?
+                    out.byte('}')
+                } else if s.ty == TY_UTF16_ARRAY {
+                    c.write_json_array(s.value(), mut out)
+                } else if c.is_slot_empty(s) {
+                    out.literal(t.store.programs[p].text.padded(), empty.from.to_u64(), empty.len.to_u64())
+                } else {
+                    t.write_json_slot(c, s, mut out)
+                }
+            },
+            .Object { attrs, content } => {
+                let open = false
+                for k in attrs.from..attrs.from + attrs.len {
+                    let part = t.store.programs[p].attrs[k.to_u64()]
+                    let s = missing
+                    if part.slot != NO_SLOT {
+                        if part.slot.to_u64() < count { s = t.slots[first + part.slot.to_u64()] }
+                        if c.is_slot_empty(s) { continue }
+                    }
+                    if open { out.byte(',') } else { out.bytes(b"{\"#attributes\":{") }
+                    open = true
+                    out.literal(t.store.programs[p].text.padded(), part.text.from.to_u64(), part.text.len.to_u64())
+                    if part.slot != NO_SLOT { t.write_json_slot(c, s, mut out) }
+                }
+                if open { out.byte('}') }
+                let s = if content.to_u64() < count { t.slots[first + content.to_u64()] } else { missing }
+                if !c.is_slot_empty(s) {
+                    if open { out.bytes(b",\"#text\":") }
+                    t.write_json_slot(c, s, mut out)
+                } else if !open {
+                    out.bytes(b"null")
+                }
+                if open { out.byte('}') }
+            },
+            .Member { slot, names, comma } => {
+                if slot.to_u64() >= count { continue }
+                let s = t.slots[first + slot.to_u64()]
+                if !s.is_element() { continue }
+                t.end_recording(i - 1, out)
+                let nested = t.nested[s.nested.to_u64()]
+                // The members before it may have one of its name.
+                let number = 0u64
+                let own = t.store.programs[nested.program.to_u64()]
+                let text = t.store.programs[p].text.view_of()
+                for k in names.from..names.from + names.len {
+                    let name = t.store.programs[p].names[k.to_u64()]
+                    if std.bytes.eq(text_of(text, name), text_of(own.text.view_of(), own.name)) { number = 1 }
+                }
+                if comma { out.byte(',') }
+                t.write_root_key(nested, number, mut out)
+                t.run(c, nested, mut out)?
+            },
         }
     }
+}
+
+@inline(always)
+fn text_of(text: [u8], s: Span) -> [u8] { text[s.from.to_u64()..(s.from + s.len).to_u64()] }
+
+/// The name of an instance's root as a JSON key, with `number` after it unless that is 0.
+fn Renderer.write_root_key(t: Renderer, x: Instance, number: u64, mut out: Out) {
+    let name = t.store.programs[x.program.to_u64()].name
+    out.byte('"')
+    out.literal(t.store.programs[x.program.to_u64()].text.padded(), name.from.to_u64(), name.len.to_u64())
+    if number != 0 {
+        out.byte('_')
+        out.uint(number)
+    }
+    out.bytes(b"\":")
+}
+
+/// Writes a value of a record as JSON.
+@inline
+fn Renderer.write_json_slot(mut t: Renderer, c: Chunk, s: Slot, mut out: Out) {
+    if is_bare_in_json(s.ty) { return t.write_slot(c, s, .Json, mut out) }
+    out.byte('"')
+    t.write_slot(c, s, .Json, mut out)
+    out.byte('"')
+}
+
+/// The items of an array of text: just the one, or a JSON array of several.
+fn Chunk.write_json_array(c: Chunk, v: Value, mut out: Out) {
+    let end = (v.off + v.len).to_u64()
+    let at = v.off.to_u64()
+    let several = false
+    while c.next_item(v, mut at) is .Some(item) {
+        if several {
+            out.byte(',')
+        } else if at < end {
+            several = true
+            out.byte('[')
+        }
+        out.byte('"')
+        out.value(c, item, .Json)
+        out.byte('"')
+    }
+    if several { out.byte(']') }
 }
 
 /// The payload comes next, after `steps` steps: a plan covers what is before it.
@@ -427,9 +533,9 @@ fn Renderer.end_recording(mut t: Renderer, steps: u64, out: Out) {
     }
 }
 
-/// Writes the elements of a BinXML value.
-fn Renderer.run_xml_value(mut t: Renderer, c: Chunk, s: Slot, indent: u16, mut out: Out) fails { Damage } {
-    if s.nested != NO_SLOT { return t.run_xml(c, t.nested[s.nested.to_u64()], mut out)? }
+/// Writes the elements of a BinXML value, as XML.
+fn Renderer.run_elements(mut t: Renderer, c: Chunk, s: Slot, indent: u16, mut out: Out) fails { Damage } {
+    if s.nested != NO_SLOT { return t.run(c, t.nested[s.nested.to_u64()], mut out)? }
     let list = t.reader.read_fragment(c, s.off.to_u64(), s.len.to_u64())?
     let at = list.first
     while at != NONE {

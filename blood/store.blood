@@ -48,7 +48,7 @@ struct Known {
 pub struct Store {
     pub programs: Vec<Program>,
     priv json: bool,
-    priv seed: u64,
+    pub seed: u64,
     priv bodies: Vec<Body>,
     priv entries: Vec<Entry>,
     priv heads: [u32; 256],
@@ -186,7 +186,7 @@ fn Store.compile(mut s: Store, mut r: Reader, c: Chunk, definition: u32, indent:
     let template = try { r.definition(c, definition)? } catch { Damage { .. } => return NONE }
     if template.has_array { return NONE }
     let made = if s.json {
-        Option<Program>.None
+        r.compile_json(c, template.root, root, s.seed)
     } else {
         r.compile_xml(c, template.root, indent, root)
     }

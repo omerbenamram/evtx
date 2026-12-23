@@ -1,0 +1,552 @@
+namespace evtx
+
+/// What an element or an attribute has in it.
+@derive(Copy)
+struct Contents {
+    nodes: u64 = 0,
+    elements: u64 = 0,
+    holes: u64 = 0,
+    /// The nodes with text, and the last of them.
+    texts: u64 = 0,
+    text: u32 = NONE,
+}
+
+/// The node with text, if there are no other nodes.
+fn Contents.only(k: Contents) -> u32 { if k.nodes == 1 { k.text } else { NONE } }
+
+fn Reader.contents(r: Reader, c: Chunk, list: List) -> Contents {
+    let k = Contents {}
+    let at = list.first
+    while at != NONE {
+        let n = r.forest.node(at)
+        k.nodes = k.nodes + 1
+        if n.kind == .Element {
+            k.elements = k.elements + 1
+        } else if n.kind == .Hole {
+            k.holes = k.holes + 1
+        } else if c.has_text(n) {
+            k.texts = k.texts + 1
+            k.text = at
+        }
+        at = n.next
+    }
+    k
+}
+
+fn Reader.list_has_text(r: Reader, c: Chunk, list: List) -> bool {
+    let at = list.first
+    while at != NONE {
+        let n = r.forest.node(at)
+        if c.has_text(n) { return true }
+        at = n.next
+    }
+    false
+}
+
+/// Whether some attribute besides the one named `but` has text.
+fn Reader.attrs_have_text(r: Reader, c: Chunk, e: Element, but: [u8]) -> bool {
+    let at = e.attrs.first
+    while at != NONE {
+        let a = r.forest.attr(at)
+        if r.list_has_text(c, a.value) && !r.names.is(a.name, but) { return true }
+        at = a.next
+    }
+    false
+}
+
+/// Whether the element is one whose `Data` children are members under their own names.
+fn is_container(name: [u8]) -> bool { std.bytes.eq(name, b"EventData") || std.bytes.eq(name, b"UserData") }
+
+/// Compiles a template to the JSON value of its root, or for `root` to a record's whole object.
+/// `.None` when it has a shape that no program covers.
+pub fn Reader.compile_json(r: Reader, c: Chunk, template: u32, root: bool, seed: u64) -> Option<Program> {
+    let w = Writer.new(move Out.with_capacity(1024), true, seed)
+    let e = r.forest.element(template)
+    w.text.bytes(r.names.of(e.name))
+    let name = w.take_run()
+    if root { w.json_root_key(r, e) }
+    try { w.json_value(r, c, e, JsonStyle { container: is_container(r.names.of(e.name)) })? } catch {
+        Damage { .. } => return .None,
+    }
+    if root { w.text.byte('}') }
+    w.finish(name)
+}
+
+/// Appends a record's tree to `out` as JSON.
+pub fn Reader.write_json(r: Reader, c: Chunk, element: u32, seed: u64, mut out: Out) fails { Damage } {
+    let w = Writer.new(move std.mem.replace(mut out, Out.empty()), false, seed)
+    defer out = std.mem.replace(mut w.text, Out.empty())
+    let e = r.forest.element(element)
+    w.visit()?
+    w.json_root_key(r, e)
+    w.json_value(r, c, e, JsonStyle {})?
+    w.text.byte('}')
+    w.check()?
+}
+
+fn Writer.json_root_key(mut w: Writer, r: Reader, e: Element) {
+    w.text.bytes(b"{\"")
+    w.text.bytes(r.names.of(e.name))
+    w.text.bytes(b"\":")
+}
+
+/// How the value of an element is written.
+@derive(Copy)
+struct JsonStyle {
+    container: bool = false,
+    /// For a `Data` in a container: its attributes aren't written, and `""` stands for no text.
+    data: bool = false,
+}
+
+/// The value of an element with nothing to write.
+fn JsonStyle.empty(s: JsonStyle) -> [u8] { if s.data { b"\"\"" } else { b"null" } }
+
+/// The value of an element, after its key.
+fn Writer.json_value(mut w: Writer, r: Reader, c: Chunk, e: Element, style: JsonStyle) fails { Damage } {
+    let k = r.contents(c, e.children)
+    let attrs_text = !style.data && r.attrs_have_text(c, e, b"")
+    let attrs_hole = w.compiles && r.forest.has_attr_hole(e)
+    if k.holes != 0 || attrs_hole {
+        if !w.compiles { fail Damage { fault: .BadStructure, at: 0 } }
+        if k.nodes == k.holes && k.nodes <= 1 {
+            let slot = if k.holes == 0 { NO_SLOT } else { r.forest.node(e.children.first).a.to_u16() }
+            if attrs_hole || attrs_text { return w.json_object_step(r, c, e, slot)? }
+            // An element that comes for this would be a member of a container by its own rules.
+            if style.container { fail Damage { fault: .NotCompiled, at: 0 } }
+            let before = w.take_run()
+            w.text.bytes(style.empty())
+            let empty = w.take_run()
+            w.places.push(Place { slot, indent: 0 })
+            w.ops.push(.Leaf { slot, dependent: false, before, empty })
+            return
+        }
+        // With text the shape depends on what goes in the holes.
+        if attrs_hole || k.elements == 0 || k.texts != 0 { fail Damage { fault: .NotCompiled, at: 0 } }
+    }
+    if k.elements == 0 && !attrs_text {
+        if k.texts == 0 { w.text.bytes(style.empty()) } else { w.json_text_value(r, c, e.children, k.only())? }
+        return
+    }
+    w.json_object(r, c, e, k, style, attrs_text)?
+}
+
+/// The text of a list as a JSON value. `only` is the node that is all of it, or `NONE`: the value
+/// is a number or a boolean when that has such a type.
+fn Writer.json_text_value(mut w: Writer, r: Reader, c: Chunk, list: List, only: u32) fails { Damage } {
+    if only != NONE {
+        let n = r.forest.node(only)
+        if n.kind == .Value && is_bare_in_json(n.ty) { return w.text.value(c, n.value(), .Json) }
+    }
+    w.text.byte('"')
+    w.json_text(r, c, list)?
+    w.text.byte('"')
+}
+
+/// The text of a list, without quotes. Leaves elements out.
+fn Writer.json_text(mut w: Writer, r: Reader, c: Chunk, list: List) fails { Damage } {
+    let at = list.first
+    while at != NONE {
+        let n = r.forest.node(at)
+        w.check()?
+        match n.kind {
+            .Value => w.text.value(c, n.value(), .Json),
+            .CData => w.text.utf16(c.data, n.a.to_u64(), (n.b >> 1).to_u64(), .Json),
+            .CharRef => w.text.unit(n.a.to_u16(), .Json),
+            .EntityRef => w.json_entity(r.names.of(n.a)),
+            .Element | .Target | .TargetData | .Hole => {},
+        }
+        at = n.next
+    }
+}
+
+fn Writer.json_entity(mut w: Writer, name: [u8]) {
+    if std.bytes.eq(name, b"amp") { return w.text.byte('&') }
+    if std.bytes.eq(name, b"lt") { return w.text.byte('<') }
+    if std.bytes.eq(name, b"gt") { return w.text.byte('>') }
+    if std.bytes.eq(name, b"apos") { return w.text.byte('\'') }
+    if std.bytes.eq(name, b"quot") { return w.text.bytes(b"\\\"") }
+    w.text.byte('&')
+    w.text.bytes(name)
+    w.text.byte(';')
+}
+
+/// An attribute's member, up to its value.
+fn Writer.json_attr_key(mut w: Writer, r: Reader, a: Attr) {
+    w.text.byte('"')
+    w.text.bytes(r.names.of(a.name))
+    w.text.bytes(b"\":")
+}
+
+/// `"#attributes":{…}`, with the attributes that have text.
+fn Writer.json_attrs(mut w: Writer, r: Reader, c: Chunk, e: Element) fails { Damage } {
+    w.text.bytes(b"\"#attributes\":{")
+    let at = e.attrs.first
+    while at != NONE {
+        let a = r.forest.attr(at)
+        at = a.next
+        let k = r.contents(c, a.value)
+        if k.elements != 0 { fail Damage { fault: .BadStructure, at: 0 } }
+        if k.texts == 0 { continue }
+        w.check()?
+        if w.text.last() != '{' { w.text.byte(',') }
+        w.json_attr_key(r, a)
+        w.json_text_value(r, c, a.value, k.only())?
+    }
+    w.text.byte('}')
+}
+
+/// The step for an element with holes in its attributes, or with attributes and the hole `slot`.
+fn Writer.json_object_step(mut w: Writer, r: Reader, c: Chunk, e: Element, slot: u16) fails { Damage } {
+    w.end_run()
+    let from = w.attrs.len()
+    let at = e.attrs.first
+    while at != NONE {
+        let a = r.forest.attr(at)
+        at = a.next
+        let k = r.contents(c, a.value)
+        if k.holes == 0 {
+            if k.elements != 0 { fail Damage { fault: .BadStructure, at: 0 } }
+            if k.texts == 0 { continue }
+            w.json_attr_key(r, a)
+            w.json_text_value(r, c, a.value, k.only())?
+            let text = w.take_run()
+            w.attrs.push(AttrPart { text })
+            continue
+        }
+        if k.nodes != 1 { fail Damage { fault: .NotCompiled, at: 0 } }
+        w.json_attr_key(r, a)
+        let text = w.take_run()
+        let own = r.forest.node(a.value.first).a.to_u16()
+        w.constraints.push(Constraint { slot: own, element: false })
+        w.attrs.push(AttrPart { text, slot: own })
+    }
+    if slot != NO_SLOT { w.constraints.push(Constraint { slot, element: false }) }
+    let attrs = Span { from: from.to_u32(), len: (w.attrs.len() - from).to_u32() }
+    w.ops.push(.Object { attrs, content: slot })
+}
+
+/// What the members of an object so far say about the next one's comma.
+@derive(Copy)
+struct Members {
+    /// Whether one is always written.
+    certain: bool = false,
+    /// Whether one may be left out.
+    possible: bool = false,
+}
+
+/// How a container writes its `Data` children.
+@derive(Copy, Eq)
+enum DataForm {
+    /// As any other element: this isn't a container.
+    Element,
+    /// As members under their names, since one of them has a name.
+    Named,
+    /// As one member for them all.
+    Positional,
+}
+
+/// An element's object: its attributes, its text and its children.
+fn Writer.json_object(mut w: Writer, r: Reader, c: Chunk, e: Element, k: Contents, style: JsonStyle, attrs_text: bool) fails { Damage } {
+    if w.depth >= MAX_DEPTH && k.elements != 0 { fail Damage { fault: .NestedTooDeeply, at: 0 } }
+    w.depth = w.depth + 1
+    // When all its members are left out, and it has no attributes, the element is empty.
+    let guard: Option<u64> = .None
+    if w.compiles && all_depend(r.forest, e)? && !attrs_text { guard = .Some(w.open_guard()) }
+    let keys = w.open_keys()
+    let form = if style.container { w.data_form(r, c, e)? } else { DataForm.Element }
+    w.text.byte('{')
+    let members = Members {}
+    if attrs_text {
+        w.json_attrs(r, c, e)?
+        members.certain = true
+        if form == .Named { w.reserve_key(mut keys, b"#attributes") }
+    }
+    if k.texts != 0 {
+        w.json_comma(mut members, false)
+        w.text.bytes(b"\"#text\":")
+        if form == .Named { w.reserve_key(mut keys, b"#text") }
+        w.json_text_value(r, c, e.children, if k.texts == 1 { k.text } else { NONE })?
+    }
+
+    let positional = false
+    let hole = false
+    // The `Data` that the array of the last one has.
+    let skip = 0u64
+    let at = e.children.first
+    while at != NONE {
+        let n = r.forest.node(at)
+        at = n.next
+        if n.kind == .Hole {
+            if hole { fail Damage { fault: .NotCompiled, at: 0 } }
+            hole = true
+            w.json_member_step(r, e, n.a.to_u16(), members, form)?
+            continue
+        }
+        if n.kind != .Element { continue }
+        w.visit()?
+        // The comma of a member after a hole's would depend on the hole.
+        if hole { fail Damage { fault: .NotCompiled, at: 0 } }
+        if skip != 0 {
+            skip = skip - 1
+            continue
+        }
+        let child = r.forest.element(n.a)
+        // The `Data` that this loop passes over have none, or [[data_form]] would have failed.
+        let guard = w.open_member(child)
+        if form != .Element && r.names.is(child.name, b"Data") {
+            if form == .Positional {
+                if positional { continue }
+                positional = true
+                w.json_comma(mut members, guard is .Some(_))
+                w.json_positional(r, c, e)?
+                w.close_member(guard, child)
+                continue
+            }
+            let name = r.data_name(c, child)
+            if name.first != NONE && !r.attrs_have_text(c, child, b"Name") {
+                w.json_comma(mut members, false)
+                w.text.byte('"')
+                let from = w.text.len()
+                w.json_text(r, c, name)?
+                let _ = w.number_key(mut keys, from)
+                w.text.bytes(b"\":")
+                let run = r.data_run(c, name, at)
+                if run != 0 && w.compiles { fail Damage { fault: .NotCompiled, at: 0 } }
+                skip = run
+                if run == 0 {
+                    w.json_value(r, c, child, JsonStyle { data: true })?
+                } else {
+                    w.json_data_array(r, c, n, run + 1)?
+                }
+                continue
+            }
+            // A `Data` that has nothing at all is left out.
+            let inside = r.contents(c, child.children)
+            if name.first == NONE && inside.elements == 0 && inside.texts == 0 && inside.holes == 0 && !r.attrs_have_text(c, child, b"") { continue }
+        }
+
+        w.json_comma(mut members, guard is .Some(_))
+        w.text.byte('"')
+        let from = w.text.len()
+        let name = r.names.of(child.name)
+        w.text.bytes(name)
+        let number = w.number_key(mut keys, from)
+        // Leaving a member out mustn't change another's number.
+        if w.compiles && number != 0 && members.possible { fail Damage { fault: .NotCompiled, at: 0 } }
+        w.text.bytes(b"\":")
+        w.json_value(r, c, child, JsonStyle { container: is_container(name) })?
+        w.close_member(guard, child)
+    }
+    w.text.byte('}')
+    w.close_keys(keys)
+    w.depth = w.depth - 1
+    if guard is .Some(at_guard) {
+        w.end_run()
+        w.text.bytes(style.empty())
+        let empty = w.take_run()
+        w.close_left_out(r.forest, e, at_guard, empty)
+    }
+}
+
+/// Opens the guard of a member whose element depends on a value.
+fn Writer.open_member(mut w: Writer, child: Element) -> Option<u64> {
+    if !w.compiles || child.dependency == NONE { .None } else { .Some(w.open_guard()) }
+}
+
+fn Writer.close_member(mut w: Writer, guard: Option<u64>, child: Element) {
+    if guard is .Some(at) { w.close_depends(at, child.dependency.to_u16()) }
+}
+
+/// The comma before a member. `dependent`: whether this one may be left out.
+fn Writer.json_comma(mut w: Writer, mut members: Members, dependent: bool) {
+    if members.certain {
+        w.text.byte(',')
+    } else if members.possible {
+        w.end_run()
+        w.ops.push(.Comma)
+    }
+    if dependent { members.possible = true } else { members.certain = true }
+}
+
+fn Writer.reserve_key(mut w: Writer, mut keys: Keys, key: [u8]) {
+    let from = w.text.len()
+    w.text.bytes(key)
+    let _ = w.number_key(mut keys, from)
+    w.text.truncate(from)
+}
+
+/// How a container writes its `Data` children. Fails for a template whose values decide it.
+fn Writer.data_form(w: Writer, r: Reader, c: Chunk, e: Element) -> DataForm fails { Damage } {
+    let not_compiled = Damage { fault: .NotCompiled, at: 0 }
+    let named = false
+    let count = 0u64
+    let dependent = false
+    let at = e.children.first
+    while at != NONE {
+        let n = r.forest.node(at)
+        at = n.next
+        if n.kind != .Element { continue }
+        let child = r.forest.element(n.a)
+        if !r.names.is(child.name, b"Data") { continue }
+        count = count + 1
+        if child.dependency != NONE { dependent = true }
+        let a = child.attrs.first
+        while a != NONE {
+            let attr = r.forest.attr(a)
+            if w.compiles && r.forest.has_hole(attr.value) { fail not_compiled }
+            if r.names.is(attr.name, b"Name") && r.list_has_text(c, attr.value) { named = true }
+            a = attr.next
+        }
+        if named && !w.compiles { break }
+    }
+    // Leaving one of them out could change the form, or the array of them all.
+    if w.compiles && dependent && (named || count > 1) { fail not_compiled }
+    if named { .Named } else { .Positional }
+}
+
+/// The text of a `Data`'s `Name`, or an empty list when that has no text.
+fn Reader.data_name(r: Reader, c: Chunk, e: Element) -> List {
+    let at = e.attrs.first
+    while at != NONE {
+        let a = r.forest.attr(at)
+        if r.names.is(a.name, b"Name") {
+            return if r.list_has_text(c, a.value) { a.value } else { List {} }
+        }
+        at = a.next
+    }
+    List {}
+}
+
+/// How many of the elements from node `at` on are `Data` with the name `name`. An array makes one
+/// for each of its items.
+fn Reader.data_run(r: Reader, c: Chunk, name: List, at: u32) -> u64 {
+    let run = 0u64
+    let next = at
+    while next != NONE {
+        let n = r.forest.node(next)
+        next = n.next
+        if n.kind != .Element { continue }
+        let e = r.forest.element(n.a)
+        if !r.names.is(e.name, b"Data") || !r.same_text(c, r.data_name(c, e), name) || r.attrs_have_text(c, e, b"Name") { break }
+        run = run + 1
+    }
+    run
+}
+
+/// Whether two lists of text have the same nodes.
+fn Reader.same_text(r: Reader, c: Chunk, a: List, b: List) -> bool {
+    let x = a.first
+    let y = b.first
+    while x != NONE && y != NONE {
+        if x == y { return true }
+        let m = r.forest.node(x)
+        let n = r.forest.node(y)
+        if m.kind != n.kind || m.ty != n.ty || m.literal != n.literal { return false }
+        match m.kind {
+            .Value | .CData | .TargetData => {
+                let i = m.a.to_u64()
+                let j = n.a.to_u64()
+                if !std.bytes.eq(c.data[i..i + m.b.to_u64()], c.data[j..j + n.b.to_u64()]) { return false }
+            },
+            .EntityRef | .Target => if !std.bytes.eq(r.names.of(m.a), r.names.of(n.a)) { return false },
+            _ => if m.a != n.a { return false },
+        }
+        x = m.next
+        y = n.next
+    }
+    x == y
+}
+
+/// The values of `count` `Data` elements from node `first` on, in an array.
+fn Writer.json_data_array(mut w: Writer, r: Reader, c: Chunk, first: Node, count: u64) fails { Damage } {
+    let left = count
+    let n = first
+    w.text.byte('[')
+    loop {
+        if n.kind == .Element {
+            w.check()?
+            w.json_value(r, c, r.forest.element(n.a), JsonStyle { data: true })?
+            left = left - 1
+            if left == 0 { break }
+            w.text.byte(',')
+        }
+        n = r.forest.node(n.next)
+    }
+    w.text.byte(']')
+}
+
+/// The member for all of a container's `Data`, when none has a name.
+fn Writer.json_positional(mut w: Writer, r: Reader, c: Chunk, e: Element) fails { Damage } {
+    w.text.bytes(b"\"Data\":{\"#text\":")
+    let count = 0u64
+    let last = NONE
+    let at = e.children.first
+    while at != NONE {
+        let n = r.forest.node(at)
+        if n.kind == .Element && r.names.is(r.forest.element(n.a).name, b"Data") {
+            count = count + 1
+            last = n.a
+        }
+        at = n.next
+    }
+    if count == 1 {
+        let steps = w.ops.len()
+        w.json_value(r, c, r.forest.element(last), JsonStyle { data: true })?
+        // The one value can be an array of text, which is written as one.
+        if w.ops.len() == steps + 1 && w.ops[steps] is .Leaf { slot, .. } { w.repeats.push(slot) }
+    } else {
+        w.text.byte('[')
+        at = e.children.first
+        while at != NONE {
+            let n = r.forest.node(at)
+            at = n.next
+            if n.kind != .Element { continue }
+            let child = r.forest.element(n.a)
+            if !r.names.is(child.name, b"Data") { continue }
+            w.check()?
+            w.json_value(r, c, child, JsonStyle { data: true })?
+            count = count - 1
+            if count != 0 { w.text.byte(',') }
+        }
+        w.text.byte(']')
+    }
+    w.text.byte('}')
+}
+
+/// The step for a hole among an object's members, where an element may come.
+fn Writer.json_member_step(mut w: Writer, r: Reader, e: Element, slot: u16, members: Members, form: DataForm) fails { Damage } {
+    let not_compiled = Damage { fault: .NotCompiled, at: 0 }
+    // Its comma and its key's number are decided here. So no member before it may be left out, and
+    // no key may be one that its name could get.
+    if members.possible || form == .Named { fail not_compiled }
+    w.end_run()
+    let from = w.names.len()
+    let at = e.children.first
+    while at != NONE {
+        let n = r.forest.node(at)
+        at = n.next
+        if n.kind != .Element { continue }
+        let name = r.names.of(r.forest.element(n.a).name)
+        if ends_in_number(name) { fail not_compiled }
+        for i in from..w.names.len() {
+            let other = w.names[i]
+            if std.bytes.eq(w.text.view_of()[other.from.to_u64()..(other.from + other.len).to_u64()], name) { fail not_compiled }
+        }
+        // A container's `Data` have one member, whose key no number is added to.
+        if form == .Positional && std.bytes.eq(name, b"Data") { continue }
+        w.text.bytes(name)
+        let span = w.take_run()
+        w.names.push(span)
+    }
+    let names = Span { from: from.to_u32(), len: (w.names.len() - from).to_u32() }
+    w.constraints.push(Constraint { slot, element: true })
+    w.places.push(Place { slot, indent: 0 })
+    w.ops.push(.Member { slot, names, comma: members.certain })
+}
+
+/// Whether a name ends as a numbered key does, in `_` and digits.
+fn ends_in_number(name: [u8]) -> bool {
+    let i = name.len
+    while i > 0 && name[i - 1] >= '0' && name[i - 1] <= '9' { i = i - 1 }
+    i < name.len && i > 0 && name[i - 1] == '_'
+}

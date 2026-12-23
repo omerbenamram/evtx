@@ -176,6 +176,14 @@ pub fn Out.utf16(mut o: Out, data: [u8], from: u64, units: u64, mode: Escape) {
 
 const HEX_UPPER: [u8; 16] = b"0123456789ABCDEF"
 
+/// Appends one UTF-16 code unit, as [[Out.utf16]] does.
+pub fn Out.unit(mut o: Out, unit: u16, mode: Escape) {
+    let data = [0u8; 64]
+    data[0] = unit.to_u8()
+    data[1] = (unit >> 8).to_u8()
+    o.utf16(data, 0, 1, mode)
+}
+
 /// Writes the code unit at `data[i]`, which a plain store can't, and the second half of its
 /// surrogate pair. Returns how many of the `left` units it took.
 @inline(never)

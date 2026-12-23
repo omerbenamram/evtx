@@ -32,6 +32,8 @@ pub struct Node {
     pub ty: u8 = 0,
     /// Whether an empty value of this hole is left out.
     pub optional: bool = false,
+    /// Whether this text stood in the BinXML itself, and not in a value of a template instance.
+    pub literal: bool = false,
     pub a: u32,
     pub b: u32 = 0,
     /// The node after it, or `NONE`.

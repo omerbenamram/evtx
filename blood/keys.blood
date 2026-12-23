@@ -1,0 +1,90 @@
+namespace evtx
+
+/// A key that a JSON object has.
+@derive(Copy)
+pub struct Key {
+    hash: u64,
+    /// The next number for a member whose name is this key.
+    number: u32,
+}
+
+/// How many keys are searched one after another. An object with more has an index.
+const MAX_LISTED: u64 = 16
+
+/// The keys of one JSON object, so that no two of its members have the same one.
+///
+/// A name that repeats is numbered: `D`, `D_1`, `D_2`. A numbered key can be a name too, so a name
+/// takes its next number until its key is new. The keys are at the end of `Writer.keys`, where an
+/// object within this one adds its own and then removes them.
+pub struct Keys {
+    from: u64,
+    /// Numbers of keys, by their hashes: a table with a power of two of places, or none.
+    index: Vec<u32>,
+}
+
+pub fn Writer.open_keys(w: Writer) -> Keys { Keys { from: w.keys.len(), index: [] } }
+
+pub fn Writer.close_keys(mut w: Writer, keys: Keys) { w.keys.truncate(keys.from) }
+
+fn Writer.find_key(w: Writer, keys: Keys, hash: u64) -> u64 {
+    if keys.index.len() == 0 {
+        let i = keys.from
+        while i < w.keys.len() && w.keys[i].hash != hash { i = i + 1 }
+        return i
+    }
+    let mask = keys.index.len() - 1
+    let at = hash & mask
+    loop {
+        let i = keys.index[at]
+        if i == NONE { return w.keys.len() }
+        if w.keys[i.to_u64()].hash == hash { return i.to_u64() }
+        at = (at + 1) & mask
+    }
+}
+
+fn Writer.add_key(mut w: Writer, mut keys: Keys, k: Key) {
+    w.keys.push(k)
+    let count = w.keys.len() - keys.from
+    if count <= MAX_LISTED { return }
+    let from = w.keys.len() - 1
+    if count * 2 > keys.index.len() {
+        keys.index = Vec.filled(if keys.index.len() == 0 { 64u64 } else { keys.index.len() * 2 }, NONE)
+        from = keys.from
+    }
+    let mask = keys.index.len() - 1
+    for i in from..w.keys.len() {
+        let at = w.keys[i].hash & mask
+        while keys.index[at] != NONE { at = (at + 1) & mask }
+        keys.index[at] = i.to_u32()
+    }
+}
+
+/// The text from `from` on is a name. Makes it a key that the object doesn't have yet, by adding a
+/// number to it, and returns that number, or 0 for none.
+pub fn Writer.number_key(mut w: Writer, mut keys: Keys, from: u64) -> u32 {
+    let hash = w.hash_from(from)
+    let i = w.find_key(keys, hash)
+    if i == w.keys.len() {
+        w.add_key(mut keys, Key { hash, number: 1 })
+        return 0
+    }
+    let end = w.text.len()
+    loop {
+        let number = w.keys[i].number
+        w.keys[i].number = number + 1
+        // The name itself was a key made from another name.
+        if number == 0 { continue }
+        w.text.truncate(end)
+        w.text.byte('_')
+        w.text.uint(number.to_u64())
+        let made = w.hash_from(from)
+        if w.find_key(keys, made) == w.keys.len() {
+            w.add_key(mut keys, Key { hash: made, number: 0 })
+            return number
+        }
+    }
+}
+
+fn Writer.hash_from(w: Writer, from: u64) -> u64 {
+    std.hash.xxh64(w.text.view_of()[from..w.text.len()], w.seed)
+}
