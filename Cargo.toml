@@ -83,6 +83,15 @@ assert_cmd = "2.1.1"
 env_logger = { version = "0.11.0", default-features = false }
 roxmltree = "0.21"
 
+# Debug info for backtraces with file and line, and none for dependencies. Full debug info costs
+# a sixth of a clean build and twice the disk. A debugger needs it to show variables: build
+# with `CARGO_PROFILE_DEV_DEBUG=full`.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 opt-level = 3
 codegen-units = 1

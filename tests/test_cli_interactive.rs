@@ -1,6 +1,7 @@
-/// The interactive tests are in a separate file,
-/// since they use `rexpect`, which internally uses quirky fork semantics to open a pty.
-/// They will fail if tried to be executed concurrently any other CLI test.
+//! The interactive tests have a program of their own, since they use `rexpect`, which forks to open
+//! a pty. They fail when another CLI test runs at the same time.
+
+#[path = "suite/fixtures.rs"]
 mod fixtures;
 
 #[cfg(target_os = "windows")]
