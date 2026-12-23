@@ -1,0 +1,202 @@
+namespace evtx
+
+/// The most bytes of compiled programs that a [[Store]] keeps. It starts over at the next chunk
+/// after that.
+const MAX_STORED: u64 = 64 << 20
+/// The most bytes that one chunk's templates may compile to. A crafted chunk can define thousands
+/// that overlap.
+const MAX_CHUNK_PROGRAMS: u64 = 16 << 20
+const BUCKETS: u64 = 256
+
+/// A template's body, as the chunks that hold it have it.
+struct Body {
+    hash: u64,
+    /// The definition from its GUID on, with the BinXML after it.
+    bytes: Vec<u8>,
+    /// Where the BinXML was in the chunk that it was first read in.
+    at: u64,
+    /// Whether it refers to a name inside itself, which ties it to that place.
+    has_inside: bool,
+    /// The offsets of the names that it refers to outside itself.
+    names: Vec<u32>,
+    /// Whether other chunks can use its programs. They can't when it has BinXML in a value, whose
+    /// names and templates this doesn't follow, or doesn't end where it says.
+    shared: bool,
+}
+
+/// A program, or the fact that there is none, for a body, the names it refers to and a place.
+struct Entry {
+    hash: u64,
+    key: Vec<u8>,
+    program: u32,
+}
+
+/// A template definition that the chunk has used for a place in the output.
+@derive(Copy)
+struct Known {
+    definition: u32,
+    indent: u16,
+    root: bool,
+    program: u32,
+    next: u32,
+}
+
+/// The compiled programs of a file's templates.
+///
+/// Nearly every chunk defines the same templates again, so programs are found by the definition's
+/// bytes and the names that it refers to, and compiled once.
+pub struct Store {
+    pub programs: Vec<Program>,
+    priv json: bool,
+    priv seed: u64,
+    priv bodies: Vec<Body>,
+    priv entries: Vec<Entry>,
+    priv heads: [u32; 256],
+    priv known: Vec<Known>,
+    priv key: std.bytes.Bytes,
+    priv stored: u64,
+    priv chunk_room: u64,
+}
+
+pub fn Store.new(json: bool, seed: u64) -> Store {
+    Store {
+        programs: [], json, seed, bodies: [], entries: [], heads: [NONE; 256], known: [], key: std.bytes.Bytes.new(),
+        stored: 0, chunk_room: MAX_CHUNK_PROGRAMS,
+    }
+}
+
+/// Starts a new chunk. Returns whether it dropped the programs it had.
+pub fn Store.clear(mut s: Store) -> bool {
+    s.heads = [NONE; 256]
+    s.known.clear()
+    s.chunk_room = MAX_CHUNK_PROGRAMS
+    if s.stored <= MAX_STORED { return false }
+    s.programs.clear()
+    s.bodies.clear()
+    s.entries.clear()
+    s.stored = 0
+    true
+}
+
+/// The number of the program for the template defined at `definition`, or `NONE` when its records
+/// need the tree lane.
+@inline
+pub fn Store.program(mut s: Store, mut r: Reader, c: Chunk, definition: u32, indent: u16, root: bool) -> u32 {
+    let bucket = ((definition >> 3) ^ (definition >> 11)).to_u64() % BUCKETS
+    let at = s.heads[bucket]
+    while at != NONE {
+        let k = s.known[at.to_u64()]
+        if k.definition == definition && k.indent == indent && k.root == root { return k.program }
+        at = k.next
+    }
+    let program = s.find(mut r, c, definition, indent, root)
+    s.known.push(Known { definition, indent, root, program, next: s.heads[bucket] })
+    s.heads[bucket] = s.known.len().to_u32() - 1
+    program
+}
+
+/// [[Store.program]] for a definition that the chunk hasn't used yet.
+@inline(never)
+fn Store.find(mut s: Store, mut r: Reader, c: Chunk, definition: u32, indent: u16, root: bool) -> u32 {
+    let at = definition.to_u64()
+    if at + DEFINITION_HEADER_SIZE > c.len { return NONE }
+    let body = at + DEFINITION_HEADER_SIZE
+    let size = std.bytes.load_u32_le(c.data, at + 20).to_u64()
+    if body + size > c.len { return NONE }
+    let i = s.body(mut r, c, definition, body, size)
+    if i == NONE { return NONE }
+    let shared = s.names_key(c, i, body, size, indent, root)
+    let hash = std.hash.xxh64(s.key.view_of(), s.seed)
+    if shared {
+        for e in s.entries {
+            if e.hash == hash && std.bytes.eq(e.key.view_of(), s.key.view_of()) { return e.program }
+        }
+    }
+    if s.chunk_room == 0 { return NONE }
+    let program = s.compile(mut r, c, definition, indent, root)
+    if shared {
+        let key = s.key.view_of().to_vec()
+        s.stored = s.stored + key.len()
+        s.entries.push(Entry { hash, key: move key, program })
+    }
+    program
+}
+
+/// The number of the body at `body`, or `NONE` when the template can't be read.
+fn Store.body(mut s: Store, mut r: Reader, c: Chunk, definition: u32, body: u64, size: u64) -> u32 {
+    let bytes = c.data[definition.to_u64() + 4..body + size]
+    let hash = std.hash.xxh64(bytes, s.seed)
+    for i in 0..s.bodies.len() {
+        if s.bodies[i].hash == hash && std.bytes.eq(s.bodies[i].bytes.view_of(), bytes) { return i.to_u32() }
+    }
+    let template = try { r.definition(c, definition)? } catch { Damage { .. } => return NONE }
+    let has_inside = false
+    let names: Vec<u32> = []
+    for offset in r.name_offsets(template) {
+        let at = offset.to_u64()
+        if at >= body && at < body + size { has_inside = true }
+        // The body's bytes have the names that lie wholly within them.
+        let (from, n) = name_entry(c, at)
+        if (at < body || from + n > body + size) && !has(names.view_of(), offset) { names.push(offset) }
+    }
+    s.stored = s.stored + bytes.len + names.len() * 4
+    s.bodies.push(Body { hash, bytes: bytes.to_vec(), at: body, has_inside, names: move names, shared: template.shared })
+    s.bodies.len().to_u32() - 1
+}
+
+fn has(list: [u32], x: u32) -> bool {
+    for y in list { if y == x { return true } }
+    false
+}
+
+/// Where the length and text of the name at `offset` are, and how many bytes they take: none when
+/// they aren't in the chunk.
+fn name_entry(c: Chunk, offset: u64) -> (u64, u64) {
+    let from = offset + NAME_LINK_SIZE
+    if from + 2 > c.len { return (from, 0) }
+    let n = 2 + std.bytes.load_u16_le(c.data, from).to_u64() * 2
+    (from, if from + n > c.len { 0 } else { n })
+}
+
+/// Makes `key` for body `i`, found at `body` in this chunk. Returns whether it can be shared.
+fn Store.names_key(mut s: Store, c: Chunk, i: u32, body: u64, size: u64, indent: u16, root: bool) -> bool {
+    let b = s.bodies[i.to_u64()]
+    if !b.shared { return false }
+    if body != b.at {
+        // The same bytes elsewhere read the same unless a name moves into or out of them.
+        if b.has_inside { return false }
+        for offset in b.names {
+            if offset.to_u64() >= body && offset.to_u64() < body + size { return false }
+        }
+    }
+    s.key.clear()
+    s.key.push_u32_le(i)
+    s.key.push_u16_le(indent)
+    s.key.push_byte(if root { 1 } else { 0 })
+    for offset in b.names {
+        let (from, n) = name_entry(c, offset.to_u64())
+        if n == 0 { return false }
+        s.key.push_bytes(c.data[from..from + n])
+    }
+    true
+}
+
+/// Compiles a template and returns the program's number, or `NONE`.
+fn Store.compile(mut s: Store, mut r: Reader, c: Chunk, definition: u32, indent: u16, root: bool) -> u32 {
+    let template = try { r.definition(c, definition)? } catch { Damage { .. } => return NONE }
+    if template.has_array { return NONE }
+    let made = if s.json {
+        Option<Program>.None
+    } else {
+        r.compile_xml(c, template.root, indent, root)
+    }
+    let .Some(program) = move made else {
+        s.chunk_room = s.chunk_room.saturating_sub(4096)
+        return NONE
+    }
+    let size = program.text.len() + program.ops.len() * 48
+    s.stored = s.stored + size
+    s.chunk_room = s.chunk_room.saturating_sub(size)
+    s.programs.push(move program)
+    s.programs.len().to_u32() - 1
+}

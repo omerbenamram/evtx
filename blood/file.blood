@@ -1,0 +1,231 @@
+namespace evtx
+
+const FILE_BLOCK: u64 = 4096
+const RECORD_HEADER_SIZE: u64 = 24
+/// A record's header, with the copy of its size after its BinXML.
+const RECORD_OVERHEAD: u64 = RECORD_HEADER_SIZE + 4
+const RECORD_MAGIC: u32 = 0x2a2a
+/// The first FILETIME after 9999-12-30T22:00 UTC, the last time that a record may have.
+const END_OF_TIME: u64 = (253_402_207_200 + 11_644_473_600) * 10_000_000 + 10_000_000
+
+/// Why a file can't be read at all.
+pub struct Unreadable { why: str }
+
+/// Where the walk over a log's chunks is.
+pub struct Log {
+    /// How many chunks of the full size the file has room for.
+    priv whole_chunks: u64,
+    /// The chunk that has the oldest records, where the walk starts.
+    priv oldest: u64,
+    priv next: u64,
+    priv wrapped: bool,
+}
+
+/// What [[Log.next_chunk]] found.
+@derive(Copy)
+pub enum ChunkRead {
+    /// This many bytes of a chunk with a good header.
+    Chunk { number: u64, len: u64 },
+    /// A chunk that isn't one.
+    Damaged { number: u64 },
+    End,
+}
+
+/// Reads up to `len` bytes at `at` in place of what `into` has, and returns how many there were.
+fn read_full(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    into.clear()
+    let got = 0u64
+    while got < len {
+        let n = std.sys.Fs.read_at(fd, at + got, len - got, mut into)?
+        if n == 0 { break }
+        got = got + n
+    }
+    got
+}
+
+pub fn Log.open(fd: std.os.Fd) -> Log needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Unreadable } {
+    let block = std.bytes.Bytes.new()
+    if read_full(fd, 0, FILE_BLOCK, mut block)? < FILE_BLOCK { fail Unreadable { why: "the file is too short for its header" } }
+    let header = block.view_of()
+    if !std.bytes.eq(header[0..8], b"ElfFile\0") { fail Unreadable { why: "not an EVTX file" } }
+    let stored = std.bytes.load_u32_le(header, 124)
+    let computed = std.hash.crc32(header[0..120])
+    // A flag says that the log doesn't keep checksums.
+    if std.bytes.load_u32_le(header, 120) & 4 == 0 && stored != computed {
+        std.sys.Stdio.eprintln("warning: the file header's CRC32 is invalid (stored ${stored}, computed ${computed}); reading the file anyway")
+    }
+    let block_size = std.bytes.load_u16_le(header, 40).to_u64()
+    let size = std.sys.Fs.stat_fd(fd)?.len
+    if size < block_size { fail Unreadable { why: "the file is too short for its header" } }
+    let log = Log { whole_chunks: (size - block_size) / CHUNK_SIZE, oldest: 0, next: 0, wrapped: false }
+    log.oldest = log.oldest_chunk(fd, mut block)?
+    log.next = log.oldest
+    log
+}
+
+fn chunk_offset(number: u64) -> u64 { FILE_BLOCK + number * CHUNK_SIZE }
+
+/// Whether `d` starts with a chunk's header.
+fn is_chunk(d: [u8]) -> bool { d.len >= CHUNK_HEADER_SIZE && std.bytes.eq(d[0..8], b"ElfChnk\0") }
+
+/// The chunk whose header names the lowest record ID. A full log writes each new chunk over its
+/// oldest one, so this can be anywhere in the file.
+fn Log.oldest_chunk(l: Log, fd: std.os.Fd, mut header: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lowest = 0xffff_ffff_ffff_ffffu64
+    let oldest = 0u64
+    // One more than the whole chunks, for a last chunk that the end of the file cuts off.
+    for number in 0..l.whole_chunks + 1 {
+        if read_full(fd, chunk_offset(number), CHUNK_HEADER_SIZE, mut header)? < CHUNK_HEADER_SIZE { break }
+        let d = header.view_of()
+        if !is_chunk(d) { continue }
+        let first = std.bytes.load_u64_le(d, 24)
+        if first <= std.bytes.load_u64_le(d, 32) && first < lowest {
+            lowest = first
+            oldest = number
+        }
+    }
+    oldest
+}
+
+/// Reads the next chunk into `buffer`, with [[PADDING]] zero bytes after it. Goes from the chunk
+/// with the oldest records to the end of the file, then from the start of the file.
+pub fn Log.next_chunk(mut l: Log, fd: std.os.Fd, mut buffer: std.bytes.Bytes) -> ChunkRead needs { std.sys.Fs } fails { std.sys.IoError } {
+    loop {
+        let end = if l.wrapped { l.oldest } else { l.whole_chunks + 1 }
+        while l.next < end {
+            let number = l.next
+            l.next = number + 1
+            let len = read_full(fd, chunk_offset(number), CHUNK_SIZE, mut buffer)?
+            for _ in 0..PADDING { buffer.push_byte(0) }
+            let d = buffer.view_of()[0..len]
+            if is_chunk(d) { return .Chunk { number, len } }
+            // A dirty file can have chunks of zeros in the middle.
+            if len >= CHUNK_HEADER_SIZE && all_zeros(d) { continue }
+            // Past the last whole chunk is the end of the file, or bytes that aren't a chunk.
+            if number >= l.whole_chunks { break }
+            return .Damaged { number }
+        }
+        if l.wrapped || l.oldest == 0 { return .End }
+        l.wrapped = true
+        l.next = 0
+    }
+}
+
+fn all_zeros(d: [u8]) -> bool {
+    for b in d { if b != 0 { return false } }
+    true
+}
+
+/// The walk over a chunk's records.
+pub struct Records {
+    /// Where the next record starts, unless the walk is over.
+    priv at: u64,
+    priv over: bool,
+    /// Where the chunk's free space starts, as its header says and within its data.
+    priv free: u64,
+    priv end: u64,
+    /// Where the search for a record ends: at the magic of the last one.
+    priv search_end: u64,
+    /// The IDs of the chunk's first and last record. A range that is reversed says nothing.
+    priv first_id: u64,
+    priv last_id: u64,
+}
+
+@derive(Copy)
+pub enum RecordRead {
+    /// A record, and where its BinXML is.
+    Record { id: u64, from: u64, len: u64 },
+    /// A record that can't be read, at `at`.
+    Damaged { at: u64, fault: Fault },
+    End,
+}
+
+pub fn Records.of(c: Chunk) -> Records {
+    let free = std.bytes.load_u32_le(c.data, 48).to_u64()
+    let end = min(free, c.len)
+    Records {
+        at: CHUNK_HEADER_SIZE, over: false, free, end,
+        search_end: min(end, std.bytes.load_u32_le(c.data, 44).to_u64() + 4),
+        first_id: std.bytes.load_u64_le(c.data, 24), last_id: std.bytes.load_u64_le(c.data, 32),
+    }
+}
+
+@inline(always)
+fn min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+/// The size of the record whose header is at `at`. The size may be more than the chunk has.
+@inline
+fn Chunk.record_size(c: Chunk, at: u64) -> u64 fails { Damage } {
+    if at + RECORD_HEADER_SIZE > c.len { fail Damage { fault: .Truncated, at } }
+    if std.bytes.load_u32_le(c.data, at) != RECORD_MAGIC { fail Damage { fault: .BadRecordMagic, at } }
+    if std.bytes.load_u64_le(c.data, at + 16) >= END_OF_TIME { fail Damage { fault: .BadRecordTime, at } }
+    let size = std.bytes.load_u32_le(c.data, at + 4).to_u64()
+    if size < RECORD_OVERHEAD { fail Damage { fault: .BadRecordSize, at } }
+    size
+}
+
+pub fn Records.next(mut r: Records, c: Chunk) -> RecordRead {
+    loop {
+        if r.over { return .End }
+        let at = r.at
+        if at >= r.end {
+            r.over = true
+            // The chunk's data ends where its header says more records are: the end of the file
+            // cut it off between two records.
+            if c.len < CHUNK_SIZE && at < r.free {
+                try { let _ = c.record_size(at)? } catch {
+                    Damage { fault, .. } => if fault != .BadRecordSize { return .Damaged { at, fault } },
+                }
+            }
+            return .End
+        }
+        let fault: Fault = try {
+            let size = c.record_size(at)?
+            if at + size - 4 <= c.len {
+                let id = std.bytes.load_u64_le(c.data, at + 8)
+                r.at = at + size
+                r.over = r.first_id <= r.last_id && id == r.last_id
+                return .Record { id, from: at + RECORD_HEADER_SIZE, len: size - RECORD_OVERHEAD }
+            }
+            .BadRecordSize
+        } catch { Damage { fault, .. } => fault }
+        let blank = r.is_blank(c, at, fault)
+        match r.find(c, at + 1) {
+            .Some(next) => r.at = next,
+            .None => {
+                r.over = true
+                // Zeros where a record should start are where the free space really starts.
+                if blank { return .End }
+            },
+        }
+        return .Damaged { at, fault }
+    }
+}
+
+/// Whether there is no record at `at`: only zeros, or no room for a header.
+fn Records.is_blank(r: Records, c: Chunk, at: u64, fault: Fault) -> bool {
+    match fault {
+        .BadRecordMagic => std.bytes.load_u32_le(c.data, at) == 0,
+        .Truncated => c.len == CHUNK_SIZE || all_zeros(c.data[at..c.len]),
+        _ => false,
+    }
+}
+
+/// The next record from `from` on whose header and copy of its size check out, and whose ID the
+/// chunk's header allows.
+fn Records.find(r: Records, c: Chunk, from: u64) -> Option<u64> {
+    let at = from
+    while at + 4 <= r.search_end {
+        if std.bytes.load_u32_le(c.data, at) == RECORD_MAGIC && r.is_whole(c, at) { return .Some(at) }
+        at = at + 1
+    }
+    .None
+}
+
+fn Records.is_whole(r: Records, c: Chunk, at: u64) -> bool {
+    let size = try { c.record_size(at)? } catch { Damage { .. } => return false }
+    if at + size > r.end { return false }
+    if std.bytes.load_u32_le(c.data, at + size - 4).to_u64() != size { return false }
+    let id = std.bytes.load_u64_le(c.data, at + 8)
+    r.first_id > r.last_id || (id >= r.first_id && id <= r.last_id)
+}

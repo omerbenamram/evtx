@@ -1,0 +1,66 @@
+namespace evtx
+
+/// Entries in a [[TextCache]]. A string uses the entry of its length in code units, modulo this.
+const ENTRIES: u64 = 16
+/// The most bytes of text that an entry keeps, which is enough for most paths and names.
+const MAX_CACHED: u64 = 96
+/// How many misses in a row end the lookups of a chunk. A log whose strings all differ pays for no
+/// more than these.
+const MAX_CACHE_MISSES: u32 = 16
+
+@derive(Copy)
+struct CachedText {
+    off: u32 = 0,
+    bytes: u32 = 0,
+    len: u32 = 0,
+    mode: Escape = .Raw,
+}
+
+/// The text of a chunk's recent UTF-16 strings. Paths and account names repeat from one record to
+/// the next, and copying their text is cheaper than converting them again.
+pub struct TextCache {
+    priv entries: Vec<CachedText>,
+    priv text: Vec<u8>,
+    priv misses: u32,
+}
+
+pub fn TextCache.new() -> TextCache {
+    TextCache {
+        entries: Vec.filled(ENTRIES, CachedText {}),
+        text: Vec.filled(ENTRIES * MAX_CACHED + SLACK, 0u8),
+        misses: 0,
+    }
+}
+
+/// Starts a new chunk, whose offsets the entries of the last one say nothing about.
+pub fn TextCache.clear(mut t: TextCache) {
+    for i in 0..ENTRIES { t.entries[i] = CachedText {} }
+    t.misses = 0
+}
+
+/// Appends the `bytes` bytes of UTF-16 at `off`, up to the first NUL, as [[Out.value]] does.
+@inline
+@overflow(wrap)
+pub fn TextCache.write(mut t: TextCache, c: Chunk, off: u64, bytes: u64, mode: Escape, mut out: Out) {
+    if t.misses >= MAX_CACHE_MISSES || bytes > 2 * MAX_CACHED {
+        out.utf16(c.data, off, units_until_nul(c.data, off, bytes), mode)
+        return
+    }
+    let i = (bytes >> 1) % ENTRIES
+    let e = t.entries[i]
+    let kept = e.off.to_u64()
+    if e.mode == mode && e.bytes.to_u64() == bytes
+        && std.bytes.eq(c.data[kept..kept + bytes], c.data[off..off + bytes]) {
+        t.misses = 0
+        out.literal(t.text.view_of(), i * MAX_CACHED, e.len.to_u64())
+        return
+    }
+    t.misses = t.misses + 1
+    let from = out.len()
+    out.utf16(c.data, off, units_until_nul(c.data, off, bytes), mode)
+    let len = out.len() - from
+    if len <= MAX_CACHED {
+        t.entries[i] = CachedText { off: off.to_u32(), bytes: bytes.to_u32(), len: len.to_u32(), mode }
+        t.text.copy_from_slice(i * MAX_CACHED, out.view_of(), from, len)
+    }
+}

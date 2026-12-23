@@ -1,0 +1,60 @@
+namespace evtx
+
+/// What windows-1252 maps the bytes 0x80 to 0x9f to. The five that it leaves out are the C1
+/// controls of the same number, as browsers have them.
+const CP1252_HIGH: [u16; 32] = [
+    0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f,
+    0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178,
+]
+
+/// Appends `n` bytes of windows-1252 text from `from` on, without its NULs.
+@inline(never)
+pub fn Out.ansi(mut o: Out, d: [u8], from: u64, n: u64, mode: Escape) {
+    for i in from..from + n {
+        let c = d[i]
+        if c == 0 { continue }
+        if c < 0x80 {
+            o.ascii(c, mode)
+        } else if c < 0xa0 {
+            o.scalar(CP1252_HIGH[(c - 0x80).to_u64()].to_u32())
+        } else {
+            o.scalar(c.to_u32())
+        }
+    }
+}
+
+/// Appends one ASCII character. JSON's hex is lowercase here, as the Rust tool's is for ANSI text.
+fn Out.ascii(mut o: Out, c: u8, mode: Escape) {
+    if mode == .Raw {
+        o.byte(c)
+        return
+    }
+    if mode == .Json {
+        match c {
+            '"' => o.bytes(b"\\\""),
+            '\\' => o.bytes(b"\\\\"),
+            '\n' => o.bytes(b"\\n"),
+            '\r' => o.bytes(b"\\r"),
+            '\t' => o.bytes(b"\\t"),
+            8 => o.bytes(b"\\b"),
+            12 => o.bytes(b"\\f"),
+            _ => if c < 0x20 {
+                o.bytes(b"\\u00")
+                o.byte(HEX_LOWER[(c >> 4).to_u64()])
+                o.byte(HEX_LOWER[(c & 15).to_u64()])
+            } else {
+                o.byte(c)
+            },
+        }
+        return
+    }
+    match c {
+        '&' => o.bytes(b"&amp;"),
+        '<' => o.bytes(b"&lt;"),
+        '>' => o.bytes(b"&gt;"),
+        '"' => if mode == .Attr { o.bytes(b"&quot;") } else { o.byte(c) },
+        '\'' => if mode == .Attr { o.bytes(b"&apos;") } else { o.byte(c) },
+        '\t' | '\n' | '\r' => o.byte(c),
+        _ => o.byte(if c < 0x20 { '_' } else { c }),
+    }
+}

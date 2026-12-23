@@ -1,0 +1,2 @@
+# The Blood compiler's store and build cache, which it makes again when it is missing.
+.blood/

@@ -1,0 +1,467 @@
+namespace evtx
+
+/// The value types of BinXML. An array type is its item's type with `ARRAY` set.
+pub const TY_NULL: u8 = 0x00
+pub const TY_UTF16: u8 = 0x01
+pub const TY_ANSI: u8 = 0x02
+pub const TY_I8: u8 = 0x03
+pub const TY_U8: u8 = 0x04
+pub const TY_I16: u8 = 0x05
+pub const TY_U16: u8 = 0x06
+pub const TY_I32: u8 = 0x07
+pub const TY_U32: u8 = 0x08
+pub const TY_I64: u8 = 0x09
+pub const TY_U64: u8 = 0x0a
+pub const TY_F32: u8 = 0x0b
+pub const TY_F64: u8 = 0x0c
+pub const TY_BOOL: u8 = 0x0d
+pub const TY_BINARY: u8 = 0x0e
+pub const TY_GUID: u8 = 0x0f
+pub const TY_SIZE_T: u8 = 0x10
+pub const TY_FILETIME: u8 = 0x11
+pub const TY_SYSTIME: u8 = 0x12
+pub const TY_SID: u8 = 0x13
+pub const TY_HEX32: u8 = 0x14
+pub const TY_HEX64: u8 = 0x15
+pub const TY_BINXML: u8 = 0x21
+pub const TY_UTF16_ARRAY: u8 = 0x81
+pub const ARRAY: u8 = 0x80
+
+/// A value where the file holds it: `len` bytes of the chunk from `off` on, read as `ty`.
+///
+/// Text ends before its first NUL. An array's length is a whole number of items, but for text
+/// arrays, whose last item may lack its NUL.
+@derive(Copy)
+pub struct Value {
+    pub ty: u8,
+    pub off: u32,
+    pub len: u32,
+}
+
+pub const NULL: Value = Value { ty: 0, off: 0, len: 0 }
+
+/// The width of every value of type `ty`, or 0 for one whose width varies.
+const WIDTH: [u8; 256] = widths()
+
+fn widths() -> [u8; 256] {
+    let w: [u8; 256] = [0u8; 256]
+    w[0x03] = 1
+    w[0x04] = 1
+    w[0x05] = 2
+    w[0x06] = 2
+    w[0x07] = 4
+    w[0x08] = 4
+    w[0x09] = 8
+    w[0x0a] = 8
+    w[0x0b] = 4
+    w[0x0c] = 8
+    w[0x0d] = 4
+    w[0x0f] = 16
+    w[0x11] = 8
+    w[0x12] = 16
+    w[0x14] = 4
+    w[0x15] = 8
+    w
+}
+
+@inline(always)
+pub fn width_of(ty: u8) -> u64 { WIDTH[ty.to_u64()].to_u64() }
+
+/// Whether a descriptor may name type `ty`. Some of these types have no reader (see
+/// [[Chunk.value]]).
+@inline
+pub fn is_value_type(ty: u8) -> bool {
+    ty <= 0x15 || ty == 0x20 || ty == 0x21 || ty == 0x23 || (ty >= 0x81 && ty <= 0x95)
+}
+
+/// Reads a value of type `ty` at `at` and moves `at` past what it read.
+///
+/// `size` is what a template instance's descriptor says; a value token has none, and its text and
+/// BinXML carry a length of their own. A type with a fixed width reads that width whatever the
+/// size says: the caller compares.
+pub fn Chunk.value(c: Chunk, mut at: u64, ty: u8, size: Option<u16>) -> Value fails { Damage } {
+    if ty == TY_NULL { return NULL }
+    let width = width_of(ty)
+    if width != 0 {
+        let off = c.take(mut at, width)?
+        return Value { ty, off: off.to_u32(), len: width.to_u32() }
+    }
+    if ty == TY_UTF16 {
+        let bytes = match size {
+            .Some(n) => n.to_u64(),
+            .None => c.u16(mut at)?.to_u64() * 2,
+        }
+        if bytes % 2 != 0 { fail Damage { fault: .BadValueSize, at } }
+        return c.text(c.take(mut at, bytes)?, bytes)
+    }
+    if ty == TY_BINXML {
+        let bytes = match size {
+            .Some(n) => n.to_u64(),
+            .None => c.u16(mut at)?.to_u64(),
+        }
+        let off = c.take(mut at, bytes)?
+        return Value { ty, off: off.to_u32(), len: bytes.to_u32() }
+    }
+    if ty == TY_SID {
+        let from = at
+        c.need(from, 8)?
+        let bytes = 8 + 4 * c.data[from + 1].to_u64()
+        let off = c.take(mut at, bytes)?
+        return Value { ty, off: off.to_u32(), len: bytes.to_u32() }
+    }
+    // The rest has no length of its own.
+    let .Some(n) = size else { fail Damage { fault: .Unsupported, at } }
+    let bytes = n.to_u64()
+    if ty == TY_ANSI || ty == TY_BINARY {
+        let off = c.take(mut at, bytes)?
+        return Value { ty, off: off.to_u32(), len: bytes.to_u32() }
+    }
+    if ty == TY_SIZE_T && (bytes == 4 || bytes == 8) {
+        let off = c.take(mut at, bytes)?
+        return Value { ty: if bytes == 4 { TY_HEX32 } else { TY_HEX64 }, off: off.to_u32(), len: bytes.to_u32() }
+    }
+    if ty & ARRAY == 0 || ty == (ARRAY | TY_BINARY) || ty == (ARRAY | TY_SIZE_T) || !is_value_type(ty) {
+        fail Damage { fault: .Unsupported, at }
+    }
+    c.array(mut at, ty, bytes)?
+}
+
+/// The text of `bytes` bytes from `off` on, up to its first NUL.
+@inline
+pub fn Chunk.text(c: Chunk, off: u64, bytes: u64) -> Value {
+    Value { ty: TY_UTF16, off: off.to_u32(), len: (units_until_nul(c.data, off, bytes) * 2).to_u32() }
+}
+
+/// [[Chunk.value]] for an array type.
+fn Chunk.array(c: Chunk, mut at: u64, ty: u8, bytes: u64) -> Value fails { Damage } {
+    let item = ty & ~ARRAY
+    if item == TY_SID {
+        let from = at
+        while at - from < bytes { let _ = c.value(mut at, TY_SID, .None)? }
+        return Value { ty, off: from.to_u32(), len: (at - from).to_u32() }
+    }
+    let width = width_of(item)
+    if width != 0 && bytes % width != 0 { fail Damage { fault: .BadValueSize, at } }
+    let off = c.take(mut at, bytes)?
+    let len = if item == TY_UTF16 { bytes & ~1u64 } else { bytes }
+    let kept = ty
+    if item == TY_BOOL {
+        // Windows writes bitmasks into some of these. One that isn't 0 or 1 makes them all numbers.
+        let i = 0u64
+        while i < bytes {
+            if std.bytes.load_u32_le(c.data, off + i) > 1 { kept = ARRAY | TY_I32 }
+            i = i + 4
+        }
+    }
+    Value { ty: kept, off: off.to_u32(), len: len.to_u32() }
+}
+
+/// Whether an optional substitution with this value is left out.
+@inline
+pub fn Chunk.is_empty(c: Chunk, v: Value) -> bool {
+    if v.ty == TY_ANSI {
+        // The text is the bytes that aren't NUL.
+        let at = v.off.to_u64()
+        for i in at..at + v.len.to_u64() {
+            if c.data[i] != 0 { return false }
+        }
+        return true
+    }
+    v.len == 0
+}
+
+/// The item of array `v` at `at`, an offset in the chunk, which moves to the next. `.None` at the
+/// array's end. Start from `v.off`.
+pub fn Chunk.next_item(c: Chunk, v: Value, mut at: u64) -> Option<Value> {
+    let end = (v.off + v.len).to_u64()
+    if at >= end { return .None }
+    let ty = v.ty & ~ARRAY
+    let from = at
+    let len = width_of(ty)
+    if len != 0 {
+        at = from + len
+    } else if ty == TY_SID {
+        len = 8 + 4 * c.data[from + 1].to_u64()
+        at = from + len
+    } else if ty == TY_UTF16 {
+        len = units_until_nul(c.data, from, end - from) * 2
+        at = from + len + 2
+    } else {
+        while from + len < end && c.data[from + len] != 0 { len = len + 1 }
+        at = from + len + 1
+    }
+    .Some(Value { ty, off: from.to_u32(), len: len.to_u32() })
+}
+
+/// Whether JSON writes this value without quotes.
+@inline(always)
+pub fn is_bare_in_json(ty: u8) -> bool { (ty >= TY_I8 && ty <= TY_U64) || ty == TY_BOOL }
+
+/// Appends the text of `v`, escaped for `mode`.
+pub fn Out.value(mut o: Out, c: Chunk, v: Value, mode: Escape) {
+    if v.ty & ARRAY != 0 {
+        o.array(c, v, mode)
+        return
+    }
+    let at = v.off.to_u64()
+    let d = c.data
+    match v.ty {
+        0x01 => o.utf16(d, at, (v.len >> 1).to_u64(), mode),
+        0x02 => o.ansi(d, at, v.len.to_u64(), mode),
+        0x03 => o.int(d[at].to_i8().to_i64()),
+        0x04 => o.uint(d[at].to_u64()),
+        0x05 => o.int(std.bytes.load_u16_le(d, at).to_i16().to_i64()),
+        0x06 => o.uint(std.bytes.load_u16_le(d, at).to_u64()),
+        0x07 => o.int(std.bytes.load_u32_le(d, at).to_i32().to_i64()),
+        0x08 => o.uint(std.bytes.load_u32_le(d, at).to_u64()),
+        0x09 => o.int(std.bytes.load_u64_le(d, at).to_i64()),
+        0x0a => o.uint(std.bytes.load_u64_le(d, at)),
+        0x0b => o.f32(std.bytes.load_u32_le(d, at)),
+        0x0c => o.f64(std.bytes.load_u64_le(d, at)),
+        0x0d => match std.bytes.load_u32_le(d, at) {
+            0 => o.bytes(b"false"),
+            1 => o.bytes(b"true"),
+            n => o.int(n.to_i32().to_i64()),
+        },
+        0x0e => o.binary(d, at, v.len.to_u64()),
+        0x0f => o.guid(d, at),
+        0x10 => o.hex(if v.len == 4 { std.bytes.load_u32_le(d, at).to_u64() } else { std.bytes.load_u64_le(d, at) }),
+        0x11 => o.time(filetime_fields(std.bytes.load_u64_le(d, at))),
+        0x12 => o.time(systime_fields(d, at)),
+        0x13 => o.sid(d, at, v.len.to_u64()),
+        0x14 => o.hex(std.bytes.load_u32_le(d, at).to_u64()),
+        0x15 => o.hex(std.bytes.load_u64_le(d, at)),
+        _ => {},
+    }
+}
+
+@cold
+fn Out.array(mut o: Out, c: Chunk, v: Value, mode: Escape) {
+    let at = v.off.to_u64()
+    let first = true
+    while c.next_item(v, mut at) is .Some(item) {
+        if !first { o.byte(',') }
+        first = false
+        o.value(c, item, mode)
+    }
+}
+
+/// `00` to `99`.
+const PAIRS: [u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+@inline(always)
+@overflow(wrap)
+pub fn Out.uint(mut o: Out, n: u64) {
+    if n < 10 { o.byte('0' + n.to_u8()) } else { o.digits(n) }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Out.int(mut o: Out, n: i64) {
+    if n < 0 {
+        o.byte('-')
+        o.uint((0 - n).to_u64())
+    } else {
+        o.uint(n.to_u64())
+    }
+}
+
+/// How many decimal digits `n` has.
+@inline(always)
+fn digit_count(n: u64) -> u64 {
+    let limit = 10u64
+    let count = 1u64
+    while count < 20 && n >= limit {
+        count = count + 1
+        limit = limit.wrapping_mul(10)
+    }
+    count
+}
+
+@inline(never)
+@overflow(wrap)
+fn Out.digits(mut o: Out, n: u64) {
+    o.room(20)
+    let count = digit_count(n)
+    let dst = o.buf.slice_mut(o.at, o.at + count)
+    let i = count
+    let rest = n
+    while i >= 2 {
+        let pair = (rest % 100) * 2
+        rest = rest / 100
+        i = i - 2
+        dst[i] = PAIRS[pair]
+        dst[i + 1] = PAIRS[pair + 1]
+    }
+    if i == 1 { dst[0] = '0' + rest.to_u8() }
+    o.at = o.at + count
+}
+
+const HEX_LOWER: [u8; 16] = b"0123456789abcdef"
+
+/// `n` as `0x` and lowercase hex.
+@overflow(wrap)
+pub fn Out.hex(mut o: Out, n: u64) {
+    o.room(18)
+    let count = if n == 0 { 1u64 } else { (67 - n.leading_zeros()) >> 2 }
+    let dst = o.buf.slice_mut(o.at, o.at + count + 2)
+    dst[0] = '0'
+    dst[1] = 'x'
+    let i = count + 1
+    let rest = n
+    while i >= 2 {
+        dst[i] = HEX_LOWER[rest & 15]
+        rest = rest >> 4
+        i = i - 1
+    }
+    o.at = o.at + count + 2
+}
+
+/// Bytes as uppercase hex.
+@overflow(wrap)
+fn Out.binary(mut o: Out, d: [u8], from: u64, n: u64) {
+    o.room(n * 2)
+    let dst = o.buf.slice_mut(o.at, o.at + n * 2)
+    let src = d[from..from + n]
+    for i in 0..n {
+        let b = src[i].to_u64()
+        dst[i * 2] = HEX_UPPER[b >> 4]
+        dst[i * 2 + 1] = HEX_UPPER[b & 15]
+    }
+    o.at = o.at + n * 2
+}
+
+/// Where each byte of a GUID goes in its text: the first three groups are little-endian.
+const GUID_AT: [u8; 16] = [7, 5, 3, 1, 12, 10, 17, 15, 20, 22, 25, 27, 29, 31, 33, 35]
+
+@overflow(wrap)
+fn Out.guid(mut o: Out, d: [u8], from: u64) {
+    o.room(38)
+    let dst = o.buf.slice_mut(o.at, o.at + 38)
+    let src = d[from..from + 16]
+    dst[0] = '{'
+    dst[9] = '-'
+    dst[14] = '-'
+    dst[19] = '-'
+    dst[24] = '-'
+    dst[37] = '}'
+    for i in 0..16 {
+        let b = src[i].to_u64()
+        let at = GUID_AT[i].to_u64()
+        dst[at] = HEX_LOWER[b >> 4]
+        dst[at + 1] = HEX_LOWER[b & 15]
+    }
+    o.at = o.at + 38
+}
+
+/// `S-revision-authority`, then each sub-authority.
+fn Out.sid(mut o: Out, d: [u8], from: u64, n: u64) {
+    if n < 8 {
+        o.bytes(b"S-?")
+        return
+    }
+    let authority = 0u64
+    for i in 2..8 { authority = authority << 8 | d[from + i].to_u64() }
+    o.bytes(b"S-")
+    o.uint(d[from].to_u64())
+    o.byte('-')
+    o.uint(authority)
+    let count = d[from + 1].to_u64()
+    let whole = (n - 8) / 4
+    for i in 0..(if count < whole { count } else { whole }) {
+        o.byte('-')
+        o.uint(std.bytes.load_u32_le(d, from + 8 + i * 4).to_u64())
+    }
+}
+
+/// A time of day and date, with the second's fraction in units of 100 ns.
+@derive(Copy)
+pub struct TimeFields {
+    year: u32 = 0,
+    month: u32 = 0,
+    day: u32 = 0,
+    hour: u32 = 0,
+    minute: u32 = 0,
+    second: u32 = 0,
+    ticks: u32 = 0,
+}
+
+const TICKS_PER_SECOND: u64 = 10_000_000
+const TICKS_PER_DAY: u64 = 864_000_000_000
+
+/// The fields of a FILETIME, 100 ns units since 1601. Windows writes zeros for one past the
+/// largest signed value, and four digits of a year past 9999.
+pub fn filetime_fields(t: u64) -> TimeFields {
+    if t > 0x7fff_ffff_ffff_ffff { return TimeFields {} }
+    // Days from 0000-03-01 in eras of 400 years, each starting on a March 1st.
+    let z = t / TICKS_PER_DAY + 584_694
+    let ticks = t % TICKS_PER_DAY
+    let era = z / 146_097
+    let doe = z % 146_097
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = era * 400 + yoe + (if month <= 2 { 1u64 } else { 0u64 })
+    let seconds = ticks / TICKS_PER_SECOND
+    TimeFields {
+        year: (year % 10_000).to_u32(),
+        month: month.to_u32(),
+        day: (doy - (153 * mp + 2) / 5 + 1).to_u32(),
+        hour: (seconds / 3_600).to_u32(),
+        minute: (seconds / 60 % 60).to_u32(),
+        second: (seconds % 60).to_u32(),
+        ticks: (ticks % TICKS_PER_SECOND).to_u32(),
+    }
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    match month {
+        2 => if leap { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// The fields of a SYSTEMTIME. Windows writes the start of 1601 for one that is no time.
+fn systime_fields(d: [u8], at: u64) -> TimeFields {
+    let year = std.bytes.load_u16_le(d, at).to_u32()
+    let month = std.bytes.load_u16_le(d, at + 2).to_u32()
+    let day = std.bytes.load_u16_le(d, at + 6).to_u32()
+    let hour = std.bytes.load_u16_le(d, at + 8).to_u32()
+    let minute = std.bytes.load_u16_le(d, at + 10).to_u32()
+    let second = std.bytes.load_u16_le(d, at + 12).to_u32()
+    let millis = std.bytes.load_u16_le(d, at + 14).to_u32()
+    let valid = year >= 1601 && year <= 30827 && month >= 1 && month <= 12 && day >= 1
+        && day <= days_in_month(year, month) && hour < 24 && minute < 60 && second < 60 && millis < 1000
+    if !valid { return TimeFields { year: 1601, month: 1, day: 1 } }
+    TimeFields { year: year % 10_000, month, day, hour, minute, second, ticks: millis * 10_000 }
+}
+
+/// Stores `n` as `count` digits from `dst[at]` on.
+@inline(always)
+@overflow(wrap)
+fn put_digits(mut dst: [u8], at: u64, count: u64, n: u32) {
+    let rest = n
+    let i = at + count
+    while i > at {
+        i = i - 1
+        dst[i] = '0' + (rest % 10).to_u8()
+        rest = rest / 10
+    }
+}
+
+/// `2024-01-31T23:59:59.1234567Z`.
+@overflow(wrap)
+fn Out.time(mut o: Out, t: TimeFields) {
+    o.literal(b"0000-00-00T00:00:00.0000000Z    ", 0, 28)
+    let dst = o.buf.slice_mut(o.at - 28, o.at)
+    put_digits(mut dst, 0, 4, t.year)
+    put_digits(mut dst, 5, 2, t.month)
+    put_digits(mut dst, 8, 2, t.day)
+    put_digits(mut dst, 11, 2, t.hour)
+    put_digits(mut dst, 14, 2, t.minute)
+    put_digits(mut dst, 17, 2, t.second)
+    put_digits(mut dst, 20, 7, t.ticks)
+}

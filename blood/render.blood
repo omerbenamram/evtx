@@ -1,0 +1,440 @@
+namespace evtx
+
+/// How deep the fast lane follows nested template instances. Deeper ones take the tree lane.
+const MAX_FAST_NESTING: u64 = 8
+/// The most values of a template instance in the fast lane.
+const MAX_VALUES: u64 = 4096
+
+/// A value of a template instance, where the chunk holds it.
+@derive(Copy)
+pub struct Slot {
+    pub off: u32,
+    pub len: u16,
+    pub ty: u8,
+    /// For BinXML that is a template instance, its number in `nested`, or `NO_SLOT`.
+    pub nested: u16 = NO_SLOT,
+}
+
+/// Whether the value gives an element.
+@inline(always)
+pub fn Slot.is_element(s: Slot) -> bool { s.ty == TY_BINXML && s.len != 0 }
+
+/// Whether the value is NULL. BinXML without any bytes is.
+@inline(always)
+pub fn Slot.is_null(s: Slot) -> bool { s.ty == TY_NULL || (s.ty == TY_BINXML && s.len == 0) }
+
+/// Whether the value has a width that goes with its type and text that never needs escaping.
+pub fn Slot.is_plain(s: Slot) -> bool {
+    let check = CHECKS[s.ty.to_u64()]
+    s.ty == TY_NULL || (check >= 1 && check <= 16) || check == CHECK_SIZE_T || check == CHECK_SID
+}
+
+/// A template instance that the fast lane can render: its program, and its values in `slots`.
+@derive(Copy)
+struct Instance {
+    program: u32,
+    first: u32,
+    count: u32,
+}
+
+/// What a value's size has to be for the fast lane, by its type: the width itself up to 16, or one
+/// of these.
+const CHECK_NOTHING: u8 = 0x20
+const CHECK_UTF16: u8 = 0x21
+const CHECK_SIZE_T: u8 = 0x22
+/// The checks from here on look at the value or the program, so they aren't done just once for
+/// records that share their descriptors.
+const CHECK_ANSI: u8 = 0x40
+const CHECK_SID: u8 = 0x41
+const CHECK_BINXML: u8 = 0x42
+const CHECK_UTF16_ARRAY: u8 = 0x43
+/// The tree lane has to read it.
+const CHECK_NEVER: u8 = 0xff
+const CHECKS: [u8; 256] = checks()
+
+fn checks() -> [u8; 256] {
+    let t = [CHECK_NEVER; 256]
+    for i in 0..256u64 {
+        let width = width_of(i.to_u8())
+        if width != 0 { t[i] = width.to_u8() }
+    }
+    t[0x00] = CHECK_NOTHING
+    t[0x01] = CHECK_UTF16
+    t[0x02] = CHECK_ANSI
+    t[0x0e] = CHECK_NOTHING
+    t[0x10] = CHECK_SIZE_T
+    t[0x13] = CHECK_SID
+    t[0x21] = CHECK_BINXML
+    t[0x81] = CHECK_UTF16_ARRAY
+    t
+}
+
+/// Renders the records of a file, one chunk after another.
+pub struct Renderer {
+    priv json: bool,
+    priv reader: Reader,
+    priv store: Store,
+    priv slots: Vec<Slot>,
+    priv nested: Vec<Instance>,
+    priv plan: Plan,
+    priv texts: TextCache,
+    /// Whether the plan is being recorded.
+    priv recording: bool,
+    /// Where the last record's descriptors are, and how many from the first on need no check that
+    /// looks past them. Records often have the same ones, and then only their values move.
+    priv known_at: u64,
+    priv known: u64,
+    /// The descriptors of the record's outer instance.
+    priv table: u64,
+    /// The bytes that the chunk's records may still render to.
+    priv room: u64,
+}
+
+pub fn Renderer.new(json: bool, seed: u64) -> Renderer {
+    Renderer {
+        json, reader: Reader.new(), store: Store.new(json, seed), slots: [], nested: [], plan: Plan.new(),
+        texts: TextCache.new(), recording: false, known_at: 0, known: 0, table: 0, room: 0,
+    }
+}
+
+/// Starts a new chunk.
+pub fn Renderer.start_chunk(mut t: Renderer) {
+    t.reader.clear()
+    let _ = t.store.clear()
+    t.plan.start_chunk()
+    t.texts.clear()
+    t.known = 0
+    t.slots.clear()
+    t.room = 4 * MAX_OUTPUT
+}
+
+/// Appends the record whose BinXML is the `len` bytes at `from` to `out`. On failure, `out` may
+/// have a part of it.
+pub fn Renderer.record(mut t: Renderer, c: Chunk, from: u64, len: u64, mut out: Out) fails { Damage } {
+    let start = out.len()
+    // A crafted chunk can have hundreds of records that each render to the most a record may.
+    if t.room < MAX_OUTPUT { fail Damage { fault: .TooMuchOutput, at: from } }
+    defer t.room = t.room.saturating_sub(out.len() - start)
+    if t.fast(c, from, len, mut out) {
+        if out.len() - start > MAX_OUTPUT { fail Damage { fault: .TooMuchOutput, at: from } }
+        return
+    }
+    out.truncate(start)
+    t.recording = false
+    t.plan.clear()
+    let root = t.reader.read_record(c, from, len)?
+    if !t.json { out.bytes(XML_DECLARATION) }
+    t.reader.write_xml(c, root, 0, mut out)?
+}
+
+/// The offset of the template instance in a stream that is nothing else, after its token, or 0.
+@inline(always)
+fn instance_offset(c: Chunk, from: u64, len: u64) -> u64 {
+    if len > 0 && c.data[from] == TOKEN_INSTANCE { return 1 }
+    if len > 5 && c.data[from] == TOKEN_FRAGMENT && c.data[from + 4] == TOKEN_INSTANCE { return 5 }
+    0
+}
+
+/// Whether a stream begins with an element.
+fn starts_with_element(c: Chunk, from: u64, len: u64) -> bool {
+    let at = if len > 4 && c.data[from] == TOKEN_FRAGMENT { 4u64 } else { 0u64 }
+    len > at && c.data[from + at] & ~MORE == TOKEN_OPEN
+}
+
+/// Renders a record from its template's program, without building its tree. Returns `false` for a
+/// record that the tree lane has to render, or fail on.
+@inline
+fn Renderer.fast(mut t: Renderer, c: Chunk, from: u64, len: u64, mut out: Out) -> bool {
+    let inner = instance_offset(c, from, len)
+    if inner == 0 { return false }
+    let at = from + inner
+    let instance = try { t.scan(c, mut at, 0, 0, true)? } catch { Damage { .. } => return false }
+    // After the instance there may only be the stream's end.
+    if at > from + len || (at < from + len && c.data[at] != TOKEN_END) { return false }
+    try { t.run_xml(c, instance, mut out)? } catch { Damage { .. } => return false }
+    true
+}
+
+/// Checks the template instance at `at`, after its token, and those in it. Leaves its values in
+/// `slots`, and moves `at` past it.
+fn Renderer.scan(mut t: Renderer, c: Chunk, mut at: u64, depth: u64, indent: u16, root: bool) -> Instance fails { Damage } {
+    let not_compiled = Damage { fault: .NotCompiled, at }
+    if depth > MAX_FAST_NESTING { fail not_compiled }
+    let header = c.instance_header(mut at)?
+    let count = header.values.to_u64()
+    if count > MAX_VALUES { fail not_compiled }
+    let program = t.store.program(mut t.reader, c, header.definition, indent, root)
+    if program == NONE { fail not_compiled }
+    let table = c.take(mut at, count * 4)?
+
+    let off = at
+    let first = t.slots.len()
+    let checked = 0u64
+    if root {
+        first = 0
+        t.nested.clear()
+        t.table = table
+        if t.known <= count && std.bytes.eq(c.data[t.known_at..t.known_at + t.known * 4], c.data[table..table + t.known * 4]) {
+            checked = t.known
+        }
+        t.slots.truncate(checked)
+        for i in 0..checked {
+            t.slots[i].off = off.to_u32()
+            off = off + t.slots[i].len.to_u64()
+        }
+        if off > c.len { fail not_compiled }
+    }
+
+    // The part of the program's `places` that holds the BinXML values.
+    let places_from = 0xffff_ffff_ffff_ffffu64
+    let places_to = 0u64
+    let p = program.to_u64()
+    for i in checked..count {
+        let word = std.bytes.load_u32_le(c.data, table + i * 4)
+        let len = (word & 0xffff).to_u64()
+        let ty = (word >> 16).to_u8()
+        let end = off + len
+        if end > c.len { fail not_compiled }
+        let check = CHECKS[ty.to_u64()]
+        if check <= 16 {
+            if len != check.to_u64() { fail not_compiled }
+        } else if check == CHECK_UTF16 {
+            if len % 2 != 0 { fail not_compiled }
+        } else if check == CHECK_BINXML {
+            if len != 0 {
+                if instance_offset(c, off, len) == 0 && !starts_with_element(c, off, len) { fail not_compiled }
+                // The payload is usually the last of them. One that the program doesn't write
+                // still has to be read, which the tree lane does.
+                let places = t.store.programs[p].places.view_of()
+                let k = places.len
+                while k > 0 && places[k - 1].slot.to_u64() != i { k = k - 1 }
+                if k == 0 { fail not_compiled }
+                if k - 1 < places_from { places_from = k - 1 }
+                if k > places_to { places_to = k }
+            }
+        } else if check == CHECK_SIZE_T {
+            if len != 4 && len != 8 { fail not_compiled }
+        } else if check == CHECK_SID {
+            if len < 2 || len != 8 + 4 * c.data[off + 1].to_u64() { fail not_compiled }
+        } else if check == CHECK_UTF16_ARRAY {
+            // Only where the element repeats, and only when each item has its NUL.
+            let repeats = false
+            for slot in t.store.programs[p].repeats { if slot.to_u64() == i { repeats = true } }
+            if !repeats || len < 2 || len % 2 != 0 || std.bytes.load_u16_le(c.data, end - 2) != 0 { fail not_compiled }
+        } else if check == CHECK_NEVER {
+            fail not_compiled
+        }
+        t.slots.push(Slot { off: off.to_u32(), len: len.to_u16(), ty })
+        off = end
+    }
+    if root && checked == 0 {
+        let n = 0u64
+        while n < count && CHECKS[t.slots[n].ty.to_u64()] < CHECK_ANSI { n = n + 1 }
+        t.known_at = table
+        t.known = n
+    }
+
+    for k in places_from..places_to {
+        let place = t.store.programs[p].places[k]
+        if place.slot.to_u64() >= count { continue }
+        let i = first + place.slot.to_u64()
+        let s = t.slots[i]
+        if !s.is_element() { continue }
+        let from = s.off.to_u64()
+        let len = s.len.to_u64()
+        let inner = instance_offset(c, from, len)
+        if inner == 0 {
+            // Its elements are read when they are written. A step that may be skipped can't have
+            // them: they would go unread, and a record with BinXML that can't be read fails.
+            let guarded = false
+            for slot in t.store.programs[p].guarded { if slot == place.slot { guarded = true } }
+            if t.json || guarded { fail not_compiled }
+            continue
+        }
+        let end = from + inner
+        let instance = t.scan(c, mut end, depth + 1, place.indent, false)?
+        if end > from + len || (end < from + len && c.data[end] != TOKEN_END) { fail not_compiled }
+        t.slots[i].nested = t.nested.len().to_u16()
+        t.nested.push(instance)
+    }
+
+    for need in t.store.programs[p].constraints {
+        if need.slot.to_u64() >= count { continue }
+        let s = t.slots[first + need.slot.to_u64()]
+        if if need.element { !s.is_element() && !c.is_empty(s.value()) } else { s.is_element() } { fail not_compiled }
+    }
+    at = off
+    Instance { program, first: first.to_u32(), count: count.to_u32() }
+}
+
+/// The value, whose text may still have a NUL in it.
+@inline(always)
+fn Slot.value(s: Slot) -> Value { Value { ty: s.ty, off: s.off, len: s.len.to_u32() } }
+
+/// Whether an optional value is left out. Text is empty too when it starts with a NUL.
+@inline(always)
+fn Chunk.is_slot_empty(c: Chunk, s: Slot) -> bool {
+    match s.ty {
+        0x00 => true,
+        0x01 => s.len == 0 || std.bytes.load_u16_le(c.data, s.off.to_u64()) == 0,
+        0x02 | 0x0e | 0x21 => c.is_empty(s.value()),
+        _ => false,
+    }
+}
+
+/// Writes a value of a record.
+@inline(always)
+fn Renderer.write_slot(mut t: Renderer, c: Chunk, s: Slot, mode: Escape, mut out: Out) {
+    let from = out.len()
+    if s.ty == TY_UTF16 {
+        let off = s.off.to_u64()
+        let bytes = s.len.to_u64()
+        // Converting eight characters costs no more than looking them up.
+        if bytes > 16 {
+            t.texts.write(c, off, bytes, mode, mut out)
+        } else {
+            out.utf16(c.data, off, units_until_nul(c.data, off, bytes), mode)
+        }
+    } else {
+        out.value(c, s.value(), mode)
+    }
+    if t.recording { t.recording = t.plan.record(s, from, out.len(), mode) }
+}
+
+/// What goes in an element's place.
+@derive(Copy, Eq)
+enum Fill { LeftOut, Nothing, Text, Element }
+
+@inline(always)
+fn Chunk.fill_of(c: Chunk, s: Slot, optional: bool, dependent: bool) -> Fill {
+    if s.is_element() { return .Element }
+    if !c.is_slot_empty(s) { return .Text }
+    if dependent && s.is_null() { return .LeftOut }
+    if optional { .Nothing } else { .Text }
+}
+
+/// Writes an instance that [[Renderer.scan]] checked, as XML.
+fn Renderer.run_xml(mut t: Renderer, c: Chunk, x: Instance, mut out: Out) fails { Damage } {
+    let p = x.program.to_u64()
+    let first = x.first.to_u64()
+    let count = x.count.to_u64()
+    // A value that the instance doesn't have is NULL, but nothing depends on it.
+    let missing = Slot { off: 0, len: 0, ty: TY_NULL }
+    let i = 0u64
+    if first == 0 {
+        let table = c.data[t.table..t.table + count * 4]
+        match t.plan.start(c, x.program, table, t.slots.view_of()[0..count], mut out) {
+            .Replayed { steps } => i = steps,
+            .Recording => t.recording = true,
+            .Skipped => {},
+        }
+    }
+    let end = t.store.programs[p].ops.len()
+    while i < end {
+        let op = t.store.programs[p].ops[i]
+        i = i + 1
+        match op {
+            .Text { text } => out.literal(t.store.programs[p].text.padded(), text.from.to_u64(), text.len.to_u64()),
+            .Depends { slot, skip, open } => {
+                if slot.to_u64() < count && t.slots[first + slot.to_u64()].is_null() {
+                    i = i + skip.to_u64()
+                } else {
+                    out.literal(t.store.programs[p].text.padded(), open.from.to_u64(), open.len.to_u64())
+                }
+            },
+            .LeftOut { slots, skip, empty, open } => {
+                let all = true
+                for k in slots.from..slots.from + slots.len {
+                    let slot = t.store.programs[p].slots[k.to_u64()].to_u64()
+                    if slot >= count || !t.slots[first + slot].is_null() { all = false }
+                }
+                let text = if all { empty } else { open }
+                out.literal(t.store.programs[p].text.padded(), text.from.to_u64(), text.len.to_u64())
+                if all { i = i + skip.to_u64() }
+            },
+            .Inline { slot } => {
+                if slot.to_u64() < count {
+                    let s = t.slots[first + slot.to_u64()]
+                    if s.is_element() { fail Damage { fault: .BadStructure, at: 0 } }
+                    t.write_slot(c, s, .Attr, mut out)
+                }
+            },
+            .Attr { slot, before } => {
+                if slot.to_u64() < count {
+                    let s = t.slots[first + slot.to_u64()]
+                    if s.is_element() { fail Damage { fault: .BadStructure, at: 0 } }
+                    if !c.is_slot_empty(s) {
+                        out.literal(t.store.programs[p].text.padded(), before.from.to_u64(), before.len.to_u64())
+                        t.write_slot(c, s, .Attr, mut out)
+                        out.byte('"')
+                    }
+                }
+            },
+            .Body { slot, optional, dependent, repeats, indent, before, after_text, after_element } => {
+                let present = slot.to_u64() < count
+                let s = if present { t.slots[first + slot.to_u64()] } else { missing }
+                if repeats && s.ty == TY_UTF16_ARRAY {
+                    let v = s.value()
+                    let at = v.off.to_u64()
+                    while c.next_item(v, mut at) is .Some(item) {
+                        let text = t.store.programs[p].text.padded()
+                        out.literal(text, before.from.to_u64(), before.len.to_u64())
+                        out.value(c, item, .Text)
+                        out.literal(text, after_text.from.to_u64(), after_text.len.to_u64())
+                    }
+                    continue
+                }
+                let fill = c.fill_of(s, optional || !present, dependent && present)
+                if fill == .LeftOut { continue }
+                if fill == .Element { t.end_recording(i - 1, out) }
+                out.literal(t.store.programs[p].text.padded(), before.from.to_u64(), before.len.to_u64())
+                if fill == .Element {
+                    out.byte('\n')
+                    t.run_xml_value(c, s, indent + INDENT.to_u16(), mut out)?
+                    out.literal(t.store.programs[p].text.padded(), after_element.from.to_u64(), after_element.len.to_u64())
+                } else {
+                    if fill == .Text { t.write_slot(c, s, .Text, mut out) }
+                    out.literal(t.store.programs[p].text.padded(), after_text.from.to_u64(), after_text.len.to_u64())
+                }
+            },
+            .Child { slot, optional, indent, margin } => {
+                if slot.to_u64() >= count { continue }
+                let s = t.slots[first + slot.to_u64()]
+                match c.fill_of(s, optional, false) {
+                    .Element => {
+                        t.end_recording(i - 1, out)
+                        t.run_xml_value(c, s, indent, mut out)?
+                    },
+                    .Text => {
+                        out.literal(t.store.programs[p].text.padded(), margin.from.to_u64(), margin.len.to_u64())
+                        t.write_slot(c, s, .Text, mut out)
+                        out.byte('\n')
+                    },
+                    .Nothing | .LeftOut => {},
+                }
+            },
+            .Comma | .Leaf { .. } | .Object { .. } | .Member { .. } => {},
+        }
+    }
+}
+
+/// The payload comes next, after `steps` steps: a plan covers what is before it.
+@inline(always)
+fn Renderer.end_recording(mut t: Renderer, steps: u64, out: Out) {
+    if t.recording {
+        t.recording = false
+        t.plan.finish(steps, out)
+    }
+}
+
+/// Writes the elements of a BinXML value.
+fn Renderer.run_xml_value(mut t: Renderer, c: Chunk, s: Slot, indent: u16, mut out: Out) fails { Damage } {
+    if s.nested != NO_SLOT { return t.run_xml(c, t.nested[s.nested.to_u64()], mut out)? }
+    let list = t.reader.read_fragment(c, s.off.to_u64(), s.len.to_u64())?
+    let at = list.first
+    while at != NONE {
+        let n = t.reader.forest.node(at)
+        t.reader.write_xml(c, n.a, indent.to_u64(), mut out)?
+        at = n.next
+    }
+}

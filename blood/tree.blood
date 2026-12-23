@@ -1,0 +1,167 @@
+namespace evtx
+
+/// No node, element, or dependency.
+pub const NONE: u32 = 0xffff_ffff
+
+/// What a [[Node]] is, and what its `a` and `b` hold.
+@derive(Copy, Eq)
+pub enum NodeKind {
+    /// `a` is the element.
+    Element,
+    /// A value of type `ty` at `a`, `b` bytes long. Text has a type of its own, [[TY_UTF16]] or
+    /// [[TY_ANSI]].
+    Value,
+    /// `a` is the entity's name.
+    EntityRef,
+    /// `a` is the character.
+    CharRef,
+    /// UTF-16 text at `a`, `b` bytes long.
+    CData,
+    /// `a` is the name of a processing instruction.
+    Target,
+    /// The data of the processing instruction before it: UTF-16 text at `a`, `b` bytes long.
+    TargetData,
+    /// A template's place for the value numbered `a`.
+    Hole,
+}
+
+/// Something in an element or in an attribute's value.
+@derive(Copy)
+pub struct Node {
+    pub kind: NodeKind,
+    pub ty: u8 = 0,
+    /// Whether an empty value of this hole is left out.
+    pub optional: bool = false,
+    pub a: u32,
+    pub b: u32 = 0,
+    /// The node after it, or `NONE`.
+    pub next: u32 = NONE,
+}
+
+@inline(always)
+pub fn Node.value(n: Node) -> Value { Value { ty: n.ty, off: n.a, len: n.b } }
+
+@inline(always)
+pub fn Node.of_value(v: Value) -> Node { Node { kind: .Value, ty: v.ty, a: v.off, b: v.len } }
+
+/// A list of nodes, or of an element's attributes.
+@derive(Copy)
+pub struct List {
+    pub first: u32 = NONE,
+    pub last: u32 = NONE,
+}
+
+@derive(Copy)
+pub struct Attr {
+    pub name: u32,
+    pub value: List,
+    pub next: u32 = NONE,
+}
+
+@derive(Copy)
+pub struct Element {
+    pub name: u32,
+    /// In a template, the number of the value that this element is left out without, or `NONE`.
+    pub dependency: u32 = NONE,
+    pub attrs: List = List {},
+    pub children: List = List {},
+    /// Whether the BinXML closed it as an empty element.
+    pub self_closing: bool = false,
+}
+
+/// The elements of a chunk's templates and of the record being read.
+pub struct Forest {
+    pub nodes: Vec<Node>,
+    pub attrs: Vec<Attr>,
+    pub elements: Vec<Element>,
+}
+
+pub fn Forest.new() -> Forest { Forest { nodes: [], attrs: [], elements: [] } }
+
+/// How much of a [[Forest]] is in use, to go back to.
+@derive(Copy)
+pub struct ForestMark { nodes: u64 = 0, attrs: u64 = 0, elements: u64 = 0 }
+
+pub fn Forest.mark(f: Forest) -> ForestMark {
+    ForestMark { nodes: f.nodes.len(), attrs: f.attrs.len(), elements: f.elements.len() }
+}
+
+pub fn Forest.reset(mut f: Forest, to: ForestMark) {
+    f.nodes.truncate(to.nodes)
+    f.attrs.truncate(to.attrs)
+    f.elements.truncate(to.elements)
+}
+
+pub fn Forest.add_element(mut f: Forest, e: Element) -> u32 {
+    f.elements.push(e)
+    f.elements.len().to_u32() - 1
+}
+
+/// Appends a copy of `n` to `list`.
+@inline
+pub fn Forest.append(mut f: Forest, mut list: List, n: Node) {
+    let id = f.nodes.len().to_u32()
+    f.nodes.push(Node { next: NONE, ..n })
+    if list.first == NONE { list.first = id } else { f.nodes[list.last.to_u64()].next = id }
+    list.last = id
+}
+
+/// Appends a node to an element's children.
+@inline
+pub fn Forest.append_child(mut f: Forest, element: u32, n: Node) {
+    let list = f.elements[element.to_u64()].children
+    f.append(mut list, n)
+    f.elements[element.to_u64()].children = list
+}
+
+/// Appends an attribute to an element.
+pub fn Forest.append_attr(mut f: Forest, element: u32, name: u32, value: List) {
+    let id = f.attrs.len().to_u32()
+    f.attrs.push(Attr { name, value })
+    let list = f.elements[element.to_u64()].attrs
+    if list.first == NONE { list.first = id } else { f.attrs[list.last.to_u64()].next = id }
+    list.last = id
+    f.elements[element.to_u64()].attrs = list
+}
+
+@inline(always)
+pub fn Forest.node(f: Forest, id: u32) -> Node { f.nodes[id.to_u64()] }
+
+@inline(always)
+pub fn Forest.attr(f: Forest, id: u32) -> Attr { f.attrs[id.to_u64()] }
+
+@inline(always)
+pub fn Forest.element(f: Forest, id: u32) -> Element { f.elements[id.to_u64()] }
+
+/// Whether an attribute has a hole in its value.
+pub fn Forest.has_hole(f: Forest, value: List) -> bool {
+    let at = value.first
+    while at != NONE {
+        let n = f.node(at)
+        if n.kind == .Hole { return true }
+        at = n.next
+    }
+    false
+}
+
+/// Whether some attribute of the element has a hole.
+pub fn Forest.has_attr_hole(f: Forest, e: Element) -> bool {
+    let at = e.attrs.first
+    while at != NONE {
+        let a = f.attr(at)
+        if f.has_hole(a.value) { return true }
+        at = a.next
+    }
+    false
+}
+
+/// Whether the node puts any text in its element, going by its kind and length alone. An element
+/// does not, nor does a hole.
+pub fn Chunk.has_text(c: Chunk, n: Node) -> bool {
+    match n.kind {
+        .Value => !c.is_empty(n.value()),
+        .CData => n.b != 0,
+        .EntityRef | .CharRef => true,
+        .Element | .Target | .TargetData | .Hole => false,
+    }
+}

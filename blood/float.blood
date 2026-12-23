@@ -1,0 +1,82 @@
+namespace evtx
+
+/// Appends the shortest decimal that reads back as the `f64` with these bits: plain from 1e-5 to
+/// below 1e16, and `d.ddde+N` outside.
+pub fn Out.f64(mut o: Out, bits: u64) {
+    let s = ""
+    s.push_f64_shortest(std.f64.from_bits(bits))
+    o.decimal(s, -5, 15)
+}
+
+/// As [[Out.f64]] for an `f32`, plain from 1e-6 to below 1e13.
+pub fn Out.f32(mut o: Out, bits: u32) {
+    let s = ""
+    s.push_f32_shortest(std.f32.from_bits(bits))
+    o.decimal(s, -6, 12)
+}
+
+/// Lays out the digits of `text` again: plain when the power of ten of its first digit is from
+/// `lowest` to `highest`.
+fn Out.decimal(mut o: Out, text: str, lowest: i64, highest: i64) {
+    let s: [u8] = text
+    let digits: Vec<u8> = []
+    // How many digits come before the point, and the exponent after `e`.
+    let before = 0i64
+    let exponent = 0i64
+    let i = 0u64
+    if s.len > 0 && s[0] == '-' {
+        o.byte('-')
+        i = 1
+    }
+    if i < s.len && (s[i] == 'N' || s[i] == 'i') {
+        o.bytes(s[i..s.len])
+        return
+    }
+    let point = false
+    while i < s.len && s[i] != 'e' {
+        if s[i] == '.' {
+            point = true
+        } else {
+            digits.push(s[i])
+            if !point { before = before + 1 }
+        }
+        i = i + 1
+    }
+    if i < s.len {
+        let negative = s[i + 1] == '-'
+        i = i + 1
+        while i < s.len {
+            if s[i] >= '0' && s[i] <= '9' { exponent = exponent * 10 + (s[i] - '0').to_i64() }
+            i = i + 1
+        }
+        if negative { exponent = 0 - exponent }
+    }
+    let skip = 0u64
+    while skip < digits.len() && digits[skip] == '0' { skip = skip + 1 }
+    if skip == digits.len() {
+        o.bytes(b"0.0")
+        return
+    }
+    let end = digits.len()
+    while digits[end - 1] == '0' { end = end - 1 }
+    let d: [u8] = digits.view_of()[skip..end]
+    let first = before + exponent - 1 - skip.to_i64()
+    if first < lowest || first > highest {
+        o.byte(d[0])
+        if d.len > 1 {
+            o.byte('.')
+            o.bytes(d[1..d.len])
+        }
+        o.bytes(if first < 0 { b"e-" } else { b"e+" })
+        o.uint((if first < 0 { 0 - first } else { first }).to_u64())
+    } else if first < 0 {
+        o.bytes(b"0.")
+        for _ in first + 1..0 { o.byte('0') }
+        o.bytes(d)
+    } else {
+        let whole = first.to_u64() + 1
+        for k in 0..whole { o.byte(if k < d.len { d[k] } else { '0' }) }
+        o.byte('.')
+        if whole < d.len { o.bytes(d[whole..d.len]) } else { o.byte('0') }
+    }
+}

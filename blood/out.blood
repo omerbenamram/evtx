@@ -1,0 +1,284 @@
+namespace evtx
+
+/// Bytes past the end of a write that the write may touch. Every `room` call leaves at least this
+/// many, so a short literal or an 8-character run is one whole-register store.
+const SLACK: u64 = 64
+
+/// How a string's characters are written.
+@derive(Copy, Eq)
+pub enum Escape {
+    /// Inside a JSON string.
+    Json,
+    /// XML element content.
+    Text,
+    /// An XML attribute's value, where quotes are escaped too.
+    Attr,
+    /// Where XML has no escapes: a CDATA section, and a processing instruction's data.
+    Raw,
+}
+
+/// The output of one chunk.
+///
+/// `buf` is initialised to its whole length, which is the capacity, and `at` is how much of it is
+/// output. A write asks for `room` once and then stores without growing.
+pub struct Out {
+    priv buf: Vec<u8>,
+    priv at: u64,
+}
+
+pub fn Out.with_capacity(n: u64) -> Out {
+    Out { buf: Vec.filled(n + SLACK, 0u8), at: 0 }
+}
+
+/// An output with no room, to leave in the place of one that is taken.
+@inline(always)
+pub fn Out.empty() -> Out { Out { buf: [], at: 0 } }
+
+@inline(always)
+pub fn Out.len(o: Out) -> u64 { o.at }
+
+pub fn Out.clear(mut o: Out) { o.at = 0 }
+
+/// Drops everything after the first `len` bytes.
+pub fn Out.truncate(mut o: Out, len: u64) {
+    if len < o.at { o.at = len }
+}
+
+@inline
+pub fn Out.view_of(o: Out) -> [u8] { o.buf.view_of()[0..o.at] }
+
+/// The output with the initialised bytes after it, of which there are at least `SLACK`. Reads of a
+/// whole register from it stay in bounds.
+@inline(always)
+pub fn Out.padded(o: Out) -> [u8] { o.buf.view_of() }
+
+/// The last byte written, or 0.
+@inline
+pub fn Out.last(o: Out) -> u8 { if o.at == 0 { 0 } else { o.buf[o.at - 1] } }
+
+/// Makes room for `n` more bytes and `SLACK` after them.
+@inline(always)
+@overflow(wrap)
+fn Out.room(mut o: Out, n: u64) {
+    if o.at + n + SLACK > o.buf.len() { o.grow(n) }
+}
+
+@cold
+fn Out.grow(mut o: Out, n: u64) {
+    let want = o.at + n + SLACK
+    let cap = o.buf.len() * 2
+    o.buf.resize_u8(if cap > want { cap } else { want }, 0u8)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Out.byte(mut o: Out, b: u8) {
+    o.room(1)
+    o.buf[o.at] = b
+    o.at = o.at + 1
+}
+
+/// Appends `src[from..from + n]`. `src` must have 32 readable bytes from `from` on when `n` is at
+/// most 32, as program text and chunk data do.
+@inline(always)
+@overflow(wrap)
+pub fn Out.literal(mut o: Out, src: [u8], from: u64, n: u64) {
+    o.room(n)
+    if n <= 32 {
+        let v = std.simd.u8x32.load(src, from)
+        let dst = o.buf.slice_mut(0, o.buf.len())
+        std.simd.u8x32.store(v, mut dst, o.at)
+    } else {
+        o.long_literal(src, from, n)
+    }
+    o.at = o.at + n
+}
+
+/// Appends `n` spaces.
+pub fn Out.spaces(mut o: Out, n: u64) {
+    o.room(n)
+    let dst = o.buf.slice_mut(o.at, o.at + n)
+    std.slice.fill(mut dst, ' ')
+    o.at = o.at + n
+}
+
+/// Appends a copy of the `n` bytes that it holds from `from` on.
+pub fn Out.repeat(mut o: Out, from: u64, n: u64) {
+    o.room(n)
+    o.buf.copy_within(o.at, from, n)
+    o.at = o.at + n
+}
+
+@inline(never)
+fn Out.long_literal(mut o: Out, src: [u8], from: u64, n: u64) {
+    o.buf.copy_from_slice(o.at, src, from, n)
+}
+
+/// Appends any bytes.
+pub fn Out.bytes(mut o: Out, src: [u8]) {
+    o.room(src.len)
+    o.buf.copy_from_slice(o.at, src, 0, src.len)
+    o.at = o.at + src.len
+}
+
+/// Even bytes, then odd ones: the low halves of eight code units, then the high halves.
+const HALVES: [u8; 16] = [0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15]
+
+/// Bit `i` is set when code unit `i` of the eight in `halves` can be stored as its low byte.
+@inline(always)
+fn plain_units(halves: simd<u8, 16>, mode: Escape) -> u32 {
+    let high_is_zero = (halves == std.simd.u8x16.splat(0)).bitmask() >> 8
+    let low = match mode {
+        .Raw => (halves >= std.simd.u8x16.splat(0x20)) & (halves < std.simd.u8x16.splat(0x80)),
+        .Json => (halves >= std.simd.u8x16.splat(0x20)) & (halves < std.simd.u8x16.splat(0x80))
+            & (halves != std.simd.u8x16.splat('"')) & (halves != std.simd.u8x16.splat('\\')),
+        .Text => (halves >= std.simd.u8x16.splat(0x20)) & (halves < std.simd.u8x16.splat(0x80))
+            & (halves != std.simd.u8x16.splat('&')) & (halves != std.simd.u8x16.splat('<'))
+            & (halves != std.simd.u8x16.splat('>')),
+        .Attr => (halves >= std.simd.u8x16.splat(0x20)) & (halves < std.simd.u8x16.splat(0x80))
+            & (halves != std.simd.u8x16.splat('&')) & (halves != std.simd.u8x16.splat('<'))
+            & (halves != std.simd.u8x16.splat('>')) & (halves != std.simd.u8x16.splat('"'))
+            & (halves != std.simd.u8x16.splat('\'')),
+    }
+    low.bitmask() & high_is_zero
+}
+
+/// Appends the UTF-16LE code units in `data[from..from + 2 * units]`. `data` must have 16 readable
+/// bytes from each unit on, which the padding after a chunk gives.
+@inline(never)
+@overflow(wrap)
+pub fn Out.utf16(mut o: Out, data: [u8], from: u64, units: u64, mode: Escape) {
+    o.room(units * 6)
+    let table = std.simd.u8x16.from_array(HALVES)
+    let dst = o.buf.slice_mut(0, o.buf.len())
+    let at = o.at
+    let i = from
+    let left = units
+    while left > 0 {
+        let halves = std.simd.u8x16.swizzle(std.simd.u8x16.load(data, i), table)
+        std.simd.u8x16.store(halves, mut dst, at)
+        let run = (~plain_units(halves, mode) | 0x100u32).trailing_zeros().to_u64()
+        if run >= left {
+            at = at + left
+            break
+        }
+        at = at + run
+        i = i + run * 2
+        left = left - run
+        if run < 8 {
+            let used = write_special(mut dst, mut at, data, i, left, mode)
+            i = i + used * 2
+            left = left - used
+        }
+    }
+    o.at = at
+}
+
+const HEX_UPPER: [u8; 16] = b"0123456789ABCDEF"
+
+/// Writes the code unit at `data[i]`, which a plain store can't, and the second half of its
+/// surrogate pair. Returns how many of the `left` units it took.
+@inline(never)
+@overflow(wrap)
+fn write_special(mut dst: [u8], mut at: u64, data: [u8], i: u64, left: u64, mode: Escape) -> u64 {
+    let unit = std.bytes.load_u16_le(data, i).to_u32()
+    if unit < 0x80 {
+        let c = unit.to_u8()
+        if mode == .Json {
+            let short: u8 = match c {
+                '"' => '"',
+                '\\' => '\\',
+                '\n' => 'n',
+                '\r' => 'r',
+                '\t' => 't',
+                8 => 'b',
+                12 => 'f',
+                _ => 0,
+            }
+            if short != 0 {
+                dst[at] = '\\'
+                dst[at + 1] = short
+                at = at + 2
+            } else {
+                put(mut dst, mut at, b"\\u00")
+                dst[at] = HEX_UPPER[(c >> 4).to_u64()]
+                dst[at + 1] = HEX_UPPER[(c & 15).to_u64()]
+                at = at + 2
+            }
+        } else {
+            match c {
+                '&' => put(mut dst, mut at, b"&amp;"),
+                '<' => put(mut dst, mut at, b"&lt;"),
+                '>' => put(mut dst, mut at, b"&gt;"),
+                '"' => put(mut dst, mut at, b"&quot;"),
+                '\'' => put(mut dst, mut at, b"&apos;"),
+                '\t' | '\n' | '\r' => {
+                    dst[at] = c
+                    at = at + 1
+                },
+                // XML doesn't allow the other controls, and Windows writes `_` for them.
+                _ => {
+                    dst[at] = '_'
+                    at = at + 1
+                },
+            }
+        }
+        return 1
+    }
+    let scalar = unit
+    let used = 1u64
+    if unit >= 0xd800 && unit < 0xe000 {
+        let next = if left > 1 { std.bytes.load_u16_le(data, i + 2).to_u32() } else { 0 }
+        if unit < 0xdc00 && next >= 0xdc00 && next < 0xe000 {
+            scalar = 0x10000 + ((unit - 0xd800) << 10) + (next - 0xdc00)
+            used = 2
+        } else {
+            // A lone half: U+FFFD, or the `_` that Windows writes in XML text.
+            scalar = if mode == .Text || mode == .Attr { '_' } else { 0xfffd }
+        }
+    } else if mode != .Json && unit >= 0xfffe {
+        // XML doesn't allow these two.
+        scalar = '_'
+    }
+    put_scalar(mut dst, mut at, scalar)
+    used
+}
+
+/// Stores `text` at `at` and moves `at` past it.
+@inline(always)
+fn put(mut dst: [u8], mut at: u64, text: [u8]) {
+    for i in 0..text.len { dst[at + i] = text[i] }
+    at = at + text.len
+}
+
+/// Stores the UTF-8 form of `c`.
+@inline(always)
+@overflow(wrap)
+fn put_scalar(mut dst: [u8], mut at: u64, c: u32) {
+    if c < 0x80 {
+        dst[at] = c.to_u8()
+        at = at + 1
+    } else if c < 0x800 {
+        dst[at] = (0xc0 | c >> 6).to_u8()
+        dst[at + 1] = (0x80 | c & 0x3f).to_u8()
+        at = at + 2
+    } else if c < 0x10000 {
+        dst[at] = (0xe0 | c >> 12).to_u8()
+        dst[at + 1] = (0x80 | c >> 6 & 0x3f).to_u8()
+        dst[at + 2] = (0x80 | c & 0x3f).to_u8()
+        at = at + 3
+    } else {
+        dst[at] = (0xf0 | c >> 18).to_u8()
+        dst[at + 1] = (0x80 | c >> 12 & 0x3f).to_u8()
+        dst[at + 2] = (0x80 | c >> 6 & 0x3f).to_u8()
+        dst[at + 3] = (0x80 | c & 0x3f).to_u8()
+        at = at + 4
+    }
+}
+
+/// Appends the UTF-8 form of one character.
+pub fn Out.scalar(mut o: Out, c: u32) {
+    o.room(4)
+    let dst = o.buf.slice_mut(0, o.buf.len())
+    put_scalar(mut dst, mut o.at, c)
+}

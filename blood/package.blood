@@ -1,0 +1,7 @@
+/// `evtx_dump` in Blood: the default path of the Rust tool, from an EVTX file to XML or JSON Lines.
+Package {
+    name: "evtx"
+    version: "0.1.0"
+    src: "."
+    entry: "evtx.main"
+}

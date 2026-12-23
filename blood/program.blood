@@ -1,0 +1,277 @@
+namespace evtx
+
+/// The most bytes that one record may render to. Real ones render to a few KiB. A crafted one can
+/// name a value in several places at each level of nesting.
+pub const MAX_OUTPUT: u64 = 16 << 20
+/// The most bytes that a compiled template's text may take.
+const MAX_PROGRAM_TEXT: u64 = 1 << 20
+
+/// A step of writing a record from a compiled template and the record's values.
+///
+/// A `slot` is the number of a value, and a `Span` is a part of the program's text. The first
+/// three are for both outputs, the next four for XML and the last four for JSON.
+@derive(Copy)
+pub enum Op {
+    Text { text: Span },
+    /// Writes `open`, or skips the next `skip` steps too when the value is NULL.
+    Depends { slot: u16, skip: u32, open: Span },
+    /// The same for an element whose children all depend on a value: when all of those, listed at
+    /// `slots`, are NULL, it writes `empty` in place of the rest.
+    LeftOut { slots: Span, skip: u32, empty: Span, open: Span },
+
+    /// A value within an attribute that is always written.
+    Inline { slot: u16 },
+    /// A whole attribute, left out when its value is empty.
+    Attr { slot: u16, before: Span },
+    /// An element that holds one value. `repeats`: once for each item, when that is an array.
+    Body { slot: u16, optional: bool, dependent: bool, repeats: bool, indent: u16, before: Span, after_text: Span, after_element: Span },
+    /// A value on a line of its own.
+    Child { slot: u16, optional: bool, indent: u16, margin: Span },
+
+    /// The comma before a member, when the ones before it may all have been left out.
+    Comma,
+    /// The value of an element that holds one value and has no attributes to write.
+    Leaf { slot: u16, dependent: bool, before: Span, empty: Span },
+    /// The value of an element with values in its attributes, listed at `attrs`.
+    Object { attrs: Span, content: Content },
+    /// The member for an element that a value gives. `names` lists the names of the members before
+    /// it that are always written.
+    Member { slot: u16, names: Span, comma: bool },
+}
+
+/// What an [[Op.Object]] holds besides attributes.
+@derive(Copy)
+pub enum Content {
+    Nothing,
+    Slot { slot: u16, optional: bool },
+    /// Text that is always the same, as a JSON value.
+    Text { text: Span },
+}
+
+/// An attribute of an [[Op.Object]]: `text` is the whole member, or its key when it has a value.
+@derive(Copy)
+pub struct AttrPart {
+    pub text: Span,
+    pub slot: u16 = NO_SLOT,
+}
+
+/// A name of an [[Op.Member]], and how many members have it.
+@derive(Copy)
+pub struct NameCount {
+    pub name: Span,
+    pub count: u32,
+}
+
+pub const NO_SLOT: u16 = 0xffff
+
+/// A slot where an element may stand, and its indentation there.
+@derive(Copy)
+pub struct Place {
+    pub slot: u16,
+    pub indent: u16,
+}
+
+/// What a JSON program needs of a slot's value to apply.
+@derive(Copy)
+pub struct Constraint {
+    pub slot: u16,
+    /// Whether an element may stand there. If so, nothing but an element or an empty value may.
+    pub element: bool,
+}
+
+/// A template definition compiled for one place in the output: the root of a record, or a value at
+/// some indentation in another template.
+pub struct Program {
+    pub ops: Vec<Op>,
+    pub text: Out,
+    /// The slots that `LeftOut` steps list.
+    pub slots: Vec<u16>,
+    pub places: Vec<Place>,
+    /// The slots of `Body` steps that repeat for an array of text.
+    pub repeats: Vec<u16>,
+    /// The slots of steps that a `Depends` or `LeftOut` can skip.
+    pub guarded: Vec<u16>,
+    pub constraints: Vec<Constraint>,
+    pub attrs: Vec<AttrPart>,
+    pub names: Vec<NameCount>,
+    /// The root's name.
+    pub name: Span,
+}
+
+/// Writes trees out, either as they are or as a [[Program]] when they are templates.
+///
+/// Text goes to the end of `text`. For a template, the text since `run` has no step yet.
+pub struct Writer {
+    pub text: Out,
+    pub ops: Vec<Op>,
+    pub slots: Vec<u16>,
+    pub places: Vec<Place>,
+    pub repeats: Vec<u16>,
+    pub constraints: Vec<Constraint>,
+    pub attrs: Vec<AttrPart>,
+    pub names: Vec<NameCount>,
+    /// Whether the tree is a template, whose holes become steps.
+    pub compiles: bool,
+    priv run: u64,
+    /// Where the record's text begins.
+    priv start: u64,
+    /// The elements written so far. An element can stand in several places of a tree.
+    priv visits: u64,
+}
+
+/// A writer that appends to `text`. Take `text` back out of it afterwards.
+pub fn Writer.new(move text: Out, compiles: bool) -> Writer {
+    let at = text.len()
+    Writer {
+        text: move text, ops: [], slots: [], places: [], repeats: [], constraints: [], attrs: [], names: [],
+        compiles, run: at, start: at, visits: 0,
+    }
+}
+
+/// Fails for a record that renders to too much.
+@inline
+pub fn Writer.check(w: Writer) fails { Damage } {
+    let limit = if w.compiles { MAX_PROGRAM_TEXT } else { MAX_OUTPUT }
+    if w.text.len() - w.start > limit { fail Damage { fault: .TooMuchOutput, at: 0 } }
+}
+
+/// [[Writer.check]] for the start of an element.
+pub fn Writer.visit(mut w: Writer) fails { Damage } {
+    w.visits = w.visits + 1
+    if w.visits > MAX_NODES { fail Damage { fault: .TooManyNodes, at: 0 } }
+    w.check()?
+}
+
+/// Ends the run of text and returns it, for a step that writes it itself.
+pub fn Writer.take_run(mut w: Writer) -> Span {
+    let from = w.run
+    w.run = w.text.len()
+    Span { from: from.to_u32(), len: (w.run - from).to_u32() }
+}
+
+/// Makes a step of the run of text, if there is any.
+pub fn Writer.end_run(mut w: Writer) {
+    let text = w.take_run()
+    if text.len != 0 { w.ops.push(.Text { text }) }
+}
+
+/// Keeps a place for the step that will guard the steps after it. Returns where that is.
+pub fn Writer.open_guard(mut w: Writer) -> u64 {
+    w.end_run()
+    w.ops.push(.Comma)
+    w.ops.len() - 1
+}
+
+/// Ends the steps after the guard at `at`. The guard writes the text that they begin with, which
+/// saves a step. Returns that and how many steps are left to skip.
+fn Writer.close_guard(mut w: Writer, at: u64) -> (Span, u32) {
+    w.end_run()
+    let open = Span {}
+    if at + 1 < w.ops.len() && w.ops[at + 1] is .Text { text } {
+        open = text
+        let _ = w.ops.remove(at + 1) ?? .Comma
+    }
+    (open, (w.ops.len() - at - 1).to_u32())
+}
+
+/// Ends the steps that the guard at `at` leaves out when the value in `slot` is NULL. A step that
+/// can do that alone does it.
+pub fn Writer.close_depends(mut w: Writer, at: u64, slot: u16) {
+    w.end_run()
+    if at + 2 == w.ops.len() {
+        let only = w.ops[at + 1]
+        let alone = match only {
+            .Body { slot: own, .. } => own == slot,
+            .Leaf { slot: own, .. } => own == slot,
+            _ => false,
+        }
+        if alone {
+            w.ops.truncate(at)
+            w.ops.push(match only {
+                .Body { slot, optional, repeats, indent, before, after_text, after_element, .. } =>
+                    .Body { slot, optional, dependent: true, repeats, indent, before, after_text, after_element },
+                .Leaf { slot, before, empty, .. } => .Leaf { slot, dependent: true, before, empty },
+                other => other,
+            })
+            return
+        }
+    }
+    let (open, skip) = w.close_guard(at)
+    w.ops[at] = .Depends { slot, skip, open }
+}
+
+/// Ends the steps that the guard at `at` replaces with `empty` when every child of `e` is left out.
+pub fn Writer.close_left_out(mut w: Writer, f: Forest, e: Element, at: u64, empty: Span) {
+    let from = w.slots.len()
+    let child = e.children.first
+    while child != NONE {
+        let n = f.node(child)
+        if n.kind == .Element { w.slots.push(f.element(n.a).dependency.to_u16()) }
+        child = n.next
+    }
+    let slots = Span { from: from.to_u32(), len: (w.slots.len() - from).to_u32() }
+    let (open, skip) = w.close_guard(at)
+    w.ops[at] = .LeftOut { slots, skip, empty, open }
+}
+
+/// Whether every child of a template's element depends on a value, so that all can be left out.
+/// Fails when others stand between them.
+pub fn all_depend(f: Forest, e: Element) -> bool fails { Damage } {
+    let elements = 0u64
+    let dependent = 0u64
+    let others = 0u64
+    let at = e.children.first
+    while at != NONE {
+        let n = f.node(at)
+        if n.kind == .Element {
+            elements = elements + 1
+            if f.element(n.a).dependency != NONE { dependent = dependent + 1 }
+        } else {
+            others = others + 1
+        }
+        at = n.next
+    }
+    let all = elements > 0 && dependent == elements
+    if all && others > 0 { fail Damage { fault: .NotCompiled, at: 0 } }
+    all
+}
+
+/// The program for what `w` wrote, or `.None` when it uses a value twice.
+///
+/// A program writes each value in one place: a nested template is compiled for its place, and a
+/// value used twice at each level of nesting would render a number of times exponential in the
+/// record's size. The tree has such a value's elements once, and checks the output as it grows.
+pub fn Writer.finish(move w: Writer, name: Span) -> Option<Program> {
+    w.end_run()
+    let used: Vec<u16> = []
+    let guarded: Vec<u16> = []
+    let guard_end = 0u64
+    for i in 0..w.ops.len() {
+        let first = used.len()
+        match w.ops[i] {
+            .Depends { skip, .. } | .LeftOut { skip, .. } => {
+                let end = i + 1 + skip.to_u64()
+                if end > guard_end { guard_end = end }
+            },
+            .Inline { slot } | .Attr { slot, .. } | .Body { slot, .. } | .Child { slot, .. }
+            | .Leaf { slot, .. } | .Member { slot, .. } => used.push(slot),
+            .Object { attrs, content } => {
+                for k in attrs.from..attrs.from + attrs.len {
+                    let slot = w.attrs[k.to_u64()].slot
+                    if slot != NO_SLOT { used.push(slot) }
+                }
+                if content is .Slot { slot, .. } { used.push(slot) }
+            },
+            .Text { .. } | .Comma => {},
+        }
+        if i < guard_end {
+            for k in first..used.len() { guarded.push(used[k]) }
+        }
+    }
+    used.sort()
+    for i in 1..used.len() {
+        if used[i] == used[i - 1] { return .None }
+    }
+    let Writer { text, ops, slots, places, repeats, constraints, attrs, names, .. } = move w
+    .Some(Program { ops, text, slots, places, repeats, guarded, constraints, attrs, names, name })
+}

@@ -1,0 +1,190 @@
+namespace evtx
+
+/// The most values that a plan covers. The `System` element has 17.
+const MAX_FIELDS: u64 = 64
+/// The most bytes of text, and of values, that a plan keeps. The `System` element renders to about
+/// 1 KiB.
+const MAX_PLAN: u64 = 4096
+/// How many records in a row without a replay end the plans of a chunk. This allows for some
+/// changes from one kind of record to another.
+const MAX_PLAN_MISSES: u32 = 16
+
+/// A value that a plan's text holds.
+///
+/// One of 1 to 8 bytes, with 8 bytes from its start to the payload, compares as one word under
+/// `mask`. Any other has a `mask` of 0 and compares with the plan's copy of the values.
+@derive(Copy)
+struct Field {
+    /// Where it is, from the first value on.
+    off: u32,
+    len: u32,
+    ty: u8,
+    mode: Escape,
+    /// Where its text is in the plan's.
+    start: u32,
+    end: u32,
+    /// The value that `text` is of, under `mask`.
+    key: u64,
+    mask: u64,
+}
+
+/// What the plan knows of the shape in its `descriptors`.
+@derive(Copy, Eq)
+enum PlanState {
+    Empty,
+    /// One record had it. The next one records.
+    Seen,
+    /// A record tried to record it. If the plan isn't `Ready` after that, it can't be.
+    Tried,
+    Ready,
+}
+
+/// What the plan did with a record.
+@derive(Copy)
+pub enum PlanStart {
+    /// It wrote the text of this many steps.
+    Replayed { steps: u64 },
+    /// It wants [[Plan.record]] and [[Plan.finish]].
+    Recording,
+    Skipped,
+}
+
+/// The text of the last record from its start to its payload: the `System` element, which is most
+/// of what a log's records render to and changes little from one to the next. A record of the same
+/// shape copies it and writes only the values that differ.
+pub struct Plan {
+    priv state: PlanState,
+    priv program: u32,
+    priv misses: u32,
+    /// The descriptors of the values before the payload.
+    priv descriptors: Vec<u8>,
+    priv steps: u64,
+    priv text: Vec<u8>,
+    priv text_len: u64,
+    /// The values that were recorded.
+    priv raw: Vec<u8>,
+    priv fields: Vec<Field>,
+    /// Where the record began in the output, and its first value in the chunk.
+    priv origin: u64,
+    priv base: u64,
+}
+
+pub fn Plan.new() -> Plan {
+    Plan {
+        state: .Empty, program: 0, misses: 0, descriptors: [], steps: 0,
+        text: Vec.filled(MAX_PLAN + SLACK, 0u8), text_len: 0, raw: [], fields: [], origin: 0, base: 0,
+    }
+}
+
+/// Drops the plan, as after a record that it wasn't asked about.
+@inline
+pub fn Plan.clear(mut p: Plan) { p.state = .Empty }
+
+/// Starts a new chunk.
+pub fn Plan.start_chunk(mut p: Plan) {
+    p.state = .Empty
+    p.misses = 0
+}
+
+/// A record of `program` starts, with the descriptors `table` and `slots` for its values.
+@inline
+pub fn Plan.start(mut p: Plan, c: Chunk, program: u32, table: [u8], slots: [Slot], mut out: Out) -> PlanStart {
+    if p.misses >= MAX_PLAN_MISSES { return .Skipped }
+    if slots.len == 0 || slots.len - 1 > MAX_FIELDS || !slots[slots.len - 1].is_element() {
+        p.state = .Empty
+        return .Skipped
+    }
+    let before = slots.len - 1
+    let leading = table[0..before * 4]
+    let base = slots[0].off.to_u64()
+    let values = slots[before].off.to_u64() - base
+    let same = p.state != .Empty && p.program == program && std.bytes.eq(p.descriptors.view_of(), leading)
+    if same && p.state == .Ready {
+        p.replay(c, base, base + values, mut out)
+        p.misses = 0
+        return .Replayed { steps: p.steps }
+    }
+    if same && p.state == .Tried { return .Skipped }
+    if !same {
+        p.misses = p.misses + 1
+        p.state = .Seen
+        p.program = program
+        p.descriptors.clear()
+        for b in leading { p.descriptors.push(b) }
+        return .Skipped
+    }
+    p.state = .Tried
+    if values > MAX_PLAN { return .Skipped }
+    for i in 0..before {
+        if !slots[i].is_plain() { return .Skipped }
+    }
+    p.raw.clear()
+    for b in c.data[base..base + values] { p.raw.push(b) }
+    p.fields.clear()
+    p.origin = out.len()
+    p.base = base
+    .Recording
+}
+
+/// The value in `s` wrote the output from `from` to `to`. Returns whether to go on recording.
+pub fn Plan.record(mut p: Plan, s: Slot, from: u64, to: u64, mode: Escape) -> bool {
+    if s.ty == TY_NULL { return true }
+    if p.fields.len() >= MAX_FIELDS { return false }
+    let off = s.off.to_u64() - p.base
+    let len = s.len.to_u64()
+    if off + len > p.raw.len() { return false }
+    let key = 0u64
+    let mask = 0u64
+    if len >= 1 && len <= 8 && off + 8 <= p.raw.len() {
+        key = std.bytes.load_u64_le(p.raw.view_of(), off)
+        mask = 0xffff_ffff_ffff_ffff >> (64 - 8 * len)
+    }
+    p.fields.push(Field {
+        off: off.to_u32(), len: len.to_u32(), ty: s.ty, mode,
+        start: (from - p.origin).to_u32(), end: (to - p.origin).to_u32(), key, mask,
+    })
+    true
+}
+
+/// The record's payload comes next, after `steps` steps.
+pub fn Plan.finish(mut p: Plan, steps: u64, out: Out) {
+    let len = out.len() - p.origin
+    if steps == 0 || len > MAX_PLAN { return }
+    p.text.copy_from_slice(0, out.view_of(), p.origin, len)
+    p.text_len = len
+    p.steps = steps
+    p.state = .Ready
+}
+
+/// Writes the text for the values between `base` and `end`, which have the plan's widths.
+@inline(never)
+@overflow(wrap)
+fn Plan.replay(mut p: Plan, c: Chunk, base: u64, end: u64, mut out: Out) {
+    // How much of the plan's text is written.
+    let copied = 0u64
+    for i in 0..p.fields.len() {
+        let f = p.fields[i]
+        let at = base + f.off.to_u64()
+        let len = f.len.to_u64()
+        let key = 0u64
+        if f.mask != 0 {
+            key = std.bytes.load_u64_le(c.data, at)
+            if (key ^ f.key) & f.mask == 0 { continue }
+        } else {
+            let old = f.off.to_u64()
+            if std.bytes.eq(p.raw.view_of()[old..old + len], c.data[at..at + len]) { continue }
+        }
+        let start = f.start.to_u64()
+        out.literal(p.text.view_of(), copied, start - copied)
+        let from = out.len()
+        out.value(c, Value { ty: f.ty, off: at.to_u32(), len: f.len }, f.mode)
+        let written = out.len() - from
+        copied = f.end.to_u64()
+        // Text of another length doesn't fit in the plan, which keeps the old value and its text.
+        if f.mask != 0 && written == copied - start {
+            p.text.copy_from_slice(start, out.view_of(), from, written)
+            p.fields[i].key = key
+        }
+    }
+    out.literal(p.text.view_of(), copied, p.text_len - copied)
+}

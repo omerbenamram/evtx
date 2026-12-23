@@ -1,0 +1,327 @@
+namespace evtx
+
+const XML_DECLARATION: [u8] = b"<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+/// How much deeper than its parent an element is indented.
+const INDENT: u64 = 2
+
+/// How an element's children are laid out.
+@derive(Copy)
+enum Layout {
+    /// It has none.
+    Empty,
+    /// One hole, the shape of `<Data>%1</Data>`.
+    Hole { slot: u16, optional: bool },
+    /// Text on the element's own line.
+    Inline,
+    /// Each child on a line of its own.
+    Lines,
+    /// A hole among text, whose layout depends on what goes in it.
+    Unknown,
+}
+
+fn Reader.layout(r: Reader, c: Chunk, e: Element) -> Layout {
+    let at = e.children.first
+    if at == NONE { return .Empty }
+    let only = r.forest.node(at)
+    if only.kind == .Hole && only.next == NONE { return .Hole { slot: only.a.to_u16(), optional: only.optional } }
+    let hole = false
+    let element = false
+    let text = false
+    while at != NONE {
+        let n = r.forest.node(at)
+        if n.kind == .Hole { hole = true }
+        if n.kind == .Element { element = true }
+        if c.has_text(n) { text = true }
+        at = n.next
+    }
+    if hole {
+        if element && !text { .Lines } else { .Unknown }
+    } else if element {
+        .Lines
+    } else {
+        .Inline
+    }
+}
+
+/// Compiles a template for a place in the output, or returns `.None` for one that has a shape no
+/// program covers. `root` is for a record's own template, after an XML declaration.
+pub fn Reader.compile_xml(r: Reader, c: Chunk, template: u32, indent: u16, root: bool) -> Option<Program> {
+    let w = Writer.new(move Out.with_capacity(1024), true)
+    if root { w.text.bytes(XML_DECLARATION) }
+    try { w.xml_element(r, c, template, indent.to_u64())? } catch { Damage { .. } => return .None }
+    w.finish(Span {})
+}
+
+/// Appends a tree to `out` as XML.
+pub fn Reader.write_xml(r: Reader, c: Chunk, element: u32, indent: u64, mut out: Out) fails { Damage } {
+    let w = Writer.new(move std.mem.replace(mut out, Out.empty()), false)
+    defer out = std.mem.replace(mut w.text, Out.empty())
+    w.xml_element(r, c, element, indent)?
+    w.check()?
+}
+
+/// Writes an element and what is in it, each on lines indented by `indent`.
+fn Writer.xml_element(mut w: Writer, r: Reader, c: Chunk, id: u32, indent: u64) fails { Damage } {
+    w.visit()?
+    if indent / INDENT > MAX_DEPTH { fail Damage { fault: .NestedTooDeeply, at: 0 } }
+    let e = r.forest.element(id)
+    let name = r.names.of(e.name)
+    let layout = r.layout(c, e)
+
+    // A `Data` with one value repeats when that is an array. Its start tag is a run of its own then.
+    let repeats = w.compiles && e.attrs.first == NONE && std.bytes.eq(name, b"Data") && layout is .Hole { .. }
+    // When all its children are left out the element is empty, which writes its start tag again.
+    let guard: Option<u64> = .None
+    let start = 0u64
+    if w.compiles && !repeats && all_depend(r.forest, e)? {
+        if r.forest.has_attr_hole(e) { fail Damage { fault: .NotCompiled, at: 0 } }
+        guard = .Some(w.open_guard())
+        start = w.text.len()
+    }
+    if repeats { w.end_run() }
+
+    w.text.spaces(indent)
+    w.text.byte('<')
+    w.text.bytes(name)
+    let attr = e.attrs.first
+    while attr != NONE {
+        let a = r.forest.attr(attr)
+        w.check()?
+        w.xml_attr(r, c, a)?
+        attr = a.next
+    }
+
+    match layout {
+        // Windows writes `<X/>` for an element that the BinXML closed as empty, and `<X></X>` for
+        // one that has nothing in it.
+        .Empty => {
+            if e.self_closing {
+                w.text.bytes(b"/>\n")
+            } else {
+                w.text.byte('>')
+                w.close_tag(name)
+            }
+        },
+        .Inline => {
+            w.text.byte('>')
+            w.xml_inline(r, c, e.children)?
+            w.close_tag(name)
+        },
+        .Hole { slot, optional } => {
+            if !w.compiles { fail Damage { fault: .BadStructure, at: 0 } }
+            w.text.byte('>')
+            let before = w.take_run()
+            w.close_tag(name)
+            let after_text = w.take_run()
+            w.text.spaces(indent)
+            w.close_tag(name)
+            let after_element = w.take_run()
+            w.places.push(Place { slot, indent: (indent + INDENT).to_u16() })
+            if repeats { w.repeats.push(slot) }
+            w.ops.push(.Body {
+                slot, optional, dependent: false, repeats, indent: indent.to_u16(), before, after_text, after_element,
+            })
+        },
+        .Unknown => fail Damage { fault: .NotCompiled, at: 0 },
+        .Lines => {
+            w.text.byte('>')
+            let start_end = w.text.len()
+            w.text.byte('\n')
+            let at = e.children.first
+            while at != NONE {
+                let n = r.forest.node(at)
+                w.xml_line(r, c, n, indent + INDENT)?
+                at = n.next
+            }
+            w.text.spaces(indent)
+            w.close_tag(name)
+            w.check()?
+            if guard is .Some(at_guard) {
+                w.end_run()
+                w.text.repeat(start, start_end - start)
+                w.close_tag(name)
+                let empty = w.take_run()
+                w.close_left_out(r.forest, e, at_guard, empty)
+            }
+        },
+    }
+}
+
+/// A child of an element whose children are on lines of their own.
+fn Writer.xml_line(mut w: Writer, r: Reader, c: Chunk, n: Node, indent: u64) fails { Damage } {
+    if n.kind == .Element {
+        let dependency = r.forest.element(n.a).dependency
+        if !w.compiles || dependency == NONE { return w.xml_element(r, c, n.a, indent)? }
+        let at = w.open_guard()
+        w.xml_element(r, c, n.a, indent)?
+        w.close_depends(at, dependency.to_u16())
+        return
+    }
+    w.check()?
+    if n.kind == .Hole {
+        if !w.compiles { fail Damage { fault: .BadStructure, at: 0 } }
+        w.end_run()
+        w.text.spaces(indent)
+        let margin = w.take_run()
+        w.places.push(Place { slot: n.a.to_u16(), indent: indent.to_u16() })
+        w.ops.push(.Child { slot: n.a.to_u16(), optional: n.optional, indent: indent.to_u16(), margin })
+        return
+    }
+    w.text.spaces(indent)
+    w.xml_text(r, c, n, false)
+    w.text.byte('\n')
+}
+
+fn Writer.close_tag(mut w: Writer, name: [u8]) {
+    w.text.bytes(b"</")
+    w.text.bytes(name)
+    w.text.bytes(b">\n")
+}
+
+/// An attribute, unless it is empty.
+fn Writer.xml_attr(mut w: Writer, r: Reader, c: Chunk, a: Attr) fails { Damage } {
+    let holes = 0u64
+    let text = false
+    let slot = 0u16
+    let at = a.value.first
+    while at != NONE {
+        let n = r.forest.node(at)
+        match n.kind {
+            .Hole => {
+                holes = holes + 1
+                slot = n.a.to_u16()
+            },
+            .Element | .Target | .TargetData => fail Damage { fault: .BadStructure, at: 0 },
+            // An empty CDATA section still counts.
+            .CData => text = true,
+            .Value | .EntityRef | .CharRef => if c.has_text(n) { text = true },
+        }
+        at = n.next
+    }
+    if holes != 0 && !w.compiles { fail Damage { fault: .BadStructure, at: 0 } }
+    if holes == 0 && !text { return }
+    // Whether several values are all empty has no step.
+    if holes > 1 && !text { fail Damage { fault: .NotCompiled, at: 0 } }
+    let name = r.names.of(a.name)
+    if !text { w.end_run() }
+    w.text.byte(' ')
+    w.text.bytes(name)
+    w.text.bytes(b"=\"")
+    if !text {
+        let before = w.take_run()
+        w.ops.push(.Attr { slot, before })
+        return
+    }
+    at = a.value.first
+    while at != NONE {
+        let n = r.forest.node(at)
+        w.check()?
+        if n.kind == .Hole {
+            w.end_run()
+            w.ops.push(.Inline { slot: n.a.to_u16() })
+        } else {
+            w.xml_text(r, c, n, true)
+        }
+        at = n.next
+    }
+    w.text.byte('"')
+}
+
+/// Text on one line, with processing instructions among it.
+fn Writer.xml_inline(mut w: Writer, r: Reader, c: Chunk, list: List) fails { Damage } {
+    let at = list.first
+    while at != NONE {
+        let n = r.forest.node(at)
+        at = n.next
+        w.check()?
+        if n.kind == .TargetData { fail Damage { fault: .BadStructure, at: 0 } }
+        if n.kind != .Target {
+            w.xml_text(r, c, n, false)
+            continue
+        }
+        let target = r.names.of(n.a)
+        // XML reserves this name.
+        if target.len == 3 && target[0] | 32 == 'x' && target[1] | 32 == 'm' && target[2] | 32 == 'l' {
+            fail Damage { fault: .BadName, at: 0 }
+        }
+        w.text.bytes(b"<?")
+        w.text.bytes(target)
+        if at != NONE && r.forest.node(at).kind == .TargetData {
+            let data = r.forest.node(at)
+            at = data.next
+            w.text.byte(' ')
+            let from = w.text.len()
+            w.text.utf16(c.data, data.a.to_u64(), (data.b >> 1).to_u64(), .Raw)
+            // A `?>` in the data would end the instruction early.
+            w.split_tail(from, b"?>", 1, b" ")
+        }
+        w.text.bytes(b"?>")
+    }
+}
+
+/// Puts `between` after the first `keep` bytes of each `mark` in the text from `from` on.
+fn Writer.split_tail(mut w: Writer, from: u64, mark: [u8], keep: u64, between: [u8]) {
+    let found = false
+    let i = from
+    while i + mark.len <= w.text.len() {
+        if std.bytes.eq(w.text.view_of()[i..i + mark.len], mark) { found = true }
+        i = i + 1
+    }
+    if !found { return }
+    let old = w.text.view_of()[from..w.text.len()].to_vec()
+    w.text.truncate(from)
+    i = 0
+    while i < old.len() {
+        if i + mark.len <= old.len() && std.bytes.eq(old.view_of()[i..i + mark.len], mark) {
+            w.text.bytes(mark[0..keep])
+            w.text.bytes(between)
+            i = i + keep
+        } else {
+            w.text.byte(old[i])
+            i = i + 1
+        }
+    }
+}
+
+/// The entities that XML defines.
+fn is_predefined_entity(name: [u8]) -> bool {
+    std.bytes.eq(name, b"amp") || std.bytes.eq(name, b"lt") || std.bytes.eq(name, b"gt")
+        || std.bytes.eq(name, b"quot") || std.bytes.eq(name, b"apos")
+}
+
+/// Text that is always the same. A processing instruction on a line of its own writes nothing.
+fn Writer.xml_text(mut w: Writer, r: Reader, c: Chunk, n: Node, attr: bool) {
+    let mode: Escape = if attr { .Attr } else { .Text }
+    match n.kind {
+        .Value => w.text.value(c, n.value(), mode),
+        .EntityRef => {
+            // A record can't declare an entity, so a reference to another is its own text.
+            let name = r.names.of(n.a)
+            w.text.byte('&')
+            if !is_predefined_entity(name) { w.text.bytes(b"amp;") }
+            w.text.bytes(name)
+            w.text.byte(';')
+        },
+        .CharRef => {
+            let ch = n.a
+            if ch == 9 || ch == 10 || ch == 13 || (ch >= 0x20 && ch < 0xd800) || (ch >= 0xe000 && ch < 0xfffe) {
+                w.text.bytes(b"&#")
+                w.text.uint(ch.to_u64())
+                w.text.byte(';')
+            } else {
+                w.text.byte('_')
+            }
+        },
+        .CData => {
+            let units = (n.b >> 1).to_u64()
+            if attr { return w.text.utf16(c.data, n.a.to_u64(), units, .Attr) }
+            w.text.bytes(b"<![CDATA[")
+            let from = w.text.len()
+            w.text.utf16(c.data, n.a.to_u64(), units, .Raw)
+            // A `]]>` in the text would end the section early.
+            w.split_tail(from, b"]]>", 2, b"]]><![CDATA[")
+            w.text.bytes(b"]]>")
+        },
+        .Target | .TargetData | .Element | .Hole => {},
+    }
+}

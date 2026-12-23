@@ -1,0 +1,545 @@
+namespace evtx
+
+/// How deep BinXML values and template instances may nest. Real records nest one or two levels.
+/// The cap bounds the recursion that a damaged or crafted file can cause.
+const MAX_NESTING: u64 = 64
+/// How many open elements one stream may have, and how deep a template's or a record's may nest.
+pub const MAX_DEPTH: u64 = 512
+/// The most nodes that one record may create.
+pub const MAX_NODES: u64 = 262144
+/// The bytes of a template definition before its BinXML: an offset, a GUID and the BinXML's size.
+pub const DEFINITION_HEADER_SIZE: u64 = 24
+
+/// The tokens of BinXML. `MORE` is set on some when attributes or more values follow.
+const TOKEN_END: u8 = 0x00
+const TOKEN_OPEN: u8 = 0x01
+const TOKEN_INSTANCE: u8 = 0x0c
+const TOKEN_FRAGMENT: u8 = 0x0f
+const MORE: u8 = 0x40
+
+/// A template definition that a chunk's records use.
+@derive(Copy)
+pub struct Template {
+    /// Where its definition is in the chunk.
+    offset: u32,
+    pub root: u32,
+    /// Whether an array stands in it, which repeats the element around it.
+    pub has_array: bool,
+    /// Whether its bytes and the names that they refer to are all it is made of.
+    pub shared: bool,
+    /// Where in `name_offsets` the names that it refers to are.
+    names: Span,
+}
+
+/// Reads BinXML into trees. It keeps the names and templates of the chunk that it is in.
+pub struct Reader {
+    pub forest: Forest,
+    pub names: Names,
+    priv templates: Vec<Template>,
+    /// The open elements of the streams being read, the innermost stream's last.
+    priv stack: Vec<u32>,
+    /// The values of the template instances being placed, the innermost instance's last. A value is
+    /// a `Value` node, or an `Element` node whose `a` and `b` are the first and last of a list.
+    priv values: Vec<Node>,
+    /// The offsets of the names that each template refers to.
+    priv name_offsets: Vec<u32>,
+    /// Whether the template being read has been self-contained so far (see [[Template]]).
+    priv shared: bool,
+    /// What of the forest belongs to the templates, and stays from one record to the next.
+    priv kept: ForestMark,
+    /// How much of the forest was in use when the record began.
+    priv start: u64,
+}
+
+pub fn Reader.new() -> Reader {
+    Reader {
+        forest: Forest.new(), names: Names.new(), templates: [], stack: [], values: [], name_offsets: [],
+        shared: true, kept: ForestMark {}, start: 0,
+    }
+}
+
+/// Starts a new chunk.
+pub fn Reader.clear(mut r: Reader) {
+    r.names.clear()
+    r.templates.clear()
+    r.name_offsets.clear()
+    r.kept = ForestMark {}
+}
+
+/// Starts a new record, or the same one again.
+fn Reader.begin(mut r: Reader) {
+    r.forest.reset(r.kept)
+    r.stack.clear()
+    r.values.clear()
+    r.start = r.forest.nodes.len() + r.forest.elements.len()
+}
+
+fn Reader.check_nodes(r: Reader) fails { Damage } {
+    if r.forest.nodes.len() + r.forest.elements.len() - r.start > MAX_NODES {
+        fail Damage { fault: .TooManyNodes, at: 0 }
+    }
+}
+
+/// Moves past a reference to a name at `at`, and past the name itself when it is stored there.
+/// Returns the name's offset.
+@inline
+@overflow(wrap)
+pub fn Chunk.name_ref(c: Chunk, mut at: u64) -> u32 fails { Damage } {
+    let offset = c.u32(mut at)?
+    if offset.to_u64() == at {
+        let _ = c.take(mut at, NAME_LINK_SIZE)?
+        let units = c.u16(mut at)?.to_u64()
+        // Its text and a NUL.
+        c.seek(mut at, at + units * 2 + 2)?
+    }
+    offset
+}
+
+/// The record's tree: its first top-level element, or an empty `Event` for a stream without one.
+pub fn Reader.read_record(mut r: Reader, c: Chunk, from: u64, len: u64) -> u32 fails { Damage } {
+    r.begin()
+    let roots = r.read_stream(c, from, len, false, 0)?
+    if roots.first == NONE {
+        let name = r.names.add(b"Event")
+        return r.forest.add_element(Element { name })
+    }
+    r.forest.node(roots.first).a
+}
+
+/// The top-level elements of the BinXML at `from`, for a value that the fast lane can't render.
+pub fn Reader.read_fragment(mut r: Reader, c: Chunk, from: u64, len: u64) -> List fails { Damage } {
+    r.begin()
+    r.read_stream(c, from, len, false, 0)?
+}
+
+/// The template defined at `definition`, for compiling.
+pub fn Reader.definition(mut r: Reader, c: Chunk, definition: u32) -> Template fails { Damage } {
+    r.begin()
+    r.template(c, definition, 0)?
+}
+
+/// The offsets of the names that a template refers to.
+pub fn Reader.name_offsets(r: Reader, t: Template) -> [u32] {
+    r.name_offsets.view_of()[t.names.from.to_u64()..(t.names.from + t.names.len).to_u64()]
+}
+
+/// Reads a reference to a name at `at`, and moves past it. Returns the name's number.
+fn Reader.read_name(mut r: Reader, c: Chunk, mut at: u64, template: bool) -> u32 fails { Damage } {
+    let offset = c.name_ref(mut at)?
+    if template { r.name_offsets.push(offset) }
+    r.names.read(c, offset)?
+}
+
+/// Reads the `len` bytes of BinXML at `from` and returns its top-level elements as a list of nodes.
+///
+/// A template's stream has a dependency number in each element, and holes for values. Another has
+/// template instances, which are placed in the tree as they are read. `depth` is how many streams
+/// and instances are around this one.
+fn Reader.read_stream(mut r: Reader, c: Chunk, from: u64, len: u64, template: bool, depth: u64) -> List fails { Damage } {
+    if depth > MAX_NESTING { fail Damage { fault: .NestedTooDeeply, at: from } }
+    let floor = r.stack.len()
+    let roots = List {}
+    // The element whose start tag is being read, and its attribute.
+    let open = NONE
+    let attr_name = NONE
+    let attr = List {}
+    let at = from
+    let end = from + len
+    while at < end {
+        let token_at = at
+        let token = c.u8(mut at)?
+        match token {
+            0x00 => break,
+            0x01 | 0x41 => {
+                let dependency = NONE
+                if template {
+                    let id = c.u16(mut at)?
+                    if id != 0xffff { dependency = id.to_u32() }
+                }
+                // The size of the element.
+                let _ = c.take(mut at, 4)?
+                let name = r.read_name(c, mut at, template)?
+                // The size of its attributes.
+                if token & MORE != 0 { let _ = c.take(mut at, 4)? }
+                if open != NONE { fail Damage { fault: .BadStructure, at: token_at } }
+                open = r.forest.add_element(Element { name, dependency })
+                attr_name = NONE
+                attr = List {}
+            },
+            0x02 | 0x03 => {
+                if open == NONE { fail Damage { fault: .BadStructure, at: token_at } }
+                if token == 0x02 && r.stack.len() - floor >= MAX_DEPTH {
+                    fail Damage { fault: .NestedTooDeeply, at: token_at }
+                }
+                if attr.first != NONE { r.forest.append_attr(open, attr_name, attr) }
+                let element = open
+                open = NONE
+                if token == 0x02 {
+                    r.stack.push(element)
+                } else {
+                    r.forest.elements[element.to_u64()].self_closing = true
+                    r.attach(floor, mut roots, element)
+                }
+            },
+            0x04 => {
+                if r.stack.len() == floor { fail Damage { fault: .BadStructure, at: token_at } }
+                let element = r.stack[r.stack.len() - 1]
+                r.stack.truncate(r.stack.len() - 1)
+                r.attach(floor, mut roots, element)
+            },
+            0x06 | 0x46 => {
+                let name = r.read_name(c, mut at, template)?
+                if open == NONE { fail Damage { fault: .BadStructure, at: token_at } }
+                if attr.first != NONE { r.forest.append_attr(open, attr_name, attr) }
+                attr_name = name
+                attr = List {}
+            },
+            0x0c => {
+                let first = r.values.len()
+                let definition = r.read_instance(c, mut at)?
+                if template || open != NONE { fail Damage { fault: .BadStructure, at: token_at } }
+                let element = r.place_instance(c, definition, first, depth)?
+                r.attach(floor, mut roots, element)
+            },
+            0x0f => {
+                let _ = c.take(mut at, 3)?
+            },
+            _ => {
+                let node = r.read_node(c, mut at, token, token_at, template)?
+                if node.kind == .Value && node.ty == TY_BINXML {
+                    if open != NONE { fail Damage { fault: .BadStructure, at: token_at } }
+                    if template { r.shared = false }
+                    if node.b != 0 {
+                        // The value's elements stand where the value does.
+                        let inner = r.read_stream(c, node.a.to_u64(), node.b.to_u64(), false, depth + 1)?
+                        let i = inner.first
+                        while i != NONE {
+                            let n = r.forest.node(i)
+                            r.attach(floor, mut roots, n.a)
+                            i = n.next
+                        }
+                    }
+                } else if open == NONE {
+                    if r.stack.len() == floor { fail Damage { fault: .BadStructure, at: token_at } }
+                    r.forest.append_child(r.stack[r.stack.len() - 1], node)
+                } else if attr_name != NONE {
+                    r.forest.append(mut attr, node)
+                }
+            },
+        }
+    }
+    if open != NONE || r.stack.len() != floor { fail Damage { fault: .BadStructure, at } }
+    if template && at > end { r.shared = false }
+    roots
+}
+
+/// Puts a finished element in the innermost open one, or in `roots` when the stream has none open.
+fn Reader.attach(mut r: Reader, floor: u64, mut roots: List, element: u32) {
+    let node = Node { kind: .Element, a: element }
+    if r.stack.len() > floor {
+        r.forest.append_child(r.stack[r.stack.len() - 1], node)
+    } else {
+        r.forest.append(mut roots, node)
+    }
+}
+
+/// Reads the rest of a token that stands for one node.
+fn Reader.read_node(mut r: Reader, c: Chunk, mut at: u64, token: u8, token_at: u64, template: bool) -> Node fails { Damage } {
+    match token {
+        0x05 | 0x45 => {
+            let ty = c.u8(mut at)?
+            if !is_value_type(ty) { fail Damage { fault: .BadValueType, at: token_at } }
+            Node.of_value(c.value(mut at, ty, .None)?)
+        },
+        0x07 | 0x47 | 0x0b => {
+            let bytes = c.u16(mut at)?.to_u64() * 2
+            let text = c.text(c.take(mut at, bytes)?, bytes)
+            Node { kind: if token == 0x0b { .TargetData } else { .CData }, a: text.off, b: text.len }
+        },
+        0x08 | 0x48 => Node { kind: .CharRef, a: c.u16(mut at)?.to_u32() },
+        0x09 | 0x49 | 0x0a => Node {
+            kind: if token == 0x0a { .Target } else { .EntityRef },
+            a: r.read_name(c, mut at, template)?,
+        },
+        0x0d | 0x0e => {
+            let slot = c.u16(mut at)?
+            if !is_value_type(c.u8(mut at)?) { fail Damage { fault: .BadValueType, at: token_at } }
+            if !template { fail Damage { fault: .BadStructure, at: token_at } }
+            Node { kind: .Hole, optional: token == 0x0e, a: slot.to_u32() }
+        },
+        _ => fail Damage { fault: .BadToken, at: token_at },
+    }
+}
+
+/// What a template instance says before its values.
+@derive(Copy)
+pub struct InstanceHeader {
+    /// Where its template's definition is in the chunk.
+    pub definition: u32,
+    pub values: u32,
+}
+
+/// Reads the start of a template instance, after its token, and moves past the definition when it
+/// is stored there. The descriptors of the values follow.
+@inline
+@overflow(wrap)
+pub fn Chunk.instance_header(c: Chunk, mut at: u64) -> InstanceHeader fails { Damage } {
+    // An unknown byte and the template's number.
+    let _ = c.take(mut at, 5)?
+    let definition = c.u32(mut at)?
+    if definition.to_u64() == at {
+        let header = c.take(mut at, DEFINITION_HEADER_SIZE)?
+        c.seek(mut at, at + std.bytes.load_u32_le(c.data, header + 20).to_u64())?
+    }
+    InstanceHeader { definition, values: c.u32(mut at)? }
+}
+
+/// Reads a template instance and appends its values to `values`. Returns where its template's
+/// definition is.
+fn Reader.read_instance(mut r: Reader, c: Chunk, mut at: u64) -> u32 fails { Damage } {
+    let header = c.instance_header(mut at)?
+    let count = header.values.to_u64()
+    let table = c.take(mut at, count * 4)?
+    for i in 0..count {
+        if !is_value_type(c.data[table + i * 4 + 2]) { fail Damage { fault: .BadValueType, at: table + i * 4 } }
+    }
+    for i in 0..count {
+        let size = std.bytes.load_u16_le(c.data, table + i * 4)
+        let ty = c.data[table + i * 4 + 2]
+        let from = at
+        let end = from + size.to_u64()
+        let v = NULL
+        if ty != TY_NULL {
+            v = c.value(mut at, ty, .Some(size))?
+            if at > end {
+                // The bytes after the value were the next one's. One without any is no value.
+                if size != 0 { fail Damage { fault: .BadValueSize, at: from } }
+                v = NULL
+            }
+        }
+        // A NULL's bytes are skipped, and what a value leaves of its own.
+        c.seek(mut at, end)?
+        r.values.push(Node.of_value(v))
+    }
+    header.definition
+}
+
+/// Places the template defined at `definition` with the values from `first` on, which it removes.
+/// Returns the element.
+fn Reader.place_instance(mut r: Reader, c: Chunk, definition: u32, first: u64, depth: u64) -> u32 fails { Damage } {
+    let count = r.values.len() - first
+    let template = r.template(c, definition, depth)?
+    for i in first..first + count {
+        let v = r.values[i]
+        if v.ty != TY_BINXML { continue }
+        let list = List {}
+        if v.b != 0 { list = r.read_stream(c, v.a.to_u64(), v.b.to_u64(), false, depth + 1)? }
+        // A stream that holds no element is no value, as one with no bytes is.
+        r.values[i] = if list.first == NONE { Node.of_value(NULL) } else {
+            Node { kind: .Element, a: list.first, b: list.last }
+        }
+    }
+    let (element, _) = r.copy_template(c, template.root, first, count, 0)?
+    r.values.truncate(first)
+    element
+}
+
+/// The template defined at `definition`, read now or by an earlier record.
+fn Reader.template(mut r: Reader, c: Chunk, definition: u32, depth: u64) -> Template fails { Damage } {
+    for i in 0..r.templates.len() {
+        if r.templates[i].offset == definition { return r.templates[i] }
+    }
+    let at = definition.to_u64()
+    c.need(at, DEFINITION_HEADER_SIZE)?
+    let size = std.bytes.load_u32_le(c.data, at + 20).to_u64()
+    let body = at + DEFINITION_HEADER_SIZE
+    c.need(body, size)?
+    if size == 0 { fail Damage { fault: .BadTemplate, at } }
+    let first_name = r.name_offsets.len()
+    r.shared = true
+    let roots = r.read_stream(c, body, size, true, depth)?
+    if roots.first == NONE || roots.first != roots.last { fail Damage { fault: .BadTemplate, at } }
+    let root = r.forest.node(roots.first).a
+    let visits = 0u64
+    let names = Span { from: first_name.to_u32(), len: (r.name_offsets.len() - first_name).to_u32() }
+    let has_array = r.check_template(root, 0, mut visits)?
+    let template = Template { offset: definition, root, has_array, shared: r.shared, names }
+    // For the template around this one, whose BinXML this is.
+    r.shared = false
+    r.templates.push(template)
+    r.kept = r.forest.mark()
+    template
+}
+
+/// Fails for a template whose elements nest too deeply, which one stream can't but a value in it
+/// can. Returns whether an array stands in it. An element can stand in several places, so `visits`
+/// counts the steps, up to the most nodes that a record may have.
+fn Reader.check_template(r: Reader, id: u32, depth: u64, mut visits: u64) -> bool fails { Damage } {
+    visits = visits + 1
+    if depth > MAX_DEPTH { fail Damage { fault: .NestedTooDeeply, at: 0 } }
+    if visits > MAX_NODES { fail Damage { fault: .TooManyNodes, at: 0 } }
+    let e = r.forest.element(id)
+    let found = false
+    let attr = e.attrs.first
+    while attr != NONE {
+        let a = r.forest.attr(attr)
+        if r.forest.find_array(a.value) != NONE { found = true }
+        attr = a.next
+    }
+    let at = e.children.first
+    while at != NONE {
+        let n = r.forest.node(at)
+        if n.kind == .Element {
+            if r.check_template(n.a, depth + 1, mut visits)? { found = true }
+        } else if is_array(n) {
+            found = true
+        }
+        at = n.next
+    }
+    found
+}
+
+/// Whether the node is an array with an item in it, which repeats the element around it.
+@inline(always)
+fn is_array(n: Node) -> bool { n.kind == .Value && n.ty & ARRAY != 0 && n.b != 0 }
+
+/// The first array in a list, or `NONE`.
+fn Forest.find_array(f: Forest, list: List) -> u32 {
+    let at = list.first
+    while at != NONE {
+        if is_array(f.node(at)) { return at }
+        at = f.node(at).next
+    }
+    NONE
+}
+
+/// Copies a template's element, with the `count` values from `first` on in its holes. Returns the
+/// copy, and whether an array stands in it.
+fn Reader.copy_template(mut r: Reader, c: Chunk, id: u32, first: u64, count: u64, depth: u64) -> (u32, bool) fails { Damage } {
+    if depth > MAX_DEPTH { fail Damage { fault: .NestedTooDeeply, at: 0 } }
+    r.check_nodes()?
+    let source = r.forest.element(id)
+    let copy = r.forest.add_element(Element { name: source.name, self_closing: source.self_closing })
+    let has_array = false
+
+    let attr = source.attrs.first
+    while attr != NONE {
+        let a = r.forest.attr(attr)
+        let value = List {}
+        let at = a.value.first
+        while at != NONE {
+            let n = r.forest.node(at)
+            r.fill(c, n, first, count, mut value)?
+            at = n.next
+        }
+        at = value.first
+        while at != NONE {
+            let n = r.forest.node(at)
+            // No output can write an element there.
+            if n.kind == .Element { fail Damage { fault: .BadStructure, at: 0 } }
+            if is_array(n) { has_array = true }
+            at = n.next
+        }
+        if value.first != NONE { r.forest.append_attr(copy, a.name, value) }
+        attr = a.next
+    }
+
+    let children = List {}
+    let at = source.children.first
+    while at != NONE {
+        let n = r.forest.node(at)
+        at = n.next
+        if n.kind != .Element {
+            let before = children.last
+            r.fill(c, n, first, count, mut children)?
+            let added = if before == NONE { children.first } else { r.forest.node(before).next }
+            if added != NONE && is_array(r.forest.node(added)) { has_array = true }
+            continue
+        }
+        // An element that depends on a value is left out when that value is NULL.
+        let dependency = r.forest.element(n.a).dependency.to_u64()
+        if dependency < count {
+            let v = r.values[first + dependency]
+            if v.kind == .Value && v.ty == TY_NULL { continue }
+        }
+        let (child, repeats) = r.copy_template(c, n.a, first, count, depth + 1)?
+        if repeats {
+            r.repeat(c, child, mut children)?
+        } else {
+            r.forest.append(mut children, Node { kind: .Element, a: child })
+        }
+    }
+    r.forest.elements[copy.to_u64()].children = children
+    (copy, has_array)
+}
+
+/// Appends a template's node to `list`, or the value for it when it is a hole.
+fn Reader.fill(mut r: Reader, c: Chunk, n: Node, first: u64, count: u64, mut list: List) fails { Damage } {
+    if n.kind != .Hole {
+        r.forest.append(mut list, n)
+        return
+    }
+    // A hole for a value that the instance doesn't have is empty.
+    if n.a.to_u64() >= count { return }
+    let v = r.values[first + n.a.to_u64()]
+    if v.kind == .Element {
+        let at = v.a
+        while at != NONE {
+            r.check_nodes()?
+            let element = r.forest.node(at)
+            r.forest.append(mut list, element)
+            at = element.next
+        }
+    } else if !n.optional || !c.is_empty(v.value()) {
+        r.forest.append(mut list, v)
+    }
+}
+
+/// Appends `id` to `list` once for each item of the first array in it, with the item in the
+/// array's place, and so on for the arrays after that one.
+fn Reader.repeat(mut r: Reader, c: Chunk, id: u32, mut list: List) fails { Damage } {
+    let e = r.forest.element(id)
+    let array = r.forest.find_array(e.children)
+    let attr = e.attrs.first
+    while array == NONE && attr != NONE {
+        let a = r.forest.attr(attr)
+        array = r.forest.find_array(a.value)
+        attr = a.next
+    }
+    if array == NONE {
+        r.forest.append(mut list, Node { kind: .Element, a: id })
+        return
+    }
+    let v = r.forest.node(array).value()
+    let at = v.off.to_u64()
+    while c.next_item(v, mut at) is .Some(item) {
+        r.check_nodes()?
+        let copy = r.forest.add_element(Element { name: e.name, self_closing: e.self_closing })
+        attr = e.attrs.first
+        while attr != NONE {
+            let a = r.forest.attr(attr)
+            let value = r.copy_list(c, a.value, array, item)
+            if value.first != NONE { r.forest.append_attr(copy, a.name, value) }
+            attr = a.next
+        }
+        let children = r.copy_list(c, e.children, array, item)
+        r.forest.elements[copy.to_u64()].children = children
+        r.repeat(c, copy, mut list)?
+    }
+}
+
+/// Copies a list, with `item` in the place of node `array`. Empty text leaves nothing there.
+fn Reader.copy_list(mut r: Reader, c: Chunk, list: List, array: u32, item: Value) -> List {
+    let copy = List {}
+    let at = list.first
+    while at != NONE {
+        let n = r.forest.node(at)
+        if at != array {
+            r.forest.append(mut copy, n)
+        } else if (item.ty != TY_UTF16 && item.ty != TY_ANSI) || !c.is_empty(item) {
+            r.forest.append(mut copy, Node.of_value(item))
+        }
+        at = n.next
+    }
+    copy
+}

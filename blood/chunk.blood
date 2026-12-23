@@ -1,0 +1,138 @@
+namespace evtx
+
+/// The size of a whole chunk.
+pub const CHUNK_SIZE: u64 = 65536
+/// The size of a chunk's header, with its two offset tables. The first record follows it.
+pub const CHUNK_HEADER_SIZE: u64 = 512
+/// Zero bytes that a chunk's buffer keeps after the chunk, so that reading a whole register near
+/// the end of a value stays inside the buffer.
+pub const PADDING: u64 = 64
+
+/// Why something in the file can't be read or written out.
+@derive(Copy, Eq)
+pub enum Fault {
+    Truncated,
+    BadToken,
+    BadValueType,
+    BadValueSize,
+    Unsupported,
+    BadName,
+    BadUtf16,
+    BadStructure,
+    BadTemplate,
+    NestedTooDeeply,
+    TooMuchOutput,
+    TooManyNodes,
+    BadRecordMagic,
+    BadRecordSize,
+    BadRecordTime,
+    /// Not damage: the fast lane leaves the record to the tree lane.
+    NotCompiled,
+}
+
+pub fn Fault.text(f: Fault) -> str {
+    match f {
+        .Truncated => "the data ends in the middle of it",
+        .BadToken => "not a BinXML token",
+        .BadValueType => "not a value type",
+        .BadValueSize => "the value does not fit its size",
+        .Unsupported => "a value type that is not supported there",
+        .BadName => "not an XML name",
+        .BadUtf16 => "not UTF-16",
+        .BadStructure => "BinXML tokens out of order",
+        .BadTemplate => "the template definition is damaged",
+        .NestedTooDeeply => "nested too deeply",
+        .TooMuchOutput => "the record renders to more than 16 MiB",
+        .TooManyNodes => "the record renders more than 2^18 nodes",
+        .BadRecordMagic => "no record starts there",
+        .BadRecordSize => "the record's size is wrong",
+        .BadRecordTime => "the record's time is out of range",
+        .NotCompiled => "the template does not compile",
+    }
+}
+
+/// What went wrong, and where in the chunk.
+@derive(Copy)
+pub struct Damage {
+    pub fault: Fault,
+    pub at: u64,
+}
+
+/// A chunk's bytes: `data[0..len]`, then at least `PADDING` zero bytes.
+pub struct Chunk {
+    pub data: [u8],
+    pub len: u64,
+}
+
+/// Fails unless `n` bytes from `at` on are in the chunk.
+@inline(always)
+@overflow(wrap)
+pub fn Chunk.need(c: Chunk, at: u64, n: u64) fails { Damage } {
+    if at + n > c.len { fail Damage { fault: .Truncated, at } }
+}
+
+/// Reads a byte and moves `at` past it, as the next three do for wider integers.
+@inline(always)
+@overflow(wrap)
+pub fn Chunk.u8(c: Chunk, mut at: u64) -> u8 fails { Damage } {
+    c.need(at, 1)?
+    let v = c.data[at]
+    at = at + 1
+    v
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Chunk.u16(c: Chunk, mut at: u64) -> u16 fails { Damage } {
+    c.need(at, 2)?
+    let v = std.bytes.load_u16_le(c.data, at)
+    at = at + 2
+    v
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Chunk.u32(c: Chunk, mut at: u64) -> u32 fails { Damage } {
+    c.need(at, 4)?
+    let v = std.bytes.load_u32_le(c.data, at)
+    at = at + 4
+    v
+}
+
+/// Moves `at` past `n` bytes and returns where they start.
+@inline(always)
+@overflow(wrap)
+pub fn Chunk.take(c: Chunk, mut at: u64, n: u64) -> u64 fails { Damage } {
+    c.need(at, n)?
+    let from = at
+    at = at + n
+    from
+}
+
+/// Moves `at` to `to`, which may be the chunk's end but not past it.
+@inline(always)
+pub fn Chunk.seek(c: Chunk, mut at: u64, to: u64) fails { Damage } {
+    if to > c.len { fail Damage { fault: .Truncated, at: to } }
+    at = to
+}
+
+/// How many UTF-16LE code units of `data[from..from + bytes]` come before its first NUL, or all of
+/// them. An odd last byte isn't a unit.
+@inline(always)
+@overflow(wrap)
+pub fn units_until_nul(data: [u8], from: u64, bytes: u64) -> u64 {
+    let units = bytes >> 1
+    let i = 0u64
+    while i < units {
+        // Subtracting one from a zero unit sets its high bit. A borrow can mark a later unit too,
+        // so only the lowest mark is a NUL for sure.
+        let word = std.bytes.load_u64_le(data, from + i * 2)
+        let zeros = (word - 0x0001_0001_0001_0001) & ~word & 0x8000_8000_8000_8000u64
+        if zeros != 0 {
+            let at = i + (zeros.trailing_zeros() >> 4)
+            return if at < units { at } else { units }
+        }
+        i = i + 4
+    }
+    units
+}

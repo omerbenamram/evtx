@@ -1,0 +1,124 @@
+namespace evtx
+
+/// `len` items from `from` on, of a list that the user of the span knows.
+@derive(Copy, Eq)
+pub struct Span {
+    pub from: u32 = 0,
+    pub len: u32 = 0,
+}
+
+/// The names of elements, attributes and so on that a chunk's records have used so far, as UTF-8.
+/// A name is known by the number that [[Names.read]] gives it.
+pub struct Names {
+    /// For each offset in the chunk, the number of the name read there plus one, or 0.
+    priv at: Vec<u32>,
+    /// The offsets that `at` has a number for.
+    priv used: Vec<u32>,
+    priv spans: Vec<Span>,
+    priv text: Out,
+}
+
+pub fn Names.new() -> Names {
+    Names { at: Vec.filled(CHUNK_SIZE, 0u32), used: [], spans: [], text: Out.with_capacity(4096) }
+}
+
+/// Forgets every name, for the next chunk.
+pub fn Names.clear(mut n: Names) {
+    for i in 0..n.used.len() { n.at[n.used[i].to_u64()] = 0 }
+    n.used.clear()
+    n.spans.clear()
+    n.text.clear()
+}
+
+/// The bytes that hold names. A name is the `Span` of them that [[Names.span]] gives.
+@inline(always)
+pub fn Names.bytes(n: Names) -> [u8] { n.text.view_of() }
+
+@inline(always)
+pub fn Names.span(n: Names, name: u32) -> Span { n.spans[name.to_u64()] }
+
+@inline
+pub fn Names.of(n: Names, name: u32) -> [u8] {
+    let s = n.spans[name.to_u64()]
+    n.text.view_of()[s.from.to_u64()..(s.from + s.len).to_u64()]
+}
+
+@inline
+pub fn Names.is(n: Names, name: u32, text: [u8]) -> bool { std.bytes.eq(n.of(name), text) }
+
+/// Adds a name that no chunk offset has.
+pub fn Names.add(mut n: Names, text: [u8]) -> u32 {
+    n.spans.push(Span { from: n.text.len().to_u32(), len: text.len.to_u32() })
+    n.text.bytes(text)
+    n.spans.len().to_u32() - 1
+}
+
+/// The bytes before a name's length: the offset of the next name in its hash bucket, and its hash.
+pub const NAME_LINK_SIZE: u64 = 6
+
+/// The number of the name at `offset`. Fails for text that isn't UTF-16 or an XML name.
+@inline
+pub fn Names.read(mut n: Names, c: Chunk, offset: u32) -> u32 fails { Damage } {
+    let at = offset.to_u64()
+    if at < CHUNK_SIZE {
+        let known = n.at[at]
+        if known != 0 { return known - 1 }
+    }
+    n.read_new(c, at)?
+}
+
+@inline(never)
+fn Names.read_new(mut n: Names, c: Chunk, offset: u64) -> u32 fails { Damage } {
+    let at = offset + NAME_LINK_SIZE
+    let count = c.u16(mut at)?.to_u64()
+    let from = c.take(mut at, count * 2)?
+    // Its NUL.
+    c.need(at, 2)?
+    let units = units_until_nul(c.data, from, count * 2)
+    let start = n.text.len()
+    let ok = units > 0
+    let i = 0u64
+    while i < units {
+        let first = i == 0
+        let u = std.bytes.load_u16_le(c.data, from + i * 2).to_u32()
+        i = i + 1
+        if u >= 0xd800 && u < 0xe000 {
+            let next = if i < units { std.bytes.load_u16_le(c.data, from + i * 2).to_u32() } else { 0u32 }
+            if u >= 0xdc00 || next < 0xdc00 || next >= 0xe000 {
+                n.text.truncate(start)
+                fail Damage { fault: .BadUtf16, at: offset }
+            }
+            u = 0x10000 + ((u - 0xd800) << 10) + (next - 0xdc00)
+            i = i + 1
+        }
+        if !(starts_name(u) || (!first && continues_name(u))) { ok = false }
+        n.text.scalar(u)
+    }
+    if !ok {
+        n.text.truncate(start)
+        fail Damage { fault: .BadName, at: offset }
+    }
+    n.spans.push(Span { from: start.to_u32(), len: (n.text.len() - start).to_u32() })
+    let name = n.spans.len().to_u32()
+    n.at[offset] = name
+    n.used.push(offset.to_u32())
+    name - 1
+}
+
+/// NameStartChar of XML 1.0, fifth edition.
+fn starts_name(c: u32) -> bool {
+    if c < 0x80 {
+        let letter = c | 0x20
+        return (letter >= 'a' && letter <= 'z') || c == '_' || c == ':'
+    }
+    (c >= 0xc0 && c <= 0x2ff && c != 0xd7 && c != 0xf7) || (c >= 0x370 && c <= 0x1fff && c != 0x37e)
+        || c == 0x200c || c == 0x200d || (c >= 0x2070 && c <= 0x218f) || (c >= 0x2c00 && c <= 0x2fef)
+        || (c >= 0x3001 && c <= 0xd7ff) || (c >= 0xf900 && c <= 0xfdcf) || (c >= 0xfdf0 && c <= 0xfffd)
+        || (c >= 0x10000 && c <= 0xeffff)
+}
+
+/// What NameChar of XML 1.0 adds to [[starts_name]].
+fn continues_name(c: u32) -> bool {
+    c == '-' || c == '.' || (c >= '0' && c <= '9') || c == 0xb7 || (c >= 0x300 && c <= 0x36f)
+        || c == 0x203f || c == 0x2040
+}

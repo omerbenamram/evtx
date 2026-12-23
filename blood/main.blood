@@ -1,0 +1,112 @@
+namespace evtx
+
+const USAGE: str = "usage: evtx_dump FILE [-o xml|jsonl]"
+/// Some records or chunks of the input aren't in the output.
+const EXIT_INCOMPLETE: u8 = 3
+
+/// Prints the records of an EVTX file, as `evtx_dump -t 1` does.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let path = ""
+    let json = false
+    let args = std.os.args()
+    let i = 0u64
+    while i < args.len() {
+        if args[i] == "-o" && i + 1 < args.len() {
+            i = i + 1
+            if args[i] == "jsonl" {
+                json = true
+            } else if args[i] != "xml" {
+                std.sys.Stdio.eprintln(USAGE)
+                return 2
+            }
+        } else if path == "" {
+            path = args[i].clone()
+        } else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        i = i + 1
+    }
+    if path == "" {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    try { dump(path, json)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("Error: ${path}: ${kind}")
+            1
+        },
+        Unreadable { why } => {
+            std.sys.Stdio.eprintln("Error: ${path}: ${why}")
+            1
+        },
+    }
+}
+
+fn dump(path: str, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, Unreadable } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let log = Log.open(fd)?
+    let buffer = std.bytes.Bytes.new()
+    let out = Out.with_capacity(8 * CHUNK_SIZE)
+    let renderer = Renderer.new(json, seed())
+    let lost_records = 0u64
+    let lost_chunks = 0u64
+    loop {
+        match log.next_chunk(fd, mut buffer)? {
+            .End => break,
+            .Damaged { number } => {
+                std.sys.Stdio.eprintln("Error: chunk ${number} doesn't have a chunk's header")
+                lost_chunks = lost_chunks + 1
+            },
+            .Chunk { number, len } => {
+                let c = Chunk { data: buffer.view_of(), len }
+                out.clear()
+                lost_records = lost_records + renderer.chunk(c, number, mut out)
+                if !std.sys.Stdio.write_out_or_broken_pipe(out.view_of())? { return 0 }
+            },
+        }
+    }
+    if lost_records == 0 && lost_chunks == 0 { return 0 }
+    std.sys.Stdio.eprintln("Error: could not read ${lost_records} record(s), ${lost_chunks} chunk(s) and 0 bytes of the input. See the errors above for what is missing from the output.")
+    EXIT_INCOMPLETE
+}
+
+/// A seed for the hashes of the templates, so that a crafted log can't make them collide.
+fn seed() -> u64 needs { std.sys.Random } {
+    try { std.bytes.load_u64_le(std.sys.Random.bytes(8)?.view_of(), 0) } catch { std.os.Errno { .. } => 0 }
+}
+
+/// Appends a chunk's records to `out`. Reports those that can't be read, and returns how many.
+fn Renderer.chunk(mut t: Renderer, c: Chunk, number: u64, mut out: Out) -> u64 needs { std.sys.Stdio } {
+    t.start_chunk()
+    let records = Records.of(c)
+    let lost = 0u64
+    loop {
+        let start = out.len()
+        match records.next(c) {
+            .End => return lost,
+            .Damaged { at, fault } => {
+                std.sys.Stdio.eprintln("Error: chunk ${number}: the record at offset ${at} can't be read: ${fault.text()}")
+                lost = lost + 1
+            },
+            .Record { id, from, len } => {
+                if !t.json {
+                    out.bytes(b"Record ")
+                    out.uint(id)
+                    out.byte('\n')
+                }
+                try {
+                    t.record(c, from, len, mut out)?
+                    out.byte('\n')
+                } catch {
+                    Damage { fault, at } => {
+                        out.truncate(start)
+                        std.sys.Stdio.eprintln("Error: chunk ${number}: record ${id} can't be read: ${fault.text()} at offset ${at}")
+                        lost = lost + 1
+                    },
+                }
+            },
+        }
+    }
+}
