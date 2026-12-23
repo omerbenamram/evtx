@@ -268,7 +268,7 @@ impl Value {
     #[inline(always)]
     pub fn write(&self, data: &[u8], out: &mut Out, mode: Mode) {
         if self.ty == ty::UTF16 {
-            text::utf16(out, self.bytes(data), mode);
+            text::utf16(out, data, self.off as usize, self.len as usize, mode);
         } else {
             self.write_other(data, out, mode);
         }
@@ -281,7 +281,7 @@ impl Value {
         let word = |at| u32_at(data, at).unwrap_or(0);
         let long = |at| u64_at(data, at).unwrap_or(0);
         match self.ty {
-            ty::UTF16 => text::utf16(out, self.bytes(data), mode),
+            ty::UTF16 => text::utf16(out, data, at, self.len as usize, mode),
             ty::ANSI => text::ansi(out, self.bytes(data), mode),
             ty::INT8 => text::signed(out, data[at] as i8 as i64),
             ty::UINT8 => text::decimal(out, data[at] as u64),

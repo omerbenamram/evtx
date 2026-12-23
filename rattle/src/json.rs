@@ -5,7 +5,7 @@ use crate::keys::{Keys, end_key, is_numbered, put_key};
 use crate::names::{DATA, EVENT_DATA, NAME, NameId, Names, USER_DATA};
 use crate::out::{Out, Span};
 use crate::program::{
-    Children, Constraint, Op, Part, Program, Walk, bail, children_all_depend, classify, compile,
+    Children, Op, Part, Program, Walk, bail, children_all_depend, classify, compile,
     has_hole_in_attrs, is_hole, is_text, predefined_entity,
 };
 use crate::text::{self, Mode};
@@ -550,10 +550,7 @@ impl Walk<'_> {
             if let [Node::Hole { id, .. }] = value {
                 put_key(self.out, self.names.text(attr.name), 0);
                 let key = self.take_run();
-                self.program.constraints.push(Constraint {
-                    slot: *id,
-                    element: false,
-                });
+                self.program.no_elements.push(*id);
                 self.program.parts.push(Part::Value { key, slot: *id });
             } else if value.iter().any(is_hole) {
                 return bail();
@@ -564,10 +561,7 @@ impl Walk<'_> {
             }
         }
         if let Some(slot) = content {
-            self.program.constraints.push(Constraint {
-                slot,
-                element: false,
-            });
+            self.program.no_elements.push(slot);
         }
         let parts = Span::new(from, self.program.parts.len());
         self.push(Op::Elem { parts, content });
@@ -711,10 +705,7 @@ impl Walk<'_> {
                     }
                     let names = Span::new(from, self.program.names.len());
                     self.flush();
-                    self.program.constraints.push(Constraint {
-                        slot: id,
-                        element: true,
-                    });
+                    self.program.only_elements.push(id);
                     self.program.elem_slots.push((id, 0));
                     self.push(Op::SlotChild {
                         slot: id,

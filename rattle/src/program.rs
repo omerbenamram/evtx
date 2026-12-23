@@ -79,14 +79,6 @@ pub enum Part {
     Value { key: Span, slot: u16 },
 }
 
-/// What a JSON program needs a value to be.
-#[derive(Clone, Copy, Debug)]
-pub struct Constraint {
-    pub slot: u16,
-    /// Whether it must be an element or empty. Else it must not be an element.
-    pub element: bool,
-}
-
 #[derive(Default)]
 pub struct Program {
     pub lits: Vec<u8>,
@@ -100,7 +92,9 @@ pub struct Program {
     pub expand_slots: Vec<u16>,
     /// The values that `Depends` and `LeftOut` may skip.
     guarded_slots: Vec<u16>,
-    pub constraints: Vec<Constraint>,
+    /// JSON: the values that must not be elements, and those that must be ones or empty.
+    pub no_elements: Vec<u16>,
+    pub only_elements: Vec<u16>,
     pub root_name: NameId,
 }
 
@@ -114,7 +108,8 @@ impl Program {
             + self.elem_slots.len() * 4
             + self.expand_slots.len() * 2
             + self.guarded_slots.len() * 2
-            + self.constraints.len() * 4
+            + self.no_elements.len() * 2
+            + self.only_elements.len() * 2
             + size_of::<Program>()
     }
 

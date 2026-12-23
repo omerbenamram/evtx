@@ -73,34 +73,47 @@ fn pack(word: u64) -> [u8; 4] {
     ((pairs | pairs >> 16) as u32).to_le_bytes()
 }
 
-/// Writes the UTF-16 text in `raw`, up to its first NUL.
+/// Writes the UTF-16 text in the `len` bytes of `data` at `start`, up to its first NUL.
 #[inline(always)]
-pub fn utf16(out: &mut Out, raw: &[u8], mode: Mode) {
+pub fn utf16(out: &mut Out, data: &[u8], start: usize, len: usize, mode: Mode) {
     let escapes = Escapes::of(mode);
-    let dst = out.room(raw.len() / 2 * WORST + 8);
-    let mut at = 0;
+    let mut at = start;
+    let last = start + len / 2 * 2;
+    let dst = out.room(len / 2 * WORST + 8);
     let mut end = 0;
-    loop {
-        if let Some(word) = u64_at(raw, at)
+    while at < last {
+        // This reads what is after the text too, and writes it past `end`.
+        if let Some(word) = u64_at(data, at)
             && let Some(to) = dst.get_mut(end..)
             && let Some(to) = to.first_chunk_mut::<4>()
         {
             *to = pack(word);
             let special = escapes.special(word);
-            if special == 0 {
-                at += 8;
-                end += 4;
-                continue;
+            let plain = if special == 0 {
+                4
+            } else {
+                special.trailing_zeros() as usize / 16
+            };
+            let left = (last - at) / 2;
+            if plain >= left {
+                end += left;
+                break;
             }
-            let plain = special.trailing_zeros() as usize / 16;
             at += plain * 2;
             end += plain;
+            if plain == 4 {
+                continue;
+            }
         }
-        let Some(unit) = u16_at(raw, at) else { break };
+        let unit = u16_at(data, at).unwrap_or(0);
         if unit == 0 {
             break;
         }
-        let next = u16_at(raw, at + 2);
+        let next = if at + 2 < last {
+            u16_at(data, at + 2)
+        } else {
+            None
+        };
         let (code, units) = decode(unit, next);
         end = character(dst, end, code, mode, UPPER);
         at += units * 2;

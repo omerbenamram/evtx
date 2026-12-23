@@ -139,11 +139,14 @@ impl Out {
     }
 
     /// Writes again what was written from `start` to `end`.
+    #[inline(always)]
     pub fn repeat(&mut self, start: usize, end: usize) {
-        for at in start..end {
-            let byte = self.buf[at];
-            self.push(byte);
+        let len = end - start;
+        if self.buf.len() - self.len < len {
+            self.grow(len);
         }
+        self.buf.copy_within(start..end, self.len);
+        self.len += len;
     }
 
     /// Takes back what was written from `start` on.

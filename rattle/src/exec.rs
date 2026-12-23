@@ -5,7 +5,7 @@ use crate::json;
 use crate::keys::put_key;
 use crate::names::Names;
 use crate::out::{Out, Span};
-use crate::program::{Constraint, MAX_OUTPUT, Op, Part, Program};
+use crate::program::{MAX_OUTPUT, Op, Part, Program};
 use crate::text::{self, Mode};
 use crate::tree::{Budget, Builder, DEFINITION, Tree, ends, template_body};
 use crate::value::{Value, ty, width};
@@ -139,6 +139,57 @@ impl Programs {
     }
 }
 
+/// How the start of the last record was written.
+///
+/// Most records of a chunk come from one template and start with the same few values: the
+/// provider, the channel, the computer. The next record's start is then a copy of the last
+/// one's, but for the values that differ.
+struct Start {
+    is_known: bool,
+    program: u32,
+    /// Where the last record's value descriptors are, and how many it has.
+    descriptors: usize,
+    count: usize,
+    /// How many values the start is about: the ones before the first element or array.
+    values: usize,
+    /// Where the first value's bytes are.
+    base: usize,
+    /// Where the record starts in the output.
+    out: usize,
+    texts: Vec<StartText>,
+    /// The length of the literals after the last text.
+    rest: usize,
+    /// The step after the start.
+    step: usize,
+}
+
+/// The text of a value in the start of a record.
+struct StartText {
+    /// The length of the literals before it.
+    before: usize,
+    len: usize,
+    /// The value, whose offset counts from the first one's.
+    value: Value,
+    mode: Mode,
+}
+
+impl Start {
+    fn new() -> Start {
+        Start {
+            is_known: false,
+            program: NO_PROGRAM,
+            descriptors: 0,
+            count: 0,
+            values: 0,
+            base: 0,
+            out: 0,
+            texts: Vec::new(),
+            rest: 0,
+            step: 0,
+        }
+    }
+}
+
 /// Everything that writing a chunk's records needs to keep from one to the next.
 pub struct Renderer {
     pub names: Names,
@@ -150,6 +201,7 @@ pub struct Renderer {
     fragments: Vec<Span>,
     /// The elements of the fragments.
     tree: Tree,
+    start: Start,
 }
 
 impl Renderer {
@@ -162,6 +214,7 @@ impl Renderer {
             instances: Vec::new(),
             fragments: Vec::new(),
             tree: Tree::new(),
+            start: Start::new(),
         }
     }
 
@@ -169,6 +222,7 @@ impl Renderer {
         self.names.start_chunk();
         self.builder.start_chunk();
         self.programs.start_chunk();
+        self.start.is_known = false;
     }
 
     /// Writes the record whose tokens are the `len` bytes at `start`, by the program of its
@@ -178,10 +232,12 @@ impl Renderer {
         let mut budget = Budget::full();
         if self.compiled(data, start, len, out, &mut budget).is_ok() {
             if out.len() - from > MAX_OUTPUT {
+                self.start.is_known = false;
                 return model("the record is too long");
             }
             return Ok(budget.spent());
         }
+        self.start.is_known = false;
         out.truncate(from);
         let mut budget = Budget::full();
         self.plain(data, start, len, out, &mut budget)?;
@@ -218,7 +274,6 @@ impl Renderer {
     ) -> Result<(), Bail> {
         let bytes = &data[start..start + len];
         let at = instance_at(bytes).ok_or(Bail)?;
-        self.slots.clear();
         self.instances.clear();
         if !self.fragments.is_empty() {
             self.fragments.clear();
@@ -237,11 +292,14 @@ impl Renderer {
             tree: &self.tree,
             budget,
             limit: out.len() + MAX_OUTPUT,
+            start: &mut self.start,
+            is_recording: false,
         };
+        let step = exec.repeat_start(out);
         let done = if self.programs.is_json {
-            exec.json(instance, out)
+            exec.json(instance, step, out)
         } else {
-            exec.xml(instance, out)
+            exec.xml(instance, step, out)
         };
         done.map_err(|_| Bail)
     }
@@ -285,10 +343,19 @@ impl Renderer {
         if off > data.len() {
             return Err(Bail);
         }
-        let from = self.slots.len();
+        let mut from = self.slots.len();
+        let mut first = 0;
+        if depth == 0 {
+            from = 0;
+            (first, off) = self.scan_start(data, program, descriptor, count);
+            descriptor += first * 4;
+            if off > data.len() {
+                return Err(Bail);
+            }
+        }
         // Whether a value may be an element, which is looked at after the others.
         let mut has_elements = false;
-        for i in 0..count {
+        for i in first..count {
             let word = u32_at(data, descriptor).ok_or(Bail)?;
             descriptor += 4;
             let ty = (word >> 16) as u8;
@@ -324,23 +391,69 @@ impl Renderer {
             off = end;
         }
         let slots = Span::new(from, self.slots.len());
-        if has_elements {
-            self.scan_elements(data, program, slots, depth, budget)?;
-        }
-        for constraint in &self.programs.programs[program as usize].constraints {
-            if !self.holds(data, slots, constraint) {
+        let compiled = &self.programs.programs[program as usize];
+        for &slot in &compiled.only_elements {
+            if let Some(slot) = self.slots[from..].get(slot as usize)
+                && slot.value.ty != ty::BINXML
+                && !slot.value.is_empty(data)
+            {
                 return Err(Bail);
             }
+        }
+        if has_elements {
+            for &slot in &compiled.no_elements {
+                if let Some(slot) = self.slots[from..].get(slot as usize)
+                    && is_element(&slot.value)
+                {
+                    return Err(Bail);
+                }
+            }
+            self.scan_elements(data, program, slots, depth, budget)?;
         }
         Ok((Instance { program, slots }, off))
     }
 
-    fn holds(&self, data: &[u8], slots: Span, constraint: &Constraint) -> bool {
-        let Some(slot) = slots.of(&self.slots).get(constraint.slot as usize) else {
-            return true;
-        };
-        let is_element = slot.value.ty == ty::BINXML && slot.value.len != 0;
-        is_element == constraint.element || !is_element && slot.value.is_empty(data)
+    /// Makes the values of the record's start from the last one's, if they have the same types
+    /// and sizes. Gives how many there are, and where the bytes of the next one are.
+    #[inline(always)]
+    fn scan_start(
+        &mut self,
+        data: &[u8],
+        program: u32,
+        descriptors: usize,
+        count: usize,
+    ) -> (usize, usize) {
+        let start = &mut self.start;
+        let base = descriptors + count * 4;
+        let len = start.values * 4;
+        let mut off = base;
+        if start.is_known
+            && start.program == program
+            && start.count == count
+            && data[descriptors..descriptors + len]
+                == data[start.descriptors..start.descriptors + len]
+        {
+            self.slots.truncate(start.values);
+            for slot in &mut self.slots {
+                // A SID holds its size too.
+                if slot.value.ty == ty::SID && !is_whole_sid(data.get(off..), slot.value.len) {
+                    start.is_known = false;
+                }
+                slot.value.off = off as u32;
+                off += slot.value.len as usize;
+            }
+        } else {
+            start.is_known = false;
+        }
+        if !start.is_known {
+            off = base;
+            start.program = program;
+            start.count = count;
+            start.values = 0;
+            self.slots.clear();
+        }
+        start.descriptors = descriptors;
+        (start.values, off)
     }
 
     /// Scans the instances among the values in `slots`, and builds the fragments.
@@ -362,7 +475,7 @@ impl Renderer {
             let Some(&Slot { value, .. }) = slots.of(&self.slots).get(slot as usize) else {
                 continue;
             };
-            if value.ty != ty::BINXML || value.len == 0 {
+            if !is_element(&value) {
                 continue;
             }
             let bytes = value.bytes(data);
@@ -538,6 +651,15 @@ fn instance_at(bytes: &[u8]) -> Option<usize> {
     }
 }
 
+/// Whether the SID that `bytes` start with has the size `len`.
+#[inline(always)]
+fn is_whole_sid(bytes: Option<&[u8]>, len: u32) -> bool {
+    match bytes {
+        Some([_, count, ..]) => len == 8 + 4 * *count as u32,
+        _ => false,
+    }
+}
+
 /// Whether a value whose size its type doesn't say is one that a program can write.
 #[inline(never)]
 fn is_whole(ty: u8, bytes: &[u8], slot: usize, program: &Program) -> bool {
@@ -545,7 +667,7 @@ fn is_whole(ty: u8, bytes: &[u8], slot: usize, program: &Program) -> bool {
     match ty {
         ty::ANSI | ty::BINARY => true,
         ty::SIZE_T => len == 4 || len == 8,
-        ty::SID => len >= 8 && len == 8 + 4 * bytes[1] as usize,
+        ty::SID => is_whole_sid(Some(bytes), len as u32),
         // The value's element has to be one that the program writes.
         ty::BINXML => {
             let is_element = matches!(
@@ -591,6 +713,14 @@ struct Exec<'a> {
     tree: &'a Tree,
     budget: &'a mut Budget,
     limit: usize,
+    start: &'a mut Start,
+    /// Whether `start` is being made from what is written.
+    is_recording: bool,
+}
+
+/// Whether the value is an embedded document. One with no bytes is as good as NULL.
+fn is_element(value: &Value) -> bool {
+    value.ty == ty::BINXML && value.len != 0
 }
 
 /// Whether a dependency on the value leaves an element out.
@@ -608,7 +738,164 @@ fn are_null(slots: &[Slot], deps: &[u16]) -> bool {
     deps.iter().all(|&slot| is_null(slots, slot))
 }
 
+/// Whether the value's bytes, and not only its size, decide whether it is empty.
+fn is_text(value: &Value) -> bool {
+    value.len != 0 && value.is_string()
+}
+
+/// Whether two values of one size have the same bytes.
+#[inline(always)]
+fn is_same(data: &[u8], a: usize, b: usize, len: usize) -> bool {
+    let mut at = 0;
+    while at + 8 <= len {
+        if u64_at(data, a + at) != u64_at(data, b + at) {
+            return false;
+        }
+        at += 8;
+    }
+    while at < len {
+        if data[a + at] != data[b + at] {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
 impl Exec<'_> {
+    /// Writes the record's start from the last one's if that is known, and else prepares to
+    /// record it. Gives the step to go on with.
+    #[inline(always)]
+    fn repeat_start(&mut self, out: &mut Out) -> usize {
+        let base = match self.slots.first() {
+            Some(slot) => slot.value.off as usize,
+            None => return 0,
+        };
+        let from = out.len();
+        if !self.start.is_known || !self.repeat_texts(base, out) {
+            out.truncate(from);
+            self.record_start(base, from);
+            return 0;
+        }
+        self.start.base = base;
+        self.start.out = from;
+        self.start.step
+    }
+
+    /// Writes the start of the record whose values are at `base`. This fails if a value that
+    /// decides which steps run has become empty.
+    #[inline(always)]
+    fn repeat_texts(&mut self, base: usize, out: &mut Out) -> bool {
+        let data = self.data;
+        let start = &mut *self.start;
+        // What is copied next starts at `from`, and what was looked at ends at `at`.
+        let mut from = start.out;
+        let mut at = from;
+        for text in &mut start.texts {
+            at += text.before;
+            let value = text.value;
+            let off = value.off as usize;
+            let len = value.len as usize;
+            if !is_same(data, base + off, start.base + off, len) {
+                let value = Value {
+                    off: (base + off) as u32,
+                    ..value
+                };
+                if is_text(&value) && value.is_empty(data) {
+                    return false;
+                }
+                out.repeat(from, at);
+                from = at + text.len;
+                let before = out.len();
+                value.write(data, out, text.mode);
+                at += text.len;
+                text.len = out.len() - before;
+            } else {
+                at += text.len;
+            }
+        }
+        out.repeat(from, at + start.rest);
+        true
+    }
+
+    #[inline(never)]
+    fn record_start(&mut self, base: usize, out: usize) {
+        self.start.is_known = false;
+        self.start.base = base;
+        self.start.out = out;
+        self.start.texts.clear();
+        self.start.values = 0;
+        for slot in self.slots {
+            let value = slot.value;
+            if value.ty == ty::BINXML
+                || value.ty == STRINGS
+                || is_text(&value) && value.is_empty(self.data)
+            {
+                break;
+            }
+            self.start.values += 1;
+        }
+        // Where the literals before the next text start, until the start is known.
+        self.start.rest = out;
+        self.is_recording = self.start.values != 0;
+    }
+
+    /// Ends the start before `step`, if that needs a value that isn't one of the start's.
+    #[inline(never)]
+    fn record_step(&mut self, step: usize, op: &Op, program: &Program, out: &Out) {
+        let values = self.start.values;
+        let is_known = |slot: u16| (slot as usize) < values;
+        let goes_on = match op {
+            Op::Lit(_) | Op::Comma => true,
+            Op::Depends { slot, .. }
+            | Op::Val { slot }
+            | Op::AttrVal { slot, .. }
+            | Op::Body { slot, .. }
+            | Op::ChildSlot { slot, .. }
+            | Op::LeafVal { slot, .. }
+            | Op::SlotChild { slot, .. } => is_known(*slot),
+            Op::LeftOut { deps, .. } => deps.of(&program.deps).iter().all(|slot| is_known(*slot)),
+            Op::Elem { parts, content } => {
+                let mut parts = parts.of(&program.parts).iter();
+                content.is_none_or(is_known)
+                    && parts.all(|part| match part {
+                        Part::Literal(_) => true,
+                        Part::Value { slot, .. } => is_known(*slot),
+                    })
+            }
+        };
+        if !goes_on {
+            self.is_recording = false;
+            self.start.rest = out.len() - self.start.rest;
+            self.start.step = step;
+            self.start.is_known = true;
+        }
+    }
+
+    #[inline(never)]
+    fn record_text(&mut self, value: &Value, from: usize, to: usize, mode: Mode) {
+        self.start.texts.push(StartText {
+            before: from - self.start.rest,
+            len: to - from,
+            value: Value {
+                off: value.off - self.start.base as u32,
+                ..*value
+            },
+            mode,
+        });
+        self.start.rest = to;
+    }
+
+    /// Writes a value's text.
+    #[inline(always)]
+    fn text(&mut self, value: &Value, out: &mut Out, mode: Mode) {
+        let from = out.len();
+        value.write(self.data, out, mode);
+        if self.is_recording {
+            self.record_text(value, from, out.len(), mode);
+        }
+    }
+
     fn check_size(&self, out: &Out) -> Res<()> {
         if out.len() > self.limit {
             return model("the record is too long");
@@ -616,14 +903,17 @@ impl Exec<'_> {
         Ok(())
     }
 
-    fn xml(&mut self, instance: Instance, out: &mut Out) -> Res<()> {
+    fn xml(&mut self, instance: Instance, step: usize, out: &mut Out) -> Res<()> {
         self.check_size(out)?;
         let data = self.data;
         let program = &self.programs[instance.program as usize];
         let lits = &program.lits[..];
         let slots = instance.slots.of(self.slots);
-        let mut at = 0;
+        let mut at = step;
         while let Some(op) = program.ops.get(at) {
+            if self.is_recording {
+                self.record_step(at, op, program, out);
+            }
             at += 1;
             match op {
                 Op::Lit(span) => out.put_span(lits, *span),
@@ -635,7 +925,7 @@ impl Exec<'_> {
                             return model("an element in an attribute");
                         }
                         out.put_span(lits, *pre);
-                        slot.value.write(data, out, Mode::Attribute);
+                        self.text(&slot.value, out, Mode::Attribute);
                         out.push(b'"');
                     }
                 }
@@ -669,7 +959,7 @@ impl Exec<'_> {
                             let (item, after) = first_string(rest);
                             rest = after;
                             out.put_span(lits, *prefix);
-                            text::utf16(out, item, Mode::Text);
+                            text::utf16(out, item, 0, item.len(), Mode::Text);
                             out.put_span(lits, *tail_text);
                         }
                         continue;
@@ -678,7 +968,7 @@ impl Exec<'_> {
                         continue;
                     }
                     out.put_span(lits, *prefix);
-                    value.write(data, out, Mode::Text);
+                    self.text(value, out, Mode::Text);
                     out.put_span(lits, *tail_text);
                 }
                 Op::Depends { slot, len, open } => {
@@ -703,10 +993,10 @@ impl Exec<'_> {
                 }
                 Op::Val { slot } => {
                     if let Some(slot) = slots.get(*slot as usize) {
-                        if slot.value.ty == ty::BINXML && slot.value.len != 0 {
+                        if is_element(&slot.value) {
                             return model("an element in an attribute");
                         }
-                        slot.value.write(data, out, Mode::Attribute);
+                        self.text(&slot.value, out, Mode::Attribute);
                     }
                 }
                 Op::ChildSlot {
@@ -722,7 +1012,7 @@ impl Exec<'_> {
                         self.xml_element(slot.element, *indent, out)?;
                     } else if !*optional || !slot.value.is_empty(data) {
                         out.put_span(lits, *ind);
-                        slot.value.write(data, out, Mode::Text);
+                        self.text(&slot.value, out, Mode::Text);
                         out.push(b'\n');
                     }
                 }
@@ -737,31 +1027,34 @@ impl Exec<'_> {
     #[inline(never)]
     fn xml_element(&mut self, element: u32, indent: u16, out: &mut Out) -> Res<()> {
         if element & FRAGMENT == 0 {
-            return self.xml(self.instances[element as usize], out);
+            return self.xml(self.instances[element as usize], 0, out);
         }
         let roots = self.fragments[(element & !FRAGMENT) as usize].of(&self.tree.roots);
         xml::write(self.tree, roots, indent, self.names, self.data, self.budget, out)
     }
 
     #[inline(always)]
-    fn json_value(&self, value: &Value, out: &mut Out) {
+    fn json_value(&mut self, value: &Value, out: &mut Out) {
         if value.is_bare() {
-            value.write(self.data, out, Mode::Json);
+            self.text(value, out, Mode::Json);
         } else {
             out.push(b'"');
-            value.write(self.data, out, Mode::Json);
+            self.text(value, out, Mode::Json);
             out.push(b'"');
         }
     }
 
-    fn json(&mut self, instance: Instance, out: &mut Out) -> Res<()> {
+    fn json(&mut self, instance: Instance, step: usize, out: &mut Out) -> Res<()> {
         self.check_size(out)?;
         let data = self.data;
         let program = &self.programs[instance.program as usize];
         let lits = &program.lits[..];
         let slots = instance.slots.of(self.slots);
-        let mut at = 0;
+        let mut at = step;
         while let Some(op) = program.ops.get(at) {
+            if self.is_recording {
+                self.record_step(at, op, program, out);
+            }
             at += 1;
             match op {
                 Op::Lit(span) => out.put_span(lits, *span),
@@ -790,7 +1083,7 @@ impl Exec<'_> {
                         let name = self.programs[inner.program as usize].root_name;
                         out.push(b'{');
                         put_key(out, self.names.text(name), 0);
-                        self.json(inner, out)?;
+                        self.json(inner, 0, out)?;
                         out.push(b'}');
                     } else {
                         self.json_value(&slot.value, out);
@@ -850,7 +1143,7 @@ impl Exec<'_> {
                         out.push(b',');
                     }
                     put_key(out, self.names.text(name), number);
-                    self.json(inner, out)?;
+                    self.json(inner, 0, out)?;
                 }
                 Op::Val { .. } | Op::AttrVal { .. } | Op::Body { .. } | Op::ChildSlot { .. } => {
                     return model("a step for XML");
@@ -869,7 +1162,7 @@ impl Exec<'_> {
         }
         loop {
             out.push(b'"');
-            text::utf16(out, item, Mode::Json);
+            text::utf16(out, item, 0, item.len(), Mode::Json);
             out.push(b'"');
             if rest.is_empty() {
                 break;
@@ -884,7 +1177,7 @@ impl Exec<'_> {
 
     /// Writes an element with attributes, the ones that aren't empty.
     fn json_attrs(
-        &self,
+        &mut self,
         parts: &[Part],
         content: Option<&Slot>,
         lits: &[u8],
