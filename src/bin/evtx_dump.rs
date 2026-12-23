@@ -453,13 +453,18 @@ fn init_logging(level: Option<Level>) {
     };
     if let Err(err) = env_logger::Builder::new()
         .filter_level(level.to_level_filter())
-        .format(|line, record| {
+        .format(|out, record| {
             let time = Timestamp::now().strftime("%H:%M:%S");
-            write!(line, "{time} [{}] ", record.level())?;
+            write!(out, "{time} [{}] ", record.level())?;
             if record.level() >= Level::Debug {
-                write!(line, "{:?} {}: ", thread::current().id(), record.target())?;
+                write!(out, "{:?} {}: ", thread::current().id(), record.target())?;
             }
-            writeln!(line, "{}", record.args())
+            if let (Level::Trace, Some(file), Some(line)) =
+                (record.level(), record.file(), record.line())
+            {
+                write!(out, "[{file}:{line}] ")?;
+            }
+            writeln!(out, "{}", record.args())
         })
         .try_init()
         .context("Failed to initialize logging")

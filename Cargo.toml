@@ -78,7 +78,7 @@ bench = []
 [dev-dependencies]
 insta = { version = "1", features = ["json"] }
 serde = { version = "1", features = ["derive"] }
-criterion = { version = "0.8.1", default-features = false, features = ["cargo_bench_support"] }
+criterion = "0.8.1"
 assert_cmd = "2.1.1"
 env_logger = { version = "0.11.0", default-features = false }
 roxmltree = "0.21"
