@@ -14,6 +14,8 @@ and this project adheres to
   brings its ELF, Mach-O and archive code, and `env_logger` replaces `simplelog`.
   Log lines from `-v` are the same. The lines that `-vv` adds name the thread as
   `ThreadId(1)`, where they had `(1)`.
+- `fast-alloc` no longer builds jemalloc on Linux with glibc, whose own allocator is as
+  fast for `evtx_dump` now. A clean build takes about 30 s less there.
 
 ## [0.17.0 - 2026-12-12]
 
