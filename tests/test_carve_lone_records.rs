@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use evtx::carve::{
     CarveOptions, CarvedEvtx, DefinitionSite, LoneRecordLosses, LoneTemplate, Scan, TemplateOrigin,
@@ -730,20 +732,20 @@ fn the_chunks_of_lone_records_read_the_same_each_time() {
 /// A clone shares the bytes, the bad range and the count of reads.
 #[derive(Clone)]
 struct Shared {
-    data: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+    data: Arc<Mutex<Vec<u8>>>,
     /// The bytes that can't be read, from when the test says.
-    bad: std::rc::Rc<std::cell::Cell<std::ops::Range<u64>>>,
+    bad: Arc<Mutex<std::ops::Range<u64>>>,
     /// How many reads there were.
-    reads: std::rc::Rc<std::cell::Cell<usize>>,
+    reads: Arc<AtomicUsize>,
     /// A byte to change, and after how many more reads that cover it.
-    flip: std::rc::Rc<std::cell::Cell<Option<(usize, u32)>>>,
+    flip: Arc<Mutex<Option<(usize, u32)>>>,
     pos: u64,
 }
 
 impl Shared {
     fn new(data: Vec<u8>) -> Self {
         Shared {
-            data: std::rc::Rc::new(std::cell::RefCell::new(data)),
+            data: Arc::new(Mutex::new(data)),
             bad: Default::default(),
             reads: Default::default(),
             flip: Default::default(),
@@ -754,23 +756,23 @@ impl Shared {
 
 impl std::io::Read for Shared {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.reads.set(self.reads.get() + 1);
-        let bad = self.bad.take();
-        self.bad.set(bad.clone());
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        let bad = self.bad.lock().unwrap().clone();
         if self.pos < bad.end && bad.start < self.pos + buf.len() as u64 {
             return Err(std::io::Error::other("bad sector"));
         }
-        if let Some((byte, after)) = self.flip.get()
+        let mut data = self.data.lock().unwrap();
+        let mut flip = self.flip.lock().unwrap();
+        if let Some((byte, after)) = *flip
             && (self.pos as usize..self.pos as usize + buf.len()).contains(&byte)
         {
             if after == 0 {
-                self.data.borrow_mut()[byte] ^= 0xff;
-                self.flip.set(None);
+                data[byte] ^= 0xff;
+                *flip = None;
             } else {
-                self.flip.set(Some((byte, after - 1)));
+                *flip = Some((byte, after - 1));
             }
         }
-        let data = self.data.borrow();
         let at = (self.pos as usize).min(data.len());
         let n = buf.len().min(data.len() - at);
         buf[..n].copy_from_slice(&data[at..at + n]);
@@ -781,7 +783,7 @@ impl std::io::Read for Shared {
 
 impl std::io::Seek for Shared {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-        let len = self.data.borrow().len() as i64;
+        let len = self.data.lock().unwrap().len() as i64;
         self.pos = match pos {
             std::io::SeekFrom::Start(at) => at as i64,
             std::io::SeekFrom::End(delta) => len + delta,
@@ -807,7 +809,7 @@ fn change_a_lone_record_after_carving(changed: usize) {
     assert_eq!(carved.lone_record_losses().total(), 0);
     // The record's value changes in the source before its chunk is read: its last byte is
     // before the end of the stream and the copy of the record's size.
-    data.borrow_mut()[ends[changed] - 4 - 1 - 1] ^= 0xff;
+    data.lock().unwrap()[ends[changed] - 4 - 1 - 1] ^= 0xff;
     // The chunk is laid out as planned, and its header is the one read before.
     let mut written = vec![0u8; EVTX_CHUNK_SIZE];
     carved.seek(SeekFrom::Start(chunk)).unwrap();
@@ -845,38 +847,36 @@ fn a_lone_record_whose_template_others_use_can_be_left_out() {
 
 #[test]
 fn printing_a_carve_counts_a_lone_record_left_out_once() {
-    // `evtx_dump --carve` prints the chunks that `rendered_chunks` gives, and adds the lone
-    // records left out. A record left out of its chunk is no parser error there as well. The
-    // chunk's CRC32s are the carve's, so checking them does not leave the others out.
+    // `evtx_dump --carve` prints the chunks that `try_for_each_rendered_chunk` gives, and adds
+    // the lone records left out. A record left out of its chunk is no parser error there as
+    // well. The chunk's CRC32s are the carve's, so checking them does not leave the others out.
     for validate in [false, true] {
         let (image, ends) = ten_lone_records();
         let source = Shared::new(image);
         let data = source.data.clone();
         let mut carved = CarvedEvtx::new(source).unwrap();
-        data.borrow_mut()[ends[3] - 4 - 1 - 1] ^= 0xff;
+        data.lock().unwrap()[ends[3] - 4 - 1 - 1] ^= 0xff;
         let settings = ParserSettings::new()
             .num_threads(1)
             .validate_checksums(validate);
+        let options = evtx::RenderOptions {
+            format: evtx::RenderFormat::Json,
+            record_numbers: false,
+        };
         let (mut ids, mut errors) = (Vec::new(), 0);
-        for chunk in carved
-            .rendered_chunks(
-                settings,
-                evtx::RenderOptions {
-                    format: evtx::RenderFormat::Json,
-                    record_numbers: false,
-                },
-            )
-            .unwrap()
-        {
-            for item in &chunk.items {
-                match item {
-                    evtx::RenderedChunkItem::Record {
-                        event_record_id, ..
-                    } => ids.push(*event_record_id),
-                    evtx::RenderedChunkItem::Failed(_) => errors += 1,
+        let Ok(()) = carved
+            .try_for_each_rendered_chunk(settings, options, |chunk| {
+                for item in &chunk.items {
+                    match item {
+                        evtx::RenderedChunkItem::Record {
+                            event_record_id, ..
+                        } => ids.push(*event_record_id),
+                        evtx::RenderedChunkItem::Failed(_) => errors += 1,
+                    }
                 }
-            }
-        }
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .unwrap();
         let expected: Vec<u64> = (1..=10).filter(|&id| id != 4).collect();
         assert_eq!(ids, expected, "validate {validate}");
         assert_eq!(errors, 0);
@@ -907,7 +907,7 @@ fn a_lone_record_that_cannot_be_read_again_is_counted() {
     let mut carved = CarvedEvtx::new(source).unwrap();
     assert_eq!(carved.lone_records().len(), 10);
     // Record 6 can't be read once it has been found.
-    handle.bad.set(ends[5] as u64 - 10..ends[5] as u64 - 9);
+    *handle.bad.lock().unwrap() = ends[5] as u64 - 10..ends[5] as u64 - 9;
     let mut parser = EvtxParser::from_read_seek(&mut carved).unwrap();
     let ids: Vec<u64> = parser
         .records()
@@ -927,15 +927,19 @@ fn the_header_of_a_lone_records_chunk_reads_without_writing_it() {
     let handle = source.clone();
     let mut carved = CarvedEvtx::new(source).unwrap();
     let chunk = EVTX_FILE_HEADER_SIZE as u64;
-    let reads = handle.reads.get();
+    let reads = handle.reads.load(Ordering::Relaxed);
     let mut header = [0u8; 512];
     carved.seek(SeekFrom::Start(chunk)).unwrap();
     carved.read_exact(&mut header).unwrap();
-    assert_eq!(handle.reads.get(), reads, "the source is not read");
+    assert_eq!(
+        handle.reads.load(Ordering::Relaxed),
+        reads,
+        "the source is not read"
+    );
     let mut written = vec![0u8; EVTX_CHUNK_SIZE];
     carved.seek(SeekFrom::Start(chunk)).unwrap();
     carved.read_exact(&mut written).unwrap();
-    assert!(handle.reads.get() > reads);
+    assert!(handle.reads.load(Ordering::Relaxed) > reads);
     assert!(written[..512] == header[..]);
 }
 
@@ -1033,7 +1037,7 @@ fn planning_and_writing_losses_are_each_counted_once() {
     assert_eq!(planned.unparsable, 1);
 
     // A different record changes between planning its chunk and writing it.
-    data.borrow_mut()[ends[3] - 6] ^= 0xff;
+    data.lock().unwrap()[ends[3] - 6] ^= 0xff;
     let rebuilt = Rebuild::new()
         .carve(CarveInput::new("image", &mut carved))
         .write_to_memory()
@@ -1478,14 +1482,15 @@ fn a_rebuild_writes_a_lone_record_as_its_first_read_found_it() {
     let flip = source.flip.clone();
     let mut carved = CarvedEvtx::new(source).unwrap();
     assert_eq!(carved.lone_records().len(), 10);
-    flip.set(Some((ends[3] - 4 - 1 - 1, 1)));
+    *flip.lock().unwrap() = Some((ends[3] - 4 - 1 - 1, 1));
     let rebuilt = Rebuild::new()
         .threads(1)
         .carve(CarveInput::new("image", &mut carved))
         .write_to_memory()
         .unwrap();
     let input = &rebuilt.report.inputs[0];
-    assert_eq!(flip.get(), Some((ends[3] - 4 - 1 - 1, 0)), "read again");
+    let left = *flip.lock().unwrap();
+    assert_eq!(left, Some((ends[3] - 4 - 1 - 1, 0)), "read again");
     assert_eq!(input.records, 10, "{input:?}");
     assert_eq!(input.written, 10, "{input:?}");
     assert_eq!(input.losses.total(), 0, "{input:?}");
@@ -1502,7 +1507,7 @@ fn a_rebuild_that_checks_crc32s_keeps_a_chunk_of_lone_records_with_one_left_out(
     let source = Shared::new(image);
     let data = source.data.clone();
     let mut carved = CarvedEvtx::new(source).unwrap();
-    data.borrow_mut()[ends[3] - 4 - 1 - 1] ^= 0xff;
+    data.lock().unwrap()[ends[3] - 4 - 1 - 1] ^= 0xff;
     let rebuilt = Rebuild::new()
         .validate_checksums(true)
         .carve(CarveInput::new("image", &mut carved))

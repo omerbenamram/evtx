@@ -14,6 +14,24 @@ and this project adheres to
   of 64 KiB, so that a whole rendered chunk fits and the program does not wait for the
   reader several times for each one. `evtx_dump -o jsonl security_big_sample.evtx | cat`
   takes 25% less time on one thread and 8% less on four.
+- `evtx_dump` dumps a log faster on several threads. Each thread now reads a chunk, renders
+  it and writes it when its turn comes, where one thread used to write what the others had
+  rendered. On four cores, with the output to `/dev/null`, `security_big_sample.evtx` takes
+  25% less time as XML and 27% less as JSON, `Application.evtx` 15% less, and a `--carve`
+  of the first 12% less. Into a pipe the time is the same, and the CPU time a little lower.
+
+### Changed
+
+- `evtx_dump -t N` dumps a log on at most N threads, and on no more than there are cores. N
+  used to limit only the chunks queued for a pool with a thread for each core, to 2N, so
+  `-t 2` could keep four cores busy. The default is still a thread for each core. The dump
+  no longer uses that pool, so `RAYON_NUM_THREADS` does not affect it. `evtx_dump rebuild
+  -t N` and the record iterators of `EvtxParser` work as before.
+
+### Fixed
+
+- `evtx_dump` no longer panics when the system refuses to start a thread to dump a log. It goes
+  on with the threads that it has. The scan of `--carve` still needs its own.
 
 ## [0.17.0 - 2026-12-12]
 

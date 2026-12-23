@@ -670,23 +670,30 @@ impl<R: Read + Seek> CarvedEvtx<R> {
         self.lone.planning_losses()
     }
 
-    /// Renders the records of each chunk of the virtual file into one buffer for each chunk,
-    /// in the order in which the parser reads the chunks, as `EvtxParser::chunks_json_bytes`
+    /// Renders the records of each chunk of the virtual file and calls `f` with them, as
+    /// [`EvtxParser::try_for_each_rendered_chunk`](crate::EvtxParser::try_for_each_rendered_chunk)
     /// does for a file. A lone record that was left out of its chunk yields no error: it is
     /// counted in [`lone_record_losses`](Self::lone_record_losses). `evtx_dump --carve` prints
     /// this; it is not part of the supported API.
+    ///
+    /// The outer error is one reading the virtual file, before the first chunk. The inner one is
+    /// the error that `f` returned.
     #[doc(hidden)]
-    pub fn rendered_chunks(
+    pub fn try_for_each_rendered_chunk<E: Send>(
         &mut self,
         settings: crate::ParserSettings,
         options: crate::RenderOptions,
-    ) -> crate::err::Result<impl Iterator<Item = crate::RenderedChunk> + '_> {
+        f: impl FnMut(&mut crate::RenderedChunk) -> Result<(), E> + Send,
+    ) -> crate::err::Result<Result<(), E>>
+    where
+        R: Send,
+    {
         self.seek(SeekFrom::Start(0))?;
         let oldest = crate::EvtxParser::from_read_seek(&mut *self)?.oldest_chunk() as usize;
         let validate = settings.validate_checksums;
         let count = self.chunk_count();
         let mut order = (oldest..count).chain(0..oldest);
-        let chunks = move |buffer: &mut Vec<u8>| {
+        let chunks = |buffer: &mut Vec<u8>| {
             loop {
                 let n = order.next()?;
                 let number = n as u64;
@@ -701,7 +708,7 @@ impl<R: Read + Seek> CarvedEvtx<R> {
                 }
             }
         };
-        Ok(crate::evtx_parser::rendered_chunks_over(
+        Ok(crate::evtx_parser::try_for_each_rendered(
             Arc::new(settings),
             chunks,
             options,
@@ -710,6 +717,7 @@ impl<R: Read + Seek> CarvedEvtx<R> {
                     !matches!(item, crate::RenderedChunkItem::Failed(err) if left_out.explains(err))
                 });
             },
+            f,
         ))
     }
 
