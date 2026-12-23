@@ -15,7 +15,7 @@ and this project adheres to
   Log lines from `-v` are the same. The lines that `-vv` adds name the thread as
   `ThreadId(1)`, where they had `(1)`.
 - `fast-alloc` no longer builds jemalloc on Linux with glibc, whose own allocator is as
-  fast for `evtx_dump` now. A clean build takes about 30 s less there.
+  fast for `evtx_dump` now. A clean build there takes about 20 s less, of 70 s.
 
 ## [0.17.0 - 2026-12-12]
 
