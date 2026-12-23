@@ -8,6 +8,11 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Performance
+
+- Decimal numbers, hexadecimal numbers and short strings are written faster. On one thread,
+  `security_big_sample.evtx` takes about 4% less time as XML and 1% less as JSON.
+
 ## [0.17.0 - 2026-12-12]
 
 The new `evtx_dump rebuild` command combines damaged logs and raw bytes

@@ -11,7 +11,6 @@ use crate::utils::Utf16LeSlice;
 use crate::utils::bytes::le;
 use crate::utils::windows::{DateTimeFields, FileTime, SysTime};
 use sonic_rs::format::{CompactFormatter, Formatter};
-use sonic_rs::writer::WriteExt;
 use zmij::Buffer as ZmijBuffer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,18 +51,6 @@ impl Default for ValueRenderer {
     }
 }
 
-/// Writes an integer, with the many values of a single digit written directly.
-macro_rules! write_int {
-    ($self:ident, $writer:ident, $m:ident, $v:expr) => {{
-        let n = $v;
-        if (0..10).contains(&n) {
-            $self.write_byte($writer, b'0' + n as u8)
-        } else {
-            $self.formatter.$m($writer, n).map_err(EvtxError::from)
-        }
-    }};
-}
-
 macro_rules! render_array_arms {
     ($self:ident, $writer:ident, $value:ident, $mode:ident ; $( $array:ident => $scalar:ident ),* $(,)?) => {
         match $value {
@@ -90,26 +77,26 @@ impl ValueRenderer {
         Self::default()
     }
 
-    pub(crate) fn write_json_value_text<W: WriteExt>(
+    pub(crate) fn write_json_value_text(
         &mut self,
-        writer: &mut W,
+        writer: &mut Vec<u8>,
         value: &BinXmlValue<'_>,
     ) -> Result<()> {
         self.write_value_text(writer, value, StringEscapeMode::Json)
     }
 
-    pub(crate) fn write_xml_value_text<W: WriteExt>(
+    pub(crate) fn write_xml_value_text(
         &mut self,
-        writer: &mut W,
+        writer: &mut Vec<u8>,
         value: &BinXmlValue<'_>,
         in_attribute: bool,
     ) -> Result<()> {
         self.write_value_text(writer, value, StringEscapeMode::Xml { in_attribute })
     }
 
-    pub(crate) fn write_value_text<W: WriteExt>(
+    pub(crate) fn write_value_text(
         &mut self,
-        writer: &mut W,
+        writer: &mut Vec<u8>,
         value: &BinXmlValue<'_>,
         string_mode: StringEscapeMode,
     ) -> Result<()> {
@@ -119,7 +106,7 @@ impl ValueRenderer {
         match value {
             BinXmlValue::NullType => Ok(()),
             BinXmlValue::BinaryType(bytes) => self.write_hex_bytes_upper(writer, bytes),
-            BinXmlValue::SizeTType(v) => write_int!(self, writer, write_u64, *v as u64),
+            BinXmlValue::SizeTType(v) => write_uint(writer, *v as u64),
             BinXmlValue::EvtHandle | BinXmlValue::BinXmlType(_) | BinXmlValue::EvtXml => Err(
                 EvtxError::FailedToCreateRecordModel("unsupported BinXML value in renderer"),
             ),
@@ -128,9 +115,9 @@ impl ValueRenderer {
     }
 
     #[cold]
-    fn write_array_value<W: WriteExt>(
+    fn write_array_value(
         &mut self,
-        writer: &mut W,
+        writer: &mut Vec<u8>,
         value: &BinXmlValue<'_>,
         string_mode: StringEscapeMode,
     ) -> Result<()> {
@@ -140,23 +127,23 @@ impl ValueRenderer {
     /// Format one of the 19 scalar variants that also have an expandable `*ArrayType` counterpart,
     /// returning `None` for non-expandable or array variants.
     #[inline(always)]
-    fn try_write_expandable_scalar<W: WriteExt>(
+    fn try_write_expandable_scalar(
         &mut self,
-        writer: &mut W,
+        writer: &mut Vec<u8>,
         value: &BinXmlValue<'_>,
         string_mode: StringEscapeMode,
     ) -> Option<Result<()>> {
         Some(match value {
             BinXmlValue::StringType(s) => self.write_utf16_escaped(writer, *s, string_mode),
             BinXmlValue::AnsiStringType(s) => self.write_str_escaped(writer, s, string_mode),
-            BinXmlValue::Int8Type(v) => write_int!(self, writer, write_i8, *v),
-            BinXmlValue::UInt8Type(v) => write_int!(self, writer, write_u8, *v),
-            BinXmlValue::Int16Type(v) => write_int!(self, writer, write_i16, *v),
-            BinXmlValue::UInt16Type(v) => write_int!(self, writer, write_u16, *v),
-            BinXmlValue::Int32Type(v) => write_int!(self, writer, write_i32, *v),
-            BinXmlValue::UInt32Type(v) => write_int!(self, writer, write_u32, *v),
-            BinXmlValue::Int64Type(v) => write_int!(self, writer, write_i64, *v),
-            BinXmlValue::UInt64Type(v) => write_int!(self, writer, write_u64, *v),
+            BinXmlValue::Int8Type(v) => write_int(writer, i64::from(*v)),
+            BinXmlValue::UInt8Type(v) => write_uint(writer, u64::from(*v)),
+            BinXmlValue::Int16Type(v) => write_int(writer, i64::from(*v)),
+            BinXmlValue::UInt16Type(v) => write_uint(writer, u64::from(*v)),
+            BinXmlValue::Int32Type(v) => write_int(writer, i64::from(*v)),
+            BinXmlValue::UInt32Type(v) => write_uint(writer, u64::from(*v)),
+            BinXmlValue::Int64Type(v) => write_int(writer, *v),
+            BinXmlValue::UInt64Type(v) => write_uint(writer, *v),
             BinXmlValue::Real32Type(v) => self.write_float(writer, *v),
             BinXmlValue::Real64Type(v) => self.write_float(writer, *v),
             BinXmlValue::BoolType(v) => {
@@ -181,9 +168,9 @@ impl ValueRenderer {
     ///
     /// `bytes` is exactly the descriptor-sized value window. `decoded_ansi` is
     /// the pre-decoded ANSI payload for `value_ty::ANSI_STRING` (pre-flight).
-    pub(crate) fn write_raw_value_text<W: WriteExt>(
+    pub(crate) fn write_raw_value_text(
         &mut self,
-        writer: &mut W,
+        writer: &mut Vec<u8>,
         ty: u8,
         bytes: &[u8],
         decoded_ansi: Option<&str>,
@@ -196,20 +183,23 @@ impl ValueRenderer {
             // Only raw strings still need a NUL scan. Fold it into the
             // ASCII check here to avoid reading short values twice.
             value_ty::UTF16_STRING => match short_unescaped_ascii(bytes) {
-                Some((text, len)) => self.write_bytes(writer, &text[..len]),
+                Some((text, len)) => {
+                    put_short(writer, &text, len);
+                    Ok(())
+                }
                 None => self.write_utf16_escaped(writer, Utf16LeSlice::until_nul(bytes), mode),
             },
             value_ty::ANSI_STRING => {
                 self.write_str_escaped(writer, decoded_ansi.unwrap_or(""), mode)
             }
-            value_ty::INT8 => write_int!(self, writer, write_i8, bytes[0] as i8),
-            value_ty::UINT8 => write_int!(self, writer, write_u8, bytes[0]),
-            value_ty::INT16 => write_int!(self, writer, write_i16, i16::from_le_bytes(le(bytes))),
-            value_ty::UINT16 => write_int!(self, writer, write_u16, u16::from_le_bytes(le(bytes))),
-            value_ty::INT32 => write_int!(self, writer, write_i32, i32::from_le_bytes(le(bytes))),
-            value_ty::UINT32 => write_int!(self, writer, write_u32, u32::from_le_bytes(le(bytes))),
-            value_ty::INT64 => write_int!(self, writer, write_i64, i64::from_le_bytes(le(bytes))),
-            value_ty::UINT64 => write_int!(self, writer, write_u64, u64::from_le_bytes(le(bytes))),
+            value_ty::INT8 => write_int(writer, i64::from(bytes[0] as i8)),
+            value_ty::UINT8 => write_uint(writer, u64::from(bytes[0])),
+            value_ty::INT16 => write_int(writer, i64::from(i16::from_le_bytes(le(bytes)))),
+            value_ty::UINT16 => write_uint(writer, u64::from(u16::from_le_bytes(le(bytes)))),
+            value_ty::INT32 => write_int(writer, i64::from(i32::from_le_bytes(le(bytes)))),
+            value_ty::UINT32 => write_uint(writer, u64::from(u32::from_le_bytes(le(bytes)))),
+            value_ty::INT64 => write_int(writer, i64::from_le_bytes(le(bytes))),
+            value_ty::UINT64 => write_uint(writer, u64::from_le_bytes(le(bytes))),
             value_ty::REAL32 => self.write_float(writer, f32::from_le_bytes(le(bytes))),
             value_ty::REAL64 => self.write_float(writer, f64::from_le_bytes(le(bytes))),
             value_ty::BOOL => {
@@ -217,7 +207,7 @@ impl ValueRenderer {
                 match i32::from_le_bytes(le(bytes)) {
                     0 => self.write_bytes(writer, b"false"),
                     1 => self.write_bytes(writer, b"true"),
-                    raw => write_int!(self, writer, write_i32, raw),
+                    raw => write_int(writer, i64::from(raw)),
                 }
             }
             value_ty::BINARY => self.write_hex_bytes_upper(writer, bytes),
@@ -248,21 +238,23 @@ impl ValueRenderer {
         }
     }
 
-    pub(crate) fn write_u64<W: WriteExt>(&mut self, writer: &mut W, v: u64) -> Result<()> {
-        write_int!(self, writer, write_u64, v)
+    pub(crate) fn write_u64(&mut self, writer: &mut Vec<u8>, v: u64) -> Result<()> {
+        write_uint(writer, v)
     }
 
-    fn write_bytes<W: WriteExt>(&mut self, writer: &mut W, bytes: &[u8]) -> Result<()> {
-        writer.write_all(bytes).map_err(EvtxError::from)
+    fn write_bytes(&mut self, writer: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+        writer.extend_from_slice(bytes);
+        Ok(())
     }
 
-    fn write_byte<W: WriteExt>(&mut self, writer: &mut W, byte: u8) -> Result<()> {
-        writer.write_all(&[byte]).map_err(EvtxError::from)
+    fn write_byte(&mut self, writer: &mut Vec<u8>, byte: u8) -> Result<()> {
+        writer.push(byte);
+        Ok(())
     }
 
-    pub(crate) fn write_utf16_escaped<W: WriteExt>(
+    pub(crate) fn write_utf16_escaped(
         &mut self,
-        writer: &mut W,
+        writer: &mut Vec<u8>,
         value: Utf16LeSlice<'_>,
         mode: StringEscapeMode,
     ) -> Result<()> {
@@ -285,9 +277,9 @@ impl ValueRenderer {
         }
     }
 
-    pub(crate) fn write_str_escaped<W: WriteExt>(
+    pub(crate) fn write_str_escaped(
         &mut self,
-        writer: &mut W,
+        writer: &mut Vec<u8>,
         value: &str,
         mode: StringEscapeMode,
     ) -> Result<()> {
@@ -303,9 +295,9 @@ impl ValueRenderer {
         }
     }
 
-    fn write_xml_escaped_str<W: WriteExt>(
+    fn write_xml_escaped_str(
         &mut self,
-        writer: &mut W,
+        writer: &mut Vec<u8>,
         text: &str,
         in_attribute: bool,
     ) -> Result<()> {
@@ -338,9 +330,9 @@ impl ValueRenderer {
     }
 
     /// Writes `bytes`, escaping the characters at `special`.
-    fn write_xml_escaped_at<W: WriteExt>(
+    fn write_xml_escaped_at(
         &mut self,
-        writer: &mut W,
+        writer: &mut Vec<u8>,
         bytes: &[u8],
         special: impl Iterator<Item = usize>,
     ) -> Result<()> {
@@ -362,7 +354,7 @@ impl ValueRenderer {
         self.write_bytes(writer, &bytes[run..])
     }
 
-    fn write_hex_bytes_upper<W: WriteExt>(&mut self, writer: &mut W, bytes: &[u8]) -> Result<()> {
+    fn write_hex_bytes_upper(&mut self, writer: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
         let mut buf = [0_u8; 128];
         for chunk in bytes.chunks(buf.len() / 2) {
             let mut n = 0;
@@ -371,14 +363,14 @@ impl ValueRenderer {
                 buf[n + 1] = to_hex_digit(b & 0x0f);
                 n += 2;
             }
-            writer.write_all(&buf[..n]).map_err(EvtxError::from)?;
+            writer.extend_from_slice(&buf[..n]);
         }
         Ok(())
     }
 
     /// Write a GUID as Windows renders it: lowercase hex in braces,
     /// `{d1-d2-d3-d4[0..2]-d4[2..8]}`, with data1-3 little-endian.
-    fn write_guid<W: WriteExt>(&mut self, writer: &mut W, bytes: &[u8; 16]) -> Result<()> {
+    fn write_guid(&mut self, writer: &mut Vec<u8>, bytes: &[u8; 16]) -> Result<()> {
         const ORDER: [usize; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15];
         let mut out = [b'-'; 38];
         out[0] = b'{';
@@ -392,61 +384,53 @@ impl ValueRenderer {
             out[n + 1] = to_hex_digit_lower(bytes[idx] & 0x0f);
             n += 2;
         }
-        writer.write_all(&out).map_err(EvtxError::from)
+        writer.extend_from_slice(&out);
+        Ok(())
     }
 
     /// Write a SID in `S-R-A-S1-..-Sn` form, matching `SidRef`'s `Display`.
     ///
     /// Wire layout: revision, sub-authority count, 48-bit big-endian
     /// `IdentifierAuthority`, then 4-byte little-endian sub-authorities.
-    pub(crate) fn write_sid<W: WriteExt>(
-        &mut self,
-        writer: &mut W,
-        sid: &SidRef<'_>,
-    ) -> Result<()> {
+    pub(crate) fn write_sid(&mut self, writer: &mut Vec<u8>, sid: &SidRef<'_>) -> Result<()> {
         let &[revision, sub_count, a0, a1, a2, a3, a4, a5, ref subs @ ..] = sid.as_bytes() else {
             return self.write_bytes(writer, b"S-?");
         };
         let authority = u64::from_be_bytes([0, 0, a0, a1, a2, a3, a4, a5]);
         self.write_bytes(writer, b"S-")?;
-        write_int!(self, writer, write_u8, revision)?;
+        write_uint(writer, u64::from(revision))?;
         self.write_byte(writer, b'-')?;
-        write_int!(self, writer, write_u64, authority)?;
+        write_uint(writer, authority)?;
         for chunk in subs.chunks_exact(4).take(sub_count as usize) {
             self.write_byte(writer, b'-')?;
             let sub = u32::from_le_bytes(chunk.try_into().expect("4-byte chunk"));
-            write_int!(self, writer, write_u32, sub)?;
+            write_uint(writer, u64::from(sub))?;
         }
         Ok(())
     }
 
-    fn write_hex_prefixed_u64_lower<W: WriteExt>(
-        &mut self,
-        writer: &mut W,
-        mut value: u64,
-    ) -> Result<()> {
-        // Fill the digits from the right, then the prefix, and write them in one call.
+    fn write_hex_prefixed_u64_lower(&mut self, writer: &mut Vec<u8>, mut value: u64) -> Result<()> {
+        // The digits, left-aligned after the prefix.
+        let len = (16 - value.leading_zeros() as usize / 4).max(1);
         let mut buf = [0_u8; 18];
-        let mut start = buf.len();
-        loop {
-            start -= 1;
-            buf[start] = to_hex_digit_lower((value & 15) as u8);
+        buf[0] = b'0';
+        buf[1] = b'x';
+        for at in (2..2 + len).rev() {
+            buf[at] = to_hex_digit_lower((value & 15) as u8);
             value >>= 4;
-            if value == 0 {
-                break;
-            }
         }
-        buf[start - 2..start].copy_from_slice(b"0x");
-        self.write_bytes(writer, &buf[start - 2..])
+        put_short(writer, &buf, 2 + len);
+        Ok(())
     }
 
-    fn write_float<W: WriteExt, F: zmij::Float>(&mut self, writer: &mut W, value: F) -> Result<()> {
+    fn write_float<F: zmij::Float>(&mut self, writer: &mut Vec<u8>, value: F) -> Result<()> {
         let s = self.float_buf.format(value);
-        writer.write_all(s.as_bytes()).map_err(EvtxError::from)
+        writer.extend_from_slice(s.as_bytes());
+        Ok(())
     }
 
     /// Seven fractional digits, the 100 ns that a FILETIME counts, as Windows renders them.
-    fn write_datetime<W: WriteExt>(&mut self, writer: &mut W, dt: DateTimeFields) -> Result<()> {
+    fn write_datetime(&mut self, writer: &mut Vec<u8>, dt: DateTimeFields) -> Result<()> {
         let mut buf = *b"0000-00-00T00:00:00.0000000Z";
         pack_digits(&mut buf[0..4], u32::from(dt.year));
         pack_digits(&mut buf[5..7], u32::from(dt.month));
@@ -455,8 +439,75 @@ impl ValueRenderer {
         pack_digits(&mut buf[14..16], u32::from(dt.minute));
         pack_digits(&mut buf[17..19], u32::from(dt.second));
         pack_digits(&mut buf[20..27], dt.ticks);
-        writer.write_all(&buf).map_err(EvtxError::from)
+        writer.extend_from_slice(&buf);
+        Ok(())
     }
+}
+
+/// Appends the first `len` bytes of `text`. A copy of a constant size costs a few moves, and one
+/// of `len` bytes a call to `memcpy`, so this copies all of `text` and drops the rest.
+#[inline(always)]
+fn put_short<const N: usize>(out: &mut Vec<u8>, text: &[u8; N], len: usize) {
+    let end = out.len() + len;
+    out.extend_from_slice(text);
+    out.truncate(end);
+}
+
+/// Appends a signed integer in decimal.
+#[inline(always)]
+fn write_int(out: &mut Vec<u8>, value: i64) -> Result<()> {
+    if value < 0 {
+        out.push(b'-');
+    }
+    write_uint(out, value.unsigned_abs())
+}
+
+/// Appends an unsigned integer in decimal.
+#[inline(always)]
+fn write_uint(out: &mut Vec<u8>, value: u64) -> Result<()> {
+    // Many values have a single digit.
+    if value < 10 {
+        out.push(b'0' + value as u8);
+    } else {
+        write_digits(out, value);
+    }
+    Ok(())
+}
+
+/// Appends the digits of `value`, which isn't 0, eight at a time.
+#[inline(never)]
+fn write_digits(out: &mut Vec<u8>, value: u64) {
+    const EIGHT_DIGITS: u64 = 100_000_000;
+    const ZEROS: u64 = u64::from_le_bytes(*b"00000000");
+    let digits = eight_digits(value % EIGHT_DIGITS);
+    let text = digits | ZEROS;
+    if value >= EIGHT_DIGITS {
+        write_digits(out, value / EIGHT_DIGITS);
+        out.extend_from_slice(&text.to_le_bytes());
+    } else {
+        // The leading zeros are the lowest bytes.
+        let zeros = digits.trailing_zeros() / 8;
+        put_short(
+            out,
+            &(text >> (8 * zeros)).to_le_bytes(),
+            8 - zeros as usize,
+        );
+    }
+}
+
+/// The eight digits of `value`, which has no more, one in each byte, the first in the lowest.
+#[inline(always)]
+fn eight_digits(value: u64) -> u64 {
+    // Splits the value into two numbers of four digits, those into four of two, and those into
+    // eight digits. The numbers are side by side in one word, so that one multiplication divides
+    // them all: `n * 10_486 >> 20` is `n / 100` for four digits, and `n * 103 >> 10` is `n / 10`
+    // for two.
+    let first = value / 10_000;
+    let fours = first | (value - first * 10_000) << 32;
+    let first = (fours * 10_486 >> 20) & 0x7f_0000_007f;
+    let twos = first | (fours - first * 100) << 16;
+    let first = (twos * 103 >> 10) & 0xf_000f_000f_000f;
+    first | (twos - first * 10) << 8
 }
 
 /// Maximum input size of the short ASCII path, in UTF-16LE bytes.
@@ -615,6 +666,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn unsigned_integers_have_the_digits_of_std() {
+        let check = |value: u64| {
+            let mut out = b"x".to_vec();
+            write_uint(&mut out, value).unwrap();
+            assert_eq!(String::from_utf8(out).unwrap(), format!("x{value}"));
+        };
+        // Each number of four digits, in both halves of eight digits and of the eight before.
+        for four in 0..10_000 {
+            for unit in [1, 10_001, 100_010_001, 1_000_100_010_001] {
+                check(four * unit);
+            }
+        }
+        for digits in 0..20 {
+            let power = 10_u64.pow(digits);
+            for value in [power - 1, power, power + 1] {
+                check(value);
+            }
+        }
+        check(u64::MAX);
     }
 
     #[test]
