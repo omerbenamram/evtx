@@ -24,7 +24,7 @@ pub enum Op {
     /// A whole attribute, left out when its value is empty.
     Attr { slot: u16, before: Span },
     /// An element that holds one value. `repeats`: once for each item, when that is an array.
-    Body { slot: u16, optional: bool, dependent: bool, repeats: bool, indent: u16, before: Span, after_text: Span, after_element: Span },
+    Body { slot: u16, dependent: bool, repeats: bool, indent: u16, before: Span, after_text: Span, after_element: Span },
     /// A value on a line of its own.
     Child { slot: u16, optional: bool, indent: u16, margin: Span },
 
@@ -178,9 +178,9 @@ pub fn Writer.close_depends(mut w: Writer, at: u64, slot: u16) {
         if alone {
             w.ops.truncate(at)
             w.ops.push(match only {
-                .Body { slot, optional, repeats, indent, before, after_text, after_element, .. } =>
-                    .Body { slot, optional, dependent: true, repeats, indent, before, after_text, after_element },
-                .Leaf { slot, before, empty, .. } => .Leaf { slot, dependent: true, before, empty },
+                .Body { repeats, indent, before, after_text, after_element, .. } =>
+                    .Body { slot, dependent: true, repeats, indent, before, after_text, after_element },
+                .Leaf { before, empty, .. } => .Leaf { slot, dependent: true, before, empty },
                 other => other,
             })
             return

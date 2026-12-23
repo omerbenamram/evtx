@@ -65,17 +65,16 @@ pub fn Store.new(json: bool, seed: u64) -> Store {
     }
 }
 
-/// Starts a new chunk. Returns whether it dropped the programs it had.
-pub fn Store.clear(mut s: Store) -> bool {
+/// Starts a new chunk.
+pub fn Store.clear(mut s: Store) {
     s.heads = [NONE; 256]
     s.known.clear()
     s.chunk_room = MAX_CHUNK_PROGRAMS
-    if s.stored <= MAX_STORED { return false }
+    if s.stored <= MAX_STORED { return }
     s.programs.clear()
     s.bodies.clear()
     s.entries.clear()
     s.stored = 0
-    true
 }
 
 /// The number of the program for the template defined at `definition`, or `NONE` when its records

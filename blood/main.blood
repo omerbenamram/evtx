@@ -31,7 +31,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Rand
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
-    try { dump(path, json)? } catch {
+    try { dump(path, json, seed())? } catch {
         std.sys.IoError { kind, .. } => {
             std.sys.Stdio.eprintln("Error: ${path}: ${kind}")
             1
@@ -43,13 +43,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Rand
     }
 }
 
-fn dump(path: str, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, Unreadable } {
+/// `seed` is for the hashes of the templates, so that a crafted log can't make them collide.
+fn dump(path: str, json: bool, seed: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Unreadable } {
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let log = Log.open(fd)?
     let buffer = std.bytes.Bytes.new()
     let out = Out.with_capacity(8 * CHUNK_SIZE)
-    let renderer = Renderer.new(json, seed())
+    let renderer = Renderer.new(json, seed)
     let lost_records = 0u64
     let lost_chunks = 0u64
     loop {
@@ -72,7 +73,6 @@ fn dump(path: str, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
     EXIT_INCOMPLETE
 }
 
-/// A seed for the hashes of the templates, so that a crafted log can't make them collide.
 fn seed() -> u64 needs { std.sys.Random } {
     try { std.bytes.load_u64_le(std.sys.Random.bytes(8)?.view_of(), 0) } catch { std.os.Errno { .. } => 0 }
 }

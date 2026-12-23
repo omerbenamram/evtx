@@ -119,7 +119,7 @@ fn Writer.xml_element(mut w: Writer, r: Reader, c: Chunk, id: u32, indent: u64) 
             w.places.push(Place { slot, indent: (indent + INDENT).to_u16() })
             if repeats { w.repeats.push(slot) }
             w.ops.push(.Body {
-                slot, optional, dependent: false, repeats, indent: indent.to_u16(), before, after_text, after_element,
+                slot, dependent: false, repeats, indent: indent.to_u16(), before, after_text, after_element,
             })
         },
         .Unknown => fail Damage { fault: .NotCompiled, at: 0 },

@@ -1,0 +1,285 @@
+namespace evtx
+
+/// The little-endian UTF-16 form of `units`, with the padding that a chunk has after it.
+fn utf16(units: [u16]) -> Vec<u8> {
+    let data: Vec<u8> = []
+    for u in units {
+        data.push(u.to_u8())
+        data.push((u >> 8).to_u8())
+    }
+    for _ in 0..PADDING { data.push(0) }
+    data
+}
+
+fn ascii(text: str) -> Vec<u16> {
+    let units: Vec<u16> = []
+    let bytes: [u8] = text
+    for b in bytes { units.push(b.to_u16()) }
+    units
+}
+
+fn written(o: Out) -> str { str.from_utf8(o.view_of().to_vec()) ?? "not UTF-8" }
+
+fn escaped(units: [u16], mode: Escape) -> str {
+    let o = Out.with_capacity(0)
+    let data = utf16(units)
+    o.utf16(data.view_of(), 0, units.len, mode)
+    written(o)
+}
+
+test "text is escaped for where it goes" {
+    let s = ascii("a<b>&\"c\"'d'\\e")
+    assert escaped(s.view_of(), .Json) == "a<b>&\\\"c\\\"'d'\\\\e"
+    assert escaped(s.view_of(), .Text) == "a&lt;b&gt;&amp;\"c\"'d'\\e"
+    assert escaped(s.view_of(), .Attr) == "a&lt;b&gt;&amp;&quot;c&quot;&apos;d&apos;\\e"
+    assert escaped(s.view_of(), .Raw) == "a<b>&\"c\"'d'\\e"
+}
+
+test "control characters" {
+    let s = [9u16, 10, 13, 8, 12, 1, 0x1f, 0x7f]
+    assert escaped(s, .Json) == "\\t\\n\\r\\b\\f\\u0001\\u001F\u{7f}"
+    assert escaped(s, .Text) == "\t\n\r____\u{7f}"
+}
+
+test "characters outside ASCII, and halves of surrogate pairs" {
+    let s = [0xe9u16, 0x20ac, 0xd83d, 0xde00, 120, 0xd83d, 121, 0xde00, 0xffff]
+    assert escaped(s, .Json) == "é€😀x\u{fffd}y\u{fffd}\u{ffff}"
+    assert escaped(s, .Text) == "é€😀x_y__"
+    assert escaped(s, .Raw) == "é€😀x\u{fffd}y\u{fffd}_"
+}
+
+/// Each length has its own split between whole registers and the rest.
+test "text of every length" {
+    let units: Vec<u16> = []
+    let want = ""
+    for i in 0..70u64 {
+        assert escaped(units.view_of(), .Json) == want
+        let c = 'a' + (i % 26).to_u8()
+        units.push(c.to_u16())
+        want.push(str.from_utf8([c]) ?? "")
+    }
+}
+
+fn number(n: u64) -> str {
+    let o = Out.with_capacity(0)
+    o.uint(n)
+    written(o)
+}
+
+test "integers" {
+    let n = 1u64
+    let text = "1"
+    // 1, 10, 100, ... and the number below each.
+    while text.len < 20 {
+        assert number(n) == text
+        if n > 1 { assert number(n - 1).len == text.len - 1 }
+        text.push("0")
+        n = n.wrapping_mul(10)
+    }
+    assert number(0) == "0"
+    assert number(1234567890123456789) == "1234567890123456789"
+    assert number(0xffff_ffff_ffff_ffff) == "18446744073709551615"
+    let o = Out.with_capacity(0)
+    o.int(-9223372036854775808)
+    assert written(o) == "-9223372036854775808"
+}
+
+fn value_text(ty: u8, bytes: [u8], mode: Escape) -> str {
+    let data = bytes.to_vec()
+    for _ in 0..PADDING { data.push(0) }
+    let c = Chunk { data: data.view_of(), len: bytes.len }
+    let o = Out.with_capacity(0)
+    o.value(c, Value { ty, off: 0, len: bytes.len.to_u32() }, mode)
+    written(o)
+}
+
+test "values of each type" {
+    assert value_text(TY_I8, [0x80u8], .Text) == "-128"
+    assert value_text(TY_I16, [0xfeu8, 0xff], .Text) == "-2"
+    assert value_text(TY_U32, [0xffu8, 0xff, 0xff, 0xff], .Text) == "4294967295"
+    assert value_text(TY_BOOL, [1u8, 0, 0, 0], .Text) == "true"
+    assert value_text(TY_BOOL, [0u8, 0, 0, 0], .Text) == "false"
+    assert value_text(TY_HEX32, [0x1fu8, 0, 0, 0x80], .Text) == "0x8000001f"
+    assert value_text(TY_HEX64, [0u8, 0, 0, 0, 0, 0, 0, 0], .Text) == "0x0"
+    assert value_text(TY_BINARY, [0u8, 0xab, 0x10], .Text) == "00AB10"
+    let guid = [0x25u8, 0x96, 0x84, 0x54, 0x78, 0x54, 0x94, 0x49, 0xa5, 0xba, 0x3e, 0x3b, 0x03, 0x28, 0xc3, 0x0d]
+    assert value_text(TY_GUID, guid, .Text) == "{54849625-5478-4994-a5ba-3e3b0328c30d}"
+    let sid = [1u8, 2, 0, 0, 0, 0, 0, 5, 0x20, 0, 0, 0, 0x20, 2, 0, 0]
+    assert value_text(TY_SID, sid, .Text) == "S-1-5-32-544"
+    // 2016-07-08T18:12:51.681640800Z
+    let time = 131124751716816408u64
+    let bytes = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut bytes, 0, time)
+    assert value_text(TY_FILETIME, bytes, .Text) == "2016-07-08T18:12:51.6816408Z"
+}
+
+fn double(x: f64) -> str {
+    let o = Out.with_capacity(0)
+    o.f64(x.to_bits())
+    written(o)
+}
+
+test "floating point numbers" {
+    assert double(0.0) == "0.0"
+    assert double(-1.5) == "-1.5"
+    assert double(0.1) == "0.1"
+    assert double(1e15) == "1000000000000000.0"
+    assert double(1e300) == "1e+300"
+    assert double(1.25e-7) == "1.25e-7"
+}
+
+test "array items end at their NULs" {
+    // "ab", "" and "c", the last without its NUL.
+    let data = utf16([97u16, 98, 0, 0, 99])
+    let c = Chunk { data: data.view_of(), len: 10 }
+    let o = Out.with_capacity(0)
+    c.write_json_array(Value { ty: TY_UTF16_ARRAY, off: 0, len: 10 }, mut o)
+    assert written(o) == "[\"ab\",\"\",\"c\"]"
+    o.clear()
+    c.write_json_array(Value { ty: TY_UTF16_ARRAY, off: 0, len: 6 }, mut o)
+    assert written(o) == "\"ab\""
+}
+
+/// The keys that an object gets for members with these names.
+fn keys_of(names: [str]) -> str {
+    let w = Writer.new(move Out.with_capacity(0), false, 7)
+    let keys = w.open_keys()
+    for name in names {
+        let from = w.text.len()
+        w.text.bytes(name)
+        let _ = w.number_key(mut keys, from)
+        w.text.byte(' ')
+    }
+    w.close_keys(keys)
+    assert w.keys.len() == 0
+    written(w.text)
+}
+
+test "members never share a key" {
+    assert keys_of(["D", "E", "D", "D"]) == "D E D_1 D_2 "
+    // The third is named as the second is numbered.
+    assert keys_of(["D", "D", "D_1"]) == "D D_1 D_1_1 "
+    assert keys_of(["D_1", "D", "D"]) == "D_1 D D_2 "
+}
+
+test "keys of an object with many members" {
+    let names: Vec<str> = []
+    let want = ""
+    for i in 0..200u64 {
+        let name = "N${i % 100}x"
+        want.push(name)
+        if i >= 100 { want.push("_1") }
+        want.push(" ")
+        names.push(name)
+    }
+    assert keys_of(names.view_of()) == want
+}
+
+/// A chunk's bytes, with a record in it for each of `ids`, and where the records end.
+fn chunk_with(ids: [u64], first: u64, last: u64) -> (Vec<u8>, u64) {
+    let d: Vec<u8> = Vec.filled(CHUNK_SIZE + PADDING, 0u8)
+    let bytes = d.slice_mut(0, CHUNK_SIZE)
+    let magic: [u8] = b"ElfChnk\0"
+    for i in 0..8u64 { bytes[i] = magic[i] }
+    std.bytes.store_u64_le_slice(mut bytes, 24, first)
+    std.bytes.store_u64_le_slice(mut bytes, 32, last)
+    let at = CHUNK_HEADER_SIZE
+    let last_at = at
+    for id in ids {
+        std.bytes.store_u32_le_slice(mut bytes, at, RECORD_MAGIC)
+        std.bytes.store_u32_le_slice(mut bytes, at + 4, 40)
+        std.bytes.store_u64_le_slice(mut bytes, at + 8, id)
+        std.bytes.store_u32_le_slice(mut bytes, at + 36, 40)
+        last_at = at
+        at = at + 40
+    }
+    std.bytes.store_u32_le_slice(mut bytes, 44, last_at.to_u32())
+    std.bytes.store_u32_le_slice(mut bytes, 48, at.to_u32())
+    (d, at)
+}
+
+/// What the walk over the first `len` bytes of a chunk finds: the records' IDs, and `!` for each
+/// that can't be read.
+fn walk(d: Vec<u8>, len: u64) -> str {
+    let c = Chunk { data: d.view_of(), len }
+    let records = Records.of(c)
+    let found = ""
+    loop {
+        match records.next(c) {
+            .Record { id, len: size, .. } => {
+                assert size == 12
+                found.push("${id} ")
+            },
+            .Damaged { .. } => found.push("! "),
+            .End => return found,
+        }
+    }
+}
+
+test "the walk ends at the chunk's last record" {
+    let (d, _) = chunk_with([5u64, 6, 7, 8], 5, 7)
+    assert walk(d, CHUNK_SIZE) == "5 6 7 "
+}
+
+test "the walk goes on after a damaged record" {
+    let (d, _) = chunk_with([5u64, 6, 7], 5, 7)
+    d[CHUNK_HEADER_SIZE + 40] = 0x2b
+    assert walk(d, CHUNK_SIZE) == "5 ! 7 "
+    // A size that goes past the chunk.
+    let (d, _) = chunk_with([5u64, 6, 7], 5, 7)
+    d[CHUNK_HEADER_SIZE + 47] = 0xff
+    assert walk(d, CHUNK_SIZE) == "5 ! 7 "
+}
+
+test "zeros after the last record aren't a damaged one" {
+    let (d, end) = chunk_with([5u64, 6], 5, 9)
+    let bytes = d.slice_mut(0, CHUNK_SIZE)
+    std.bytes.store_u32_le_slice(mut bytes, 48, end.to_u32() + 400)
+    assert walk(d, CHUNK_SIZE) == "5 6 "
+}
+
+test "a chunk that the end of the file cuts off" {
+    let (d, end) = chunk_with([5u64, 6, 7], 5, 7)
+    assert walk(d, end) == "5 6 7 "
+    // In the last record, and between two of them.
+    assert walk(d, end - 20) == "5 6 ! "
+    let cut = d.view_of()[0..end - 40].to_vec()
+    for _ in 0..PADDING { cut.push(0) }
+    assert walk(cut, end - 40) == "5 6 ! "
+}
+
+/// Runs the program on a file in memory. Returns its status and what it printed.
+fn run_on(file: Vec<u8>) -> (u8, str) needs { std.test.Asserts } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        try { std.sys.Fs.write("log.evtx", file)? } catch { std.sys.IoError { .. } => std.test.fail_msg("write") }
+        let status = try { dump("log.evtx", false, 1)? } catch {
+            std.sys.IoError { .. } => 1,
+            Unreadable { .. } => 1,
+        }
+        (status, try { std.sys.Stdio.Capture.stdout_text()? } catch { std.Malformed { .. } => "not UTF-8" })
+    }
+}
+
+test "what isn't a log" {
+    let (status, text) = run_on([])
+    assert status == 1 && text == ""
+    let (status, _) = run_on(Vec.filled(FILE_BLOCK, 0u8))
+    assert status == 1
+}
+
+test "records that can't be read are left out, and the status says so" {
+    let file: Vec<u8> = Vec.filled(FILE_BLOCK, 0u8)
+    let magic: [u8] = b"ElfFile\0"
+    for i in 0..8u64 { file[i] = magic[i] }
+    file[41] = 0x10
+    file[120] = 4
+    let (status, text) = run_on(file.clone())
+    assert status == 0 && text == ""
+    // The BinXML of the first has a token that there isn't, and that of the second has nothing.
+    let (chunk, _) = chunk_with([1u64, 2], 1, 2)
+    chunk[CHUNK_HEADER_SIZE + RECORD_HEADER_SIZE] = 0x3f
+    for i in 0..CHUNK_SIZE { file.push(chunk[i]) }
+    let (status, text) = run_on(file)
+    assert status == EXIT_INCOMPLETE
+    assert text == "Record 2\n<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Event></Event>\n\n"
+}

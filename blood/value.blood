@@ -45,22 +45,22 @@ const WIDTH: [u8; 256] = widths()
 
 fn widths() -> [u8; 256] {
     let w: [u8; 256] = [0u8; 256]
-    w[0x03] = 1
-    w[0x04] = 1
-    w[0x05] = 2
-    w[0x06] = 2
-    w[0x07] = 4
-    w[0x08] = 4
-    w[0x09] = 8
-    w[0x0a] = 8
-    w[0x0b] = 4
-    w[0x0c] = 8
-    w[0x0d] = 4
-    w[0x0f] = 16
-    w[0x11] = 8
-    w[0x12] = 16
-    w[0x14] = 4
-    w[0x15] = 8
+    w[TY_I8.to_u64()] = 1
+    w[TY_U8.to_u64()] = 1
+    w[TY_I16.to_u64()] = 2
+    w[TY_U16.to_u64()] = 2
+    w[TY_I32.to_u64()] = 4
+    w[TY_U32.to_u64()] = 4
+    w[TY_I64.to_u64()] = 8
+    w[TY_U64.to_u64()] = 8
+    w[TY_F32.to_u64()] = 4
+    w[TY_F64.to_u64()] = 8
+    w[TY_BOOL.to_u64()] = 4
+    w[TY_GUID.to_u64()] = 16
+    w[TY_FILETIME.to_u64()] = 8
+    w[TY_SYSTIME.to_u64()] = 16
+    w[TY_HEX32.to_u64()] = 4
+    w[TY_HEX64.to_u64()] = 8
     w
 }
 
@@ -206,31 +206,31 @@ pub fn Out.value(mut o: Out, c: Chunk, v: Value, mode: Escape) {
     let at = v.off.to_u64()
     let d = c.data
     match v.ty {
-        0x01 => o.utf16(d, at, (v.len >> 1).to_u64(), mode),
-        0x02 => o.ansi(d, at, v.len.to_u64(), mode),
-        0x03 => o.int(d[at].to_i8().to_i64()),
-        0x04 => o.uint(d[at].to_u64()),
-        0x05 => o.int(std.bytes.load_u16_le(d, at).to_i16().to_i64()),
-        0x06 => o.uint(std.bytes.load_u16_le(d, at).to_u64()),
-        0x07 => o.int(std.bytes.load_u32_le(d, at).to_i32().to_i64()),
-        0x08 => o.uint(std.bytes.load_u32_le(d, at).to_u64()),
-        0x09 => o.int(std.bytes.load_u64_le(d, at).to_i64()),
-        0x0a => o.uint(std.bytes.load_u64_le(d, at)),
-        0x0b => o.f32(std.bytes.load_u32_le(d, at)),
-        0x0c => o.f64(std.bytes.load_u64_le(d, at)),
-        0x0d => match std.bytes.load_u32_le(d, at) {
+        TY_UTF16 => o.utf16(d, at, (v.len >> 1).to_u64(), mode),
+        TY_ANSI => o.ansi(d, at, v.len.to_u64(), mode),
+        TY_I8 => o.int(d[at].to_i8().to_i64()),
+        TY_U8 => o.uint(d[at].to_u64()),
+        TY_I16 => o.int(std.bytes.load_u16_le(d, at).to_i16().to_i64()),
+        TY_U16 => o.uint(std.bytes.load_u16_le(d, at).to_u64()),
+        TY_I32 => o.int(std.bytes.load_u32_le(d, at).to_i32().to_i64()),
+        TY_U32 => o.uint(std.bytes.load_u32_le(d, at).to_u64()),
+        TY_I64 => o.int(std.bytes.load_u64_le(d, at).to_i64()),
+        TY_U64 => o.uint(std.bytes.load_u64_le(d, at)),
+        TY_F32 => o.f32(std.bytes.load_u32_le(d, at)),
+        TY_F64 => o.f64(std.bytes.load_u64_le(d, at)),
+        TY_BOOL => match std.bytes.load_u32_le(d, at) {
             0 => o.bytes(b"false"),
             1 => o.bytes(b"true"),
             n => o.int(n.to_i32().to_i64()),
         },
-        0x0e => o.binary(d, at, v.len.to_u64()),
-        0x0f => o.guid(d, at),
-        0x10 => o.hex(if v.len == 4 { std.bytes.load_u32_le(d, at).to_u64() } else { std.bytes.load_u64_le(d, at) }),
-        0x11 => o.time(filetime_fields(std.bytes.load_u64_le(d, at))),
-        0x12 => o.time(systime_fields(d, at)),
-        0x13 => o.sid(d, at, v.len.to_u64()),
-        0x14 => o.hex(std.bytes.load_u32_le(d, at).to_u64()),
-        0x15 => o.hex(std.bytes.load_u64_le(d, at)),
+        TY_BINARY => o.binary(d, at, v.len.to_u64()),
+        TY_GUID => o.guid(d, at),
+        TY_SIZE_T => o.hex(if v.len == 4 { std.bytes.load_u32_le(d, at).to_u64() } else { std.bytes.load_u64_le(d, at) }),
+        TY_FILETIME => o.time(filetime_fields(std.bytes.load_u64_le(d, at))),
+        TY_SYSTIME => o.time(systime_fields(d, at)),
+        TY_SID => o.sid(d, at, v.len.to_u64()),
+        TY_HEX32 => o.hex(std.bytes.load_u32_le(d, at).to_u64()),
+        TY_HEX64 => o.hex(std.bytes.load_u64_le(d, at)),
         _ => {},
     }
 }
@@ -246,9 +246,6 @@ fn Out.array(mut o: Out, c: Chunk, v: Value, mode: Escape) {
     }
 }
 
-/// `00` to `99`.
-const PAIRS: [u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
-
 @inline(always)
 @overflow(wrap)
 pub fn Out.uint(mut o: Out, n: u64) {
@@ -258,43 +255,48 @@ pub fn Out.uint(mut o: Out, n: u64) {
 @inline(always)
 @overflow(wrap)
 pub fn Out.int(mut o: Out, n: i64) {
-    if n < 0 {
-        o.byte('-')
-        o.uint((0 - n).to_u64())
-    } else {
-        o.uint(n.to_u64())
-    }
+    if n < 0 { o.byte('-') }
+    o.uint(n.unsigned_abs())
 }
 
-/// How many decimal digits `n` has.
+const EIGHT_DIGITS: u64 = 100_000_000
+
+/// The eight digits of `n`, which has no more, as the bytes that they are stored in.
+///
+/// It splits one number into two of half the digits, both at once, until each byte is a digit. The
+/// factors are 1/100 and 1/10 in fixed point.
 @inline(always)
-fn digit_count(n: u64) -> u64 {
-    let limit = 10u64
-    let count = 1u64
-    while count < 20 && n >= limit {
-        count = count + 1
-        limit = limit.wrapping_mul(10)
-    }
-    count
+@overflow(wrap)
+fn eight_digits(n: u64) -> u64 {
+    let fours = n / 10000 | (n % 10000) << 32
+    let high = (fours * 10486) >> 20 & 0x0000_007f_0000_007f
+    let twos = high | (fours - high * 100) << 16
+    let tens = (twos * 103) >> 10 & 0x000f_000f_000f_000f
+    (tens | (twos - tens * 10) << 8) + 0x3030_3030_3030_3030
+}
+
+/// Appends `n` in decimal.
+@inline
+@overflow(wrap)
+fn Out.digits(mut o: Out, n: u64) {
+    if n >= EIGHT_DIGITS { return o.long_digits(n) }
+    let digits = eight_digits(n)
+    // The zeros in front, of which the last digit isn't one.
+    let zeros = ((digits ^ 0x3030_3030_3030_3030) | 1 << 56).trailing_zeros() >> 3
+    o.room(8)
+    let dst = o.buf.slice_mut(o.at, o.at + 8)
+    std.bytes.store_u64_le_slice(mut dst, 0, digits >> zeros * 8)
+    o.at = o.at + 8 - zeros
 }
 
 @inline(never)
 @overflow(wrap)
-fn Out.digits(mut o: Out, n: u64) {
-    o.room(20)
-    let count = digit_count(n)
-    let dst = o.buf.slice_mut(o.at, o.at + count)
-    let i = count
-    let rest = n
-    while i >= 2 {
-        let pair = (rest % 100) * 2
-        rest = rest / 100
-        i = i - 2
-        dst[i] = PAIRS[pair]
-        dst[i + 1] = PAIRS[pair + 1]
-    }
-    if i == 1 { dst[0] = '0' + rest.to_u8() }
-    o.at = o.at + count
+fn Out.long_digits(mut o: Out, n: u64) {
+    o.digits(n / EIGHT_DIGITS)
+    o.room(8)
+    let dst = o.buf.slice_mut(o.at, o.at + 8)
+    std.bytes.store_u64_le_slice(mut dst, 0, eight_digits(n % EIGHT_DIGITS))
+    o.at = o.at + 8
 }
 
 const HEX_LOWER: [u8; 16] = b"0123456789abcdef"

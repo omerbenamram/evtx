@@ -15,6 +15,8 @@ pub struct Slot {
     pub nested: u16 = NO_SLOT,
 }
 
+const NO_VALUE: Slot = Slot { off: 0, len: 0, ty: TY_NULL }
+
 /// Whether the value gives an element.
 @inline(always)
 pub fn Slot.is_element(s: Slot) -> bool { s.ty == TY_BINXML && s.len != 0 }
@@ -58,54 +60,67 @@ fn checks() -> [u8; 256] {
         let width = width_of(i.to_u8())
         if width != 0 { t[i] = width.to_u8() }
     }
-    t[0x00] = CHECK_NOTHING
-    t[0x01] = CHECK_UTF16
-    t[0x02] = CHECK_ANSI
-    t[0x0e] = CHECK_NOTHING
-    t[0x10] = CHECK_SIZE_T
-    t[0x13] = CHECK_SID
-    t[0x21] = CHECK_BINXML
-    t[0x81] = CHECK_UTF16_ARRAY
+    t[TY_NULL.to_u64()] = CHECK_NOTHING
+    t[TY_UTF16.to_u64()] = CHECK_UTF16
+    t[TY_ANSI.to_u64()] = CHECK_ANSI
+    t[TY_BINARY.to_u64()] = CHECK_NOTHING
+    t[TY_SIZE_T.to_u64()] = CHECK_SIZE_T
+    t[TY_SID.to_u64()] = CHECK_SID
+    t[TY_BINXML.to_u64()] = CHECK_BINXML
+    t[TY_UTF16_ARRAY.to_u64()] = CHECK_UTF16_ARRAY
     t
+}
+
+/// The values of a record's template instances.
+struct Values {
+    /// `used` of them are the record's. The rest are left from other records.
+    slots: Vec<Slot>,
+    used: u64,
+    nested: Vec<Instance>,
+    /// The descriptors of the record's outer instance.
+    table: u64,
+}
+
+/// What writing the values of a record needs besides them.
+struct ValueWriter {
+    reader: Reader,
+    texts: TextCache,
+    plan: Plan,
+    /// Whether the plan is being recorded.
+    recording: bool,
 }
 
 /// Renders the records of a file, one chunk after another.
 pub struct Renderer {
     priv json: bool,
-    priv reader: Reader,
     priv store: Store,
-    priv slots: Vec<Slot>,
-    priv nested: Vec<Instance>,
-    priv plan: Plan,
-    priv texts: TextCache,
-    /// Whether the plan is being recorded.
-    priv recording: bool,
+    priv values: Values,
+    priv writer: ValueWriter,
     /// Where the last record's descriptors are, and how many from the first on need no check that
     /// looks past them. Records often have the same ones, and then only their values move.
     priv known_at: u64,
     priv known: u64,
-    /// The descriptors of the record's outer instance.
-    priv table: u64,
     /// The bytes that the chunk's records may still render to.
     priv room: u64,
 }
 
 pub fn Renderer.new(json: bool, seed: u64) -> Renderer {
     Renderer {
-        json, reader: Reader.new(), store: Store.new(json, seed), slots: [], nested: [], plan: Plan.new(),
-        texts: TextCache.new(), recording: false, known_at: 0, known: 0, table: 0, room: 0,
+        json, store: Store.new(json, seed),
+        values: Values { slots: [], used: 0, nested: [], table: 0 },
+        writer: ValueWriter { reader: Reader.new(), texts: TextCache.new(), plan: Plan.new(), recording: false },
+        known_at: 0, known: 0, room: 0,
     }
 }
 
 /// Starts a new chunk.
 pub fn Renderer.start_chunk(mut t: Renderer) {
-    t.reader.clear()
-    let _ = t.store.clear()
-    t.plan.start_chunk()
-    t.texts.clear()
+    t.store.clear()
+    t.writer.reader.clear()
+    t.writer.plan.start_chunk()
+    t.writer.texts.clear()
     t.known = 0
     t.known_at = 0
-    t.slots.clear()
     t.room = 4 * MAX_OUTPUT
 }
 
@@ -121,12 +136,12 @@ pub fn Renderer.record(mut t: Renderer, c: Chunk, from: u64, len: u64, mut out: 
         return
     }
     out.truncate(start)
-    t.recording = false
-    t.plan.clear()
-    let root = t.reader.read_record(c, from, len)?
-    if t.json { return t.reader.write_json(c, root, t.store.seed, mut out)? }
+    t.writer.recording = false
+    t.writer.plan.clear()
+    let root = t.writer.reader.read_record(c, from, len)?
+    if t.json { return t.writer.reader.write_json(c, root, t.store.seed, mut out)? }
     out.bytes(XML_DECLARATION)
-    t.reader.write_xml(c, root, 0, mut out)?
+    t.writer.reader.write_xml(c, root, 0, mut out)?
 }
 
 /// The offset of the template instance in a stream that is nothing else, after its token, or 0.
@@ -153,8 +168,14 @@ fn Renderer.fast(mut t: Renderer, c: Chunk, from: u64, len: u64, mut out: Out) -
     let instance = try { t.scan(c, mut at, 0, 0, true)? } catch { Damage { .. } => return false }
     // After the instance there may only be the stream's end.
     if at > from + len || (at < from + len && c.data[at] != TOKEN_END) { return false }
-    try { t.run(c, instance, mut out)? } catch { Damage { .. } => return false }
+    try { t.writer.run(t.store.programs.view_of(), t.values, c, instance, mut out)? } catch { Damage { .. } => return false }
     true
+}
+
+@cold
+fn Values.grow(mut v: Values, count: u64) {
+    v.slots.reserve(count - v.slots.len())
+    while v.slots.len() < count { v.slots.push(NO_VALUE) }
 }
 
 /// Checks the template instance at `at`, after its token, and those in it. Leaves its values in
@@ -165,37 +186,40 @@ fn Renderer.scan(mut t: Renderer, c: Chunk, mut at: u64, depth: u64, indent: u16
     let header = c.instance_header(mut at)?
     let count = header.values.to_u64()
     if count > MAX_VALUES { fail not_compiled }
-    let program = t.store.program(mut t.reader, c, header.definition, indent, root)
+    let program = t.store.program(mut t.writer.reader, c, header.definition, indent, root)
     if program == NONE { fail not_compiled }
     let table = c.take(mut at, count * 4)?
 
     let off = at
-    let first = t.slots.len()
     let checked = 0u64
     let known = 0u64
     if root {
-        first = 0
-        t.nested.clear()
-        t.table = table
+        t.values.used = 0
+        t.values.nested.clear()
+        t.values.table = table
         // The slots are only good for the next record if this one gets through its descriptors.
         known = std.mem.replace(mut t.known, 0)
         if known <= count && std.bytes.eq(c.data[t.known_at..t.known_at + known * 4], c.data[table..table + known * 4]) {
             checked = known
         }
-        t.slots.truncate(checked)
-        for i in 0..checked {
-            t.slots[i].off = off.to_u32()
-            off = off + t.slots[i].len.to_u64()
-        }
-        if off > c.len { fail not_compiled }
     }
+    let first = t.values.used
+    t.values.used = first + count
+    if t.values.slots.len() < first + count { t.values.grow(first + count) }
+    let slots = t.values.slots.slice_mut(first, first + count)
+    for i in 0..checked {
+        slots[i].off = off.to_u32()
+        off = off + slots[i].len.to_u64()
+    }
+    if off > c.len { fail not_compiled }
 
     // The part of the program's `places` that holds the BinXML values.
     let places_from = 0xffff_ffff_ffff_ffffu64
     let places_to = 0u64
     let p = program.to_u64()
+    let descriptors = c.data[table..table + count * 4]
     for i in checked..count {
-        let word = std.bytes.load_u32_le(c.data, table + i * 4)
+        let word = std.bytes.load_u32_le(descriptors, i * 4)
         let len = (word & 0xffff).to_u64()
         let ty = (word >> 16).to_u8()
         let end = off + len
@@ -229,13 +253,13 @@ fn Renderer.scan(mut t: Renderer, c: Chunk, mut at: u64, depth: u64, indent: u16
         } else if check == CHECK_NEVER {
             fail not_compiled
         }
-        t.slots.push(Slot { off: off.to_u32(), len: len.to_u16(), ty })
+        slots[i] = Slot { off: off.to_u32(), len: len.to_u16(), ty }
         off = end
     }
     if root {
         if checked == 0 {
             known = 0
-            while known < count && CHECKS[t.slots[known].ty.to_u64()] < CHECK_ANSI { known = known + 1 }
+            while known < count && CHECKS[slots[known].ty.to_u64()] < CHECK_ANSI { known = known + 1 }
             t.known_at = table
         }
         t.known = known
@@ -245,7 +269,7 @@ fn Renderer.scan(mut t: Renderer, c: Chunk, mut at: u64, depth: u64, indent: u16
         let place = t.store.programs[p].places[k]
         if place.slot.to_u64() >= count { continue }
         let i = first + place.slot.to_u64()
-        let s = t.slots[i]
+        let s = t.values.slots[i]
         if !s.is_element() { continue }
         let from = s.off.to_u64()
         let len = s.len.to_u64()
@@ -261,13 +285,13 @@ fn Renderer.scan(mut t: Renderer, c: Chunk, mut at: u64, depth: u64, indent: u16
         let end = from + inner
         let instance = t.scan(c, mut end, depth + 1, place.indent, false)?
         if end > from + len || (end < from + len && c.data[end] != TOKEN_END) { fail not_compiled }
-        t.slots[i].nested = t.nested.len().to_u16()
-        t.nested.push(instance)
+        t.values.slots[i].nested = t.values.nested.len().to_u16()
+        t.values.nested.push(instance)
     }
 
     for need in t.store.programs[p].constraints {
         if need.slot.to_u64() >= count { continue }
-        let s = t.slots[first + need.slot.to_u64()]
+        let s = t.values.slots[first + need.slot.to_u64()]
         if if need.element { !s.is_element() && !c.is_empty(s.value()) } else { s.is_element() } { fail not_compiled }
     }
     at = off
@@ -282,219 +306,200 @@ fn Slot.value(s: Slot) -> Value { Value { ty: s.ty, off: s.off, len: s.len.to_u3
 @inline(always)
 fn Chunk.is_slot_empty(c: Chunk, s: Slot) -> bool {
     match s.ty {
-        0x00 => true,
-        0x01 => s.len == 0 || std.bytes.load_u16_le(c.data, s.off.to_u64()) == 0,
-        0x02 | 0x0e | 0x21 => c.is_empty(s.value()),
+        TY_NULL => true,
+        TY_UTF16 => s.len == 0 || std.bytes.load_u16_le(c.data, s.off.to_u64()) == 0,
+        TY_ANSI | TY_BINARY | TY_BINXML => c.is_empty(s.value()),
         _ => false,
     }
 }
 
 /// Writes a value of a record.
 @inline(always)
-fn Renderer.write_slot(mut t: Renderer, c: Chunk, s: Slot, mode: Escape, mut out: Out) {
+fn ValueWriter.write(mut w: ValueWriter, c: Chunk, s: Slot, mode: Escape, mut out: Out) {
     let from = out.len()
     if s.ty == TY_UTF16 {
         let off = s.off.to_u64()
         let bytes = s.len.to_u64()
         // Converting eight characters costs no more than looking them up.
         if bytes > 16 {
-            t.texts.write(c, off, bytes, mode, mut out)
+            w.texts.write(c, off, bytes, mode, mut out)
         } else {
             out.utf16(c.data, off, units_until_nul(c.data, off, bytes), mode)
         }
     } else {
         out.value(c, s.value(), mode)
     }
-    if t.recording { t.recording = t.plan.record(s, from, out.len(), mode) }
+    if w.recording { w.recording = w.plan.record(s, from, out.len(), mode) }
 }
 
-/// What goes in an element's place.
-@derive(Copy, Eq)
-enum Fill { LeftOut, Nothing, Text, Element }
-
+/// The value numbered `slot`, or NULL when the instance doesn't have it.
 @inline(always)
-fn Chunk.fill_of(c: Chunk, s: Slot, optional: bool, dependent: bool) -> Fill {
-    if s.is_element() { return .Element }
-    if !c.is_slot_empty(s) { return .Text }
-    if dependent && s.is_null() { return .LeftOut }
-    if optional { .Nothing } else { .Text }
+fn slot_at(slots: [Slot], slot: u16) -> Slot {
+    if slot.to_u64() < slots.len { slots[slot.to_u64()] } else { NO_VALUE }
 }
+
+/// Whether something that depends on the value is left out. A value that the instance doesn't have
+/// leaves nothing out.
+@inline(always)
+fn leaves_out(slots: [Slot], slot: u16) -> bool { slot.to_u64() < slots.len && slots[slot.to_u64()].is_null() }
+
+/// Appends a part of a program's text.
+@inline(always)
+fn Out.text(mut o: Out, text: [u8], s: Span) { o.literal(text, s.from.to_u64(), s.len.to_u64()) }
 
 /// Writes an instance that [[Renderer.scan]] checked.
-fn Renderer.run(mut t: Renderer, c: Chunk, x: Instance, mut out: Out) fails { Damage } {
-    let p = x.program.to_u64()
+fn ValueWriter.run(mut w: ValueWriter, programs: [Program], v: Values, c: Chunk, x: Instance, mut out: Out) fails { Damage } {
+    let program = programs[x.program.to_u64()]
+    let ops: [Op] = program.ops.view_of()
+    let text = program.text.padded()
     let first = x.first.to_u64()
-    let count = x.count.to_u64()
-    // A value that the instance doesn't have is NULL, but nothing depends on it.
-    let missing = Slot { off: 0, len: 0, ty: TY_NULL }
+    let slots: [Slot] = v.slots.view_of()[first..first + x.count.to_u64()]
     let i = 0u64
     if first == 0 {
-        let table = c.data[t.table..t.table + count * 4]
-        match t.plan.start(c, x.program, table, t.slots.view_of()[0..count], mut out) {
+        match w.plan.start(c, x.program, c.data[v.table..v.table + slots.len * 4], slots, mut out) {
             .Replayed { steps } => i = steps,
-            .Recording => t.recording = true,
+            .Recording => w.recording = true,
             .Skipped => {},
         }
     }
-    let end = t.store.programs[p].ops.len()
-    while i < end {
-        let op = t.store.programs[p].ops[i]
+    while i < ops.len {
+        let step = i
         i = i + 1
-        match op {
-            .Text { text } => out.literal(t.store.programs[p].text.padded(), text.from.to_u64(), text.len.to_u64()),
+        match ops[step] {
+            .Text { text: span } => out.text(text, span),
             .Depends { slot, skip, open } => {
-                if slot.to_u64() < count && t.slots[first + slot.to_u64()].is_null() {
+                if leaves_out(slots, slot) { i = i + skip.to_u64() } else { out.text(text, open) }
+            },
+            .LeftOut { slots: depended, skip, empty, open } => {
+                let all = true
+                for k in depended.from..depended.from + depended.len {
+                    if !leaves_out(slots, program.slots[k.to_u64()]) { all = false }
+                }
+                if all {
+                    out.text(text, empty)
                     i = i + skip.to_u64()
                 } else {
-                    out.literal(t.store.programs[p].text.padded(), open.from.to_u64(), open.len.to_u64())
+                    out.text(text, open)
                 }
-            },
-            .LeftOut { slots, skip, empty, open } => {
-                let all = true
-                for k in slots.from..slots.from + slots.len {
-                    let slot = t.store.programs[p].slots[k.to_u64()].to_u64()
-                    if slot >= count || !t.slots[first + slot].is_null() { all = false }
-                }
-                let text = if all { empty } else { open }
-                out.literal(t.store.programs[p].text.padded(), text.from.to_u64(), text.len.to_u64())
-                if all { i = i + skip.to_u64() }
             },
             .Inline { slot } => {
-                if slot.to_u64() < count {
-                    let s = t.slots[first + slot.to_u64()]
-                    if s.is_element() { fail Damage { fault: .BadStructure, at: 0 } }
-                    t.write_slot(c, s, .Attr, mut out)
-                }
+                let s = slot_at(slots, slot)
+                if s.is_element() { fail Damage { fault: .BadStructure, at: 0 } }
+                w.write(c, s, .Attr, mut out)
             },
             .Attr { slot, before } => {
-                if slot.to_u64() < count {
-                    let s = t.slots[first + slot.to_u64()]
-                    if s.is_element() { fail Damage { fault: .BadStructure, at: 0 } }
-                    if !c.is_slot_empty(s) {
-                        out.literal(t.store.programs[p].text.padded(), before.from.to_u64(), before.len.to_u64())
-                        t.write_slot(c, s, .Attr, mut out)
-                        out.byte('"')
-                    }
+                let s = slot_at(slots, slot)
+                if s.is_element() { fail Damage { fault: .BadStructure, at: 0 } }
+                if !c.is_slot_empty(s) {
+                    out.text(text, before)
+                    w.write(c, s, .Attr, mut out)
+                    out.byte('"')
                 }
             },
-            .Body { slot, optional, dependent, repeats, indent, before, after_text, after_element } => {
-                let present = slot.to_u64() < count
-                let s = if present { t.slots[first + slot.to_u64()] } else { missing }
+            .Body { slot, dependent, repeats, indent, before, after_text, after_element } => {
+                let s = slot_at(slots, slot)
                 if repeats && s.ty == TY_UTF16_ARRAY {
-                    let v = s.value()
-                    let at = v.off.to_u64()
-                    while c.next_item(v, mut at) is .Some(item) {
-                        let text = t.store.programs[p].text.padded()
-                        out.literal(text, before.from.to_u64(), before.len.to_u64())
+                    let at = s.off.to_u64()
+                    while c.next_item(s.value(), mut at) is .Some(item) {
+                        out.text(text, before)
                         out.value(c, item, .Text)
-                        out.literal(text, after_text.from.to_u64(), after_text.len.to_u64())
+                        out.text(text, after_text)
                     }
-                    continue
-                }
-                let fill = c.fill_of(s, optional || !present, dependent && present)
-                if fill == .LeftOut { continue }
-                if fill == .Element { t.end_recording(i - 1, out) }
-                out.literal(t.store.programs[p].text.padded(), before.from.to_u64(), before.len.to_u64())
-                if fill == .Element {
+                } else if s.is_element() {
+                    w.end_recording(step, out)
+                    out.text(text, before)
                     out.byte('\n')
-                    t.run_elements(c, s, indent + INDENT.to_u16(), mut out)?
-                    out.literal(t.store.programs[p].text.padded(), after_element.from.to_u64(), after_element.len.to_u64())
-                } else {
-                    if fill == .Text { t.write_slot(c, s, .Text, mut out) }
-                    out.literal(t.store.programs[p].text.padded(), after_text.from.to_u64(), after_text.len.to_u64())
+                    w.run_elements(programs, v, c, s, indent + INDENT.to_u16(), mut out)?
+                    out.text(text, after_element)
+                } else if !dependent || !leaves_out(slots, slot) {
+                    out.text(text, before)
+                    w.write(c, s, .Text, mut out)
+                    out.text(text, after_text)
                 }
             },
             .Child { slot, optional, indent, margin } => {
-                if slot.to_u64() >= count { continue }
-                let s = t.slots[first + slot.to_u64()]
-                match c.fill_of(s, optional, false) {
-                    .Element => {
-                        t.end_recording(i - 1, out)
-                        t.run_elements(c, s, indent, mut out)?
-                    },
-                    .Text => {
-                        out.literal(t.store.programs[p].text.padded(), margin.from.to_u64(), margin.len.to_u64())
-                        t.write_slot(c, s, .Text, mut out)
-                        out.byte('\n')
-                    },
-                    .Nothing | .LeftOut => {},
+                // Unlike an empty value, one that the instance doesn't have has no line.
+                if slot.to_u64() >= slots.len { continue }
+                let s = slots[slot.to_u64()]
+                if s.is_element() {
+                    w.end_recording(step, out)
+                    w.run_elements(programs, v, c, s, indent, mut out)?
+                } else if !optional || !c.is_slot_empty(s) {
+                    out.text(text, margin)
+                    w.write(c, s, .Text, mut out)
+                    out.byte('\n')
                 }
             },
             .Comma => if out.last() != '{' { out.byte(',') },
             .Leaf { slot, dependent, before, empty } => {
-                let present = slot.to_u64() < count
-                let s = if present { t.slots[first + slot.to_u64()] } else { missing }
-                if dependent && present && s.is_null() { continue }
-                if s.is_element() { t.end_recording(i - 1, out) }
-                out.literal(t.store.programs[p].text.padded(), before.from.to_u64(), before.len.to_u64())
+                let s = slot_at(slots, slot)
                 if s.is_element() {
-                    let nested = t.nested[s.nested.to_u64()]
+                    w.end_recording(step, out)
+                    out.text(text, before)
+                    let nested = v.nested[s.nested.to_u64()]
                     out.byte('{')
-                    t.write_root_key(nested, 0, mut out)
-                    t.run(c, nested, mut out)?
+                    programs[nested.program.to_u64()].write_key(0, mut out)
+                    w.run(programs, v, c, nested, mut out)?
                     out.byte('}')
-                } else if s.ty == TY_UTF16_ARRAY {
-                    c.write_json_array(s.value(), mut out)
-                } else if c.is_slot_empty(s) {
-                    out.literal(t.store.programs[p].text.padded(), empty.from.to_u64(), empty.len.to_u64())
-                } else {
-                    t.write_json_slot(c, s, mut out)
+                } else if !dependent || !leaves_out(slots, slot) {
+                    out.text(text, before)
+                    if s.ty == TY_UTF16_ARRAY {
+                        c.write_json_array(s.value(), mut out)
+                    } else if c.is_slot_empty(s) {
+                        out.text(text, empty)
+                    } else {
+                        w.write_json(c, s, mut out)
+                    }
                 }
             },
             .Object { attrs, content } => {
                 let open = false
                 for k in attrs.from..attrs.from + attrs.len {
-                    let part = t.store.programs[p].attrs[k.to_u64()]
-                    let s = missing
-                    if part.slot != NO_SLOT {
-                        if part.slot.to_u64() < count { s = t.slots[first + part.slot.to_u64()] }
-                        if c.is_slot_empty(s) { continue }
-                    }
+                    let part = program.attrs[k.to_u64()]
+                    let s = slot_at(slots, part.slot)
+                    if part.slot != NO_SLOT && c.is_slot_empty(s) { continue }
                     if open { out.byte(',') } else { out.bytes(b"{\"#attributes\":{") }
                     open = true
-                    out.literal(t.store.programs[p].text.padded(), part.text.from.to_u64(), part.text.len.to_u64())
-                    if part.slot != NO_SLOT { t.write_json_slot(c, s, mut out) }
+                    out.text(text, part.text)
+                    if part.slot != NO_SLOT { w.write_json(c, s, mut out) }
                 }
                 if open { out.byte('}') }
-                let s = if content.to_u64() < count { t.slots[first + content.to_u64()] } else { missing }
+                let s = slot_at(slots, content)
                 if !c.is_slot_empty(s) {
                     if open { out.bytes(b",\"#text\":") }
-                    t.write_json_slot(c, s, mut out)
+                    w.write_json(c, s, mut out)
                 } else if !open {
                     out.bytes(b"null")
                 }
                 if open { out.byte('}') }
             },
             .Member { slot, names, comma } => {
-                if slot.to_u64() >= count { continue }
-                let s = t.slots[first + slot.to_u64()]
+                let s = slot_at(slots, slot)
                 if !s.is_element() { continue }
-                t.end_recording(i - 1, out)
-                let nested = t.nested[s.nested.to_u64()]
+                w.end_recording(step, out)
+                let nested = v.nested[s.nested.to_u64()]
+                let own = programs[nested.program.to_u64()]
                 // The members before it may have one of its name.
                 let number = 0u64
-                let own = t.store.programs[nested.program.to_u64()]
-                let text = t.store.programs[p].text.view_of()
                 for k in names.from..names.from + names.len {
-                    let name = t.store.programs[p].names[k.to_u64()]
-                    if std.bytes.eq(text_of(text, name), text_of(own.text.view_of(), own.name)) { number = 1 }
+                    if std.bytes.eq(program.text_at(program.names[k.to_u64()]), own.text_at(own.name)) { number = 1 }
                 }
                 if comma { out.byte(',') }
-                t.write_root_key(nested, number, mut out)
-                t.run(c, nested, mut out)?
+                own.write_key(number, mut out)
+                w.run(programs, v, c, nested, mut out)?
             },
         }
     }
 }
 
-@inline(always)
-fn text_of(text: [u8], s: Span) -> [u8] { text[s.from.to_u64()..(s.from + s.len).to_u64()] }
+fn Program.text_at(p: Program, s: Span) -> [u8] {
+    p.text.view_of()[s.from.to_u64()..(s.from + s.len).to_u64()]
+}
 
-/// The name of an instance's root as a JSON key, with `number` after it unless that is 0.
-fn Renderer.write_root_key(t: Renderer, x: Instance, number: u64, mut out: Out) {
-    let name = t.store.programs[x.program.to_u64()].name
+/// The name of the program's root as a JSON key, with `number` after it unless that is 0.
+fn Program.write_key(p: Program, number: u64, mut out: Out) {
     out.byte('"')
-    out.literal(t.store.programs[x.program.to_u64()].text.padded(), name.from.to_u64(), name.len.to_u64())
+    out.text(p.text.padded(), p.name)
     if number != 0 {
         out.byte('_')
         out.uint(number)
@@ -504,10 +509,10 @@ fn Renderer.write_root_key(t: Renderer, x: Instance, number: u64, mut out: Out) 
 
 /// Writes a value of a record as JSON.
 @inline
-fn Renderer.write_json_slot(mut t: Renderer, c: Chunk, s: Slot, mut out: Out) {
-    if is_bare_in_json(s.ty) { return t.write_slot(c, s, .Json, mut out) }
+fn ValueWriter.write_json(mut w: ValueWriter, c: Chunk, s: Slot, mut out: Out) {
+    if is_bare_in_json(s.ty) { return w.write(c, s, .Json, mut out) }
     out.byte('"')
-    t.write_slot(c, s, .Json, mut out)
+    w.write(c, s, .Json, mut out)
     out.byte('"')
 }
 
@@ -532,21 +537,21 @@ fn Chunk.write_json_array(c: Chunk, v: Value, mut out: Out) {
 
 /// The payload comes next, after `steps` steps: a plan covers what is before it.
 @inline(always)
-fn Renderer.end_recording(mut t: Renderer, steps: u64, out: Out) {
-    if t.recording {
-        t.recording = false
-        t.plan.finish(steps, out)
+fn ValueWriter.end_recording(mut w: ValueWriter, steps: u64, out: Out) {
+    if w.recording {
+        w.recording = false
+        w.plan.finish(steps, out)
     }
 }
 
 /// Writes the elements of a BinXML value, as XML.
-fn Renderer.run_elements(mut t: Renderer, c: Chunk, s: Slot, indent: u16, mut out: Out) fails { Damage } {
-    if s.nested != NO_SLOT { return t.run(c, t.nested[s.nested.to_u64()], mut out)? }
-    let list = t.reader.read_fragment(c, s.off.to_u64(), s.len.to_u64())?
+fn ValueWriter.run_elements(mut w: ValueWriter, programs: [Program], v: Values, c: Chunk, s: Slot, indent: u16, mut out: Out) fails { Damage } {
+    if s.nested != NO_SLOT { return w.run(programs, v, c, v.nested[s.nested.to_u64()], mut out)? }
+    let list = w.reader.read_fragment(c, s.off.to_u64(), s.len.to_u64())?
     let at = list.first
     while at != NONE {
-        let n = t.reader.forest.node(at)
-        t.reader.write_xml(c, n.a, indent.to_u64(), mut out)?
+        let n = w.reader.forest.node(at)
+        w.reader.write_xml(c, n.a, indent.to_u64(), mut out)?
         at = n.next
     }
 }

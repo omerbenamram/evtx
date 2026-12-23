@@ -20,19 +20,20 @@ pub enum Escape {
 /// The output of one chunk.
 ///
 /// `buf` is initialised to its whole length, which is the capacity, and `at` is how much of it is
-/// output. A write asks for `room` once and then stores without growing.
+/// output. A write asks for `room` once and then stores without growing. It isn't a `Vec`, which
+/// checks before each write whether it shares its bytes with a copy.
 pub struct Out {
-    priv buf: Vec<u8>,
+    priv buf: buf<u8>,
     priv at: u64,
 }
 
 pub fn Out.with_capacity(n: u64) -> Out {
-    Out { buf: Vec.filled(n + SLACK, 0u8), at: 0 }
+    Out { buf: std.buf.filled<u8>(n + SLACK, 0u8), at: 0 }
 }
 
 /// An output with no room, to leave in the place of one that is taken.
 @inline(always)
-pub fn Out.empty() -> Out { Out { buf: [], at: 0 } }
+pub fn Out.empty() -> Out { Out { buf: std.buf.new<u8>(), at: 0 } }
 
 @inline(always)
 pub fn Out.len(o: Out) -> u64 { o.at }
@@ -45,7 +46,7 @@ pub fn Out.truncate(mut o: Out, len: u64) {
 }
 
 @inline
-pub fn Out.view_of(o: Out) -> [u8] { o.buf.view_of()[0..o.at] }
+pub fn Out.view_of(o: Out) -> [u8] { o.buf.slice(0, o.at) }
 
 /// The output with the initialised bytes after it, of which there are at least `SLACK`. Reads of a
 /// whole register from it stay in bounds.
@@ -54,7 +55,7 @@ pub fn Out.padded(o: Out) -> [u8] { o.buf.view_of() }
 
 /// The last byte written, or 0.
 @inline
-pub fn Out.last(o: Out) -> u8 { if o.at == 0 { 0 } else { o.buf[o.at - 1] } }
+pub fn Out.last(o: Out) -> u8 { if o.at == 0 { 0 } else { o.buf.get(o.at - 1) } }
 
 /// Makes room for `n` more bytes and `SLACK` after them.
 @inline(always)
@@ -67,14 +68,15 @@ fn Out.room(mut o: Out, n: u64) {
 fn Out.grow(mut o: Out, n: u64) {
     let want = o.at + n + SLACK
     let cap = o.buf.len() * 2
-    o.buf.resize_u8(if cap > want { cap } else { want }, 0u8)
+    let old = std.mem.replace<buf<u8>>(mut o.buf, std.buf.filled<u8>(if cap > want { cap } else { want }, 0u8))
+    o.buf.copy_from_slice(0, old.view_of(), 0, o.at)
 }
 
 @inline(always)
 @overflow(wrap)
 pub fn Out.byte(mut o: Out, b: u8) {
     o.room(1)
-    o.buf[o.at] = b
+    o.buf.set(o.at, b)
     o.at = o.at + 1
 }
 
@@ -254,6 +256,7 @@ fn write_special(mut dst: [u8], mut at: u64, data: [u8], i: u64, left: u64, mode
 
 /// Stores `text` at `at` and moves `at` past it.
 @inline(always)
+@overflow(wrap)
 fn put(mut dst: [u8], mut at: u64, text: [u8]) {
     for i in 0..text.len { dst[at + i] = text[i] }
     at = at + text.len

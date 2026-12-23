@@ -30,13 +30,7 @@ pub fn Names.clear(mut n: Names) {
     n.text.clear()
 }
 
-/// The bytes that hold names. A name is the `Span` of them that [[Names.span]] gives.
-@inline(always)
-pub fn Names.bytes(n: Names) -> [u8] { n.text.view_of() }
-
-@inline(always)
-pub fn Names.span(n: Names, name: u32) -> Span { n.spans[name.to_u64()] }
-
+/// The text of a name.
 @inline
 pub fn Names.of(n: Names, name: u32) -> [u8] {
     let s = n.spans[name.to_u64()]

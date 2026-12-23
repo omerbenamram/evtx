@@ -59,6 +59,7 @@ pub struct Damage {
 }
 
 /// A chunk's bytes: `data[0..len]`, then at least `PADDING` zero bytes.
+@derive(Copy)
 pub struct Chunk {
     pub data: [u8],
     pub len: u64,

@@ -1,0 +1,20 @@
+[package]
+name = "evtx-minimal"
+version = "0.0.0"
+publish = false
+edition = "2024"
+description = "The Rust parser with only what the Blood port covers, to compare their sizes"
+
+[dependencies.evtx]
+path = "../.."
+default-features = false
+
+# As the release build of evtx.
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = "thin"
+strip = true
+
+# Its own workspace, so that it builds apart from evtx.
+[workspace]
