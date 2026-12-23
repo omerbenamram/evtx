@@ -7,7 +7,8 @@
 use std::io::{ErrorKind, Write};
 use std::process::ExitCode;
 
-use evtx::{EvtxError, EvtxParser, RenderFormat, RenderOptions, RenderedChunkItem};
+use evtx::err::EvtxError;
+use evtx::{EvtxParser, RenderFormat, RenderOptions, RenderedChunkItem};
 
 const USAGE: &str = "usage: evtx-minimal FILE [-o xml|jsonl]";
 /// Some records or chunks of the input aren't in the output.
