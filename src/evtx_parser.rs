@@ -2,8 +2,8 @@ use crate::err::{ChunkError, EvtxError, InputError, Result};
 
 use crate::AnsiCodec;
 use crate::binxml::compiled::{
-    ChunkBudget, CompiledRenderer, JsonProgram, MAX_RENDER_NODES, ProgramCache, StoredProgram,
-    XmlProgram, try_render_cached, try_render_compiled,
+    ChunkBudget, CompiledRenderer, JsonProgram, MAX_RENDER_NODES, ProgramCache, ProgramStore,
+    StoredProgram, XmlProgram, try_render_cached, try_render_compiled,
 };
 use crate::binxml::value_render::ValueRenderer;
 use crate::evtx_chunk::{
@@ -11,6 +11,7 @@ use crate::evtx_chunk::{
 };
 use crate::evtx_file_header::EvtxFileHeader;
 use crate::evtx_record::SerializedEvtxRecord;
+use crate::in_order;
 use crate::mta::MtaFile;
 use bumpalo::Bump;
 use encoding_rs::WINDOWS_1252;
@@ -20,12 +21,12 @@ use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 use crate::EvtxRecord;
+use std::convert::Infallible;
 use std::fmt;
 use std::fmt::Debug;
 use std::iter::Iterator;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(feature = "multithreading")]
 use rayon::spawn;
@@ -104,7 +105,7 @@ fn fill_chunk(
 #[cfg(all(unix, feature = "multithreading"))]
 type ChunkFile = Arc<File>;
 #[cfg(not(all(unix, feature = "multithreading")))]
-type ChunkFile = Arc<std::convert::Infallible>;
+type ChunkFile = Arc<Infallible>;
 
 #[cfg(all(unix, feature = "multithreading"))]
 fn shared_file(file: &ChunkFile) -> &File {
@@ -273,14 +274,40 @@ struct Scratch {
     arena: Option<Bump>,
 }
 
+impl Scratch {
+    /// Parses chunk `chunk_number` into the arena and gives it to `f`. The chunk took the buffer
+    /// when it was read, so its bytes come back here with the arena.
+    fn with_chunk<P>(
+        &mut self,
+        chunk_data: EvtxChunkData,
+        chunk_number: u64,
+        settings: &Arc<ParserSettings>,
+        programs: &Arc<ProgramStore>,
+        f: impl FnOnce(&mut EvtxChunk<'_>) -> P,
+    ) -> P {
+        let mut chunk = EvtxChunk::new_with_arena(
+            &chunk_data.data,
+            &chunk_data.header,
+            Arc::clone(settings),
+            (self.arena.take()).unwrap_or_else(|| Bump::with_capacity(EVTX_CHUNK_SIZE)),
+            Arc::clone(programs),
+            Some(chunk_number),
+        );
+        let payload = f(&mut chunk);
+        self.arena = Some(chunk.arena);
+        self.data = chunk_data.data;
+        payload
+    }
+}
+
 /// One processed chunk's payload plus its memory, for the next chunk to reuse.
 struct ChunkBatch<P> {
     payload: P,
     scratch: Scratch,
 }
 
-/// Where a worker of the threaded pipeline gets its chunk.
-enum ChunkSource {
+/// Where a worker gets its chunk.
+pub(crate) enum ChunkSource {
     /// Read already, by the walk over the chunks.
     Read(Result<EvtxChunkData>),
     /// A whole chunk, which the worker reads from this file.
@@ -314,6 +341,15 @@ pub(crate) trait ChunkInput<T> {
 
     fn claim_whole_chunk(&mut self) -> Option<(ChunkFile, u64, T)> {
         None
+    }
+
+    /// The next chunk for a worker, which reads it itself if it can.
+    fn claim(&mut self, buffer: &mut Vec<u8>) -> Option<(ChunkSource, u64, T)> {
+        if let Some((file, number, tag)) = self.claim_whole_chunk() {
+            return Some((ChunkSource::File(file), number, tag));
+        }
+        let (chunk, number, tag) = self.next_numbered(buffer)?;
+        Some((ChunkSource::Read(chunk), number, tag))
     }
 }
 
@@ -360,38 +396,18 @@ where
 {
     let schedule = Arc::clone(&settings);
     let mode = settings.chunk_mode();
-    let program_store = Arc::new(crate::binxml::compiled::ProgramStore::default());
-    // Parse chunk `chunk_number` into the reused arena of `scratch` and build its payload.
+    let programs = Arc::new(ProgramStore::default());
     let work =
-        move |chunk_res: Result<EvtxChunkData>, chunk_number: u64, tag: T, scratch: Scratch| {
-            let chunk_data = match chunk_res {
-                Ok(chunk_data) => chunk_data,
-                Err(err) => {
-                    return ChunkBatch {
-                        payload: on_err(err, tag),
-                        scratch,
-                    };
+        move |chunk_res: Result<EvtxChunkData>, chunk_number: u64, tag: T, mut scratch: Scratch| {
+            let payload = match chunk_res {
+                Ok(chunk_data) => {
+                    scratch.with_chunk(chunk_data, chunk_number, &settings, &programs, |chunk| {
+                        f(chunk, tag)
+                    })
                 }
+                Err(err) => on_err(err, tag),
             };
-            let mut chunk = EvtxChunk::new_with_arena(
-                &chunk_data.data,
-                &chunk_data.header,
-                Arc::clone(&settings),
-                scratch
-                    .arena
-                    .unwrap_or_else(|| Bump::with_capacity(EVTX_CHUNK_SIZE)),
-                Arc::clone(&program_store),
-                Some(chunk_number),
-            );
-            let payload = f(&mut chunk, tag);
-            // The chunk took the buffer of `scratch` when it was read, so its bytes go back.
-            ChunkBatch {
-                payload,
-                scratch: Scratch {
-                    arena: Some(chunk.arena),
-                    data: chunk_data.data,
-                },
-            }
+            ChunkBatch { payload, scratch }
         };
 
     // Recycle each buffer and arena when its batch is yielded. The pool needs
@@ -436,16 +452,9 @@ where
             // those that workers don't; parsing + serialization go to the rayon pool.
             while num_threads > 1 && !exhausted && in_flight < max_in_flight {
                 let mut scratch = pool.pop().unwrap_or_default();
-                let (source, chunk_number, tag) = if let Some((file, number, tag)) =
-                    chunks.claim_whole_chunk()
-                {
-                    (ChunkSource::File(file), number, tag)
-                } else {
-                    let Some((res, number, tag)) = chunks.next_numbered(&mut scratch.data) else {
-                        exhausted = true;
-                        break;
-                    };
-                    (ChunkSource::Read(res), number, tag)
+                let Some((source, chunk_number, tag)) = chunks.claim(&mut scratch.data) else {
+                    exhausted = true;
+                    break;
                 };
                 let seq = next_seq;
                 next_seq += 1;
@@ -538,34 +547,48 @@ pub enum RenderFormat {
     Json,
 }
 
-/// Renders the records of each chunk of `chunks` into one buffer for each chunk (see
-/// [`EvtxParser::chunks_json_bytes`]), then lets `adjust` change it with the chunk's tag.
-pub(crate) fn rendered_chunks_over<'a, T: Send + 'static>(
+/// Renders the records of each chunk of `chunks` (see
+/// [`EvtxParser::try_for_each_rendered_chunk`]), and lets `adjust` change them with the chunk's
+/// tag before `f` gets them.
+///
+/// The threads that render call `f` too. One thread for all the calls would need every rendered
+/// chunk moved to its core.
+pub(crate) fn try_for_each_rendered<T, E: Send>(
     settings: Arc<ParserSettings>,
-    chunks: impl ChunkInput<T> + 'a,
+    mut chunks: impl ChunkInput<T> + Send,
     options: RenderOptions,
-    adjust: impl Fn(&mut RenderedChunk, T) + Send + Sync + Clone + 'static,
-) -> impl Iterator<Item = RenderedChunk> + 'a {
-    let RenderOptions {
-        format,
-        record_numbers,
-    } = options;
-    let failed = |err, _| RenderedChunk {
-        data: Vec::new(),
-        items: vec![RenderedChunkItem::Failed(err)],
-    };
-    // Shared by the workers, to size each chunk's buffer (see `render_chunk`).
-    let largest_output = Arc::new(AtomicUsize::new(0));
-    chunk_pipeline_over(settings, chunks, failed, move |chunk, tag| {
-        let mut rendered = match format {
-            RenderFormat::Json => {
-                render_chunk::<JsonProgram>(chunk, record_numbers, &largest_output)
+    adjust: impl Fn(&mut RenderedChunk, T) + Sync,
+    f: impl FnMut(&mut RenderedChunk) -> std::result::Result<(), E> + Send,
+) -> std::result::Result<(), E> {
+    let mode = settings.chunk_mode();
+    let programs = Arc::new(ProgramStore::default());
+    in_order::run(
+        settings.thread_count(),
+        |scratch: &mut Scratch| chunks.claim(&mut scratch.data),
+        |(source, chunk_number, tag), scratch, rendered: &mut RenderedChunk| {
+            rendered.data.clear();
+            rendered.items.clear();
+            match source.into_chunk(chunk_number, mode, &mut scratch.data) {
+                Some(Ok(chunk_data)) => {
+                    scratch.with_chunk(chunk_data, chunk_number, &settings, &programs, |chunk| {
+                        match options.format {
+                            RenderFormat::Json => {
+                                render_chunk::<JsonProgram>(chunk, options.record_numbers, rendered)
+                            }
+                            RenderFormat::Xml => {
+                                render_chunk::<XmlProgram>(chunk, options.record_numbers, rendered)
+                            }
+                        }
+                        adjust(rendered, tag);
+                    })
+                }
+                Some(Err(err)) => rendered.items.push(RenderedChunkItem::Failed(err)),
+                // An empty chunk.
+                None => {}
             }
-            RenderFormat::Xml => render_chunk::<XmlProgram>(chunk, record_numbers, &largest_output),
-        };
-        adjust(&mut rendered, tag);
-        rendered
-    })
+        },
+        f,
+    )
 }
 
 /// One record inside a [`RenderedChunk`]: either the half-open end offset of
@@ -634,27 +657,19 @@ fn render_cached_record<'a>(
     }
 }
 
-/// Render all of a parsed chunk's records into a single buffer, in `P`'s format.
-///
-/// The buffer starts as big as `largest_output`, the largest output a chunk of
-/// this log has rendered so far, because growing it copies it unless the
-/// allocator happens to have free space right after it.
+/// Render all of a parsed chunk's records into `rendered`, which is empty, in `P`'s format.
 fn render_chunk<P: StoredProgram>(
     chunk: &mut EvtxChunk<'_>,
     record_numbers: bool,
-    largest_output: &AtomicUsize,
-) -> RenderedChunk {
+    rendered: &mut RenderedChunk,
+) {
     use crate::binxml::ir::{IrTemplateCache, build_tree_from_binxml_bytes_direct};
 
     let chunk_ref: &EvtxChunk = chunk;
     let settings = &chunk_ref.settings;
-    // At least 128 KiB, and at most 1 MiB so that one unusual chunk doesn't
-    // make every later buffer that big.
-    let capacity = largest_output
-        .load(Ordering::Relaxed)
-        .clamp(2 * EVTX_CHUNK_SIZE, 16 * EVTX_CHUNK_SIZE);
-    let mut data = Vec::with_capacity(capacity);
-    let mut items = Vec::new();
+    let RenderedChunk { data, items } = rendered;
+    // A buffer that has no room yet starts with this much, because growing it copies it.
+    data.reserve(2 * EVTX_CHUNK_SIZE);
     let mut ir_cache =
         IrTemplateCache::with_capacity(chunk_ref.estimated_template_buckets(), &chunk_ref.arena);
     let mut progs = ProgramCache::<P>::default();
@@ -676,7 +691,7 @@ fn render_chunk<P: StoredProgram>(
         if record_numbers {
             // The CLI's banner, here so that the consumer writes the chunk at once.
             data.extend_from_slice(b"Record ");
-            let _ = values.write_u64(&mut data, event_record_id);
+            let _ = values.write_u64(data, event_record_id);
             if raw.recovered {
                 data.extend_from_slice(b" (recovered)");
             }
@@ -684,7 +699,7 @@ fn render_chunk<P: StoredProgram>(
         }
         let body_start = data.len();
         let rendered = budget
-            .render(MAX_RENDER_NODES, &mut data, |budget, data| {
+            .render(MAX_RENDER_NODES, data, |budget, data| {
                 let compiled = !settings.needs_tree_for_strings()
                     && try_render_compiled(
                         &raw,
@@ -714,7 +729,7 @@ fn render_chunk<P: StoredProgram>(
         match rendered {
             Ok(()) => {
                 if raw.recovered {
-                    P::mark_recovered(&mut data, body_start);
+                    P::mark_recovered(data, body_start);
                 }
                 data.push(b'\n');
                 items.push(RenderedChunkItem::Record {
@@ -733,8 +748,6 @@ fn render_chunk<P: StoredProgram>(
             }
         }
     }
-    largest_output.fetch_max(data.len(), Ordering::Relaxed);
-    RenderedChunk { data, items }
 }
 
 // Stable shim until https://github.com/rust-lang/rust/issues/59359 is merged.
@@ -921,6 +934,9 @@ impl ParserSettings {
     /// chunk itself (`1`). Zero uses the size of the shared Rayon pool. Values above
     /// one queue up to twice that many chunks without resizing the pool.
     ///
+    /// `evtx_dump` dumps a log without the pool. It starts its own threads: at most this many,
+    /// and never more than one for each core, which is what zero asks for.
+    ///
     /// Inside a Rayon worker or without the `multithreading` feature, the caller
     /// always parses chunks itself.
     pub fn num_threads(mut self, num_threads: usize) -> Self {
@@ -942,6 +958,20 @@ impl ParserSettings {
             return match self.num_threads {
                 0 => rayon::current_num_threads(),
                 n => n,
+            };
+        }
+        1
+    }
+
+    /// How many threads [`EvtxParser::try_for_each_rendered_chunk`] uses. It starts them itself,
+    /// so unlike [`Self::worker_count`] this never starts the Rayon pool.
+    fn thread_count(&self) -> usize {
+        #[cfg(feature = "multithreading")]
+        if self.num_threads != 1 && rayon::current_thread_index().is_none() {
+            let cores = std::thread::available_parallelism().map_or(1, usize::from);
+            return match self.num_threads {
+                0 => cores,
+                n => n.min(cores),
             };
         }
         1
@@ -1334,39 +1364,67 @@ impl<T: ReadSeek> EvtxParser<T> {
         .flatten()
     }
 
-    /// CLI-internal: render every record into one buffer per chunk (single write
-    /// per chunk on the consumer side). Not part of the supported public API.
+    /// Renders the records of each chunk and calls `f` with them, in the order of
+    /// [`Self::chunks`], until `f` returns an error, which this returns. An empty chunk can give a
+    /// [`RenderedChunk`] without records. `f` may change what it gets: its buffers are only kept
+    /// for a later chunk.
+    ///
+    /// `f` runs on the threads that render, for one chunk at a time. `evtx_dump` uses this. It is
+    /// not part of the supported API.
+    #[doc(hidden)]
+    pub fn try_for_each_rendered_chunk<E: Send>(
+        &mut self,
+        options: RenderOptions,
+        f: impl FnMut(&mut RenderedChunk) -> std::result::Result<(), E> + Send,
+    ) -> std::result::Result<(), E>
+    where
+        T: Send,
+    {
+        let settings = Arc::clone(&self.config);
+        try_for_each_rendered(settings, self.chunks(), options, |_, ()| {}, f)
+    }
+
+    /// The chunks that [`Self::try_for_each_rendered_chunk`] renders as XML, all rendered before
+    /// this returns. Only tests use it. It is not part of the supported API.
     #[doc(hidden)]
     pub fn chunks_xml_bytes(
         &mut self,
         record_numbers: bool,
-    ) -> impl Iterator<Item = RenderedChunk> + '_ {
+    ) -> impl Iterator<Item = RenderedChunk> + '_
+    where
+        T: Send,
+    {
         self.rendered_chunks(RenderOptions {
             format: RenderFormat::Xml,
             record_numbers,
         })
     }
 
-    /// CLI-internal: see [`Self::chunks_xml_bytes`].
+    /// [`Self::chunks_xml_bytes`], as JSON.
     #[doc(hidden)]
     pub fn chunks_json_bytes(
         &mut self,
         record_numbers: bool,
-    ) -> impl Iterator<Item = RenderedChunk> + '_ {
+    ) -> impl Iterator<Item = RenderedChunk> + '_
+    where
+        T: Send,
+    {
         self.rendered_chunks(RenderOptions {
             format: RenderFormat::Json,
             record_numbers,
         })
     }
 
-    /// Render each chunk with the same options as [`crate::carve::CarvedEvtx::rendered_chunks`].
-    /// Used by `evtx_dump`. This is not part of the supported API.
-    #[doc(hidden)]
-    pub fn rendered_chunks(
-        &mut self,
-        options: RenderOptions,
-    ) -> impl Iterator<Item = RenderedChunk> + '_ {
-        rendered_chunks_over(Arc::clone(&self.config), self.chunks(), options, |_, ()| {})
+    fn rendered_chunks(&mut self, options: RenderOptions) -> impl Iterator<Item = RenderedChunk>
+    where
+        T: Send,
+    {
+        let mut chunks = Vec::new();
+        let Ok(()) = self.try_for_each_rendered_chunk(options, |chunk| {
+            chunks.push(std::mem::take(chunk));
+            Ok::<_, Infallible>(())
+        });
+        chunks.into_iter()
     }
 
     /// Render directly from the record's bytes once the decoder has
@@ -2083,6 +2141,23 @@ mod tests {
     }
 
     #[test]
+    fn a_dump_uses_at_most_one_thread_for_each_core() {
+        let threads = |n| ParserSettings::new().num_threads(n).thread_count();
+        assert_eq!(ParserSettings::new().thread_count(), 1);
+        assert_eq!(threads(1), 1);
+        #[cfg(feature = "multithreading")]
+        {
+            let cores = std::thread::available_parallelism().unwrap().get();
+            assert_eq!(threads(0), cores);
+            assert_eq!(threads(2), cores.min(2));
+            assert_eq!(threads(cores + 1), cores);
+            rayon::scope(|_| assert_eq!([threads(0), threads(2)], [1, 1]));
+        }
+        #[cfg(not(feature = "multithreading"))]
+        assert_eq!([threads(0), threads(3)], [1, 1]);
+    }
+
+    #[test]
     #[cfg(feature = "multithreading")]
     fn test_multithreading() {
         use std::collections::HashSet;
@@ -2179,20 +2254,24 @@ mod tests {
     }
 
     #[test]
-    fn test_chunk_buffers_start_with_room_for_the_largest_output_so_far() {
+    fn chunks_render_into_a_buffer_that_keeps_its_room() {
         ensure_env_logger_initialized();
         // 18 of its 53 chunks render more than 2 * EVTX_CHUNK_SIZE of XML.
         let evtx_file = include_bytes!("../samples/Application.evtx");
         let mut parser = EvtxParser::from_buffer(evtx_file.to_vec())
             .unwrap()
             .with_configuration(ParserSettings::new().num_threads(1));
+        let options = RenderOptions {
+            format: RenderFormat::Xml,
+            record_numbers: false,
+        };
 
         let mut largest = 0;
-        for chunk in parser.chunks_xml_bytes(false) {
-            let room = largest.clamp(2 * EVTX_CHUNK_SIZE, 16 * EVTX_CHUNK_SIZE);
-            assert!(chunk.data.capacity() >= room);
+        let Ok(()) = parser.try_for_each_rendered_chunk(options, |chunk| {
+            assert!(chunk.data.capacity() >= largest.max(2 * EVTX_CHUNK_SIZE));
             largest = largest.max(chunk.data.len());
-        }
+            Ok::<_, Infallible>(())
+        });
         assert!(largest > 2 * EVTX_CHUNK_SIZE);
     }
 }

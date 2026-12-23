@@ -57,7 +57,7 @@ evtx_dump info Security.evtx                   # the file and chunk headers, wit
 `evtx_dump --help` lists every option. A few things worth knowing:
 
 - Records go to stdout and errors to stderr. A record or chunk that can't be read is reported and skipped, and the exit status is then 3. Status 1 means the run could not start or had to stop.
-- Chunks are parsed on one thread per core, and the records still come out in file order. `-t 1` uses a single thread.
+- Chunks are parsed on one thread per core, and the records still come out in file order. `-t 4` uses at most four threads, and `-t 1` a single one.
 - JSON records are always compact. `--no-indent` changes XML only.
 - `--separate-json-attributes` writes `"EventID": 6009, "EventID_attributes": {"Qualifiers": 32768}` where the default writes `"EventID": {"#attributes": {"Qualifiers": 32768}, "#text": 6009}`. Use it when a field has to keep one type, for example in Elasticsearch.
 - `info` shows the version, the dirty and full flags, each chunk's record numbers and IDs, and whether the CRC32s match. It is the place to start with a log that looks wrong.

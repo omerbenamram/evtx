@@ -1,5 +1,6 @@
 #![cfg(feature = "multithreading")]
 
+use std::convert::Infallible;
 use std::fs::File;
 use std::sync::{Barrier, mpsc};
 use std::time::Duration;
@@ -53,11 +54,14 @@ fn carved_reader_makes_progress_inside_rayon() {
             format: RenderFormat::Xml,
             record_numbers: false,
         };
-        carved
-            .rendered_chunks(settings, options)
-            .unwrap()
-            .map(|chunk| chunk.records().count())
-            .sum()
+        let mut records = 0;
+        let Ok(()) = carved
+            .try_for_each_rendered_chunk(settings, options, |chunk| {
+                records += chunk.records().count();
+                Ok::<_, Infallible>(())
+            })
+            .unwrap();
+        records
     });
 }
 
@@ -85,13 +89,13 @@ fn a_reader_moved_onto_a_worker_finishes_in_order() {
             .with_configuration(settings);
         // Start the iterator on a plain thread, which queues several chunks on the
         // global pool. Continue on this worker with batches still in flight.
-        let mut chunks = parser.chunks_xml_bytes(false);
+        let mut records = parser.records();
         let first =
-            std::thread::scope(|scope| scope.spawn(|| chunks.next()).join().unwrap().unwrap());
-        let mut ids = Vec::new();
-        for chunk in std::iter::once(first).chain(chunks) {
-            ids.extend(chunk.records().map(|(id, _)| id));
-        }
+            std::thread::scope(|scope| scope.spawn(|| records.next()).join().unwrap().unwrap());
+        let ids: Vec<_> = std::iter::once(first)
+            .chain(records)
+            .map(|record| record.unwrap().event_record_id)
+            .collect();
         assert_eq!(ids, (1..=2261).collect::<Vec<_>>());
         ids.len()
     });

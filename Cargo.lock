@@ -484,6 +484,7 @@ dependencies = [
  "rexpect",
  "roxmltree",
  "rpmalloc",
+ "rustix",
  "same-file",
  "serde",
  "serde_json",

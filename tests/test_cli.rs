@@ -261,6 +261,7 @@ fn it_stops_quietly_when_the_reader_closes_the_pipe() {
 
     for args in [
         &["-o", "jsonl", "-t", "1"][..],
+        &["-o", "jsonl"][..],
         &["dump-template-instances", "-i"][..],
     ] {
         let mut child = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
@@ -281,22 +282,113 @@ fn it_stops_quietly_when_the_reader_closes_the_pipe() {
     }
 }
 
-/// Output still buffered at the end is written before `evtx_dump` exits, and a failure to
-/// write it is an error, not lost.
+/// Linux gives a pipe 64 KiB, less than one rendered chunk. `evtx_dump` makes its output's
+/// larger, and never makes one that is larger already smaller.
 #[cfg(target_os = "linux")]
 #[test]
-fn it_reports_a_failure_to_write_the_last_output() {
-    let output = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
-        .args(["-o", "jsonl", "--events=1"])
-        .arg(regular_sample())
-        .stdout(File::create("/dev/full").unwrap())
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("No space left on device"),
-        "{output:?}"
-    );
+fn it_enlarges_the_pipe_it_writes_to() {
+    use rustix::pipe::{fcntl_getpipe_size, fcntl_setpipe_size};
+
+    for (before, after) in [(4 << 10, 256 << 10), (512 << 10, 512 << 10)] {
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        fcntl_setpipe_size(&writer, before).unwrap();
+        let mut child = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+            .args(["-o", "jsonl", "--events=1"])
+            .arg(regular_sample())
+            .stdout(writer)
+            .spawn()
+            .unwrap();
+        let mut output = String::new();
+        reader.read_to_string(&mut output).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(output.lines().count(), 1, "{output}");
+        assert_eq!(fcntl_getpipe_size(&reader).unwrap(), after);
+    }
+}
+
+/// A failure to write is an error. Output still buffered at the end is written before `evtx_dump`
+/// exits, and a failure to write that is not lost either.
+#[cfg(target_os = "linux")]
+#[test]
+fn it_reports_a_failure_to_write_the_output() {
+    for args in [&[][..], &["--events=1"]] {
+        let output = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+            .args(["-o", "jsonl"])
+            .args(args)
+            .arg(regular_sample())
+            .stdout(File::create("/dev/full").unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("No space left on device"),
+            "{args:?}: {output:?}"
+        );
+    }
+}
+
+#[cfg(feature = "multithreading")]
+#[test]
+fn the_number_of_threads_changes_nothing_in_the_output() {
+    let failures_in_the_middle =
+        "2-vss_0-Microsoft-Windows-RemoteDesktopServices-RdpCoreTS%4Operational.evtx";
+    // Two of its chunks have no magic, and a record in another fails.
+    let damaged_chunks = "sample_with_a_bad_chunk_magic.evtx";
+    for (sample, args, status) in [
+        ("security.evtx", &[][..], 0),
+        (failures_in_the_middle, &[], 3),
+        (failures_in_the_middle, &["--stop-after-one-error"], 1),
+        (damaged_chunks, &["--recover-records"], 3),
+        (damaged_chunks, &["--carve"], 3),
+    ] {
+        for format in ["xml", "jsonl"] {
+            let run = |threads: &[&str]| {
+                let output = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+                    .args(["-o", format])
+                    .args(args)
+                    .args(threads)
+                    .arg(samples_dir().join(sample))
+                    // An error's backtrace shows the thread it is from.
+                    .env_remove("RUST_BACKTRACE")
+                    .env_remove("RUST_LIB_BACKTRACE")
+                    .output()
+                    .unwrap();
+                (
+                    output.status.code(),
+                    String::from_utf8(output.stdout).unwrap(),
+                    String::from_utf8(output.stderr).unwrap(),
+                )
+            };
+            let one = run(&["-t", "1"]);
+            assert_eq!(one.0, Some(status), "{sample} {args:?}: {}", one.2);
+            assert!(!one.1.is_empty());
+            for threads in [&["-t", "2"][..], &[]] {
+                assert!(
+                    run(threads) == one,
+                    "{sample} {args:?} {format} {threads:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A dump whose threads the system refuses goes on with those it has.
+#[cfg(target_os = "linux")]
+#[test]
+fn it_dumps_on_one_thread_when_it_gets_no_more() {
+    let run = |stack: &str| {
+        let output = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+            .args(["-o", "jsonl"])
+            .arg(regular_sample())
+            .env("RUST_MIN_STACK", stack)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    };
+    // No thread can start with a stack that is larger than the address space.
+    let refused = run(&(1u64 << 60).to_string());
+    assert!(refused == run(&(2 << 20).to_string()));
 }
 
 #[test]

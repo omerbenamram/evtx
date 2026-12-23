@@ -51,7 +51,7 @@ struct EvtxDump {
     input: PathBuf,
     render: RenderOptions,
     /// Where the records go: stdout, until `open_output` has created the `-f` file.
-    output: Box<dyn Write>,
+    output: Box<dyn Write + Send>,
     /// The `-f` file, until it has been created.
     output_file: Option<PathBuf>,
     verbosity_level: Option<Level>,
@@ -218,16 +218,17 @@ impl EvtxDump {
                     self.input.display()
                 );
             }
-            let chunks = carved
-                .rendered_chunks(self.parser_settings.clone(), self.render)
+            self.open_output()?;
+            let (settings, render) = (self.parser_settings.clone(), self.render);
+            carved
+                .try_for_each_rendered_chunk(settings, render, |chunk| self.dump_chunk(chunk))
                 .with_context(|| {
                     format!(
                         "Failed to read the chunks carved from {}",
                         self.input.display()
                     )
-                })?;
-            self.open_output()?;
-            self.dump_chunks(chunks)?;
+                })??;
+            self.flush_output()?;
             // describe_carve already reported records that were too large.
             let losses = carved.lone_record_losses();
             let left_out = losses.total() - losses.too_large;
@@ -282,6 +283,8 @@ impl EvtxDump {
     /// it was: creating it empties it.
     fn open_output(&mut self) -> Result<()> {
         let Some(path) = self.output_file.take() else {
+            #[cfg(target_os = "linux")]
+            enlarge_pipe(io::stdout());
             return Ok(());
         };
         let file = Self::create_output_file(&path).with_context(|| {
@@ -294,7 +297,7 @@ impl EvtxDump {
         Ok(())
     }
 
-    fn dump<T: Read + Seek>(&mut self, parser: EvtxParser<T>) -> Result<()> {
+    fn dump(&mut self, parser: EvtxParser<File>) -> Result<()> {
         self.open_output()?;
         let mut parser = parser.with_configuration(self.parser_settings.clone());
         let header = parser.header();
@@ -306,16 +309,13 @@ impl EvtxDump {
             );
         }
 
-        self.dump_chunks(parser.rendered_chunks(self.render))
+        parser.try_for_each_rendered_chunk(self.render, |chunk| self.dump_chunk(chunk))?;
+        self.flush_output()
     }
 
-    fn dump_chunks(&mut self, chunks: impl Iterator<Item = RenderedChunk>) -> Result<()> {
-        for chunk in chunks {
-            self.dump_chunk(chunk)?;
-        }
-        // Dropping the buffer flushes it too, but ignores a failed write.
-        self.output.flush()?;
-        Ok(())
+    /// Write what is still buffered. Dropping the buffer does that too, but ignores a failed write.
+    fn flush_output(&mut self) -> Result<()> {
+        Ok(self.output.flush()?)
     }
 
     /// Refuse an output file that this run can't or mustn't write, without touching it.
@@ -369,7 +369,7 @@ impl EvtxDump {
 
     /// Write one rendered chunk: a single `write_all` on the common path, or a
     /// per-record walk when filtering/numbering/error handling requires it.
-    fn dump_chunk(&mut self, chunk: RenderedChunk) -> Result<()> {
+    fn dump_chunk(&mut self, chunk: &mut RenderedChunk) -> Result<()> {
         let plain = self.ranges.is_none();
         let has_errors = chunk
             .items
@@ -382,7 +382,7 @@ impl EvtxDump {
         }
 
         let mut start = 0usize;
-        for item in chunk.items {
+        for item in chunk.items.drain(..) {
             match item {
                 RenderedChunkItem::Record {
                     event_record_id,
@@ -427,6 +427,21 @@ impl EvtxDump {
         }
 
         Ok(())
+    }
+}
+
+/// If `output` is a pipe, makes it hold more than a rendered chunk, which can be about 160 KiB.
+/// Linux gives a pipe 64 KiB, so each chunk would block until the reader has taken most of it,
+/// and both programs would sleep and wake several times for each chunk.
+#[cfg(target_os = "linux")]
+fn enlarge_pipe(output: impl std::os::fd::AsFd) {
+    use rustix::pipe::{fcntl_getpipe_size, fcntl_setpipe_size};
+
+    const SIZE: usize = 256 * 1024;
+    // Neither call works on a file or a terminal, and the user's limit on pipes can refuse
+    // the second. The output is the same without it, only slower.
+    if fcntl_getpipe_size(&output).is_ok_and(|size| size < SIZE) {
+        let _ = fcntl_setpipe_size(&output, SIZE);
     }
 }
 
@@ -800,7 +815,7 @@ fn parser_args() -> [Arg; 5] {
             .long("threads")
             .default_value("0")
             .value_parser(clap::value_parser!(u32))
-            .help("Use 0 for automatic parallelism or 1 for serial parsing. Higher values control how many chunks the parser queues on the shared pool."),
+            .help("Use 0 for automatic parallelism or 1 for serial parsing. A higher value is the most threads that a dump uses, up to one per core. A rebuild has the same pool of threads whatever the value, and queues up to twice that many chunks for it."),
         Arg::new("validate-checksums")
             .long("validate-checksums")
             .action(ArgAction::SetTrue)
