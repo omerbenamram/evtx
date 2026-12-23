@@ -3054,6 +3054,31 @@ enum SlotClass {
     Element,
 }
 
+/// What an element does with the value of its slot. `exec` asks for every element, so this must
+/// not become a call: it did as a closure.
+#[inline(always)]
+fn classify<'a, V: ValueSource<'a>>(
+    pf: &V,
+    value: Option<&V::Value>,
+    optional: bool,
+    dependent: bool,
+) -> SlotClass {
+    match value {
+        None => SlotClass::Skip,
+        Some(s) if pf.empty(s) => {
+            if dependent && pf.null(s) {
+                SlotClass::LeftOut
+            } else if optional {
+                SlotClass::Skip
+            } else {
+                SlotClass::TextLike
+            }
+        }
+        Some(s) if pf.element(s) => SlotClass::Element,
+        Some(_) => SlotClass::TextLike,
+    }
+}
+
 fn exec<'a, V: ValueSource<'a>>(
     instance: Instance<V::Scope>,
     progs: &XmlProgramCache,
@@ -3067,26 +3092,6 @@ fn exec<'a, V: ValueSource<'a>>(
     let lits = &prog.lits;
     let slots = pf.slots(instance.slots);
     let slot_at = |id: u16| slots.get(usize::from(id));
-    let classify = |slot: u16, optional: bool, dependent: bool| -> SlotClass {
-        match slot_at(slot) {
-            None => SlotClass::Skip,
-            Some(s) => {
-                if pf.empty(s) {
-                    if dependent && pf.null(s) {
-                        SlotClass::LeftOut
-                    } else if optional {
-                        SlotClass::Skip
-                    } else {
-                        SlotClass::TextLike
-                    }
-                } else if pf.element(s) {
-                    SlotClass::Element
-                } else {
-                    SlotClass::TextLike
-                }
-            }
-        }
-    };
 
     macro_rules! write_val {
         ($s:expr, $in_attr:expr) => {{
@@ -3175,7 +3180,7 @@ fn exec<'a, V: ValueSource<'a>>(
                         tail_text.write(lits, out);
                     }
                 } else {
-                    match classify(*slot, *optional, *dependent) {
+                    match classify(pf, slot_at(*slot), *optional, *dependent) {
                         SlotClass::LeftOut => {}
                         SlotClass::Skip => {
                             prefix.write(lits, out);
@@ -3216,7 +3221,7 @@ fn exec<'a, V: ValueSource<'a>>(
                 optional,
                 indent,
                 ind,
-            } => match classify(*slot, *optional, false) {
+            } => match classify(pf, slot_at(*slot), *optional, false) {
                 SlotClass::LeftOut | SlotClass::Skip => {}
                 SlotClass::TextLike => {
                     ind.write(lits, out);

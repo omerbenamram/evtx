@@ -12,6 +12,8 @@ and this project adheres to
 
 - Decimal numbers, hexadecimal numbers and short strings are written faster. On one thread,
   `security_big_sample.evtx` takes about 4% less time as XML and 1% less as JSON.
+- XML elements are rendered with one function call less each, which takes about 3% off the same
+  dump as XML.
 
 ## [0.17.0 - 2026-12-12]
 
