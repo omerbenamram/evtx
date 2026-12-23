@@ -57,7 +57,7 @@ def main() -> None:
             path.write_bytes(damage(rng.choice(logs), rng))
             for form in ("xml", "jsonl"):
                 want = run([rust, "-t", "1", "-o", form, str(path)])
-                got = run([port, str(path), "-o", form])
+                got = run([port, str(path), "-o", form, "-t", str(rng.choice([1, 4]))])
                 if want != got:
                     different += 1
                     pathlib.Path("differ").mkdir(exist_ok=True)

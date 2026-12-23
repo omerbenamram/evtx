@@ -1,7 +1,7 @@
 //! Writing a tree as JSON, and compiling a template to a program that does.
 
 use crate::bytes::{Res, model};
-use crate::keys::{Keys, end_key, is_numbered, put_key};
+use crate::keys::{end_key, is_numbered, put_key};
 use crate::names::{DATA, EVENT_DATA, NAME, NameId, Names, USER_DATA};
 use crate::out::{Out, Span};
 use crate::program::{
@@ -31,12 +31,7 @@ pub fn write(
 }
 
 /// Compiles the template `tree`. Only a record's own is written with the key of its element.
-pub fn compile_template(
-    tree: &Tree,
-    is_root: bool,
-    names: &Names,
-    data: &[u8],
-) -> Option<Program> {
+pub fn compile_template(tree: &Tree, is_root: bool, names: &Names, data: &[u8]) -> Option<Program> {
     compile(tree, names, data, |walk| {
         let root = tree.element(tree.root);
         if is_root {
@@ -84,9 +79,7 @@ fn data_name(tree: &Tree, data: &Element) -> Option<Span> {
 /// Whether two nodes are written the same because they are the same.
 fn same(a: &Node, b: &Node, data: &[u8]) -> bool {
     match (a, b) {
-        (Node::Value(a), Node::Value(b)) | (Node::CData(a), Node::CData(b)) => {
-            a.same_text(b, data)
-        }
+        (Node::Value(a), Node::Value(b)) | (Node::CData(a), Node::CData(b)) => a.same_text(b, data),
         (Node::PiData(a), Node::PiData(b)) => a.same_text(b, data),
         (Node::PiTarget(a), Node::PiTarget(b)) => a == b,
         (Node::Entity(a), Node::Entity(b)) => a == b,
@@ -184,7 +177,9 @@ impl Walk<'_> {
             match node {
                 Node::Element(_) if in_object => {}
                 Node::Element(_) => return Ok(None),
-                Node::Hole { .. } if in_object => return model("a substitution outside a template"),
+                Node::Hole { .. } if in_object => {
+                    return model("a substitution outside a template");
+                }
                 Node::Hole { .. } | Node::CharRef(_) | Node::Entity(_) => return Ok(None),
                 Node::PiTarget(_) | Node::PiData(_) if in_object => {}
                 Node::Value(value) if in_object && value.is_empty(self.data) => {}
@@ -291,20 +286,20 @@ impl Walk<'_> {
             return model("elements nested too deeply");
         }
         let flat = container && self.has_named_data(element);
-        let mut keys = Keys::new();
+        let outer = self.keys.open();
         self.out.push(b'{');
         let mut wrote = false;
         if has_attrs {
             self.json_attrs(tree.attrs(element))?;
             wrote = true;
-            keys.next(b"#attributes");
+            self.keys.next(b"#attributes");
         }
         if has_text {
             if wrote {
                 self.out.push(b',');
             }
             wrote = true;
-            keys.next(b"#text");
+            self.keys.next(b"#text");
             self.out.put(b"\"#text\":");
             self.json_text(kids, true)?;
         }
@@ -341,7 +336,7 @@ impl Walk<'_> {
                         wrote = true;
                         let run = self.data_run(name, &kids[at + 1..]);
                         skip = run - 1;
-                        self.json_data_key(name, &mut keys)?;
+                        self.json_data_key(name)?;
                         self.json_run(child, &kids[at + 1..], run, depth + 1)?;
                         continue;
                     }
@@ -353,19 +348,20 @@ impl Walk<'_> {
             }
             wrote = true;
             let name = self.names.text(child.name);
-            put_key(self.out, name, keys.next(name));
+            put_key(self.out, name, self.keys.next(name));
             self.json_element(child, is_container(child.name), depth + 1)?;
         }
         self.out.push(b'}');
+        self.keys.close(outer);
         Ok(())
     }
 
     /// Writes a key that is the text of a `Name`, and gives its number.
-    fn json_data_key(&mut self, name: Span, keys: &mut Keys) -> Res<u32> {
+    fn json_data_key(&mut self, name: Span) -> Res<u32> {
         self.out.push(b'"');
         let start = self.out.len();
         self.json_string(name.of(&self.tree.nodes), false)?;
-        let number = keys.next(&self.out.bytes()[start..]);
+        let number = self.keys.next(&self.out.bytes()[start..]);
         end_key(self.out, number);
         Ok(number)
     }
@@ -623,9 +619,9 @@ impl Walk<'_> {
             return bail();
         }
 
-        let mut keys = Keys::new();
+        let outer = self.keys.open();
         if has_attrs {
-            keys.next(b"#attributes");
+            self.keys.next(b"#attributes");
         }
         let mut data_names: Vec<(Span, u32)> = Vec::new();
         // The names of the elements before, how many had each, and whether one was dependent.
@@ -649,7 +645,6 @@ impl Walk<'_> {
                                 child,
                                 following,
                                 &mut members,
-                                &mut keys,
                                 &mut data_names,
                             )?;
                         } else if !wrote_data {
@@ -681,7 +676,7 @@ impl Walk<'_> {
                         names.push((child.name, 1, dependency.is_some()));
                     }
                     let name = self.names.text(child.name);
-                    if keys.next(name) != number {
+                    if self.keys.next(name) != number {
                         return bail();
                     }
                     let guard = dependency.map(|slot| (self.open_guard(), slot));
@@ -722,6 +717,7 @@ impl Walk<'_> {
             }
         }
         self.out.push(b'}');
+        self.keys.close(outer);
         if let Some(guard) = left_out {
             self.flush();
             self.out.put(b"null");
@@ -736,7 +732,6 @@ impl Walk<'_> {
         child: &Element,
         following: &[Node],
         members: &mut Members,
-        keys: &mut Keys,
         data_names: &mut Vec<(Span, u32)>,
     ) -> Res<()> {
         let tree = self.tree;
@@ -755,7 +750,7 @@ impl Walk<'_> {
             return bail();
         }
         self.comma(members, false);
-        let number = self.json_data_key(name, keys)?;
+        let number = self.json_data_key(name)?;
         let mut before = 0;
         let mut known = false;
         for entry in data_names.iter_mut() {

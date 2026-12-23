@@ -345,4 +345,3 @@ impl Walk<'_> {
         self.out.put(b"=\"");
     }
 }
-

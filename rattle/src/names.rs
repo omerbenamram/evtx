@@ -2,6 +2,7 @@
 
 use crate::bytes::{Res, fail, u16_at};
 use crate::out::{Out, Span};
+use crate::text::{self, Mode};
 
 /// A name's number. Equal names have equal numbers, in every chunk of the file.
 pub type NameId = u32;
@@ -23,6 +24,8 @@ pub struct Names {
     at_offset: Vec<u32>,
     /// The offsets that `at_offset` has a number for.
     offsets: Vec<u32>,
+    /// The text of the name that is being read.
+    scratch: Out,
 }
 
 /// Where a name's length is, after a link and a hash.
@@ -36,6 +39,7 @@ impl Names {
             table: vec![0; 256],
             at_offset: vec![0; 0x10000],
             offsets: Vec::new(),
+            scratch: Out::with_capacity(256),
         };
         for name in FIRST {
             names.intern(name);
@@ -115,17 +119,13 @@ impl Names {
         if u16_at(data, end).is_none() {
             return fail("a truncated name", at);
         }
-        let Some(name) = decode(&data[start..end]) else {
-            return fail("a name that isn't UTF-16", at);
-        };
-        if !is_xml_name(&name) {
-            return fail("a name that isn't an XML name", at);
+        self.scratch.clear();
+        if !read_name(&data[start..end], &mut self.scratch) {
+            return fail("a name that isn't an XML name in UTF-16", at);
         }
-        let mut text = Out::with_capacity(name.len() * 4);
-        for &code in &name {
-            crate::text::one_character(&mut text, code, crate::text::Mode::Raw);
-        }
-        let id = self.intern(text.bytes());
+        let name = std::mem::replace(&mut self.scratch, Out::with_capacity(0));
+        let id = self.intern(name.bytes());
+        self.scratch = name;
         if let Some(entry) = self.at_offset.get_mut(offset as usize) {
             *entry = id + 1;
             self.offsets.push(offset);
@@ -144,36 +144,31 @@ pub fn hash(bytes: &[u8]) -> u64 {
     hash ^ hash >> 32
 }
 
-/// The characters of `raw` up to its first NUL, or `None` where a surrogate has no pair.
-fn decode(raw: &[u8]) -> Option<Vec<u32>> {
-    let mut codes = Vec::with_capacity(raw.len() / 2);
+/// Writes the name in `raw`, which ends at its first NUL. Gives whether it is a `Name` of XML 1.0
+/// (fifth edition), productions 4, 4a and 5.
+fn read_name(raw: &[u8], out: &mut Out) -> bool {
     let mut at = 0;
     while let Some(unit) = u16_at(raw, at) {
         at += 2;
-        let unit = unit as u32;
+        let mut code = unit as u32;
         match unit {
             0 => break,
             0xd800..=0xdbff => {
-                let low = u16_at(raw, at)? as u32;
+                let low = u16_at(raw, at).unwrap_or(0) as u32;
                 at += 2;
                 if low < 0xdc00 || low > 0xdfff {
-                    return None;
+                    return false;
                 }
-                codes.push(0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00));
+                code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
             }
-            0xdc00..=0xdfff => return None,
-            _ => codes.push(unit),
+            _ => {}
         }
+        if !starts_name(code) && (out.len() == 0 || !continues_name(code)) {
+            return false;
+        }
+        text::one_character(out, code, Mode::Raw);
     }
-    Some(codes)
-}
-
-/// Whether `name` is a `Name` of XML 1.0 (fifth edition), productions 4, 4a and 5.
-fn is_xml_name(name: &[u32]) -> bool {
-    match name.first() {
-        Some(&first) => starts_name(first) && name.iter().all(|&code| continues_name(code)),
-        None => false,
-    }
+    out.len() != 0
 }
 
 fn starts_name(code: u32) -> bool {
@@ -185,7 +180,7 @@ fn starts_name(code: u32) -> bool {
         | 0xf900..=0xfdcf | 0xfdf0..=0xfffd | 0x10000..=0xeffff)
 }
 
+/// Whether a character that can't start a name can go on with one.
 fn continues_name(code: u32) -> bool {
-    starts_name(code)
-        || matches!(code, 0x2d | 0x2e | 0x30..=0x39 | 0xb7 | 0x300..=0x36f | 0x203f..=0x2040)
+    matches!(code, 0x2d | 0x2e | 0x30..=0x39 | 0xb7 | 0x300..=0x36f | 0x203f..=0x2040)
 }

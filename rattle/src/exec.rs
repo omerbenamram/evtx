@@ -44,6 +44,21 @@ struct Slot {
     element: u32,
 }
 
+impl Slot {
+    /// A value from its descriptor, a size and a type. Its bytes are at `off`.
+    #[inline(always)]
+    fn new(descriptor: u32, off: usize) -> Slot {
+        Slot {
+            value: Value {
+                off: off as u32,
+                len: descriptor & 0xffff,
+                ty: (descriptor >> 16) as u8,
+            },
+            element: NO_ELEMENT,
+        }
+    }
+}
+
 /// A template instance in the record: its program, and its values in `slots`.
 #[derive(Clone, Copy)]
 struct Instance {
@@ -139,14 +154,14 @@ impl Programs {
     }
 }
 
-/// How the start of the last record was written.
+/// How the start of a program's last record was written.
 ///
-/// Most records of a chunk come from one template and start with the same few values: the
-/// provider, the channel, the computer. The next record's start is then a copy of the last
-/// one's, but for the values that differ.
+/// The records of a template start with the same few values: the provider, the channel, the
+/// computer. The next record's start is then a copy of the last one's, but for the values that
+/// differ.
 struct Start {
-    is_known: bool,
-    program: u32,
+    /// The output that it is in, by its number, if it is known.
+    output: Option<u64>,
     /// Where the last record's value descriptors are, and how many it has.
     descriptors: usize,
     count: usize,
@@ -176,8 +191,7 @@ struct StartText {
 impl Start {
     fn new() -> Start {
         Start {
-            is_known: false,
-            program: NO_PROGRAM,
+            output: None,
             descriptors: 0,
             count: 0,
             values: 0,
@@ -188,6 +202,37 @@ impl Start {
             step: 0,
         }
     }
+}
+
+/// Where a long value's text is in the output.
+///
+/// Paths, accounts and SIDs come back from one record to the next, and copying their text costs
+/// less than making it again.
+#[derive(Clone, Copy)]
+struct Recent {
+    value: Value,
+    mode: Mode,
+    start: usize,
+    end: usize,
+}
+
+impl Recent {
+    /// No value that is looked for is this short.
+    const NONE: Recent = Recent {
+        value: Value {
+            off: 0,
+            len: 0,
+            ty: ty::NULL,
+        },
+        mode: Mode::Raw,
+        start: 0,
+        end: 0,
+    };
+
+    /// How many are kept, each at its value's size modulo this. That is a power of two.
+    const COUNT: usize = 64;
+    /// The smallest value that is worth it.
+    const SHORTEST: u32 = 20;
 }
 
 /// Everything that writing a chunk's records needs to keep from one to the next.
@@ -201,7 +246,13 @@ pub struct Renderer {
     fragments: Vec<Span>,
     /// The elements of the fragments.
     tree: Tree,
-    start: Start,
+    /// The start of each program's last record.
+    starts: Vec<Start>,
+    /// The program whose record `slots` is about.
+    last: u32,
+    /// Changes when what was written can't be copied any more.
+    output: u64,
+    recent: Vec<Recent>,
 }
 
 impl Renderer {
@@ -214,7 +265,10 @@ impl Renderer {
             instances: Vec::new(),
             fragments: Vec::new(),
             tree: Tree::new(),
-            start: Start::new(),
+            starts: Vec::new(),
+            last: NO_PROGRAM,
+            output: 0,
+            recent: vec![Recent::NONE; Recent::COUNT],
         }
     }
 
@@ -222,7 +276,14 @@ impl Renderer {
         self.names.start_chunk();
         self.builder.start_chunk();
         self.programs.start_chunk();
-        self.start.is_known = false;
+        self.forget();
+    }
+
+    /// Forgets what is known of the output, because some of it is taken back.
+    fn forget(&mut self) {
+        self.output += 1;
+        self.last = NO_PROGRAM;
+        self.recent.fill(Recent::NONE);
     }
 
     /// Writes the record whose tokens are the `len` bytes at `start`, by the program of its
@@ -232,12 +293,12 @@ impl Renderer {
         let mut budget = Budget::full();
         if self.compiled(data, start, len, out, &mut budget).is_ok() {
             if out.len() - from > MAX_OUTPUT {
-                self.start.is_known = false;
+                self.forget();
                 return model("the record is too long");
             }
             return Ok(budget.spent());
         }
-        self.start.is_known = false;
+        self.forget();
         out.truncate(from);
         let mut budget = Budget::full();
         self.plain(data, start, len, out, &mut budget)?;
@@ -292,7 +353,9 @@ impl Renderer {
             tree: &self.tree,
             budget,
             limit: out.len() + MAX_OUTPUT,
-            start: &mut self.start,
+            start: &mut self.starts[instance.program as usize],
+            output: self.output,
+            recent: &mut self.recent,
             is_recording: false,
         };
         let step = exec.repeat_start(out);
@@ -380,14 +443,7 @@ impl Renderer {
                 }
                 has_elements |= ty == ty::BINXML && len != 0;
             }
-            self.slots.push(Slot {
-                value: Value {
-                    off: off as u32,
-                    len: len as u32,
-                    ty,
-                },
-                element: NO_ELEMENT,
-            });
+            self.slots.push(Slot::new(word, off));
             off = end;
         }
         let slots = Span::new(from, self.slots.len());
@@ -423,36 +479,47 @@ impl Renderer {
         descriptors: usize,
         count: usize,
     ) -> (usize, usize) {
-        let start = &mut self.start;
-        let base = descriptors + count * 4;
-        let len = start.values * 4;
-        let mut off = base;
-        if start.is_known
-            && start.program == program
-            && start.count == count
-            && data[descriptors..descriptors + len]
-                == data[start.descriptors..start.descriptors + len]
-        {
-            self.slots.truncate(start.values);
-            for slot in &mut self.slots {
-                // A SID holds its size too.
-                if slot.value.ty == ty::SID && !is_whole_sid(data.get(off..), slot.value.len) {
-                    start.is_known = false;
-                }
-                slot.value.off = off as u32;
-                off += slot.value.len as usize;
-            }
-        } else {
-            start.is_known = false;
+        let off = descriptors + count * 4;
+        if program as usize >= self.starts.len() {
+            self.starts.resize_with(program as usize + 1, Start::new);
         }
-        if !start.is_known {
-            off = base;
-            start.program = program;
+        let start = &mut self.starts[program as usize];
+        let len = start.values * 4;
+        let is_last = self.last == program;
+        self.last = program;
+        if start.output != Some(self.output)
+            || start.count != count
+            || data[descriptors..descriptors + len]
+                != data[start.descriptors..start.descriptors + len]
+        {
+            start.output = None;
+            start.descriptors = descriptors;
             start.count = count;
-            start.values = 0;
             self.slots.clear();
+            return (0, off);
+        }
+        if is_last {
+            self.slots.truncate(start.values);
+        } else {
+            self.slots.clear();
+            for i in 0..start.values {
+                let word = u32_at(data, descriptors + i * 4).unwrap_or(0);
+                self.slots.push(Slot::new(word, 0));
+            }
         }
         start.descriptors = descriptors;
+        let base = off;
+        let mut off = off;
+        for slot in &mut self.slots {
+            // A SID holds its size too.
+            if slot.value.ty == ty::SID && !is_whole_sid(data.get(off..), slot.value.len) {
+                start.output = None;
+                self.slots.clear();
+                return (0, base);
+            }
+            slot.value.off = off as u32;
+            off += slot.value.len as usize;
+        }
         (start.values, off)
     }
 
@@ -481,7 +548,8 @@ impl Renderer {
             let bytes = value.bytes(data);
             let start = value.off as usize;
             let element = if let Some(at) = instance_at(bytes) {
-                let (instance, end) = self.scan_inner(data, start + at, depth + 1, indent, budget)?;
+                let (instance, end) =
+                    self.scan_inner(data, start + at, depth + 1, indent, budget)?;
                 if !ends(bytes, end - start) {
                     return Err(Bail);
                 }
@@ -495,13 +563,9 @@ impl Renderer {
                 if self.fragments.is_empty() {
                     self.tree.clear();
                 }
-                let roots = self.builder.fragment(
-                    &mut self.names,
-                    data,
-                    &value,
-                    &mut self.tree,
-                    budget,
-                );
+                let roots =
+                    self.builder
+                        .fragment(&mut self.names, data, &value, &mut self.tree, budget);
                 self.fragments.push(roots.map_err(|_| Bail)?);
                 (self.fragments.len() as u32 - 1) | FRAGMENT
             };
@@ -558,10 +622,7 @@ impl Renderer {
         }
 
         let names = &mut self.names;
-        let Ok(template) = self
-            .builder
-            .template(names, data, used.definition, budget)
-        else {
+        let Ok(template) = self.builder.template(names, data, used.definition, budget) else {
             return NO_PROGRAM;
         };
         let tree = &template.tree;
@@ -714,6 +775,8 @@ struct Exec<'a> {
     budget: &'a mut Budget,
     limit: usize,
     start: &'a mut Start,
+    output: u64,
+    recent: &'a mut [Recent],
     /// Whether `start` is being made from what is written.
     is_recording: bool,
 }
@@ -772,7 +835,7 @@ impl Exec<'_> {
             None => return 0,
         };
         let from = out.len();
-        if !self.start.is_known || !self.repeat_texts(base, out) {
+        if self.start.output.is_none() || !self.repeat_texts(base, out) {
             out.truncate(from);
             self.record_start(base, from);
             return 0;
@@ -820,7 +883,7 @@ impl Exec<'_> {
 
     #[inline(never)]
     fn record_start(&mut self, base: usize, out: usize) {
-        self.start.is_known = false;
+        self.start.output = None;
         self.start.base = base;
         self.start.out = out;
         self.start.texts.clear();
@@ -868,7 +931,7 @@ impl Exec<'_> {
             self.is_recording = false;
             self.start.rest = out.len() - self.start.rest;
             self.start.step = step;
-            self.start.is_known = true;
+            self.start.output = Some(self.output);
         }
     }
 
@@ -890,10 +953,37 @@ impl Exec<'_> {
     #[inline(always)]
     fn text(&mut self, value: &Value, out: &mut Out, mode: Mode) {
         let from = out.len();
-        value.write(self.data, out, mode);
+        if value.len >= Recent::SHORTEST {
+            self.long_text(value, out, mode);
+        } else {
+            value.write(self.data, out, mode);
+        }
         if self.is_recording {
             self.record_text(value, from, out.len(), mode);
         }
+    }
+
+    /// Writes a long value's text, from where it was written last if that is known.
+    #[inline(never)]
+    fn long_text(&mut self, value: &Value, out: &mut Out, mode: Mode) {
+        let data = self.data;
+        let recent = &mut self.recent[(value.len / 2) as usize % Recent::COUNT];
+        if recent.value.len == value.len
+            && recent.value.ty == value.ty
+            && recent.mode == mode
+            && recent.value.bytes(data) == value.bytes(data)
+        {
+            out.repeat(recent.start, recent.end);
+            return;
+        }
+        let start = out.len();
+        value.write(data, out, mode);
+        *recent = Recent {
+            value: *value,
+            mode,
+            start,
+            end: out.len(),
+        };
     }
 
     fn check_size(&self, out: &Out) -> Res<()> {
@@ -1030,7 +1120,15 @@ impl Exec<'_> {
             return self.xml(self.instances[element as usize], 0, out);
         }
         let roots = self.fragments[(element & !FRAGMENT) as usize].of(&self.tree.roots);
-        xml::write(self.tree, roots, indent, self.names, self.data, self.budget, out)
+        xml::write(
+            self.tree,
+            roots,
+            indent,
+            self.names,
+            self.data,
+            self.budget,
+            out,
+        )
     }
 
     #[inline(always)]

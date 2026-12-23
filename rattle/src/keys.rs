@@ -13,106 +13,134 @@ fn hash(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
-/// How often each number was counted. Few are, so a list is searched until it is long.
-struct Counts {
-    list: Vec<(u64, u32)>,
-    /// An open-addressed table of places in `list` plus one, once that has `LONG` of them.
+/// What is known of a key, or of the members of one name.
+struct Entry {
+    /// The hash of the key or the name.
+    hash: u64,
+    /// How many members of that name there were.
+    count: u32,
+    /// Whether a member has this key.
+    is_key: bool,
+}
+
+/// Numbers the members of one name: the second `X` is `X_1`. A number that would make a key
+/// that is there already, such as a member that is itself named `X_1`, is passed over.
+///
+/// One of these serves an object and all those in it.
+#[derive(Default)]
+pub struct Keys {
+    /// The entries of every open object, the innermost one's last.
+    entries: Vec<Entry>,
+    /// Where the innermost object's start.
+    start: usize,
+    /// An open-addressed table of the innermost object's entries, by their place plus one. It is
+    /// empty until there are `LONG`, and till then they are searched.
+    table: Vec<u32>,
+}
+
+/// What `Keys` goes back to at the end of an object.
+pub struct Outer {
+    start: usize,
     table: Vec<u32>,
 }
 
 const LONG: usize = 16;
 
-impl Counts {
-    fn new() -> Counts {
-        Counts {
-            list: Vec::new(),
-            table: Vec::new(),
-        }
+impl Keys {
+    /// Starts an object in the one that is open.
+    pub fn open(&mut self) -> Outer {
+        let outer = Outer {
+            start: self.start,
+            table: std::mem::take(&mut self.table),
+        };
+        self.start = self.entries.len();
+        outer
     }
 
-    fn slot(&self, key: u64) -> usize {
+    /// Ends the innermost object, which began when `open` gave `outer`.
+    pub fn close(&mut self, outer: Outer) {
+        self.entries.truncate(self.start);
+        self.start = outer.start;
+        self.table = outer.table;
+    }
+
+    /// The place in the table of the entry for `hash`, or where it would go.
+    fn slot(&self, hash: u64) -> usize {
         let mask = self.table.len() - 1;
-        let mut slot = (key ^ key >> 32) as usize & mask;
+        let mut slot = (hash ^ hash >> 32) as usize & mask;
         loop {
             let entry = self.table[slot];
-            if entry == 0 || self.list[entry as usize - 1].0 == key {
+            if entry == 0 || self.entries[entry as usize - 1].hash == hash {
                 return slot;
             }
             slot = (slot + 1) & mask;
         }
     }
 
-    fn find(&self, key: u64) -> Option<usize> {
+    /// The place of the innermost object's entry for `hash`, which is new if there was none.
+    fn entry(&mut self, hash: u64) -> usize {
+        let new = self.entries.len();
         if self.table.is_empty() {
-            return self.list.iter().position(|entry| entry.0 == key);
+            for at in self.start..new {
+                if self.entries[at].hash == hash {
+                    return at;
+                }
+            }
+        } else {
+            let slot = self.slot(hash);
+            if self.table[slot] != 0 {
+                return self.table[slot] as usize - 1;
+            }
+            self.table[slot] = new as u32 + 1;
         }
-        match self.table[self.slot(key)] {
-            0 => None,
-            entry => Some(entry as usize - 1),
-        }
-    }
-
-    fn has(&self, key: u64) -> bool {
-        self.find(key).is_some()
-    }
-
-    /// Counts `key`, and gives how often it was before.
-    fn count(&mut self, key: u64) -> u32 {
-        if let Some(at) = self.find(key) {
-            let count = self.list[at].1;
-            self.list[at].1 = count + 1;
-            return count;
-        }
-        self.list.push((key, 1));
-        if self.list.len() * 2 > self.table.len() && self.list.len() >= LONG {
-            let size = (self.table.len() * 2).max(LONG * 4);
+        self.entries.push(Entry {
+            hash,
+            count: 0,
+            is_key: false,
+        });
+        let len = new + 1 - self.start;
+        if len >= LONG && len * 2 > self.table.len() {
             self.table.clear();
-            self.table.resize(size, 0);
-            for at in 0..self.list.len() {
-                let slot = self.slot(self.list[at].0);
+            self.table.resize((len * 4).next_power_of_two(), 0);
+            for at in self.start..=new {
+                let slot = self.slot(self.entries[at].hash);
                 self.table[slot] = at as u32 + 1;
             }
-        } else if !self.table.is_empty() {
-            let slot = self.slot(key);
-            self.table[slot] = self.list.len() as u32;
         }
-        0
-    }
-}
-
-/// Numbers the members of one name: the second `X` is `X_1`. A number that would make a key
-/// that is there already, such as a member that is itself named `X_1`, is passed over.
-pub struct Keys {
-    numbers: Counts,
-    seen: Counts,
-}
-
-impl Keys {
-    pub fn new() -> Keys {
-        Keys {
-            numbers: Counts::new(),
-            seen: Counts::new(),
-        }
+        new
     }
 
     /// The number for the next member of this name, which is 0 for the first.
     pub fn next(&mut self, name: &[u8]) -> u32 {
         let name = hash(START, name);
+        let at = self.entry(name);
         loop {
-            let number = self.numbers.count(name);
-            let mut key = name;
-            if number != 0 {
-                let mut digits = Out::with_capacity(16);
-                digits.push(b'_');
-                text::decimal(&mut digits, number as u64);
-                key = hash(name, digits.bytes());
-            }
-            if !self.seen.has(key) {
-                self.seen.count(key);
+            let number = self.entries[at].count;
+            self.entries[at].count = number + 1;
+            let key = if number == 0 {
+                at
+            } else {
+                self.entry(numbered(name, number))
+            };
+            if !self.entries[key].is_key {
+                self.entries[key].is_key = true;
                 return number;
             }
         }
     }
+}
+
+/// The hash of a name, whose own hash is `name`, with `_` and `number` after it.
+fn numbered(name: u64, number: u32) -> u64 {
+    let mut digits = [0; 10];
+    let mut at = digits.len();
+    let mut rest = number;
+    while rest != 0 {
+        at -= 1;
+        digits[at] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+    }
+    hash(hash(name, b"_"), &digits[at..])
 }
 
 /// Ends a key whose name was written after a quote.

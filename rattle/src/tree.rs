@@ -29,7 +29,10 @@ pub enum Node {
     CharRef(u16),
     Entity(NameId),
     /// Where a template puts one of its instance's values.
-    Hole { id: u16, optional: bool },
+    Hole {
+        id: u16,
+        optional: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -316,7 +319,11 @@ fn read_instance(cursor: &mut Cursor, args: &mut Vec<Value>) -> Res<u32> {
         let Some(descriptor) = u32_at(cursor.data, descriptors + i * 4) else {
             return fail("truncated", descriptors);
         };
-        args.push(read_arg(cursor, descriptor as u16, (descriptor >> 16) as u8)?);
+        args.push(read_arg(
+            cursor,
+            descriptor as u16,
+            (descriptor >> 16) as u8,
+        )?);
     }
     Ok(definition)
 }
@@ -787,7 +794,10 @@ impl Resolver<'_> {
 
     /// Whether the value that `child` depends on is NULL.
     fn is_left_out(&self, child: u32) -> bool {
-        match self.args.get(self.template.element(child).dependency as usize) {
+        match self
+            .args
+            .get(self.template.element(child).dependency as usize)
+        {
             Some(value) => value.ty == ty::NULL,
             None => false,
         }
@@ -902,13 +912,17 @@ impl Template {
             has_literal_array: false,
         };
         let tree = &template.tree;
-        let mut used = vec![false; MAX_SUBSTITUTIONS];
+        // A bit for each value.
+        let mut used = [0u64; MAX_SUBSTITUTIONS / 64];
         for node in &tree.nodes {
             match node {
-                Node::Hole { id, .. } => match used.get_mut(*id as usize) {
-                    Some(used) if !*used => *used = true,
-                    _ => template.reuses_value = true,
-                },
+                Node::Hole { id, .. } => {
+                    let bit = 1 << (*id % 64);
+                    match used.get_mut(*id as usize / 64) {
+                        Some(used) if *used & bit == 0 => *used |= bit,
+                        _ => template.reuses_value = true,
+                    }
+                }
                 Node::Value(value) => template.has_literal_array |= is_repeated(value),
                 _ => {}
             }

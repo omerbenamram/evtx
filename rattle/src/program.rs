@@ -5,6 +5,7 @@
 //! literal bytes with values in between.
 
 use crate::bytes::{Res, model};
+use crate::keys::Keys;
 use crate::names::{NameId, Names};
 use crate::out::{Out, Span};
 use crate::tree::{Budget, Element, MAX_NODES, Node, Tree};
@@ -19,7 +20,11 @@ const MAX_PROGRAM: usize = 1 << 20;
 pub enum Op {
     Lit(Span),
     /// Skips the next `len` steps if the value is NULL, and else writes `open`.
-    Depends { slot: u16, len: u32, open: Span },
+    Depends {
+        slot: u16,
+        len: u32,
+        open: Span,
+    },
     /// Writes `empty` and skips the next `len` steps if all of the values in `deps`, a range
     /// of the program's `deps`, are NULL, and else writes `open`.
     LeftOut {
@@ -30,9 +35,14 @@ pub enum Op {
     },
 
     /// XML: a value in an attribute that has other text too.
-    Val { slot: u16 },
+    Val {
+        slot: u16,
+    },
     /// XML: an attribute that is one value, which is left out if it is empty.
-    AttrVal { slot: u16, pre: Span },
+    AttrVal {
+        slot: u16,
+        pre: Span,
+    },
     /// XML: an element that holds one value.
     Body {
         slot: u16,
@@ -62,7 +72,10 @@ pub enum Op {
         empty: Span,
     },
     /// JSON: an element with attributes. `parts` is a range of the program's `parts`.
-    Elem { parts: Span, content: Option<u16> },
+    Elem {
+        parts: Span,
+        content: Option<u16>,
+    },
     /// JSON: a member that is an embedded element, after ones with the names in `names`, a
     /// range of the program's `names`.
     SlotChild {
@@ -179,6 +192,8 @@ pub struct Walk<'a> {
     /// Whether the tree is a template's.
     pub compiling: bool,
     pub program: Program,
+    /// The keys of the JSON objects that are open.
+    pub keys: Keys,
     /// Where the literals start that no step writes yet.
     run: usize,
 }
@@ -204,6 +219,7 @@ impl<'a> Walk<'a> {
             budget,
             compiling: false,
             program: Program::default(),
+            keys: Keys::default(),
             run: 0,
         }
     }
@@ -388,7 +404,9 @@ pub fn has_hole_in_attrs(tree: &Tree, element: &Element) -> bool {
 pub enum Children {
     Empty,
     /// One value.
-    Hole { slot: u16 },
+    Hole {
+        slot: u16,
+    },
     /// Text on the element's own line.
     Inline,
     /// Elements, on lines of their own.
