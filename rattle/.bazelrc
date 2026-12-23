@@ -1,0 +1,2 @@
+# Whoever builds this may keep options of their own there, such as the path of Rattle's source.
+try-import %workspace%/user.bazelrc

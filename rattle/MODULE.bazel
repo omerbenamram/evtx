@@ -1,0 +1,8 @@
+"""The port of the parser, built with Rattle.
+
+Rattle has no releases yet, so say where its source is on each command:
+
+    bazel build --override_module=rattle=/path/to/rattle/rattle :evtx_dump_port
+"""
+
+bazel_dep(name = "rattle")

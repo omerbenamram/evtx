@@ -1,3 +1,6 @@
 target
 differ
 __pycache__
+bazel-*
+user.bazelrc
+MODULE.bazel.lock

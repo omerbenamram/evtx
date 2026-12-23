@@ -1,0 +1,31 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Each is the same program, from the source that Cargo builds too.
+_SOURCE = "src/main.rs"
+
+# With a verdict: the executable does what the source says, and is memory safe.
+rattle_binary(
+    name = "evtx_dump_port",
+    o3 = True,
+    root = _SOURCE,
+    whole_program = True,
+    deps = ["@rattle//library/std"],
+)
+
+# The same optimizer without the proof, which is quicker to build.
+rattle_binary(
+    name = "evtx_dump_unproved",
+    o3 = True,
+    proved = False,
+    root = _SOURCE,
+    whole_program = True,
+    deps = ["@rattle//library/std"],
+)
+
+# The quickest to build.
+rattle_binary(
+    name = "evtx_dump_dev",
+    proved = False,
+    root = _SOURCE,
+    deps = ["@rattle//library/std"],
+)
