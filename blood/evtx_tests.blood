@@ -248,11 +248,21 @@ test "a chunk that the end of the file cuts off" {
     assert walk(cut, end - 40) == "5 6 ! "
 }
 
+/// A file's header, with the flag that says that the log doesn't keep checksums.
+fn file_header() -> Vec<u8> {
+    let file: Vec<u8> = Vec.filled(FILE_BLOCK, 0u8)
+    let magic: [u8] = b"ElfFile\0"
+    for i in 0..8u64 { file[i] = magic[i] }
+    file[41] = 0x10
+    file[120] = 4
+    file
+}
+
 /// Runs the program on a file in memory. Returns its status and what it printed.
-fn run_on(file: Vec<u8>) -> (u8, str) needs { std.test.Asserts } {
+fn run_on(file: Vec<u8>, threads: u64) -> (u8, str) needs { std.test.Asserts, std.tasks.Tasks } {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         try { std.sys.Fs.write("log.evtx", file)? } catch { std.sys.IoError { .. } => std.test.fail_msg("write") }
-        let status = try { dump("log.evtx", false, 1)? } catch {
+        let status = try { dump("log.evtx", false, threads, 1)? } catch {
             std.sys.IoError { .. } => 1,
             Unreadable { .. } => 1,
         }
@@ -261,25 +271,47 @@ fn run_on(file: Vec<u8>) -> (u8, str) needs { std.test.Asserts } {
 }
 
 test "what isn't a log" {
-    let (status, text) = run_on([])
-    assert status == 1 && text == ""
-    let (status, _) = run_on(Vec.filled(FILE_BLOCK, 0u8))
-    assert status == 1
+    provide { std.tasks.PoolTasks } {
+        let (status, text) = run_on([], 1)
+        assert status == 1 && text == ""
+        let (status, _) = run_on(Vec.filled(FILE_BLOCK, 0u8), 1)
+        assert status == 1
+    }
 }
 
 test "records that can't be read are left out, and the status says so" {
-    let file: Vec<u8> = Vec.filled(FILE_BLOCK, 0u8)
-    let magic: [u8] = b"ElfFile\0"
-    for i in 0..8u64 { file[i] = magic[i] }
-    file[41] = 0x10
-    file[120] = 4
-    let (status, text) = run_on(file.clone())
-    assert status == 0 && text == ""
-    // The BinXML of the first has a token that there isn't, and that of the second has nothing.
-    let (chunk, _) = chunk_with([1u64, 2], 1, 2)
-    chunk[CHUNK_HEADER_SIZE + RECORD_HEADER_SIZE] = 0x3f
-    for i in 0..CHUNK_SIZE { file.push(chunk[i]) }
-    let (status, text) = run_on(file)
-    assert status == EXIT_INCOMPLETE
-    assert text == "Record 2\n<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Event></Event>\n\n"
+    provide { std.tasks.PoolTasks } {
+        let file = file_header()
+        let (status, text) = run_on(file, 1)
+        assert status == 0 && text == ""
+        // The BinXML of the first has a token that there isn't, and that of the second has nothing.
+        let (chunk, _) = chunk_with([1u64, 2], 1, 2)
+        chunk[CHUNK_HEADER_SIZE + RECORD_HEADER_SIZE] = 0x3f
+        for i in 0..CHUNK_SIZE { file.push(chunk[i]) }
+        let (status, text) = run_on(file, 1)
+        assert status == EXIT_INCOMPLETE
+        assert text == "Record 2\n<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Event></Event>\n\n"
+    }
+}
+
+test "threads keep the order of the log" {
+    provide { std.tasks.PoolTasks } {
+        let file = file_header()
+        let expected = ""
+        for number in 0..40u64 {
+            let id = number + 1
+            let (chunk, _) = chunk_with([id], id, id)
+            if number == 17 {
+                chunk[0] = 0
+            } else {
+                expected = "${expected}Record ${id}\n<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Event></Event>\n\n"
+            }
+            for i in 0..CHUNK_SIZE { file.push(chunk[i]) }
+        }
+        for threads in [1u64, 2, 3, 8] {
+            let (status, text) = run_on(file, threads)
+            assert status == EXIT_INCOMPLETE
+            assert text == expected
+        }
+    }
 }

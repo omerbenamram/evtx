@@ -63,6 +63,9 @@ pub fn Log.open(fd: std.os.Fd) -> Log needs { std.sys.Fs, std.sys.Stdio } fails 
     log
 }
 
+/// The most chunks that the file may have: the whole ones, and one that its end cuts off.
+pub fn Log.chunk_count(l: Log) -> u64 { l.whole_chunks + 1 }
+
 fn chunk_offset(number: u64) -> u64 { FILE_BLOCK + number * CHUNK_SIZE }
 
 /// Whether `d` starts with a chunk's header.
@@ -73,8 +76,7 @@ fn is_chunk(d: [u8]) -> bool { d.len >= CHUNK_HEADER_SIZE && std.bytes.eq(d[0..8
 fn Log.oldest_chunk(l: Log, fd: std.os.Fd, mut header: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     let lowest = 0xffff_ffff_ffff_ffffu64
     let oldest = 0u64
-    // One more than the whole chunks, for a last chunk that the end of the file cuts off.
-    for number in 0..l.whole_chunks + 1 {
+    for number in 0..l.chunk_count() {
         if read_full(fd, chunk_offset(number), CHUNK_HEADER_SIZE, mut header)? < CHUNK_HEADER_SIZE { break }
         let d = header.view_of()
         if !is_chunk(d) { continue }
@@ -91,7 +93,7 @@ fn Log.oldest_chunk(l: Log, fd: std.os.Fd, mut header: std.bytes.Bytes) -> u64 n
 /// with the oldest records to the end of the file, then from the start of the file.
 pub fn Log.next_chunk(mut l: Log, fd: std.os.Fd, mut buffer: std.bytes.Bytes) -> ChunkRead needs { std.sys.Fs } fails { std.sys.IoError } {
     loop {
-        let end = if l.wrapped { l.oldest } else { l.whole_chunks + 1 }
+        let end = if l.wrapped { l.oldest } else { l.chunk_count() }
         while l.next < end {
             let number = l.next
             l.next = number + 1

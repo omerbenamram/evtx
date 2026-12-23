@@ -1,4 +1,4 @@
-//! Prints the records of an EVTX file, as `evtx_dump -t 1` does, with the same command line as the
+//! Prints the records of an EVTX file, as `evtx_dump` does, with the same command line as the
 //! Blood port in the directory above.
 //!
 //! `evtx_dump` also has carving, rebuilding, message tables and more, so its size says little about
@@ -8,15 +8,16 @@ use std::io::{ErrorKind, Write};
 use std::process::ExitCode;
 
 use evtx::err::EvtxError;
-use evtx::{EvtxParser, RenderFormat, RenderOptions, RenderedChunkItem};
+use evtx::{EvtxParser, ParserSettings, RenderFormat, RenderOptions, RenderedChunkItem};
 
-const USAGE: &str = "usage: evtx-minimal FILE [-o xml|jsonl]";
+const USAGE: &str = "usage: evtx-minimal FILE [-o xml|jsonl] [-t THREADS]";
 /// Some records or chunks of the input aren't in the output.
 const EXIT_INCOMPLETE: u8 = 3;
 
 fn main() -> ExitCode {
     let mut path = None;
     let mut json = false;
+    let mut threads = 0;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         if arg == "-o" {
@@ -24,6 +25,11 @@ fn main() -> ExitCode {
                 Some(format) if format == "jsonl" => json = true,
                 Some(format) if format == "xml" => {}
                 _ => return usage(),
+            }
+        } else if arg == "-t" {
+            match args.next().and_then(|n| n.to_str()?.parse().ok()) {
+                Some(n) => threads = n,
+                None => return usage(),
             }
         } else if path.replace(arg).is_some() {
             return usage();
@@ -33,7 +39,7 @@ fn main() -> ExitCode {
         return usage();
     };
     let mut parser = match EvtxParser::from_path(&path) {
-        Ok(parser) => parser,
+        Ok(parser) => parser.with_configuration(ParserSettings::default().num_threads(threads)),
         Err(err) => {
             eprintln!("Error: {}: {err}", path.display());
             return ExitCode::FAILURE;

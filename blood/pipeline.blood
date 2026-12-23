@@ -1,0 +1,140 @@
+namespace evtx
+
+/// More workers than this don't all run at the same time (see `std.tasks.run_workers`).
+const MAX_WORKERS: u64 = 64
+
+/// A chunk on its way through a worker, and what the worker makes of it.
+struct Batch {
+    buffer: std.bytes.Bytes,
+    out: Out,
+    errors: Vec<str>,
+    lost_records: u64,
+    lost_chunks: u64,
+}
+
+/// Where the workers get their chunks.
+struct Input {
+    log: Log,
+    /// The place of the next chunk in the output.
+    next: u64,
+    over: bool,
+    error: Option<std.sys.IoError>,
+}
+
+/// Where the workers leave their batches. Whoever brings the one whose turn it is writes it, and
+/// those after it that are there.
+struct Output {
+    /// The batches that wait for their turn, each at its place modulo the length.
+    parked: Vec<Option<Batch>>,
+    /// The place of the next batch to write.
+    next: u64,
+    lost_records: u64,
+    lost_chunks: u64,
+    /// Nobody reads the output any more.
+    broken: bool,
+    error: Option<std.sys.IoError>,
+}
+
+/// What became of a log.
+@derive(Copy)
+pub struct Dumped {
+    lost_records: u64,
+    lost_chunks: u64,
+    /// Whether the output's reader went away before the end.
+    broken: bool,
+}
+
+fn Batch.new() -> Batch {
+    Batch { buffer: std.bytes.Bytes.new(), out: Out.with_capacity(8 * CHUNK_SIZE), errors: [], lost_records: 0, lost_chunks: 0 }
+}
+
+/// Prints the records of `log` on `workers` threads, in the order of the log.
+///
+/// There are two batches for each worker, and a worker takes one before it takes a chunk. So a
+/// slow chunk holds the others up when all batches wait for it, and memory stays bounded. The
+/// worker that has the slow chunk has its batch, so it never waits for one itself.
+pub fn dump_chunks(fd: std.os.Fd, move log: Log, workers: u64, json: bool, seed: u64) -> Dumped needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let count = if workers == 1 { 1 } else { 2 * workers }
+    let free = std.sync.Channel.new<Batch>(count)
+    defer std.sync.Channel.release(move free)
+    let parked: Vec<Option<Batch>> = []
+    for _ in 0..count {
+        parked.push(.None)
+        let _ = free.send(Batch.new())
+    }
+    let input = std.sync.Mutex.new(Input { log: move log, next: 0, over: false, error: .None })
+    let output = std.sync.Mutex.new(Output { parked: move parked, next: 0, lost_records: 0, lost_chunks: 0, broken: false, error: .None })
+    let _ = std.tasks.run_workers(workers, |_: u64| -> () { work(fd, input, output, free, json, seed) })
+    let input = std.sync.Mutex.into_inner(move input)
+    let output = std.sync.Mutex.into_inner(move output)
+    if output.error is .Some(e) { fail e }
+    if input.error is .Some(e) { fail e }
+    Dumped { lost_records: output.lost_records, lost_chunks: output.lost_chunks, broken: output.broken }
+}
+
+/// Takes chunks until there are none left.
+fn work(fd: std.os.Fd, input: std.sync.Mutex<Input>, output: std.sync.Mutex<Output>, free: std.sync.Channel<Batch>, json: bool, seed: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    let renderer = Renderer.new(json, seed)
+    loop {
+        let batch = try { free.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let (place, read) = input.with { mut input => input.take(fd, mut batch.buffer) }
+        match read {
+            .End => {
+                let _ = free.send(move batch)
+                return
+            },
+            .Damaged { number } => {
+                batch.errors.push("chunk ${number} doesn't have a chunk's header")
+                batch.lost_chunks = 1
+            },
+            .Chunk { number, len } => renderer.chunk(Chunk { data: batch.buffer.view_of(), len }, number, mut batch.out, mut batch.errors),
+        }
+        batch.lost_records = batch.errors.len() - batch.lost_chunks
+        let go_on = output.with { mut output => output.put(place, move batch, free) }
+        if !go_on { input.with { mut input => input.over = true } }
+    }
+}
+
+/// Reads the next chunk into `buffer`, and says what its place in the output is.
+fn Input.take(mut i: Input, fd: std.os.Fd, mut buffer: std.bytes.Bytes) -> (u64, ChunkRead) needs { std.sys.Fs } {
+    let place = i.next
+    if i.over { return (place, .End) }
+    let read: ChunkRead = try { i.log.next_chunk(fd, mut buffer)? } catch {
+        std.sys.IoError { kind, path } => {
+            i.error = .Some(std.sys.IoError { kind, path })
+            .End
+        },
+    }
+    if read is .End { i.over = true } else { i.next = place + 1 }
+    (place, read)
+}
+
+/// Leaves a batch at its place, and writes those whose turn it is. Returns whether the output
+/// still takes more.
+fn Output.put(mut o: Output, place: u64, move batch: Batch, free: std.sync.Channel<Batch>) -> bool needs { std.sys.Stdio } {
+    let count = o.parked.len()
+    o.parked[place % count] = .Some(move batch)
+    loop {
+        match std.mem.replace<Option<Batch>>(mut o.parked[o.next % count], .None) {
+            .None => return !o.broken && o.error is .None,
+            .Some(ready) => {
+                o.next = o.next + 1
+                o.write(ready)
+                ready.out.clear()
+                ready.errors.clear()
+                ready.lost_chunks = 0
+                let _ = free.send(move ready)
+            },
+        }
+    }
+}
+
+fn Output.write(mut o: Output, batch: Batch) needs { std.sys.Stdio } {
+    if o.broken || o.error is .Some(_) { return }
+    for e in batch.errors { std.sys.Stdio.eprintln("Error: ${e}") }
+    o.lost_records = o.lost_records + batch.lost_records
+    o.lost_chunks = o.lost_chunks + batch.lost_chunks
+    try { o.broken = !std.sys.Stdio.write_out_or_broken_pipe(batch.out.view_of())? } catch {
+        std.sys.IoError { kind, path } => o.error = .Some(std.sys.IoError { kind, path }),
+    }
+}

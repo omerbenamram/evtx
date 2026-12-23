@@ -160,7 +160,7 @@ fn starts_with_element(c: Chunk, from: u64, len: u64) -> bool {
 
 /// Renders a record from its template's program, without building its tree. Returns `false` for a
 /// record that the tree lane has to render, or fail on.
-@inline
+@inline(always)
 fn Renderer.fast(mut t: Renderer, c: Chunk, from: u64, len: u64, mut out: Out) -> bool {
     let inner = instance_offset(c, from, len)
     if inner == 0 { return false }

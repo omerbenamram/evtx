@@ -276,7 +276,7 @@ fn eight_digits(n: u64) -> u64 {
 }
 
 /// Appends `n` in decimal.
-@inline
+@inline(always)
 @overflow(wrap)
 fn Out.digits(mut o: Out, n: u64) {
     if n >= EIGHT_DIGITS { return o.long_digits(n) }

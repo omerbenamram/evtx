@@ -8,6 +8,7 @@ description = "The Rust parser with only what the Blood port covers, to compare 
 [dependencies.evtx]
 path = "../.."
 default-features = false
+features = ["multithreading"]
 
 # As the release build of evtx.
 [profile.release]

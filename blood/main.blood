@@ -1,13 +1,14 @@
 namespace evtx
 
-const USAGE: str = "usage: evtx_dump FILE [-o xml|jsonl]"
+const USAGE: str = "usage: evtx_dump FILE [-o xml|jsonl] [-t THREADS]"
 /// Some records or chunks of the input aren't in the output.
 const EXIT_INCOMPLETE: u8 = 3
 
-/// Prints the records of an EVTX file, as `evtx_dump -t 1` does.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+/// Prints the records of an EVTX file, as `evtx_dump` does.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Process } {
     let path = ""
     let json = false
+    let threads = 0u64
     let args = std.os.args()
     let i = 0u64
     while i < args.len() {
@@ -18,6 +19,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Rand
             } else if args[i] != "xml" {
                 std.sys.Stdio.eprintln(USAGE)
                 return 2
+            }
+        } else if args[i] == "-t" && i + 1 < args.len() {
+            i = i + 1
+            threads = try { std.num.parse_u64(args[i])? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    std.sys.Stdio.eprintln(USAGE)
+                    return 2
+                },
             }
         } else if path == "" {
             path = args[i].clone()
@@ -31,45 +40,34 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Rand
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
-    try { dump(path, json, seed())? } catch {
-        std.sys.IoError { kind, .. } => {
-            std.sys.Stdio.eprintln("Error: ${path}: ${kind}")
-            1
-        },
-        Unreadable { why } => {
-            std.sys.Stdio.eprintln("Error: ${path}: ${why}")
-            1
-        },
+    // So that `dump_chunks` sees when nobody reads the output any more.
+    std.sys.Process.ignore_sigpipe()
+    let seed = seed()
+    provide { std.tasks.PoolTasks } {
+        try { dump(path, json, threads, seed)? } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("Error: ${path}: ${kind}")
+                1
+            },
+            Unreadable { why } => {
+                std.sys.Stdio.eprintln("Error: ${path}: ${why}")
+                1
+            },
+        }
     }
 }
 
 /// `seed` is for the hashes of the templates, so that a crafted log can't make them collide.
-fn dump(path: str, json: bool, seed: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Unreadable } {
+/// `threads` is how many to use, and 0 is one for each core.
+fn dump(path: str, json: bool, threads: u64, seed: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } {
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let log = Log.open(fd)?
-    let buffer = std.bytes.Bytes.new()
-    let out = Out.with_capacity(8 * CHUNK_SIZE)
-    let renderer = Renderer.new(json, seed)
-    let lost_records = 0u64
-    let lost_chunks = 0u64
-    loop {
-        match log.next_chunk(fd, mut buffer)? {
-            .End => break,
-            .Damaged { number } => {
-                std.sys.Stdio.eprintln("Error: chunk ${number} doesn't have a chunk's header")
-                lost_chunks = lost_chunks + 1
-            },
-            .Chunk { number, len } => {
-                let c = Chunk { data: buffer.view_of(), len }
-                out.clear()
-                lost_records = lost_records + renderer.chunk(c, number, mut out)
-                if !std.sys.Stdio.write_out_or_broken_pipe(out.view_of())? { return 0 }
-            },
-        }
-    }
-    if lost_records == 0 && lost_chunks == 0 { return 0 }
-    std.sys.Stdio.eprintln("Error: could not read ${lost_records} record(s), ${lost_chunks} chunk(s) and 0 bytes of the input. See the errors above for what is missing from the output.")
+    let width = if threads == 0 { std.tasks.Tasks.width() } else { threads }
+    let workers = min(min(width, MAX_WORKERS), log.chunk_count())
+    let dumped = dump_chunks(fd, move log, workers, json, seed)?
+    if dumped.broken || (dumped.lost_records == 0 && dumped.lost_chunks == 0) { return 0 }
+    std.sys.Stdio.eprintln("Error: could not read ${dumped.lost_records} record(s), ${dumped.lost_chunks} chunk(s) and 0 bytes of the input. See the errors above for what is missing from the output.")
     EXIT_INCOMPLETE
 }
 
@@ -77,19 +75,15 @@ fn seed() -> u64 needs { std.sys.Random } {
     try { std.bytes.load_u64_le(std.sys.Random.bytes(8)?.view_of(), 0) } catch { std.os.Errno { .. } => 0 }
 }
 
-/// Appends a chunk's records to `out`. Reports those that can't be read, and returns how many.
-fn Renderer.chunk(mut t: Renderer, c: Chunk, number: u64, mut out: Out) -> u64 needs { std.sys.Stdio } {
+/// Appends a chunk's records to `out`, and to `errors` a line for each that can't be read.
+fn Renderer.chunk(mut t: Renderer, c: Chunk, number: u64, mut out: Out, mut errors: Vec<str>) {
     t.start_chunk()
     let records = Records.of(c)
-    let lost = 0u64
     loop {
         let start = out.len()
         match records.next(c) {
-            .End => return lost,
-            .Damaged { at, fault } => {
-                std.sys.Stdio.eprintln("Error: chunk ${number}: the record at offset ${at} can't be read: ${fault.text()}")
-                lost = lost + 1
-            },
+            .End => return,
+            .Damaged { at, fault } => errors.push("chunk ${number}: the record at offset ${at} can't be read: ${fault.text()}"),
             .Record { id, from, len } => {
                 if !t.json {
                     out.bytes(b"Record ")
@@ -102,8 +96,7 @@ fn Renderer.chunk(mut t: Renderer, c: Chunk, number: u64, mut out: Out) -> u64 n
                 } catch {
                     Damage { fault, at } => {
                         out.truncate(start)
-                        std.sys.Stdio.eprintln("Error: chunk ${number}: record ${id} can't be read: ${fault.text()} at offset ${at}")
-                        lost = lost + 1
+                        errors.push("chunk ${number}: record ${id} can't be read: ${fault.text()} at offset ${at}")
                     },
                 }
             },

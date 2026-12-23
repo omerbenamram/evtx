@@ -87,7 +87,7 @@ pub fn Plan.start_chunk(mut p: Plan) {
 }
 
 /// A record of `program` starts, with the descriptors `table` and `slots` for its values.
-@inline
+@inline(always)
 pub fn Plan.start(mut p: Plan, c: Chunk, program: u32, table: [u8], slots: [Slot], mut out: Out) -> PlanStart {
     if p.misses >= MAX_PLAN_MISSES { return .Skipped }
     if slots.len == 0 || slots.len - 1 > MAX_FIELDS || !slots[slots.len - 1].is_element() {

@@ -4,8 +4,9 @@
 usage: compare.py RUST BLOOD [--damaged FILES] [--seed N]
 
 Runs both programs on every log in ../samples, in both formats, and compares what they print and
-their exit status. With --damaged, it also makes FILES logs of 40 chunks each, taken from the
-samples and damaged at random, and compares on those. It keeps a log that the programs differ on.
+their exit status. The port runs on one thread and on four. With --damaged, it also makes FILES
+logs of 40 chunks each, taken from the samples and damaged at random, and compares on those. It
+keeps a log that the programs differ on.
 """
 
 import argparse
@@ -31,15 +32,17 @@ def same(rust, blood, path):
     result = True
     for output in "xml", "jsonl":
         a = subprocess.run([rust, "-t", "1", "-o", output, path], capture_output=True)
-        b = subprocess.run([blood, path, "-o", output], capture_output=True)
-        if a.stdout == b.stdout and a.returncode == b.returncode:
-            continue
-        result = False
-        pairs = enumerate(zip(a.stdout, b.stdout))
-        at = next((i for i, (x, y) in pairs if x != y), min(len(a.stdout), len(b.stdout)))
-        print(f"{path}: {output} differs at byte {at}, status {a.returncode} and {b.returncode}")
-        print(f"  Rust:  {a.stdout[max(0, at - 60):at + 60]}")
-        print(f"  Blood: {b.stdout[max(0, at - 60):at + 60]}")
+        for threads in "1", "4":
+            b = subprocess.run([blood, path, "-o", output, "-t", threads], capture_output=True)
+            if a.stdout == b.stdout and a.returncode == b.returncode:
+                continue
+            result = False
+            pairs = enumerate(zip(a.stdout, b.stdout))
+            at = next((i for i, (x, y) in pairs if x != y), min(len(a.stdout), len(b.stdout)))
+            status = f"status {a.returncode} and {b.returncode}"
+            print(f"{path}: {output} on {threads} thread(s) differs at byte {at}, {status}")
+            print(f"  Rust:  {a.stdout[max(0, at - 60):at + 60]}")
+            print(f"  Blood: {b.stdout[max(0, at - 60):at + 60]}")
     return result
 
 
