@@ -104,6 +104,7 @@ pub fn Renderer.start_chunk(mut t: Renderer) {
     t.plan.start_chunk()
     t.texts.clear()
     t.known = 0
+    t.known_at = 0
     t.slots.clear()
     t.room = 4 * MAX_OUTPUT
 }
@@ -171,12 +172,15 @@ fn Renderer.scan(mut t: Renderer, c: Chunk, mut at: u64, depth: u64, indent: u16
     let off = at
     let first = t.slots.len()
     let checked = 0u64
+    let known = 0u64
     if root {
         first = 0
         t.nested.clear()
         t.table = table
-        if t.known <= count && std.bytes.eq(c.data[t.known_at..t.known_at + t.known * 4], c.data[table..table + t.known * 4]) {
-            checked = t.known
+        // The slots are only good for the next record if this one gets through its descriptors.
+        known = std.mem.replace(mut t.known, 0)
+        if known <= count && std.bytes.eq(c.data[t.known_at..t.known_at + known * 4], c.data[table..table + known * 4]) {
+            checked = known
         }
         t.slots.truncate(checked)
         for i in 0..checked {
@@ -228,11 +232,13 @@ fn Renderer.scan(mut t: Renderer, c: Chunk, mut at: u64, depth: u64, indent: u16
         t.slots.push(Slot { off: off.to_u32(), len: len.to_u16(), ty })
         off = end
     }
-    if root && checked == 0 {
-        let n = 0u64
-        while n < count && CHECKS[t.slots[n].ty.to_u64()] < CHECK_ANSI { n = n + 1 }
-        t.known_at = table
-        t.known = n
+    if root {
+        if checked == 0 {
+            known = 0
+            while known < count && CHECKS[t.slots[known].ty.to_u64()] < CHECK_ANSI { known = known + 1 }
+            t.known_at = table
+        }
+        t.known = known
     }
 
     for k in places_from..places_to {
