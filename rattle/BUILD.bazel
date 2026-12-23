@@ -3,7 +3,7 @@ load("@rattle//bazel:rules.bzl", "rattle_binary")
 # Each is the same program, from the source that Cargo builds too.
 _SOURCE = "src/main.rs"
 
-# With a verdict: the executable does what the source says, and is memory safe.
+# With a verdict: a proof that no run of the executable has undefined behavior, whatever the file.
 rattle_binary(
     name = "evtx_dump_port",
     o3 = True,

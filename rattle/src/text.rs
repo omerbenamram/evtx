@@ -23,11 +23,14 @@ const LOWER: &[u8; 16] = b"0123456789abcdef";
 /// The most bytes that one UTF-16 unit can turn into.
 const WORST: usize = 6;
 
-/// The top bit of each of four 16-bit lanes, and the lowest.
-const HIGH: u64 = 0x8000_8000_8000_8000;
-const LOW: u64 = 0x0001_0001_0001_0001;
+/// The top bit of each of a word's eight bytes, and the lowest.
+const HIGH: u64 = 0x8080_8080_8080_8080;
+const LOW: u64 = 0x0101_0101_0101_0101;
 
-/// Three tests for the ASCII characters that a mode escapes: `(unit | mask) == value`.
+/// The bits of each of four units that no ASCII character has.
+const NOT_ASCII: u64 = 0xff80_ff80_ff80_ff80;
+
+/// Three tests for the ASCII characters that a mode escapes: `(byte | mask) == value`.
 struct Escapes {
     mask: [u64; 3],
     value: [u64; 3],
@@ -52,25 +55,38 @@ impl Escapes {
         }
     }
 
-    /// The top bit of each unit of `word` that can't be copied as one ASCII byte.
+    /// The top bit of each byte of `word`, which are ASCII, that can't be copied as it is.
     #[inline(always)]
     fn special(&self, word: u64) -> u64 {
-        // With its top bit set, no lane borrows from the next.
+        // With its top bit set, no byte borrows from the next.
         let mut plain = (word | HIGH).wrapping_sub(0x20 * LOW);
         plain &= (((word | self.mask[0]) ^ self.value[0]) | HIGH).wrapping_sub(LOW);
         plain &= (((word | self.mask[1]) ^ self.value[1]) | HIGH).wrapping_sub(LOW);
         plain &= (((word | self.mask[2]) ^ self.value[2]) | HIGH).wrapping_sub(LOW);
-        let above = word & (0xff80 * LOW);
-        let not_ascii = (above & (0x7fff * LOW)).wrapping_add(0x7fff * LOW) | above;
-        (!plain | not_ascii) & HIGH
+        !plain & HIGH
     }
 }
 
-/// The low byte of each of four units.
+/// The low byte of each of the eight units in two words. After one that isn't ASCII, they are
+/// something else.
 #[inline(always)]
-fn pack(word: u64) -> [u8; 4] {
-    let pairs = (word | word >> 8) & 0x0000_ffff_0000_ffff;
-    ((pairs | pairs >> 16) as u32).to_le_bytes()
+fn pack(first: u64, second: u64) -> u64 {
+    let half = |word: u64| {
+        let pairs = (word | word >> 8) & 0x0000_ffff_0000_ffff;
+        (pairs | pairs >> 16) & 0xffff_ffff
+    };
+    half(first) | half(second) << 32
+}
+
+/// The top bit of the byte that `pack` gives for each unit that isn't ASCII.
+#[inline(never)]
+fn not_ascii(first: u64, second: u64) -> u64 {
+    let half = |word: u64| {
+        let above = word & NOT_ASCII;
+        let any = (above & 0x7fff_7fff_7fff_7fff).wrapping_add(0x7fff_7fff_7fff_7fff) | above;
+        any >> 8 & 0x0080_0080_0080_0080
+    };
+    pack(half(first), half(second))
 }
 
 /// Writes the UTF-16 text in the `len` bytes of `data` at `start`, up to its first NUL.
@@ -83,16 +99,20 @@ pub fn utf16(out: &mut Out, data: &[u8], start: usize, len: usize, mode: Mode) {
     let mut end = 0;
     while at < last {
         // This reads what is after the text too, and writes it past `end`.
-        if let Some(word) = u64_at(data, at)
+        if let (Some(first), Some(second)) = (u64_at(data, at), u64_at(data, at + 8))
             && let Some(to) = dst.get_mut(end..)
-            && let Some(to) = to.first_chunk_mut::<4>()
+            && let Some(to) = to.first_chunk_mut::<8>()
         {
-            *to = pack(word);
-            let special = escapes.special(word);
+            let word = pack(first, second);
+            *to = word.to_le_bytes();
+            let mut special = escapes.special(word);
+            if (first | second) & NOT_ASCII != 0 {
+                special |= not_ascii(first, second);
+            }
             let plain = if special == 0 {
-                4
+                8
             } else {
-                special.trailing_zeros() as usize / 16
+                special.trailing_zeros() as usize / 8
             };
             let left = (last - at) / 2;
             if plain >= left {
@@ -101,7 +121,7 @@ pub fn utf16(out: &mut Out, data: &[u8], start: usize, len: usize, mode: Mode) {
             }
             at += plain * 2;
             end += plain;
-            if plain == 4 {
+            if plain == 8 {
                 continue;
             }
         }
@@ -579,23 +599,37 @@ mod tests {
     }
 
     #[test]
-    fn plain_units_are_those_that_no_mode_escapes() {
-        for unit in 1..=u16::MAX {
-            let byte = unit as u32;
+    fn units_that_are_not_ascii_are_found() {
+        for unit in 0x80..=u16::MAX as u64 {
+            for lane in 0..8 {
+                let mut words = [0x0041_0041_0041_0041; 2];
+                let shift = lane % 4 * 16;
+                words[lane / 4] = words[lane / 4] & !(0xffff << shift) | unit << shift;
+                assert_eq!(not_ascii(words[0], words[1]), 0x80 << (lane * 8));
+                let before = pack(words[0], words[1]) ^ 0x4141_4141_4141_4141;
+                assert!(before == 0 || before.trailing_zeros() as usize / 8 >= lane);
+            }
+        }
+    }
+
+    #[test]
+    fn plain_bytes_are_those_that_no_mode_escapes() {
+        for byte in 0..0x80 {
             for (mode, escaped) in [
                 (Mode::Json, "\"\\"),
                 (Mode::Text, "&<>"),
                 (Mode::Attribute, "&<>\"'"),
                 (Mode::Raw, ""),
             ] {
-                let is_plain =
-                    (0x20..0x80).contains(&byte) && !escaped.contains(unit as u8 as char);
-                for lane in 0..4 {
-                    let word = 0x0041_0041_0041_0041 & !(0xffff << (lane * 16))
-                        | (unit as u64) << (lane * 16);
-                    let special = Escapes::of(mode).special(word);
-                    let expected = if is_plain { 0 } else { 0x8000 << (lane * 16) };
-                    assert_eq!(special, expected, "{unit:#x} {mode:?}");
+                let is_plain = byte >= 0x20 && !escaped.contains(byte as u8 as char);
+                for lane in 0..8 {
+                    let word = 0x4141_4141_4141_4141 & !(0xff << (lane * 8)) | byte << (lane * 8);
+                    let expected = if is_plain { 0 } else { 0x80 << (lane * 8) };
+                    assert_eq!(
+                        Escapes::of(mode).special(word),
+                        expected,
+                        "{byte:#x} {mode:?}"
+                    );
                 }
             }
         }
