@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-latest, macos-15-intel]
+        os: [macos-latest, macos-15-intel, ubuntu-24.04-arm, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
@@ -23,6 +23,6 @@ jobs:
           cp target/release/evtx_dump bin/jemalloc
       - name: Compare
         run: |
-          sysctl -n hw.ncpu machdep.cpu.brand_string
+          sysctl -n hw.ncpu machdep.cpu.brand_string || lscpu | head -20
           python3 probe/cmp.py bin/jemalloc,bin/system 40
           python3 probe/cmp.py bin/jemalloc,bin/system 40
