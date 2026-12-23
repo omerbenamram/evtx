@@ -26,6 +26,9 @@ struct Input {
 struct Output {
     /// The batches that wait for their turn, each at its place modulo the length.
     parked: Vec<Option<Batch>>,
+    /// The batches that are written, for the next chunks. The last one is the one to take, because
+    /// the caches still have it.
+    free: Vec<Batch>,
     /// The place of the next batch to write.
     next: u64,
     lost_records: u64,
@@ -45,26 +48,25 @@ pub struct Dumped {
 }
 
 fn Batch.new() -> Batch {
-    Batch { buffer: std.bytes.Bytes.new(), out: Out.with_capacity(8 * CHUNK_SIZE), errors: [], lost_records: 0, lost_chunks: 0 }
+    Batch { buffer: std.bytes.Bytes.new(), out: Out.with_capacity(4 * CHUNK_SIZE), errors: [], lost_records: 0, lost_chunks: 0 }
 }
 
 /// Prints the records of `log` on `workers` threads, in the order of the log.
 ///
-/// There are two batches for each worker, and a worker takes one before it takes a chunk. So a
-/// slow chunk holds the others up when all batches wait for it, and memory stays bounded. The
-/// worker that has the slow chunk has its batch, so it never waits for one itself.
+/// There are at most two batches for each worker, so that memory stays bounded. A worker takes one
+/// before it takes a chunk. So when every batch waits for one slow chunk, the worker that has that
+/// chunk has a batch too, and goes on.
 pub fn dump_chunks(fd: std.os.Fd, move log: Log, workers: u64, json: bool, seed: u64) -> Dumped needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let count = if workers == 1 { 1 } else { 2 * workers }
-    let free = std.sync.Channel.new<Batch>(count)
-    defer std.sync.Channel.release(move free)
+    let room = std.sync.Semaphore.new(count)
     let parked: Vec<Option<Batch>> = []
-    for _ in 0..count {
-        parked.push(.None)
-        let _ = free.send(Batch.new())
-    }
+    for _ in 0..count { parked.push(.None) }
     let input = std.sync.Mutex.new(Input { log: move log, next: 0, over: false, error: .None })
-    let output = std.sync.Mutex.new(Output { parked: move parked, next: 0, lost_records: 0, lost_chunks: 0, broken: false, error: .None })
-    let _ = std.tasks.run_workers(workers, |_: u64| -> () { work(fd, input, output, free, json, seed) })
+    let output = std.sync.Mutex.new(Output { parked: move parked, free: [], next: 0, lost_records: 0, lost_chunks: 0, broken: false, error: .None })
+    let _ = std.tasks.run_workers(workers, |_: u64| -> () {
+        if workers > 1 { grow_heap() }
+        work(fd, input, output, room, json, seed)
+    })
     let input = std.sync.Mutex.into_inner(move input)
     let output = std.sync.Mutex.into_inner(move output)
     if output.error is .Some(e) { fail e }
@@ -72,15 +74,27 @@ pub fn dump_chunks(fd: std.os.Fd, move log: Log, workers: u64, json: bool, seed:
     Dumped { lost_records: output.lost_records, lost_chunks: output.lost_chunks, broken: output.broken }
 }
 
+/// Makes the calling thread's heap 1 MB large, which is about what a worker needs.
+///
+/// glibc grows the heap of a thread that isn't the main one by a page at a time. Each time is a
+/// system call that interrupts the other threads, and there were hundreds in the first chunks.
+@inline(never)
+fn grow_heap() {
+    let blocks: Vec<Vec<u8>> = []
+    // Larger blocks than 128 KB wouldn't come from the heap.
+    for _ in 0..10u64 { blocks.push(std.Vec.with_capacity<u8>(100_000)) }
+}
+
 /// Takes chunks until there are none left.
-fn work(fd: std.os.Fd, input: std.sync.Mutex<Input>, output: std.sync.Mutex<Output>, free: std.sync.Channel<Batch>, json: bool, seed: u64) needs { std.sys.Fs, std.sys.Stdio } {
+fn work(fd: std.os.Fd, input: std.sync.Mutex<Input>, output: std.sync.Mutex<Output>, room: std.sync.Semaphore, json: bool, seed: u64) needs { std.sys.Fs, std.sys.Stdio } {
     let renderer = Renderer.new(json, seed)
     loop {
-        let batch = try { free.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        room.acquire(1)
+        let batch = output.with { mut output => output.free.try_pop() } ?? Batch.new()
         let (place, read) = input.with { mut input => input.take(fd, mut batch.buffer) }
         match read {
             .End => {
-                let _ = free.send(move batch)
+                room.release(1)
                 return
             },
             .Damaged { number } => {
@@ -90,7 +104,7 @@ fn work(fd: std.os.Fd, input: std.sync.Mutex<Input>, output: std.sync.Mutex<Outp
             .Chunk { number, len } => renderer.chunk(Chunk { data: batch.buffer.view_of(), len }, number, mut batch.out, mut batch.errors),
         }
         batch.lost_records = batch.errors.len() - batch.lost_chunks
-        let go_on = output.with { mut output => output.put(place, move batch, free) }
+        let go_on = output.with { mut output => output.put(place, move batch, room) }
         if !go_on { input.with { mut input => input.over = true } }
     }
 }
@@ -111,7 +125,7 @@ fn Input.take(mut i: Input, fd: std.os.Fd, mut buffer: std.bytes.Bytes) -> (u64,
 
 /// Leaves a batch at its place, and writes those whose turn it is. Returns whether the output
 /// still takes more.
-fn Output.put(mut o: Output, place: u64, move batch: Batch, free: std.sync.Channel<Batch>) -> bool needs { std.sys.Stdio } {
+fn Output.put(mut o: Output, place: u64, move batch: Batch, room: std.sync.Semaphore) -> bool needs { std.sys.Stdio } {
     let count = o.parked.len()
     o.parked[place % count] = .Some(move batch)
     loop {
@@ -123,7 +137,8 @@ fn Output.put(mut o: Output, place: u64, move batch: Batch, free: std.sync.Chann
                 ready.out.clear()
                 ready.errors.clear()
                 ready.lost_chunks = 0
-                let _ = free.send(move ready)
+                o.free.push(move ready)
+                room.release(1)
             },
         }
     }
