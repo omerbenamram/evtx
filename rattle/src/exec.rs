@@ -810,17 +810,19 @@ fn is_text(value: &Value) -> bool {
 #[inline(always)]
 fn is_same(data: &[u8], a: usize, b: usize, len: usize) -> bool {
     let mut at = 0;
-    while at + 8 <= len {
-        if u64_at(data, a + at) != u64_at(data, b + at) {
+    while at < len {
+        let (Some(x), Some(y)) = (u64_at(data, a + at), u64_at(data, b + at)) else {
+            return data[a + at..a + len] == data[b + at..b + len];
+        };
+        let left = len - at;
+        if left <= 8 {
+            // What follows the values doesn't count.
+            return (x ^ y) << (64 - left * 8) == 0;
+        }
+        if x != y {
             return false;
         }
         at += 8;
-    }
-    while at < len {
-        if data[a + at] != data[b + at] {
-            return false;
-        }
-        at += 1;
     }
     true
 }

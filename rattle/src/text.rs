@@ -273,19 +273,35 @@ pub fn decimal(out: &mut Out, value: u64) {
     }
 }
 
+const EIGHT_DIGITS: u64 = 100_000_000;
+
+/// Writes `value`, which isn't 0.
 #[inline(never)]
-fn long_decimal(out: &mut Out, mut value: u64) {
-    let mut digits = [0u8; 20];
-    let mut start = 20;
-    while value >= 10 {
-        let rest = value / 10;
-        start -= 1;
-        digits[start] = b'0' + (value - rest * 10) as u8;
-        value = rest;
+fn long_decimal(out: &mut Out, value: u64) {
+    if value >= EIGHT_DIGITS {
+        long_decimal(out, value / EIGHT_DIGITS);
+        out.put_word(eight_digits(value % EIGHT_DIGITS) | ZEROS, 8);
+        return;
     }
-    start -= 1;
-    digits[start] = b'0' + value as u8;
-    out.put(&digits[start..]);
+    let digits = eight_digits(value);
+    let zeros = digits.trailing_zeros() / 8;
+    out.put_word((digits | ZEROS) >> (zeros * 8), 8 - zeros as usize);
+}
+
+/// Eight times the digit `0`.
+const ZEROS: u64 = 0x3030_3030_3030_3030;
+
+/// The eight digits of a value that has no more, one in each byte, with the first in the lowest.
+#[inline(always)]
+fn eight_digits(value: u64) -> u64 {
+    // Two numbers of four digits, then four of two, then eight digits. Each step divides all the
+    // lanes at once, by multiplying with a rounded inverse that is exact for numbers this small.
+    let high = value / 10_000;
+    let fours = high | (value - high * 10_000) << 32;
+    let hundreds = (fours * 10_486) >> 20 & 0x0000_007f_0000_007f;
+    let twos = hundreds | (fours - hundreds * 100) << 16;
+    let tens = (twos * 103) >> 10 & 0x000f_000f_000f_000f;
+    tens | (twos - tens * 10) << 8
 }
 
 pub fn signed(out: &mut Out, value: i64) {
@@ -531,5 +547,57 @@ pub fn float64(out: &mut Out, value: f64) {
         out.put(if value < 0.0 { b"-inf" } else { b"inf" });
     } else {
         float(out, &format!("{value}"), -5, 15);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn written(value: u64) -> String {
+        let mut out = Out::with_capacity(0);
+        decimal(&mut out, value);
+        String::from_utf8(out.into_vec()).unwrap()
+    }
+
+    #[test]
+    fn decimals_are_as_display_writes_them() {
+        // Each half of eight digits is computed alone, so these are all the cases.
+        for half in 0..10_000 {
+            for value in [half, half * 10_000, half * 10_001] {
+                assert_eq!(written(value), value.to_string());
+            }
+        }
+        let mut value = 1u64;
+        for _ in 0..64 {
+            for near in [value - 1, value, value.wrapping_add(1)] {
+                assert_eq!(written(near), near.to_string());
+            }
+            value = value.wrapping_mul(10) | 1;
+        }
+        assert_eq!(written(u64::MAX), u64::MAX.to_string());
+    }
+
+    #[test]
+    fn plain_units_are_those_that_no_mode_escapes() {
+        for unit in 1..=u16::MAX {
+            let byte = unit as u32;
+            for (mode, escaped) in [
+                (Mode::Json, "\"\\"),
+                (Mode::Text, "&<>"),
+                (Mode::Attribute, "&<>\"'"),
+                (Mode::Raw, ""),
+            ] {
+                let is_plain =
+                    (0x20..0x80).contains(&byte) && !escaped.contains(unit as u8 as char);
+                for lane in 0..4 {
+                    let word = 0x0041_0041_0041_0041 & !(0xffff << (lane * 16))
+                        | (unit as u64) << (lane * 16);
+                    let special = Escapes::of(mode).special(word);
+                    let expected = if is_plain { 0 } else { 0x8000 << (lane * 16) };
+                    assert_eq!(special, expected, "{unit:#x} {mode:?}");
+                }
+            }
+        }
     }
 }

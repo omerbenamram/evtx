@@ -115,6 +115,15 @@ impl Out {
         self.len += len;
     }
 
+    /// Writes the lowest `len` bytes of `word`, of which there are at most 8.
+    #[inline(always)]
+    pub fn put_word(&mut self, word: u64, len: usize) {
+        if let Some(to) = self.room(8).first_chunk_mut::<8>() {
+            *to = word.to_le_bytes();
+        }
+        self.advance(len);
+    }
+
     /// Writes `span` of `bytes`. A short one is written with a copy of a constant size where
     /// both sides have the bytes for it, and what is past its end is written over later.
     #[inline(always)]
