@@ -38,7 +38,7 @@ echo "Using llvm-profdata at: $(which llvm-profdata)"
 # function by its symbol, and the symbols of a crate change with its features: a profile from a
 # build with other features matches no function of `evtx`.
 build() {
-    RUSTFLAGS="$1" cargo build --release --bin evtx_dump --target "$TARGET" --features fast-alloc
+    RUSTFLAGS="$1" cargo build --release --bin evtx_dump --target "$TARGET"
 }
 
 echo "Building binary for instrumented run"

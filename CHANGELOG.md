@@ -10,6 +10,24 @@ and this project adheres to
 
 ### Changed
 
+- `evtx_dump` uses the system's allocator on every platform, and `tikv-jemallocator` and
+  `rpmalloc` are no longer dependencies. The `fast-alloc` feature built `evtx_dump` with
+  jemalloc, or with rpmalloc on Windows. The released binaries for Linux with glibc, macOS
+  and Windows were built with it. The static binary for Linux with musl never was, and is
+  built as before. The feature now does nothing. Its name stays, so a build that asks for it
+  still works, and that build needs no C compiler for an allocator. The changes under
+  "Performance" below made the system's allocator as fast. On GitHub's runners, against the
+  same code with jemalloc or rpmalloc:
+  - Linux with glibc, x86-64 and ARM64: a dump takes 1 to 12% less time. The exception is
+    `security_big_sample.evtx` as XML on one thread on x86-64, which takes up to 1% more.
+  - macOS on Intel: up to 16% less time. The exception is `Application.evtx` with
+    `--separate-json-attributes` on one thread, which takes 2 to 3% more. On Apple silicon
+    the runner was too noisy to tell the two apart.
+  - Windows: between 8% less time and 2% more. `security_big_sample.evtx` on one thread and
+    `Application.evtx` with `--separate-json-attributes` are the slower ones.
+
+  A build from source with `fast-alloc` for Linux with musl, or for a 32-bit target, also had
+  jemalloc and now has the system's allocator. Nothing was measured there.
 - A clean build of `evtx_dump` compiles 10 fewer crates. The PE parser no longer
   brings its ELF, Mach-O and archive code, and `evtx_dump` writes its log lines
   itself, without `simplelog`. Log lines from `-v` are the same. The lines that
@@ -53,16 +71,15 @@ and this project adheres to
   `security_big_sample.evtx` takes 26% less time as XML and 34% less as JSONL, and
   `Application.evtx` 15% less. Into a file the JSONL takes 13% less, and into a pipe 4% to
   12% less.
-- On Linux with glibc, an `evtx_dump` built without `fast-alloc` dumps a log faster on several
-  threads. This is the build that `cargo install evtx` gives. On four cores, with the output
-  to `/dev/null`, `Application.evtx` takes 13% less time as XML and `security_big_sample.evtx`
-  8% less. glibc grew each thread's heap a page at a time, and each step held up the other
-  threads. `evtx_dump` now sets three parameters of glibc's allocator, `M_TOP_PAD`,
-  `M_MMAP_THRESHOLD` and `M_TRIM_THRESHOLD`: each thread's heap starts with almost 2 MiB of
-  room, and a buffer under 4 MiB stays in the heap. The three win over the same settings in
-  `GLIBC_TUNABLES`. A dump uses up to 3 MB more memory on the samples: `Application.evtx`
-  with `--separate-json-attributes` went from 10 to 13 MB. No released binary changes,
-  because the ones for glibc are built with `fast-alloc`.
+- On Linux with glibc, `evtx_dump` gets more from glibc's allocator on several threads. On four
+  cores, with the output to `/dev/null`, `Application.evtx` takes 13% less time as XML and
+  `security_big_sample.evtx` 8% less. The comparison is with the earlier build without
+  `fast-alloc`, which is what `cargo install evtx` gave. glibc grew each thread's heap a page at
+  a time, and each step held up the other threads. `evtx_dump` now sets three parameters of
+  glibc's allocator, `M_TOP_PAD`, `M_MMAP_THRESHOLD` and `M_TRIM_THRESHOLD`: each thread's heap
+  starts with almost 2 MiB of room, and a buffer under 4 MiB stays in the heap. The three win
+  over the same settings in `GLIBC_TUNABLES`. A dump uses up to 3 MB more memory on the samples:
+  `Application.evtx` with `--separate-json-attributes` went from 10 to 13 MB.
 - Rendering a record from its tree asks the system for memory about half as often. The dump
   does this for some records, mostly with `--separate-json-attributes`, and
   `EvtxParser::records`, `records_json` and the other record iterators do part of it for
@@ -93,8 +110,7 @@ and this project adheres to
   on with the threads that it has. The scan of `--carve` still needs its own.
 - `--features fast-alloc` builds for Windows with the GNU toolchain
   (`x86_64-pc-windows-gnu`). The build failed there with "unresolved import
-  `tikv_jemallocator`". The feature has no effect on that target, which keeps
-  the system allocator.
+  `tikv_jemallocator`".
 
 ## [0.17.0 - 2026-12-12]
 
