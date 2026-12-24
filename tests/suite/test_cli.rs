@@ -446,23 +446,50 @@ fn the_number_of_threads_changes_nothing_in_the_output() {
     }
 }
 
-/// A dump whose threads the system refuses goes on with those it has.
+/// A run whose threads the system refuses goes on without them, and writes what a run with
+/// its threads writes: a dump, the scan of `--carve`, and a rebuild from a log and from raw
+/// bytes.
 #[cfg(target_os = "linux")]
 #[test]
-fn it_dumps_on_one_thread_when_it_gets_no_more() {
-    let run = |stack: &str| {
-        let output = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
-            .args(["-o", "jsonl"])
-            .arg(regular_sample())
-            .env("RUST_MIN_STACK", stack)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
+fn it_goes_on_when_the_system_refuses_its_threads() {
+    // No thread can start with a stack that is larger than the address space.
+    let stacks = [1u64 << 60, 2 << 20];
+    let evtx_dump = |stack: u64, args: &[&str]| {
+        let mut command = Command::new(assert_cmd::cargo_bin!("evtx_dump"));
+        command.args(args).arg(regular_sample());
+        command.env("RUST_MIN_STACK", stack.to_string());
+        command
+    };
+    let stdout = |command: &mut Command| {
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{command:?} {output:?}");
         output.stdout
     };
-    // No thread can start with a stack that is larger than the address space.
-    let refused = run(&(1u64 << 60).to_string());
-    assert!(refused == run(&(2 << 20).to_string()));
+    for args in [&["-o", "jsonl"][..], &["--carve"]] {
+        let [refused, given] = stacks.map(|stack| stdout(&mut evtx_dump(stack, args)));
+        assert!(!refused.is_empty() && refused == given, "{args:?}");
+    }
+    for source in ["--from-log", "--from-raw"] {
+        let [refused, given] = stacks.map(|stack| {
+            let dir = tempdir().unwrap();
+            let mut rebuild = evtx_dump(stack, &["rebuild", source]);
+            stdout(rebuild.arg("-o").arg(dir.path()));
+            let mut files: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .map(|path| {
+                    (
+                        path.file_name().unwrap().to_owned(),
+                        std::fs::read(path).unwrap(),
+                    )
+                })
+                .collect();
+            files.sort();
+            files
+        });
+        // Two logs and the report.
+        assert!(refused.len() == 3 && refused == given, "rebuild {source}");
+    }
 }
 
 #[test]
