@@ -448,7 +448,7 @@ mod validated_content_tests {
     fn rendering_reuses_validated_fragments() {
         use crate::binxml::ir::{TemplateContent, TemplateStats, ValidatedInstance};
         use crate::model::ir::{Element, IrArena, IrTree, Name, Node, Placeholder, Text};
-        use std::{mem::ManuallyDrop, rc::Rc};
+        use std::mem::ManuallyDrop;
 
         let mut data = first_chunk();
         let mut chunk = data.parse(Arc::new(ParserSettings::default())).unwrap();
@@ -469,11 +469,11 @@ mod validated_content_tests {
         let mut sibling = Element::new_in(Name::new("Sibling"), bump);
         sibling.push_child(Node::Text(Text::utf8("second-root")));
         let sibling = frags.new_node(sibling);
-        let template = Rc::new(IrTree::new(template, root));
+        let template = &*bump.alloc(IrTree::new(template, root));
         record.content = RecordContent::Template(TemplateContent {
             root: ValidatedInstance {
                 offset: u32::MAX,
-                stats: TemplateStats::of(&template).unwrap(),
+                stats: TemplateStats::of(template).unwrap(),
                 template,
                 has_arrays: false,
                 has_templates: false,
@@ -501,7 +501,7 @@ mod validated_content_tests {
         use crate::binxml::ir::{TemplateContent, TemplateStats, ValidatedInstance};
         use crate::model::ir::{Attr, Element, IrArena, IrTree, IrVec, Name, Node, Placeholder};
         use crate::utils::Utf16LeSlice;
-        use std::{mem::ManuallyDrop, rc::Rc};
+        use std::mem::ManuallyDrop;
 
         let mut data = first_chunk();
         let chunk = data
@@ -534,11 +534,11 @@ mod validated_content_tests {
         let root = arena.new_node(root);
         let items =
             bump.alloc_slice_copy(&[Utf16LeSlice::new(b"x\0", 1), Utf16LeSlice::new(b"y\0", 1)]);
-        let template = Rc::new(IrTree::new(arena, root));
+        let template = &*bump.alloc(IrTree::new(arena, root));
         let content = TemplateContent {
             root: ValidatedInstance {
                 offset: u32::MAX,
-                stats: TemplateStats::of(&template).unwrap(),
+                stats: TemplateStats::of(template).unwrap(),
                 template,
                 has_arrays: true,
                 has_templates: false,

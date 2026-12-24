@@ -30,6 +30,68 @@ fn template_instance_dump_formats_nested_binxml_without_panicking() {
     }
 }
 
+/// The warnings of `evtx_dump -v` about the string table of a chunk with one record, whose
+/// buckets are `buckets`, and which `fill` writes into. The record must render as without them.
+fn string_table_warnings(buckets: &[u32], fill: impl FnOnce(&mut [u8])) -> Vec<String> {
+    let mut evtx = synthetic_evtx(|record| {
+        record.fragment_header();
+        record.open("Event", false).close_empty().eof();
+    });
+    let d = tempdir().unwrap();
+    let path = d.path().join("string-table.evtx");
+    let dump = |evtx: &[u8]| {
+        std::fs::write(&path, evtx).unwrap();
+        let output = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+            .args(["-v", "-t", "1"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        output
+    };
+    let intact = dump(&evtx).stdout;
+    let chunk = &mut evtx[EVTX_FILE_HEADER_SIZE..];
+    for (entry, bucket) in chunk[128..384].chunks_exact_mut(4).zip(buckets) {
+        entry.copy_from_slice(&bucket.to_le_bytes());
+    }
+    fill(chunk);
+    let output = dump(&evtx);
+    assert_eq!(output.stdout, intact);
+    String::from_utf8(output.stderr)
+        .unwrap()
+        .lines()
+        .filter(|line| line.to_lowercase().contains("string table"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn it_warns_once_about_a_damaged_name_that_two_buckets_reach() {
+    // A at 50,000 links to B at 50,100, which links past the end of the chunk.
+    let warnings = string_table_warnings(&[50_000, 50_100], |chunk| {
+        for (at, next, name) in [(50_000, 50_100u32, b'A'), (50_100, 70_000, b'B')] {
+            chunk[at..at + 4].copy_from_slice(&next.to_le_bytes());
+            chunk[at + 6] = 1;
+            chunk[at + 8] = name;
+        }
+    });
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("String table chain at offset 50000 is damaged"));
+}
+
+#[test]
+fn it_warns_once_about_a_string_table_with_more_text_than_its_chunk_can_hold() {
+    // Each bucket reads the run as a link that leads nowhere and a name of 16,705 letters.
+    let buckets: Vec<u32> = (0..64).map(|i| 10_000 + 2 * i).collect();
+    let warnings = string_table_warnings(&buckets, |chunk| chunk[10_000..50_000].fill(0x41));
+    let (damaged, full): (Vec<_>, Vec<_>) =
+        (warnings.iter()).partition(|warning| warning.contains("is damaged"));
+    // The names are read until their text passes the limit of 98,304 bytes.
+    assert_eq!(damaged.len(), 2, "{warnings:?}");
+    assert_eq!(full.len(), 1, "{warnings:?}");
+    assert!(full[0].contains("holds more text than its chunk can"));
+}
+
 #[test]
 fn it_warns_about_a_corrupt_file_header_and_reads_the_file() {
     let mut evtx = std::fs::read(regular_sample()).unwrap();
