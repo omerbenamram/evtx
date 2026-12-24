@@ -241,13 +241,12 @@ struct LitRange(u32, u32);
 
 impl LitRange {
     /// A fixed-size copy avoids a call to memcpy for most short literals (see [`put_short`]).
-    /// Only copy ahead within the literal pool and already reserved output space.
+    /// Only copy ahead within the literal pool.
     #[inline(always)]
     fn write(self, lits: &[u8], out: &mut Vec<u8>) {
         const SHORT: usize = 32;
         let len = self.1 as usize - self.0 as usize;
         if len <= SHORT
-            && out.capacity() - out.len() >= SHORT
             && let Some(chunk) = lits[self.0 as usize..].first_chunk::<SHORT>()
         {
             put_short(out, chunk, len);
