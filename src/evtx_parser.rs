@@ -687,9 +687,12 @@ fn render_chunk<P: StoredProgram>(
     let RenderedChunk { data, items } = rendered;
     // A buffer that has no room yet starts with this much, because growing it copies it.
     data.reserve(2 * EVTX_CHUNK_SIZE);
-    let mut ir_cache =
-        IrTemplateCache::with_capacity(chunk_ref.estimated_template_buckets(), &chunk_ref.arena);
-    let mut progs = ProgramCache::<P>::default();
+    let templates = chunk_ref.estimated_template_buckets();
+    let mut ir_cache = IrTemplateCache::with_capacity(templates, &chunk_ref.arena);
+    // The estimate counts the used buckets of the template table. A bucket can hold several
+    // templates, and a template has a program for each indentation it is used at, and one as a
+    // record's root, so most chunks hold more programs than used buckets.
+    let mut progs = ProgramCache::<P>::with_capacity(2 * templates);
     let mut renderer = CompiledRenderer::default();
     let budget = ChunkBudget::default();
 

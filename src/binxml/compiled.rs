@@ -18,6 +18,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
+use std::thread::LocalKey;
 
 use ahash::AHashMap;
 use bumpalo::Bump;
@@ -236,7 +237,7 @@ fn visit_cost(element: &Element<'_>) -> usize {
     1 + element.attrs.len() + element.children.len()
 }
 
-/// A `lits` byte range, or a range of a program's `deps`.
+/// A `lits` byte range, or a range of a program's `SlotTable::deps` or attribute parts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LitRange(u32, u32);
 
@@ -256,7 +257,7 @@ impl LitRange {
         }
     }
 
-    /// The literal bytes (or dependencies) this range denotes.
+    /// The literal bytes (or other items) this range denotes.
     fn of<T>(self, items: &[T]) -> &[T] {
         &items[self.0 as usize..self.1 as usize]
     }
@@ -766,8 +767,99 @@ enum MemberPlain {
     ElementNoAttrs { container: bool },
 }
 
+/// A slot, with what the list that holds it says about it (see [`SlotTable`]).
+type SlotEntry = (u16, u16);
+
+/// The slots a program lists, by what they are listed for. They share one allocation: most
+/// lists have an entry or two, or none.
+#[derive(Debug)]
+pub(crate) struct SlotTable {
+    /// The lists one after the other, in the order of the fields below, which hold where each
+    /// ends. `deps` is the rest.
+    entries: Vec<SlotEntry>,
+    elems_end: u32,
+    constraints_end: u32,
+    expand_end: u32,
+    guarded_end: u32,
+}
+
+impl SlotTable {
+    /// `(slot, child_indent)` for every slot rendered in element position; the pre-flight uses
+    /// this to resolve nested-instance programs up front.
+    #[inline(always)]
+    fn elems(&self) -> &[(u16, u16)] {
+        &self.entries[..self.elems_end as usize]
+    }
+
+    /// What the pre-flight checks of the slots' values.
+    #[inline(always)]
+    fn constraints(&self) -> impl Iterator<Item = SlotConstraint> {
+        self.entries[self.elems_end as usize..self.constraints_end as usize]
+            .iter()
+            .map(|&entry| SlotConstraint::from_entry(entry))
+    }
+
+    /// Whether `slot` is one whose ops handle string arrays (element repetition /
+    /// positional-Data aggregation; arrays anywhere else bail).
+    fn expands(&self, slot: u16) -> bool {
+        self.entries[self.constraints_end as usize..self.expand_end as usize]
+            .iter()
+            .any(|&(expand, _)| expand == slot)
+    }
+
+    /// Whether a guard op skips the ops of `slot` when it leaves their element out.
+    fn guards(&self, slot: u16) -> bool {
+        self.entries[self.expand_end as usize..self.guarded_end as usize]
+            .binary_search_by_key(&slot, |&(guarded, _)| guarded)
+            .is_ok()
+    }
+
+    /// The values that `XOp::LeftOut` and `JOp::LeftOut` ops test, which `deps` ranges index.
+    fn deps(&self) -> &[SlotEntry] {
+        &self.entries[self.guarded_end as usize..]
+    }
+
+    fn heap_size(&self) -> usize {
+        heap_size(&self.entries)
+    }
+}
+
+/// The lists of a [`SlotTable`] while a program compiles.
+#[derive(Default)]
+struct SlotLists {
+    elems: Vec<SlotEntry>,
+    constraints: Vec<SlotEntry>,
+    expand: Vec<SlotEntry>,
+    guarded: Vec<SlotEntry>,
+    deps: Vec<SlotEntry>,
+}
+
+impl SlotLists {
+    fn to_table(&self) -> SlotTable {
+        let lists = [
+            &self.elems,
+            &self.constraints,
+            &self.expand,
+            &self.guarded,
+            &self.deps,
+        ];
+        let mut entries = Vec::with_capacity(lists.iter().map(|list| list.len()).sum());
+        let [elems_end, constraints_end, expand_end, guarded_end, _] = lists.map(|list| {
+            entries.extend_from_slice(list);
+            entries.len() as u32
+        });
+        SlotTable {
+            entries,
+            elems_end,
+            constraints_end,
+            expand_end,
+            guarded_end,
+        }
+    }
+}
+
 /// One compiled op. `slot` indexes the instance's substitution array.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 enum XOp {
     /// Emit `lits[range]`.
     Lit(LitRange),
@@ -776,8 +868,9 @@ enum XOp {
     /// 2.2.12).
     Depends { slot: u16, len: u32, open: LitRange },
     /// `open` and the next `len` ops write an element whose children are elements that each
-    /// depend on a value, `deps` (a range of the program's `deps`): when every one is NULL, all
-    /// of them are left out, so write `empty`, the element as `<Tag ...></Tag>`, instead.
+    /// depend on a value, `deps` (a range of the program's `SlotTable::deps`): when every one
+    /// is NULL, all of them are left out, so write `empty`, the element as `<Tag ...></Tag>`,
+    /// instead.
     LeftOut {
         deps: LitRange,
         len: u32,
@@ -837,6 +930,10 @@ impl XOp {
 }
 
 impl CompiledOp for XOp {
+    fn buffers() -> &'static LocalKey<Cell<Buffers<Self>>> {
+        &XML_BUFFERS
+    }
+
     fn lit(r: LitRange) -> Self {
         XOp::Lit(r)
     }
@@ -869,17 +966,10 @@ impl CompiledOp for XOp {
 pub(crate) struct XmlProgram {
     lits: Vec<u8>,
     ops: Vec<XOp>,
-    /// The values that `XOp::LeftOut` ops test.
-    deps: Vec<u16>,
     indent_on: bool,
-    /// `(slot, child_indent)` for every slot rendered in element position;
-    /// the pre-flight uses this to resolve nested-instance programs up front.
-    elem_slots: Vec<(u16, u16)>,
-    /// Slots compiled as expandable `XOp::Body` (string arrays allowed).
-    expand_slots: Vec<u16>,
-    /// Slots whose ops a guard op skips when it leaves their element out, sorted.
-    guarded_slots: Vec<u16>,
-    root_name: Vec<u8>,
+    slots: SlotTable,
+    /// The root element's name, in `lits`.
+    root_name: LitRange,
     system_fields: Option<SystemFields>,
 }
 
@@ -906,6 +996,15 @@ impl<P> Default for ProgramCache<P> {
 }
 
 impl<P> ProgramCache<P> {
+    /// A cache with room for `templates` programs before it grows.
+    pub(crate) fn with_capacity(templates: usize) -> Self {
+        Self {
+            by_key: AHashMap::with_capacity(templates),
+            programs: Vec::with_capacity(templates),
+            ..Self::default()
+        }
+    }
+
     fn insert(&mut self, key: (u32, u16, bool), program: Option<Arc<P>>) -> Option<usize> {
         let index = program.map(|program| {
             let index = self.programs.len();
@@ -923,7 +1022,7 @@ impl<P> ProgramCache<P> {
 #[derive(Default)]
 pub(crate) struct ProgramStore {
     /// Name references per template body (`None`: never shared).
-    names: std::sync::RwLock<AHashMap<TemplateKey, Option<Arc<NameRefs>>>>,
+    names: std::sync::RwLock<AHashMap<TemplateKey, Option<NameRefs>>>,
     xml: Shard<XmlProgram>,
     json: Shard<JsonProgram>,
     hasher: ahash::RandomState,
@@ -961,8 +1060,8 @@ impl ProgramStore {
         let refs = match known {
             Some(refs) => refs,
             None => {
-                let refs = NameRefs::of(chunk, def_offset, body.len()).map(Arc::new);
-                let size = refs.as_ref().map_or(0, |refs| refs.size());
+                let refs = NameRefs::of(chunk, def_offset, body.len());
+                let size = refs.as_ref().map_or(0, NameRefs::heap_size);
                 self.insert(&self.names, template, refs.clone(), size);
                 refs
             }
@@ -1010,6 +1109,7 @@ impl ProgramStore {
 /// The names a template body references. Bodies name elements by chunk
 /// offset, often outside the body, so equal bodies in two chunks can resolve
 /// different names.
+#[derive(Clone)]
 struct NameRefs {
     /// Where the body was walked. Name offsets are absolute and a name at
     /// a body position is parsed inline, so the same bytes elsewhere parse
@@ -1018,33 +1118,54 @@ struct NameRefs {
     /// Some name starts inside `body`.
     inside: bool,
     /// Names whose entries the body does not wholly hold.
-    outside: Vec<ChunkOffset>,
+    outside: Arc<[ChunkOffset]>,
+}
+
+/// Collects the names of a template body, each once, as [`walk_tokens`] reads it.
+struct NameWalk(Vec<ChunkOffset>);
+
+impl NameWalk {
+    fn name(&mut self, offset: ChunkOffset) -> Result<()> {
+        if !self.0.contains(&offset) {
+            self.0.push(offset);
+        }
+        Ok(())
+    }
 }
 
 impl NameRefs {
     /// `None` when the body does not parse within its bounds, or embeds
     /// BinXML (whose names and templates are not tracked).
     fn of(chunk: &EvtxChunk<'_>, def_offset: u32, len: usize) -> Option<Self> {
+        thread_local! {
+            static NAMES: Cell<Vec<ChunkOffset>> = Cell::default();
+        }
         let start = def_offset as usize + TEMPLATE_DEFINITION_HEADER_SIZE;
-        let mut refs = NameRefs {
-            body: start..start + len,
-            inside: false,
-            outside: Vec::new(),
-        };
+        let body = start..start + len;
         let bump = bumpalo::Bump::new();
         // Cut at the body end: a token read past it uses bytes the key misses.
         let src = Stream {
-            data: chunk.data.get(..start + len)?,
+            data: chunk.data.get(..body.end)?,
             ..Stream::chunk(chunk, &bump)
         };
-        walk_tokens(src, start, len, true, &mut refs).ok()?;
+        let mut walk = NameWalk(take_buffer(&NAMES));
+        let walked = walk_tokens(src, start, len, true, &mut walk);
+        let NameWalk(mut names) = walk;
+        let inside = names
+            .iter()
+            .any(|&offset| body.contains(&(offset as usize)));
         // Entries wholly inside the body are covered by the body hash.
-        let body = &refs.body;
-        refs.outside.retain(|&offset| {
+        names.retain(|&offset| {
             name_entry(chunk.data, offset)
                 .is_none_or(|e| (offset as usize) < body.start || e.end > body.end)
         });
-        Some(refs)
+        let refs = walked.is_ok().then(|| NameRefs {
+            body,
+            inside,
+            outside: names.as_slice().into(),
+        });
+        put_buffer(&NAMES, emptied(names));
+        refs
     }
 
     /// The names the body at `def_offset` resolves in `data`.
@@ -1057,23 +1178,16 @@ impl NameRefs {
             return None;
         }
         let mut state = hasher.build_hasher();
-        for &offset in &self.outside {
+        for &offset in &*self.outside {
             state.write(&data[name_entry(data, offset)?]);
         }
         Some((state.finish(), self.inside.then_some(def_offset)))
     }
 
-    /// About how many bytes it holds, for `ProgramStore::reserve`.
-    fn size(&self) -> usize {
-        std::mem::size_of::<Self>() + heap_size(&self.outside)
-    }
-
-    fn name(&mut self, offset: ChunkOffset) -> Result<()> {
-        self.inside |= self.body.contains(&(offset as usize));
-        if !self.outside.contains(&offset) {
-            self.outside.push(offset);
-        }
-        Ok(())
+    /// About how many bytes it allocated, for `ProgramStore::reserve`.
+    fn heap_size(&self) -> usize {
+        // An `Arc` keeps its two counts with what it holds.
+        2 * std::mem::size_of::<usize>() + std::mem::size_of_val(&*self.outside)
     }
 }
 
@@ -1088,7 +1202,7 @@ fn name_entry(data: &[u8], offset: ChunkOffset) -> Option<std::ops::Range<usize>
     Some(start..cursor.pos())
 }
 
-impl<'a> TokenSink<'a> for NameRefs {
+impl<'a> TokenSink<'a> for NameWalk {
     fn open_start(&mut self, name: ChunkOffset, _dependency: Option<u16>) -> Result<()> {
         self.name(name)
     }
@@ -1242,12 +1356,30 @@ pub(crate) enum SlotConstraint {
 }
 
 impl SlotConstraint {
+    /// As a [`SlotTable`] lists it.
+    fn entry(self) -> SlotEntry {
+        match self {
+            Self::ForbidElem(slot) => (slot, 0),
+            Self::ElemOrEmpty(slot) => (slot, 1),
+        }
+    }
+
+    #[inline(always)]
+    fn from_entry((slot, kind): SlotEntry) -> Self {
+        match kind {
+            0 => Self::ForbidElem(slot),
+            _ => Self::ElemOrEmpty(slot),
+        }
+    }
+
     fn slot(self) -> u16 {
         match self {
             Self::ForbidElem(slot) | Self::ElemOrEmpty(slot) => slot,
         }
     }
 
+    // As a call, this costs a record more than its checks do.
+    #[inline(always)]
     fn violated(self, is_elem: bool, empty: impl FnOnce() -> bool) -> bool {
         match self {
             Self::ForbidElem(_) => is_elem,
@@ -1266,20 +1398,11 @@ pub(crate) trait TemplateProgram: Sized {
     fn separate_attributes(&self) -> bool {
         false
     }
-    /// `(slot, child_indent)` pairs rendered in element position.
-    fn elem_slots(&self) -> &[(u16, u16)];
-    fn constraints(&self) -> &[SlotConstraint] {
-        &[]
-    }
-    /// Slots whose ops handle string-array values (element repetition /
-    /// positional-Data aggregation). Arrays anywhere else bail.
-    fn expand_slots(&self) -> &[u16] {
-        &[]
-    }
-    /// Whether the executor may pass over `slot` without rendering it, because its element
-    /// is left out. Only asked where `ALLOW_GENERIC_FRAGS`.
-    fn may_skip(&self, _slot: u16) -> bool {
-        false
+    /// The slots the program lists (see [`SlotTable`]).
+    fn slots(&self) -> &SlotTable;
+    /// The table's constraints on the slots' values, for a format that has any.
+    fn constraints(&self) -> impl Iterator<Item = SlotConstraint> {
+        std::iter::empty()
     }
     /// The template's root element name.
     fn root_name(&self) -> &[u8];
@@ -1319,17 +1442,12 @@ pub(crate) trait TemplateProgram: Sized {
 
 impl TemplateProgram for XmlProgram {
     const ALLOW_GENERIC_FRAGS: bool = true;
-    fn elem_slots(&self) -> &[(u16, u16)] {
-        &self.elem_slots
-    }
-    fn expand_slots(&self) -> &[u16] {
-        &self.expand_slots
-    }
-    fn may_skip(&self, slot: u16) -> bool {
-        self.guarded_slots.binary_search(&slot).is_ok()
+    #[inline(always)]
+    fn slots(&self) -> &SlotTable {
+        &self.slots
     }
     fn root_name(&self) -> &[u8] {
-        &self.root_name
+        self.root_name.of(&self.lits)
     }
     fn system_fields(&self) -> Option<&SystemFields> {
         self.system_fields.as_ref()
@@ -1355,11 +1473,7 @@ impl TemplateProgram for XmlProgram {
         std::mem::size_of::<Self>()
             + heap_size(&self.lits)
             + heap_size(&self.ops)
-            + heap_size(&self.deps)
-            + heap_size(&self.elem_slots)
-            + heap_size(&self.expand_slots)
-            + heap_size(&self.guarded_slots)
-            + heap_size(&self.root_name)
+            + self.slots.heap_size()
             + (self.system_fields.as_ref()).map_or(0, SystemFields::heap_size)
     }
     fn exec<'a, V: ValueSource<'a>>(
@@ -1400,7 +1514,9 @@ impl TemplateProgram for XmlProgram {
 // ---------------------------------------------------------------------------
 
 /// Ops emitted by [`CompilerCore`]: literal runs and `Depends` guards.
-trait CompiledOp: Sized {
+trait CompiledOp: Copy + 'static {
+    /// Where the thread keeps the buffers that programs of these ops compile in.
+    fn buffers() -> &'static LocalKey<Cell<Buffers<Self>>>;
     fn lit(r: LitRange) -> Self;
     fn as_lit(&self) -> Option<LitRange>;
     fn dummy_depends() -> Self {
@@ -1410,22 +1526,92 @@ trait CompiledOp: Sized {
     fn depend_on(&mut self, slot: u16) -> bool;
 }
 
+/// A thread's buffers that hold more than this are freed after the compilation that grew them.
+/// A template of the samples needs a few KiB at most.
+const MAX_KEPT_BUFFER: usize = 64 << 10;
+
+/// `v` without its items, and without its memory when that is more than a thread keeps.
+fn emptied<T>(mut v: Vec<T>) -> Vec<T> {
+    if heap_size(&v) > MAX_KEPT_BUFFER {
+        return Vec::new();
+    }
+    v.clear();
+    v
+}
+
+/// Takes the thread's buffer, which leaves an empty one until [`put_buffer`]. Neither fails
+/// when the thread is ending and has none: a buffer is then only not reused.
+fn take_buffer<T: Default>(key: &'static LocalKey<Cell<T>>) -> T {
+    key.try_with(Cell::take).unwrap_or_default()
+}
+
+fn put_buffer<T>(key: &'static LocalKey<Cell<T>>, buffer: T) {
+    let _ = key.try_with(|kept| kept.set(buffer));
+}
+
+/// What a program compiles in. Each thread keeps these for its next program, which copies what
+/// it keeps to allocations of its size.
+struct Buffers<Op> {
+    lits: Vec<u8>,
+    ops: Vec<Op>,
+    parts: Vec<JAttrPart>,
+    slots: SlotLists,
+    used: Vec<u16>,
+}
+
+impl<Op> Default for Buffers<Op> {
+    fn default() -> Self {
+        Buffers {
+            lits: Vec::new(),
+            ops: Vec::new(),
+            parts: Vec::new(),
+            slots: SlotLists::default(),
+            used: Vec::new(),
+        }
+    }
+}
+
+impl<Op> Buffers<Op> {
+    fn emptied(self) -> Self {
+        Buffers {
+            lits: emptied(self.lits),
+            ops: emptied(self.ops),
+            parts: emptied(self.parts),
+            slots: SlotLists {
+                elems: emptied(self.slots.elems),
+                constraints: emptied(self.slots.constraints),
+                expand: emptied(self.slots.expand),
+                guarded: emptied(self.slots.guarded),
+                deps: emptied(self.slots.deps),
+            },
+            used: emptied(self.used),
+        }
+    }
+}
+
+thread_local! {
+    static XML_BUFFERS: Cell<Buffers<XOp>> = Cell::default();
+    static JSON_BUFFERS: Cell<Buffers<JOp>> = Cell::default();
+}
+
 /// Shared literal buffer, op buffer, guard helpers, and budget tracking for
 /// [`XmlCompiler`] and [`JsonCompiler`].
 struct CompilerCore<Op> {
     lits: Vec<u8>,
     ops: Vec<Op>,
-    deps: Vec<u16>,
+    /// The attributes of `JOp::Elem` ops.
+    parts: Vec<JAttrPart>,
+    slots: SlotLists,
     /// Start of the not-yet-flushed literal run (`lits[run_start..]`).
     run_start: usize,
-    elem_slots: Vec<(u16, u16)>,
-    expand_slots: Vec<u16>,
     vr: ValueRenderer,
     /// What the walk may still spend: how long `lits` may grow, and the nodes it may visit.
     budget: Budget,
     /// Whether the tree shares elements, so that the walk counts the nodes it visits (see
     /// [`MAX_RENDER_NODES`]).
     shared: bool,
+    /// The slots that the ops render, for [`each_slot_once`].
+    used: Vec<u16>,
 }
 
 impl<Op: CompiledOp> CompilerCore<Op> {
@@ -1433,14 +1619,45 @@ impl<Op: CompiledOp> CompilerCore<Op> {
         CompilerCore {
             lits,
             ops: Vec::new(),
-            deps: Vec::new(),
+            parts: Vec::new(),
+            slots: SlotLists::default(),
             run_start: 0,
-            elem_slots: Vec::new(),
-            expand_slots: Vec::new(),
             vr: ValueRenderer::new(),
             budget,
             shared,
+            used: Vec::new(),
         }
+    }
+
+    /// Compiles in the thread's buffers, which [`Self::end`] gives back.
+    fn start(&mut self) {
+        // Named one by one, so that a buffer left out here doesn't compile.
+        let Buffers {
+            lits,
+            ops,
+            parts,
+            slots,
+            used,
+        } = take_buffer(Op::buffers());
+        self.lits = lits;
+        self.ops = ops;
+        self.parts = parts;
+        self.slots = slots;
+        self.used = used;
+        self.lits.reserve(512);
+        self.ops.reserve(32);
+    }
+
+    /// Ends the compilation that [`Self::start`] began.
+    fn end(self) {
+        let buffers = Buffers {
+            lits: self.lits,
+            ops: self.ops,
+            parts: self.parts,
+            slots: self.slots,
+            used: self.used,
+        };
+        put_buffer(Op::buffers(), buffers.emptied());
     }
 
     /// Fails once `lits` has grown past the budget. Checked before each element, after each one
@@ -1525,26 +1742,21 @@ impl<Op: CompiledOp> CompilerCore<Op> {
 
     /// Push the dependencies of `element`'s children to `deps`, and return their range.
     fn children_deps(&mut self, arena: &IrArena<'_>, element: &Element<'_>) -> LitRange {
-        let start = self.deps.len() as u32;
+        let start = self.slots.deps.len() as u32;
         for node in &element.children {
             if let Node::Element(id) = node
                 && let Some(dependency) = arena.get(*id).and_then(|e| e.dependency)
             {
-                self.deps.push(dependency);
+                self.slots.deps.push((dependency, 0));
             }
         }
-        LitRange(start, self.deps.len() as u32)
+        LitRange(start, self.slots.deps.len() as u32)
     }
 
-    /// Flush any pending literal run and drop spare capacity before storing a program.
-    fn shrink_to_fit(&mut self) {
+    /// Flush the pending literal run and put the root's name after it, for the program.
+    fn root_name(&mut self, root: &Element<'_>) -> LitRange {
         self.flush_lit_run();
-        // Programs live as long as their chunk or the parse: no spare capacity.
-        self.lits.shrink_to_fit();
-        self.ops.shrink_to_fit();
-        self.deps.shrink_to_fit();
-        self.elem_slots.shrink_to_fit();
-        self.expand_slots.shrink_to_fit();
+        self.side_range(|lits| lits.extend_from_slice(root.name.as_str().as_bytes()))
     }
 }
 
@@ -1676,12 +1888,12 @@ fn compile_xml_template(
     }
     let mut c = XmlCompiler::new(
         tree.arena(),
-        Vec::with_capacity(512),
+        Vec::new(),
         settings.should_indent(),
         false,
         Budget::program(),
     );
-    c.core.ops.reserve(32);
+    c.core.start();
     if is_root {
         c.core.lits.extend_from_slice(XML_DECL);
     }
@@ -1690,33 +1902,31 @@ fn compile_xml_template(
     let program = match compiled {
         Ok(())
             if c.core.check_size().is_ok()
-                && each_slot_once(c.core.ops.iter().filter_map(XOp::slot).collect()) =>
+                && each_slot_once(&mut c.core.used, c.core.ops.iter().filter_map(XOp::slot)) =>
         {
-            c.core.shrink_to_fit();
-            let mut guarded_slots = Vec::new();
+            let root_name = c.core.root_name(tree.root_element());
+            let guarded = &mut c.core.slots.guarded;
             for (at, op) in c.core.ops.iter().enumerate() {
                 if let XOp::Depends { len, .. } | XOp::LeftOut { len, .. } = op {
                     let skipped = &c.core.ops[at + 1..][..*len as usize];
-                    guarded_slots.extend(skipped.iter().filter_map(XOp::slot));
+                    guarded.extend(skipped.iter().filter_map(XOp::slot).map(|slot| (slot, 0)));
                 }
             }
-            guarded_slots.sort_unstable();
-            guarded_slots.dedup();
-            guarded_slots.shrink_to_fit();
+            guarded.sort_unstable();
+            guarded.dedup();
+            // Programs live as long as their chunk or the parse: no spare capacity.
             Some(XmlProgram {
-                lits: c.core.lits,
-                ops: c.core.ops,
-                deps: c.core.deps,
+                lits: c.core.lits.to_vec(),
+                ops: c.core.ops.to_vec(),
                 indent_on: c.indent_on,
-                elem_slots: c.core.elem_slots,
-                expand_slots: c.core.expand_slots,
-                guarded_slots,
-                root_name: tree.root_element().name.as_str().as_bytes().to_vec(),
+                slots: c.core.slots.to_table(),
+                root_name,
                 system_fields: settings.get_mta().and_then(|_| SystemFields::of(tree)),
             })
         }
         _ => None,
     };
+    c.core.end();
     *budget = budget.saturating_sub(program.as_ref().map_or(written, XmlProgram::size));
     program
 }
@@ -1726,11 +1936,14 @@ fn compile_xml_template(
 /// several places at every level of nesting renders a number of times exponential in the
 /// record's size. Templates that use a value twice (none in the samples) render through the
 /// tree walkers, which share the value's elements and check the output's size as they go.
-fn each_slot_once(mut slots: Vec<u16>) -> bool {
-    let uses = slots.len();
-    slots.sort_unstable();
-    slots.dedup();
-    slots.len() == uses
+///
+/// `used` is an empty buffer for the `slots`.
+fn each_slot_once(used: &mut Vec<u16>, slots: impl Iterator<Item = u16>) -> bool {
+    used.extend(slots);
+    let uses = used.len();
+    used.sort_unstable();
+    used.dedup();
+    used.len() == uses
 }
 
 /// `render_fragment_xml` behind one pointer, keeping the executor's call at six arguments.
@@ -1890,9 +2103,9 @@ impl<'t, 'a> XmlCompiler<'t, 'a> {
                     write_indent(lits, indent_on, indent);
                     write_close_tag(lits, name, indent_on);
                 });
-                self.core.elem_slots.push((ph.id, indent + INDENT_WIDTH));
+                self.core.slots.elems.push((ph.id, indent + INDENT_WIDTH));
                 if expand {
-                    self.core.expand_slots.push(ph.id);
+                    self.core.slots.expand.push((ph.id, 0));
                 }
                 self.core.ops.push(XOp::Body {
                     slot: ph.id,
@@ -1998,7 +2211,7 @@ impl<'t, 'a> XmlCompiler<'t, 'a> {
             let ind = self
                 .core
                 .side_range(|lits| write_indent(lits, indent_on, indent));
-            self.core.elem_slots.push((ph.id, indent));
+            self.core.slots.elems.push((ph.id, indent));
             self.core.ops.push(XOp::ChildSlot {
                 slot: ph.id,
                 optional: ph.optional,
@@ -2468,7 +2681,7 @@ struct Preflight<'a> {
     text: TextCache<'a>,
 }
 
-/// The `elem_slots` index of the one place a nonempty BinXML value renders as
+/// The `SlotTable::elems` index of the one place a nonempty BinXML value renders as
 /// an element (`each_slot_once`). The event payload is usually the last
 /// child, so search from that end. Bail for a stream the program never
 /// renders, which must still be read, and for one that may build nothing,
@@ -2709,7 +2922,7 @@ impl<'a> Preflight<'a> {
         } else {
             (self.slots.len() as u32, 0)
         };
-        // The `elem_slots` entries that render nonempty BinXML values, in
+        // The `SlotTable::elems` entries that render nonempty BinXML values, in
         // program order. Empty until one is found; most records have one.
         let mut elements = usize::MAX..0;
         for (i, &[len_lo, len_hi, ty, _]) in descriptors.iter().enumerate().skip(first) {
@@ -2755,7 +2968,7 @@ impl<'a> Preflight<'a> {
                 TyClass::StrArray => {
                     // Admitted only on slots the program compiled as
                     // expandable; everything else keeps the slow lane.
-                    if len % 2 != 0 || !progs.programs[prog].expand_slots().contains(&(i as u16)) {
+                    if len % 2 != 0 || !progs.programs[prog].slots().expands(i as u16) {
                         return Err(PreflightBail);
                     }
 
@@ -2783,7 +2996,7 @@ impl<'a> Preflight<'a> {
                 }
                 TyClass::BinXml if len > 0 => {
                     let index =
-                        element_index(&data[off..end], i, progs.programs[prog].elem_slots())?;
+                        element_index(&data[off..end], i, progs.programs[prog].slots().elems())?;
                     elements.start = elements.start.min(index);
                     elements.end = elements.end.max(index + 1);
                 }
@@ -2810,7 +3023,7 @@ impl<'a> Preflight<'a> {
         // Resolve nested instances for slots this program renders as elements.
         // Recursive scans may append programs; keep indices, not a borrow of the cache.
         for element in elements {
-            let (slot_id, child_indent) = progs.programs[prog].elem_slots()[element];
+            let (slot_id, child_indent) = progs.programs[prog].slots().elems()[element];
             if u32::from(slot_id) >= slot_range.1 - slot_range.0 {
                 continue; // out-of-range -> Skip at exec
             }
@@ -2827,7 +3040,7 @@ impl<'a> Preflight<'a> {
                 // record with a stream that can't be read fails.
                 if cache.is_some()
                     && P::ALLOW_GENERIC_FRAGS
-                    && !progs.programs[prog].may_skip(slot_id)
+                    && !progs.programs[prog].slots().guards(slot_id)
                 {
                     continue;
                 }
@@ -2855,7 +3068,7 @@ impl<'a> Preflight<'a> {
         }
 
         // Per-slot constraints (kept rare; violations route to the fallback).
-        for &c in progs.programs[prog].constraints() {
+        for c in progs.programs[prog].constraints() {
             if u32::from(c.slot()) >= slot_range.1 - slot_range.0 {
                 continue; // out-of-range resolves to Skip everywhere
             }
@@ -2930,7 +3143,7 @@ fn get_or_compile<'a, P: StoredProgram>(
             .ok()
             .and_then(|(tree, has_literal_array)| {
                 P::compile(
-                    &tree,
+                    tree,
                     has_literal_array,
                     base_indent,
                     is_root,
@@ -3225,7 +3438,7 @@ fn exec<'a, V: ValueSource<'a>>(
                 empty,
                 open,
             } => {
-                if deps.of(&prog.deps).iter().all(|&slot| null(slot)) {
+                if (deps.of(prog.slots.deps()).iter()).all(|&(slot, _)| null(slot)) {
                     empty.write(lits, out);
                     skip(&mut ops, *len);
                 } else {
@@ -3382,7 +3595,7 @@ fn render_element_slot<'a, V: ValueSource<'a>>(
 // ---------------------------------------------------------------------------
 
 /// One attribute member inside a `JOp::Elem` `#attributes` object.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 enum JAttrPart {
     /// Pre-rendered `"name":value` member; always emitted.
     Literal(LitRange),
@@ -3391,7 +3604,7 @@ enum JAttrPart {
     Placeholder { key: LitRange, slot: u16 },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 enum JOp {
     /// Emit `lits[range]`.
     Lit(LitRange),
@@ -3425,7 +3638,8 @@ enum JOp {
     /// attributes' member when it has one, then the value's unless only the
     /// attributes have something to write.
     Elem {
-        attrs: Box<[JAttrPart]>,
+        /// A range of the program's `parts`.
+        attrs: LitRange,
         content: Option<u16>,
         /// In separate mode the member's key without its closing quote (see
         /// `write_member_stem`). Empty otherwise, for the `#attributes` form.
@@ -3436,36 +3650,36 @@ enum JOp {
     /// nothing when empty. Pre-flight guarantees elem-or-empty.
     SlotChild {
         slot: u16,
-        /// `(name bytes in lits, static emission count)` of preceding static
-        /// members, for `_N` suffix seeding.
-        static_names: Box<[(LitRange, u32)]>,
+        /// The names of the preceding static members in `lits`, each after its length
+        /// in four bytes. Each is there once, so a nested root that has one of them is numbered
+        /// `_1`.
+        static_names: LitRange,
         /// Whether any object member unconditionally precedes this op.
         lead_comma: bool,
     },
 }
 
 impl JOp {
-    /// The slots `ops` render, each as often as they use it.
-    fn slots(ops: &[JOp]) -> Vec<u16> {
-        let mut slots = Vec::new();
-        for op in ops {
-            match op {
-                JOp::Lit(_) | JOp::Depends { .. } | JOp::LeftOut { .. } | JOp::Comma => {}
-                JOp::LeafVal { slot, .. } | JOp::SlotChild { slot, .. } => slots.push(*slot),
-                JOp::Elem { attrs, content, .. } => {
-                    slots.extend(attrs.iter().filter_map(|part| match part {
-                        JAttrPart::Placeholder { slot, .. } => Some(*slot),
-                        JAttrPart::Literal(_) => None,
-                    }));
-                    slots.extend(*content);
-                }
-            }
-        }
-        slots
+    /// The slots this op renders, each as often as it uses it. `parts` are the program's.
+    fn slots(&self, parts: &[JAttrPart]) -> impl Iterator<Item = u16> {
+        let (attrs, slot) = match self {
+            JOp::Lit(_) | JOp::Depends { .. } | JOp::LeftOut { .. } | JOp::Comma => (None, None),
+            JOp::LeafVal { slot, .. } | JOp::SlotChild { slot, .. } => (None, Some(*slot)),
+            JOp::Elem { attrs, content, .. } => (Some(attrs.of(parts)), *content),
+        };
+        let attrs = attrs.into_iter().flatten().filter_map(|part| match part {
+            JAttrPart::Placeholder { slot, .. } => Some(*slot),
+            JAttrPart::Literal(_) => None,
+        });
+        attrs.chain(slot)
     }
 }
 
 impl CompiledOp for JOp {
+    fn buffers() -> &'static LocalKey<Cell<Buffers<Self>>> {
+        &JSON_BUFFERS
+    }
+
     fn lit(r: LitRange) -> Self {
         JOp::Lit(r)
     }
@@ -3505,15 +3719,13 @@ pub(crate) struct JsonProgram {
     clone_cost: usize,
     lits: Vec<u8>,
     ops: Vec<JOp>,
-    /// The values that `JOp::LeftOut` ops test.
-    deps: Vec<u16>,
-    elem_slots: Vec<(u16, u16)>,
-    constraints: Vec<SlotConstraint>,
-    /// Slots whose `LeafVal` sits at a positional-`Data` aggregation site
+    /// The attributes of `JOp::Elem` ops.
+    parts: Vec<JAttrPart>,
+    /// It expands the slots whose `LeafVal` sits at a positional-`Data` aggregation site
     /// (string arrays allowed: they render as a JSON array `#text`).
-    expand_slots: Vec<u16>,
-    /// Raw root element name bytes (member key for nested-instance values).
-    root_name: Vec<u8>,
+    slots: SlotTable,
+    /// Raw root element name bytes in `lits` (member key for nested-instance values).
+    root_name: LitRange,
     system_fields: Option<SystemFields>,
 }
 
@@ -3522,17 +3734,16 @@ impl TemplateProgram for JsonProgram {
     fn separate_attributes(&self) -> bool {
         self.clone_cost != 0
     }
-    fn elem_slots(&self) -> &[(u16, u16)] {
-        &self.elem_slots
+    #[inline(always)]
+    fn slots(&self) -> &SlotTable {
+        &self.slots
     }
-    fn constraints(&self) -> &[SlotConstraint] {
-        &self.constraints
-    }
-    fn expand_slots(&self) -> &[u16] {
-        &self.expand_slots
+    #[inline(always)]
+    fn constraints(&self) -> impl Iterator<Item = SlotConstraint> {
+        self.slots.constraints()
     }
     fn root_name(&self) -> &[u8] {
-        &self.root_name
+        self.root_name.of(&self.lits)
     }
     fn system_fields(&self) -> Option<&SystemFields> {
         self.system_fields.as_ref()
@@ -3551,11 +3762,8 @@ impl TemplateProgram for JsonProgram {
         std::mem::size_of::<Self>()
             + heap_size(&self.lits)
             + heap_size(&self.ops)
-            + heap_size(&self.deps)
-            + heap_size(&self.elem_slots)
-            + heap_size(&self.constraints)
-            + heap_size(&self.expand_slots)
-            + heap_size(&self.root_name)
+            + heap_size(&self.parts)
+            + self.slots.heap_size()
             + (self.system_fields.as_ref()).map_or(0, SystemFields::heap_size)
     }
     fn exec<'a, V: ValueSource<'a>>(
@@ -3604,7 +3812,6 @@ struct Members {
 struct JsonCompiler<'t, 'a> {
     tree: Option<&'t IrTree<'a>>,
     core: CompilerCore<JOp>,
-    constraints: Vec<SlotConstraint>,
     /// Emit attribute objects as siblings of the corresponding member.
     separate: bool,
     /// Whether to number the `Data` names that repeat in a container, and put runs of one in an
@@ -3629,7 +3836,6 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         JsonCompiler {
             tree,
             core: CompilerCore::new(lits, budget, shared),
-            constraints: Vec::new(),
             separate,
             data_names: tree.is_some_and(|tree| tree.arena().repeated_names()),
             depth: 0,
@@ -3658,14 +3864,14 @@ fn compile_json_template(
     let root_container = is_data_container_name(root.name.as_str());
     let mut c = JsonCompiler::new(
         Some(tree),
-        Vec::with_capacity(512),
+        Vec::new(),
         separate,
         Budget::program(),
         tree.arena().bump(),
     );
+    c.core.start();
     // Template stats aren't at hand, and compiling happens once.
     c.data_names = true;
-    c.core.ops.reserve(32);
     let compiled = (|| {
         if is_root {
             c.core.lits.push(b'{');
@@ -3674,8 +3880,8 @@ fn compile_json_template(
         c.compile_element_value(tree.root(), root_container)?;
         // A dependency must never skip the nested instance whose nodes we
         // charge. Permit just one direct child of the outer root.
-        if separate && !c.core.elem_slots.is_empty() {
-            let &[(slot, _)] = c.core.elem_slots.as_slice() else {
+        if separate && !c.core.slots.elems.is_empty() {
+            let &[(slot, _)] = c.core.slots.elems.as_slice() else {
                 return Err(Bail);
             };
             if !is_root
@@ -3692,26 +3898,31 @@ fn compile_json_template(
     debug_assert!(compiled.is_err() || c.keys.all_closed());
     let written = c.core.lits.len() + std::mem::size_of_val(c.core.ops.as_slice());
     let program = match compiled {
-        Ok(()) if c.core.check_size().is_ok() && each_slot_once(JOp::slots(&c.core.ops)) => {
+        Ok(())
+            if c.core.check_size().is_ok()
+                && each_slot_once(
+                    &mut c.core.used,
+                    c.core.ops.iter().flat_map(|op| op.slots(&c.core.parts)),
+                ) =>
+        {
             if is_root {
                 c.core.lits.push(b'}');
             }
-            c.core.shrink_to_fit();
-            c.constraints.shrink_to_fit();
+            let root_name = c.core.root_name(root);
+            // As `compile_xml_template`: no spare capacity.
             Some(JsonProgram {
                 clone_cost,
-                lits: c.core.lits,
-                ops: c.core.ops,
-                deps: c.core.deps,
-                elem_slots: c.core.elem_slots,
-                constraints: c.constraints,
-                expand_slots: c.core.expand_slots,
-                root_name: root.name.as_str().as_bytes().to_vec(),
+                lits: c.core.lits.to_vec(),
+                ops: c.core.ops.to_vec(),
+                parts: c.core.parts.to_vec(),
+                slots: c.core.slots.to_table(),
+                root_name,
                 system_fields: settings.get_mta().and_then(|_| SystemFields::of(tree)),
             })
         }
         _ => None,
     };
+    c.core.end();
     *budget = budget.saturating_sub(program.as_ref().map_or(written, JsonProgram::size));
     program
 }
@@ -3899,11 +4110,15 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
     /// `JOp::SlotChild` (see `separate_clone_cost`).
     fn leaf_slot(&mut self, slot: u16, expandable: bool) {
         if !self.separate {
-            self.core.elem_slots.push((slot, 0));
+            self.core.slots.elems.push((slot, 0));
             if expandable {
-                self.core.expand_slots.push(slot);
+                self.core.slots.expand.push((slot, 0));
             }
         }
+    }
+
+    fn constrain(&mut self, constraint: SlotConstraint) {
+        self.core.slots.constraints.push(constraint.entry());
     }
 
     /// `JOp::Elem` for `<Tag attr=%a ...>%c?</Tag>` shapes.
@@ -3917,7 +4132,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         content: Option<u16>,
         separate_suffix: Option<u32>,
     ) -> std::result::Result<(), Bail> {
-        let mut parts: Vec<JAttrPart> = Vec::with_capacity(element.attrs.len());
+        let attrs_start = self.core.parts.len() as u32;
         self.core.flush_lit_run();
         for attr in &element.attrs {
             self.core.check_size().map_err(|_| Bail)?;
@@ -3943,7 +4158,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
                         self.core.lits.push(b'"');
                     }
                     let lit_member = self.core.take_lit_run();
-                    parts.push(JAttrPart::Literal(lit_member));
+                    self.core.parts.push(JAttrPart::Literal(lit_member));
                 }
                 1 if attr.value.len() == 1 => {
                     let Node::Placeholder(ph) = &attr.value[0] else {
@@ -3951,14 +4166,16 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
                     };
                     let name = attr.name.as_str().as_bytes();
                     let key = self.core.side_range(|lits| write_json_key(lits, name, 0));
-                    self.constraints.push(SlotConstraint::ForbidElem(ph.id));
-                    parts.push(JAttrPart::Placeholder { key, slot: ph.id });
+                    self.constrain(SlotConstraint::ForbidElem(ph.id));
+                    self.core
+                        .parts
+                        .push(JAttrPart::Placeholder { key, slot: ph.id });
                 }
                 _ => return Err(Bail),
             }
         }
         if let Some(slot) = content {
-            self.constraints.push(SlotConstraint::ForbidElem(slot));
+            self.constrain(SlotConstraint::ForbidElem(slot));
         }
         let key = match separate_suffix {
             None => LitRange(0, 0),
@@ -3967,7 +4184,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
             }),
         };
         self.core.ops.push(JOp::Elem {
-            attrs: parts.into_boxed_slice(),
+            attrs: LitRange(attrs_start, self.core.parts.len() as u32),
             content,
             key,
         });
@@ -4173,18 +4390,17 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
                     }
                     // Dynamic member: nested-instance value (or absent).
                     self.core.flush_lit_run();
-                    let name_ranges: Vec<(LitRange, u32)> = static_names
-                        .iter()
-                        .map(|(n, c)| {
-                            let r = self.core.side_range(|lits| lits.extend_from_slice(n));
-                            (r, c)
-                        })
-                        .collect();
-                    self.constraints.push(SlotConstraint::ElemOrEmpty(ph.id));
-                    self.core.elem_slots.push((ph.id, 0));
+                    let static_names = self.core.side_range(|lits| {
+                        for (name, _) in static_names.iter() {
+                            lits.extend((name.len() as u32).to_le_bytes());
+                            lits.extend_from_slice(name);
+                        }
+                    });
+                    self.constrain(SlotConstraint::ElemOrEmpty(ph.id));
+                    self.core.slots.elems.push((ph.id, 0));
                     self.core.ops.push(JOp::SlotChild {
                         slot: ph.id,
-                        static_names: name_ranges.into_boxed_slice(),
+                        static_names,
                         lead_comma: members.certain,
                     });
                     seen_slot_child = true;
@@ -4649,7 +4865,7 @@ impl<'a> DecodedValues<'_, 'a> {
             chunk,
             (input.offset, indent, root),
             progs,
-            TemplateSource::Validated(&input.template, input.stats.has_literal_array),
+            TemplateSource::Validated(input.template, input.stats.has_literal_array),
         )?;
         if (input.has_templates || input.has_fragments)
             && progs.programs[prog].separate_attributes()
@@ -4658,7 +4874,7 @@ impl<'a> DecodedValues<'_, 'a> {
             // renders no fragment. So a separate-attributes program takes only the nested
             // instance it renders, for its charge to be what building would charge.
             let rendered =
-                (progs.programs[prog].elem_slots().first()).map(|&(id, _)| usize::from(id));
+                (progs.programs[prog].slots().elems().first()).map(|&(id, _)| usize::from(id));
             if input.values.iter().enumerate().any(|(i, v)| match v {
                 ValidatedValue::Scalar(_) => false,
                 ValidatedValue::Template(_) => Some(i) != rendered,
@@ -4675,17 +4891,17 @@ impl<'a> DecodedValues<'_, 'a> {
                     match value {
                         StringArrayType(items)
                             if !items.is_empty()
-                                && u16::try_from(i).ok().is_some_and(|i| {
-                                    progs.programs[prog].expand_slots().contains(&i)
-                                }) => {}
+                                && u16::try_from(i)
+                                    .ok()
+                                    .is_some_and(|i| progs.programs[prog].slots().expands(i)) => {}
                         _ => return None,
                     }
                 }
             }
         }
         if input.has_templates || input.has_fragments {
-            for item in 0..progs.programs[prog].elem_slots().len() {
-                let (id, child_indent) = progs.programs[prog].elem_slots()[item];
+            for item in 0..progs.programs[prog].slots().elems().len() {
+                let (id, child_indent) = progs.programs[prog].slots().elems()[item];
                 match input.values.get(usize::from(id)) {
                     Some(ValidatedValue::Template(id)) => {
                         let child =
@@ -4697,7 +4913,7 @@ impl<'a> DecodedValues<'_, 'a> {
                 }
             }
         }
-        for &constraint in progs.programs[prog].constraints() {
+        for constraint in progs.programs[prog].constraints() {
             if let Some(slot) = input.values.get(usize::from(constraint.slot()))
                 && constraint.violated(self.element(slot), || self.empty(slot))
             {
@@ -4809,7 +5025,7 @@ fn exec_json<'a, V: ValueSource<'a>>(
                 empty,
                 open,
             } => {
-                if deps.of(&prog.deps).iter().all(|&slot| null(slot)) {
+                if (deps.of(prog.slots.deps()).iter()).all(|&(slot, _)| null(slot)) {
                     empty.write(lits, out);
                     skip(&mut ops, *len);
                 } else {
@@ -4868,7 +5084,7 @@ fn exec_json<'a, V: ValueSource<'a>>(
                             };
                             out.push(b'{');
                             out.push(b'"');
-                            out.extend_from_slice(&progs.programs[inst.prog].root_name);
+                            out.extend_from_slice(progs.programs[inst.prog].root_name());
                             out.extend_from_slice(b"\":");
                             exec_json(inst, progs, pf, vr, out)?;
                             out.push(b'}');
@@ -4887,7 +5103,7 @@ fn exec_json<'a, V: ValueSource<'a>>(
                 // then the value as `"#text":…` or `"K":…`, which is `null` when neither has one.
                 let separate = key.0 != key.1;
                 let mut wrote = false;
-                for part in attrs.iter() {
+                for part in attrs.of(&prog.parts) {
                     let (member, value) = match *part {
                         JAttrPart::Literal(member) => (member, None),
                         JAttrPart::Placeholder { key, slot } => {
@@ -4948,21 +5164,23 @@ fn exec_json<'a, V: ValueSource<'a>>(
                 let Some(inst) = pf.nested(s) else {
                     return Err(unresolved_nested_json());
                 };
-                let name = progs.programs[inst.prog].root_name.as_slice();
+                let name = progs.programs[inst.prog].root_name();
                 // `_N` suffix: static members first, then prior dynamics.
-                let mut count: u32 = 0;
-                for (r, c) in static_names.iter() {
-                    if &lits[r.0 as usize..r.1 as usize] == name {
-                        count = *c;
-                        break;
-                    }
+                let mut names = static_names.of(lits);
+                let mut named = false;
+                while let Some((len, rest)) = names.split_first_chunk::<4>()
+                    && let Some((n, rest)) =
+                        rest.split_at_checked(u32::from_le_bytes(*len) as usize)
+                {
+                    named |= n == name;
+                    names = rest;
                 }
                 // Prior dynamic same-name members would need scratch state; the
                 // compiler admits at most one SlotChild per object.
                 if *lead_comma {
                     out.push(b',');
                 }
-                write_json_key(out, name, count);
+                write_json_key(out, name, u32::from(named));
                 exec_json(inst, progs, pf, vr, out)?;
             }
         }
@@ -5733,7 +5951,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::ir::Name;
+    use crate::model::ir::{IrVec, Name};
 
     /// The open objects share one list of names, and each numbers only its own, also past the
     /// names the list holds for one.
@@ -5851,9 +6069,7 @@ mod tests {
         let kept = size_of::<XmlProgram>()
             + size_of_val(xml.lits.as_slice())
             + size_of_val(xml.ops.as_slice())
-            + size_of_val(xml.elem_slots.as_slice())
-            + size_of_val(xml.expand_slots.as_slice())
-            + xml.root_name.len();
+            + size_of_val(xml.slots.entries.as_slice());
         assert_eq!((xml.size(), budget), (kept, MAX_CHUNK_PROGRAMS - kept));
 
         let mut budget = MAX_CHUNK_PROGRAMS;
@@ -5861,11 +6077,74 @@ mod tests {
         let kept = size_of::<JsonProgram>()
             + size_of_val(json.lits.as_slice())
             + size_of_val(json.ops.as_slice())
-            + size_of_val(json.elem_slots.as_slice())
-            + size_of_val(json.constraints.as_slice())
-            + size_of_val(json.expand_slots.as_slice())
-            + json.root_name.len();
+            + size_of_val(json.parts.as_slice())
+            + size_of_val(json.slots.entries.as_slice());
         assert_eq!((json.size(), budget), (kept, MAX_CHUNK_PROGRAMS - kept));
+    }
+
+    /// Programs compile in buffers that the thread keeps: nothing of one program, or of a
+    /// template that doesn't compile, gets into the next, and a large one's memory is freed.
+    #[test]
+    fn a_program_is_the_same_whatever_compiled_before_it() {
+        /// The bytes that the thread keeps for the literals of the next program.
+        fn kept_lits<Op: CompiledOp>() -> usize {
+            Op::buffers().with(|kept| {
+                let buffers = kept.take();
+                let size = heap_size(&buffers.lits);
+                kept.set(buffers);
+                size
+            })
+        }
+
+        let bump = Bump::new();
+        // `<Parent a="%1"><Static/>%0…</Parent>`, with a name of `name_len` bytes.
+        let tree = |name_len: usize, holes: u16| {
+            let name = bump.alloc_str(&"N".repeat(name_len));
+            let mut arena = IrArena::new_in(&bump);
+            let static_child = arena.new_node(Element::new_in(Name::new("Static"), &bump));
+            let mut leaf = Element::new_in(Name::new(name), &bump);
+            let mut value = IrVec::new_in(&bump);
+            value.push(binxml_placeholder(100));
+            leaf.attrs.push(Attr {
+                name: Name::new("a"),
+                value,
+            });
+            leaf.push_child(binxml_placeholder(101));
+            let leaf = arena.new_node(leaf);
+            let mut root = Element::new_in(Name::new("Parent"), &bump);
+            root.push_child(Node::Element(static_child));
+            root.push_child(Node::Element(leaf));
+            for id in 0..holes {
+                root.push_child(binxml_placeholder(id));
+            }
+            let root = arena.new_node(root);
+            IrTree::new(arena, root)
+        };
+        let settings = ParserSettings::default();
+        let compile = |tree: &IrTree<'_>| {
+            let mut budget = MAX_CHUNK_PROGRAMS;
+            let xml = compile_xml_template(tree, false, 0, true, &settings, &mut budget)
+                .map(|p| format!("{:?}{:?}{:?}{:?}", p.lits, p.ops, p.slots, p.root_name()));
+            let json = compile_json_template(tree, false, true, &settings, &mut budget).map(|p| {
+                let slots = format!("{:?}{:?}", p.slots, p.root_name());
+                format!("{:?}{:?}{:?}{slots}", p.lits, p.ops, p.parts)
+            });
+            (xml, json, budget)
+        };
+
+        let small = tree(4, 1);
+        let first = compile(&small);
+        assert!(first.0.is_some() && first.1.is_some());
+        // The thread keeps what they compiled in for the next.
+        assert!(kept_lits::<XOp>() > 0);
+        assert!(kept_lits::<JOp>() > 0);
+        // Too large to compile, and a shape that JSON gives up on part way through.
+        assert!(compile(&tree(MAX_PROGRAM_SIZE, 1)).0.is_none());
+        assert!(compile(&tree(4, 2)).1.is_none());
+        assert!(compile(&tree(MAX_KEPT_BUFFER, 1)).1.is_some());
+        assert!(kept_lits::<XOp>() <= MAX_KEPT_BUFFER);
+        assert!(kept_lits::<JOp>() <= MAX_KEPT_BUFFER);
+        assert_eq!(compile(&small), first);
     }
 
     /// The store counts an entry once, with its key and value, and stops taking entries when
@@ -5899,12 +6178,8 @@ mod tests {
             ansi_codec: encoding_rs::WINDOWS_1252,
             bump: &bump,
         };
-        let mut refs = NameRefs {
-            body: 0..body.len(),
-            inside: false,
-            outside: Vec::new(),
-        };
-        assert!(walk_tokens(src, 0, body.len(), true, &mut refs).is_err());
+        let mut walk = NameWalk(Vec::new());
+        assert!(walk_tokens(src, 0, body.len(), true, &mut walk).is_err());
     }
 
     /// Name offsets are absolute, so the same body bytes at another offset
@@ -5920,7 +6195,7 @@ mod tests {
         let refs = |inside| NameRefs {
             body: start..start + 16,
             inside,
-            outside: vec![30],
+            outside: [30].into(),
         };
         let at_100 = refs(false).key(&data, 100, &hasher);
         assert!(matches!(at_100, Some((_, None))));
