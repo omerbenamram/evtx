@@ -276,7 +276,7 @@ fn it_stops_quietly_when_the_reader_closes_the_pipe() {
 }
 
 /// `evtx_dump` enlarges the pipe that it writes to, and does not shrink a larger one.
-#[cfg(all(target_os = "linux", feature = "evtx_dump"))]
+#[cfg(target_os = "linux")]
 #[test]
 fn it_enlarges_the_pipe_it_writes_to() {
     use rustix::pipe::{fcntl_getpipe_size, fcntl_setpipe_size};
