@@ -69,9 +69,15 @@ llvm-profdata merge -o /tmp/pgo-data/merged.profdata /tmp/pgo-data
 
 # LLVM says nothing about a function that the profile does not name, unless it is asked to warn.
 # It also warns about a function whose body differs from the one that was profiled. Cargo shows
-# these warnings for this package only, not for its dependencies. On Linux x86-64 a profile that
-# matches gave none, and one from a build with other features 3,041. A count of 0 is trusted: if
-# a new toolchain words the warnings differently, a profile that does not match looks fine here.
+# these warnings for the packages of this repository only, not for the other dependencies.
+#
+# A profile from a build with other features gave 3,041 warnings on Linux x86-64: one for each
+# function. A profile that matches gave none there, and 130 on macOS on Apple silicon, where the
+# profile does not name every function. Most of the 130 are functions that `evtx_dump` never
+# calls, such as `EvtxRecord::into_xml`. A few are functions that it does call, such as
+# `Preflight::scan_instance`, and why the profile lacks those is not known. The limit below sits
+# between a profile that matches and one that does not. A count of 0 is trusted: if a new
+# toolchain words the warnings differently, a profile that does not match looks fine here.
 echo "Building binary with profile data"
 build "-Cprofile-use=/tmp/pgo-data/merged.profdata -Cllvm-args=-pgo-warn-missing-function" \
     2>&1 | tee /tmp/pgo-data/build.log
@@ -81,7 +87,7 @@ case "$unmatched" in
 '' | *[!0-9]*) unmatched=unknown ;;
 esac
 echo "Functions that the profile does not match: $unmatched"
-if [ "$unmatched" = unknown ] || [ "$unmatched" -gt 100 ]; then
+if [ "$unmatched" = unknown ] || [ "$unmatched" -gt 1000 ]; then
     echo "The profile does not match this build, so the binary is not optimized with it." >&2
     # The release publishes the binary all the same. CI sets this, and fails.
     if [ -n "$REQUIRE_PROFILE_MATCH" ]; then
