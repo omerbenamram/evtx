@@ -4,6 +4,7 @@
 #![total]
 #![targets("x86_64-linux")]
 
+pub mod batch;
 pub mod build;
 pub mod bytes;
 pub mod chunk;
@@ -11,6 +12,7 @@ pub mod fill;
 pub mod float;
 pub mod json;
 pub mod keys;
+pub mod log;
 pub mod name;
 pub mod object;
 pub mod room;

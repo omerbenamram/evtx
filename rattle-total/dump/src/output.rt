@@ -1,0 +1,77 @@
+//! Writing the records, and what went wrong.
+
+use std::io;
+
+use evtx::batch::Job;
+use evtx::text;
+
+pub const OUTPUT: u32 = 1;
+const MESSAGES: u32 = 2;
+
+/// The number of the error for a pipe that nobody reads from.
+pub const BROKEN_PIPE: u16 = 32;
+
+/// Writes all the bytes, or gives an error's number. A write may take only some of them.
+#[unconfined]
+pub fn put_all(file: u32, bytes: &[u8]) -> Result<(), u16> {
+    let mut waiting = bytes;
+    while !waiting.is_empty() {
+        match io::write(file, waiting) {
+            Ok(count) => waiting = &waiting[count..],
+            Err(error) => return Err(error.0),
+        }
+    }
+    Ok(())
+}
+
+/// Nothing can be done where even a message can't be written.
+#[unconfined]
+pub fn report(message: &str) {
+    let _ = put_all(MESSAGES, message.as_bytes());
+}
+
+/// How many records and chunks couldn't be read.
+#[derive(Drop)]
+pub struct Missing {
+    pub records: usize,
+    pub chunks: usize,
+}
+
+impl Missing {
+    /// Reports the errors of a chunk, and takes them away.
+    #[unconfined]
+    pub fn report(&mut self, job: &mut Job) {
+        job.errors.reverse();
+        while let Some(error) = job.errors.pop() {
+            if job.header.is_some() {
+                self.records = self.records.saturating_add(1);
+            } else {
+                self.chunks = self.chunks.saturating_add(1);
+            }
+            let mut message = String::from("Error: chunk ");
+            text::decimal(&mut message, job.number as u64);
+            message.push_str(", at ");
+            text::hexadecimal(&mut message, error.at as u64);
+            message.push_str(": ");
+            message.push_str(error.what);
+            message.push('\n');
+            error.expected();
+            report(&message);
+        }
+    }
+
+    /// The exit status, after all the chunks.
+    #[unconfined]
+    pub fn status(&self) -> u8 {
+        if self.records == 0 && self.chunks == 0 {
+            return 0;
+        }
+        let mut message = String::from("Error: could not read ");
+        text::decimal(&mut message, self.records as u64);
+        message.push_str(" records and ");
+        text::decimal(&mut message, self.chunks as u64);
+        message.push_str(" chunks\n");
+        report(&message);
+        3
+    }
+}

@@ -439,7 +439,11 @@ impl Item<'_> {
     fn write(&self, out: &mut String, mode: Mode) {
         match self {
             Item::Text(bytes) => text::utf16(out, bytes, mode),
-            Item::Ansi(bytes) => text::ansi(out, bytes, mode),
+            Item::Ansi(bytes) => {
+                // `evtx_dump` writes the escapes of these in lowercase.
+                let mode = if mode == Mode::Json { Mode::JsonLower } else { mode };
+                text::ansi(out, bytes, mode);
+            }
             Item::Fixed(value) => value.write(out),
             Item::Sid(sid) => write_sid(out, sid),
         }

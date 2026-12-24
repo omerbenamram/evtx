@@ -1,0 +1,22 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+_DEPS = [
+    "//evtx_total/evtx",
+    "@rattle//library/std",
+]
+
+rattle_binary(
+    name = "dump",
+    o3 = True,
+    whole_program = True,
+    deps = _DEPS,
+)
+
+# The same program without its own proof, which is quicker to build.
+rattle_binary(
+    name = "dump_unproved",
+    o3 = True,
+    proved = False,
+    whole_program = True,
+    deps = _DEPS,
+)

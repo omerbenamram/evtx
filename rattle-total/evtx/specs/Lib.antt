@@ -15,3 +15,4 @@ pub from Tree use *
 pub from Value use *
 pub use Rattle.core.specs.Numbers.Decimal as decimal
 pub use Rattle.core.specs.Text.Utf8 as utf8
+pub from Rattle.std.specs use MayLock

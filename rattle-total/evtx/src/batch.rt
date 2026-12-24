@@ -1,0 +1,105 @@
+//! Rendering several chunks at once.
+//!
+//! The threads share one lock, which has a level. So the proof shows that no thread waits forever:
+//! each takes the lock with none held, and gives it back.
+
+use std::sync::{Leveled, Mutex};
+use std::thread;
+
+use crate::bytes::Error;
+use crate::chunk::{self, CHUNK, Format, Header};
+
+/// A thread's stack, which is as large as Linux makes the first thread's.
+const STACK: usize = 8 << 20;
+
+/// A chunk, and what it was rendered as.
+pub struct Job {
+    /// The chunk's number in the file.
+    pub number: usize,
+    pub data: Vec<u8>,
+    /// None for a chunk that can't be read, whose error is in `errors` then.
+    pub header: Option<Header>,
+    pub out: String,
+    pub errors: Vec<Error>,
+}
+
+impl Job {
+    pub fn new() -> Job {
+        Job {
+            number: 0,
+            data: Vec::with_capacity(CHUNK),
+            header: None,
+            out: String::new(),
+            errors: Vec::new(),
+        }
+    }
+
+    /// Uses the job up, with the errors that nobody reported.
+    pub fn end(self) {
+        let Job { number: _, data: _, header: _, out: _, errors } = self;
+        let mut errors = errors;
+        while let Some(error) = errors.pop() {
+            error.expected();
+        }
+        errors.destroy_empty();
+    }
+
+    fn render(&mut self, format: Format) {
+        self.out.clear();
+        if let Some(header) = &self.header {
+            chunk::write(self.data.as_slice(), header, format, &mut self.out, &mut self.errors);
+        }
+    }
+}
+
+/// The jobs that no thread has taken yet.
+#[derive(Drop)]
+struct Queue<'a> {
+    jobs: &'a mut [Job],
+}
+
+fn work(queue: &Mutex<Queue<'_>, Leveled>, format: Format, count: usize)
+    total_if { specs.MayLock queue.now this-call.lock_limit }
+{
+    for _ in 0..count {
+        let mut guard = queue.lock();
+        let jobs = std::mem::take(&mut guard.jobs);
+        let Some((job, rest)) = jobs.split_first_mut() else {
+            guard.unlock();
+            return;
+        };
+        guard.jobs = rest;
+        guard.unlock();
+        job.render(format);
+    }
+}
+
+fn share(queue: &Mutex<Queue<'_>, Leveled>, format: Format, count: usize, threads: usize)
+    total_if { 2 < this-call.lock_limit × specs.MayLock queue.now (this-call.lock_limit - 1) }
+{
+    if threads <= 1 {
+        return work(queue, format, count);
+    }
+    let others = threads - 1;
+    let ((), ()) = thread::join_with_stack(
+        STACK,
+        || total_if { specs.MayLock queue.now this-call.lock_limit } { work(queue, format, count) },
+        || total_if { 2 < this-call.lock_limit × specs.MayLock queue.now (this-call.lock_limit - 1) }
+        { share(queue, format, count, others) },
+    );
+}
+
+/// Renders the jobs on so many threads, this one among them.
+pub fn render(jobs: &mut [Job], format: Format, threads: usize)
+    total_if { 2 < this-call.lock_limit }
+{
+    let count = jobs.len();
+    if threads <= 1 || count <= 1 {
+        for job in jobs.iter_mut() {
+            job.render(format);
+        }
+        return;
+    }
+    let queue = Mutex::with_level(Queue { jobs });
+    share(&queue, format, count, threads.min(count));
+}

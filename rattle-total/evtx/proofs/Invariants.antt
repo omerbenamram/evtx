@@ -9,6 +9,7 @@ from native.List use length
 from std.Bool use cond
 from std.List use ◌++◌
 from std.Path use ◌≡◌
+from std.Option use some
 
 abbrev pub text-utf16 {𝓁} : text-utf16-given {𝓁, _}
 text-utf16 = record {
@@ -198,4 +199,24 @@ abbrev pub chunk-write {𝓁} : given.chunk-write-given {𝓁, _}
 chunk-write = record {
   loop-at = λ now. Unit {0};
   loop-at-measure = λ now. now.live_end - now.at;
+}
+
+-- ---- Threads
+
+abbrev pub batch-impl-Job-end {𝓁} : given.batch-impl-Job-end-given {𝓁, _}
+batch-impl-Job-end = record {
+  loop-errors = λ _. Unit {0};
+  loop-errors-measure = λ now. length now.errors;
+}
+
+abbrev pub batch-share-size {𝓁} : given.batch-share-size-type {𝓁}
+batch-share-size queue format count threads = threads * 2 + 1
+
+abbrev pub batch-share-closure-2-FnOnce-call_once-size {𝓁} : given.batch-share-closure-2-FnOnce-call_once-size-type {𝓁}
+batch-share-closure-2-FnOnce-call_once-size _ self _ = self.others.now * 2 + 2
+
+abbrev pub batch-render {𝓁} : given.batch-render-given {𝓁, _}
+batch-render = record {
+  loop-job = λ _. Unit {0};
+  with_level-queue-ghosts = λ _. record { level = some 0 };
 }

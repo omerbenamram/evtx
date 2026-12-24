@@ -1,0 +1,45 @@
+//! The header of a log file.
+
+use crate::bytes::{Res, fail, u16_at, u32_at};
+
+pub const FILE_HEADER: usize = 4096;
+
+/// What the rest of the file is read by.
+#[derive(Clone, Copy)]
+pub struct FileHeader {
+    /// Where the first chunk should be.
+    pub first: u16,
+    /// The checksum in the header, and the one that its bytes have, if they should be the same and
+    /// aren't.
+    pub wrong_checksum: Option<(u32, u32)>,
+}
+
+impl FileHeader {
+    pub fn read(header: &[u8]) -> Res<FileHeader> {
+        if header.len() < FILE_HEADER {
+            return fail("the file ends in its header", header.len());
+        }
+        if !header.starts_with(b"ElfFile\0") {
+            return fail("this is not an EVTX file", 0);
+        }
+        let stored = u32_at(header, 124).unwrap_or(0);
+        let computed = crc32(&header[..120]);
+        let has_none = u32_at(header, 120).unwrap_or(0) & 4 != 0;
+        Ok(FileHeader {
+            first: u16_at(header, 40).unwrap_or(0),
+            wrong_checksum: if has_none || stored == computed { None } else { Some((stored, computed)) },
+        })
+    }
+}
+
+/// CRC-32 (IEEE) of `data`, a bit at a time: only the file header's 120 bytes need it.
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for &byte in data {
+        crc = crc ^ byte as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 { crc >> 1 ^ 0xedb8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}

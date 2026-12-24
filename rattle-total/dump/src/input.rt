@@ -1,0 +1,165 @@
+//! Reading a log's chunks in the order of their records.
+
+use std::os::linux;
+
+use evtx::batch::Job;
+use evtx::chunk::{CHUNK, CHUNK_HEADER, Header};
+use evtx::log::{FILE_HEADER, FileHeader};
+use evtx::text;
+
+use crate::output::report;
+
+const CURRENT_DIRECTORY: u32 = 0xffff_ff9c;
+/// `O_RDONLY`, with `O_CLOEXEC` and `O_NOCTTY`.
+const READ_ONLY: u32 = 0x8_0100;
+const FROM_END: u32 = 2;
+
+/// A read failed.
+#[derive(Clone, Copy)]
+pub struct Unreadable;
+
+/// Fills as much of `buffer` as the file has at `offset`, and says how much that is.
+#[unconfined]
+fn read_at(file: u32, offset: usize, buffer: &mut [u8]) -> Result<usize, Unreadable> {
+    let mut len = 0;
+    while len < buffer.len() {
+        let count = linux::pread64(file, &mut buffer[len..], offset.saturating_add(len));
+        if count < 0 {
+            return Err(Unreadable);
+        }
+        if count == 0 {
+            break;
+        }
+        len += count as usize;
+    }
+    Ok(len)
+}
+
+fn chunk_offset(number: usize) -> usize {
+    number.saturating_mul(CHUNK).saturating_add(FILE_HEADER)
+}
+
+/// A log's chunks, from the one with the oldest records on. The first ones come last.
+#[derive(Drop)]
+pub struct Input {
+    file: u32,
+    /// How many whole chunks there are.
+    count: usize,
+    oldest: usize,
+    /// The number of the next chunk.
+    number: usize,
+    has_wrapped: bool,
+}
+
+impl Input {
+    /// Opens the file, or reports why it can't.
+    #[unconfined]
+    pub fn open(path: &[u8]) -> Option<Input> {
+        let file = linux::openat(CURRENT_DIRECTORY, path, READ_ONLY, 0);
+        if file < 0 {
+            report("Error: the file can't be opened\n");
+            return None;
+        }
+        let file = file as u32;
+        let mut buffer = [0; FILE_HEADER];
+        let Ok(len) = read_at(file, 0, &mut buffer) else {
+            report("Error: the file can't be read\n");
+            return None;
+        };
+        let header = match FileHeader::read(&buffer[..len]) {
+            Ok(header) => header,
+            Err(error) => {
+                let mut message = String::from("Error: ");
+                message.push_str(error.what);
+                message.push('\n');
+                error.expected();
+                report(&message);
+                return None;
+            }
+        };
+        if let Some((stored, computed)) = header.wrong_checksum {
+            let mut message = String::from("warning: the file header's CRC32 is invalid (stored ");
+            text::hexadecimal(&mut message, stored as u64);
+            message.push_str(", computed ");
+            text::hexadecimal(&mut message, computed as u64);
+            message.push_str("); reading the file anyway\n");
+            report(&message);
+        }
+        let len = linux::lseek(file, 0, FROM_END);
+        if len < header.first as isize {
+            report("Error: the file ends before its first chunk\n");
+            return None;
+        }
+        let count = (len as usize - header.first as usize) / CHUNK;
+        let Ok(oldest) = oldest_chunk(file, count) else {
+            report("Error: the file can't be read\n");
+            return None;
+        };
+        Some(Input { file, count, oldest, number: oldest, has_wrapped: false })
+    }
+
+    /// Reads the next chunk that has been used into `job`, if there is one.
+    #[unconfined]
+    pub fn next_chunk(&mut self, job: &mut Job) -> Result<bool, Unreadable> {
+        loop {
+            if self.has_wrapped && self.number >= self.oldest {
+                return Ok(false);
+            }
+            let number = self.number;
+            job.data.resize(CHUNK, 0);
+            let len = read_at(self.file, chunk_offset(number), &mut job.data)?;
+            job.data.truncate(len);
+            match Header::read(&job.data) {
+                Ok(header) => {
+                    job.header = Some(header);
+                    self.number += 1;
+                    job.number = number;
+                    return Ok(true);
+                }
+                Err(error) => {
+                    if number >= self.count {
+                        error.expected();
+                        // The end, or what is left of the oldest chunk's log before it.
+                        if self.has_wrapped {
+                            return Ok(false);
+                        }
+                        self.has_wrapped = true;
+                        self.number = 0;
+                        continue;
+                    }
+                    self.number += 1;
+                    if job.data.iter().any(|byte| *byte != 0) {
+                        job.errors.push(error);
+                        job.header = None;
+                        job.number = number;
+                        return Ok(true);
+                    }
+                    error.expected();
+                }
+            }
+        }
+    }
+}
+
+/// The number of the chunk with the oldest records, where Windows starts to read a log.
+#[unconfined]
+fn oldest_chunk(file: u32, count: usize) -> Result<usize, Unreadable> {
+    let mut header = [0; CHUNK_HEADER];
+    let mut oldest = 0;
+    let mut lowest = u64::MAX;
+    for number in 0..=count {
+        if read_at(file, chunk_offset(number), &mut header)? < CHUNK_HEADER {
+            break;
+        }
+        match Header::read(&header) {
+            Ok(header) => {
+                if header.has_ids() && header.first_id < lowest {
+                    lowest = header.first_id;
+                    oldest = number;
+                }
+            }
+            Err(error) => error.expected(),
+        }
+    }
+    Ok(oldest)
+}

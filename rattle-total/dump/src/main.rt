@@ -1,0 +1,95 @@
+//! `evtx_dump FILE [-o xml|jsonl] [-t THREADS]`: writes the records of a Windows event log.
+//!
+//! This part does all the input and output, on one thread. What it writes is made by functions
+//! that do none, because they are total.
+
+mod input;
+mod options;
+mod output;
+
+use std::env;
+use std::thread;
+
+use evtx::batch::{self, Job};
+use evtx::chunk::Format;
+use input::Input;
+use options::Options;
+use output::{Missing, put_all, report};
+
+const USAGE: &str = "usage: evtx_dump FILE [-o xml|jsonl] [-t THREADS]\n";
+
+/// More threads than this don't help.
+const MAX_THREADS: usize = 64;
+/// How many chunks each thread gets at a time.
+const CHUNKS: usize = 8;
+
+/// The exit statuses.
+const DONE: u8 = 0;
+const FAILED: u8 = 1;
+const MISUSED: u8 = 2;
+const INCOMPLETE: u8 = 3;
+
+#[unconfined]
+fn main() -> u8 {
+    let mut arguments = env::args();
+    let Some(options) = Options::read(&mut arguments) else {
+        report(USAGE);
+        return MISUSED;
+    };
+    let threads = match options.threads {
+        0 => thread::available_parallelism().map_or(1, |count| count.get()),
+        count => count,
+    };
+    let Some(input) = Input::open(&options.path) else { return FAILED };
+    dump(input, &options, threads.min(MAX_THREADS))
+}
+
+#[unconfined]
+fn dump(input: Input, options: &Options, threads: usize) -> u8 {
+    let mut jobs = Vec::new();
+    for _ in 0..if threads == 1 { 1 } else { threads * CHUNKS } {
+        jobs.push(Job::new());
+    }
+    let status = put_chunks(input, options.format, threads, &mut jobs);
+    while let Some(job) = jobs.pop() {
+        job.end();
+    }
+    jobs.destroy_empty();
+    status
+}
+
+/// Writes the chunks, as many at a time as there are `jobs`, and gives the exit status.
+#[unconfined]
+fn put_chunks(input: Input, format: Format, threads: usize, jobs: &mut Vec<Job>) -> u8 {
+    let mut input = input;
+    let mut missing = Missing { records: 0, chunks: 0 };
+    loop {
+        let mut count = 0;
+        while count < jobs.len() {
+            match input.next_chunk(&mut jobs[count]) {
+                Ok(true) => count += 1,
+                Ok(false) => break,
+                Err(_) => {
+                    report("Error: the file can't be read\n");
+                    return FAILED;
+                }
+            }
+        }
+        if count == 0 {
+            break;
+        }
+        batch::render(&mut jobs[..count], format, threads);
+        for job in &mut jobs[..count] {
+            missing.report(job);
+            if let Err(error) = put_all(output::OUTPUT, job.out.as_bytes()) {
+                // Whoever read the output has seen enough.
+                if error == output::BROKEN_PIPE {
+                    return DONE;
+                }
+                report("Error: the output can't be written\n");
+                return FAILED;
+            }
+        }
+    }
+    missing.status()
+}

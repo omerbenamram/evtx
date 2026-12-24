@@ -1,0 +1,69 @@
+//! The command line.
+
+use std::env::Args;
+
+use evtx::chunk::Format;
+
+#[derive(Drop)]
+pub struct Options {
+    /// With a zero at its end.
+    pub path: Vec<u8>,
+    pub format: Format,
+    /// 0 for as many as there are processors.
+    pub threads: usize,
+}
+
+impl Options {
+    pub fn read(arguments: &mut Args) -> Option<Options> {
+        let mut path = None;
+        let mut format = Format::Xml;
+        let mut threads = 0;
+        let _ = arguments.next_bytes();
+        while let Some(argument) = arguments.next_bytes() {
+            if argument == b"-o" {
+                let name = arguments.next_bytes()?;
+                if name == b"xml" {
+                    format = Format::Xml;
+                } else if name == b"jsonl" {
+                    format = Format::Jsonl;
+                } else {
+                    return None;
+                }
+            } else if argument == b"-t" {
+                threads = number(arguments.next_bytes()?)?;
+            } else if path.is_none() {
+                path = Some(to_path(argument)?);
+            } else {
+                return None;
+            }
+        }
+        Some(Options { path: path?, format, threads })
+    }
+}
+
+fn number(digits: &[u8]) -> Option<usize> {
+    if digits.is_empty() {
+        return None;
+    }
+    let mut number = 0usize;
+    for &digit in digits {
+        if digit < b'0' || digit > b'9' {
+            return None;
+        }
+        number = number.checked_mul(10)?.checked_add((digit - b'0') as usize)?;
+    }
+    Some(number)
+}
+
+/// Linux takes a path as a string that ends with its only zero.
+fn to_path(argument: &[u8]) -> Option<Vec<u8>> {
+    let mut path = Vec::with_capacity(argument.len().saturating_add(1));
+    for &byte in argument {
+        if byte == 0 {
+            return None;
+        }
+        path.push(byte);
+    }
+    path.push(0);
+    Some(path)
+}
