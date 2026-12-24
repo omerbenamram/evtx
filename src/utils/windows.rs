@@ -153,10 +153,10 @@ fn days_in_month(year: u16, month: u16) -> u16 {
 
 /// A date and time of day as rendered, with the 100 ns ticks of the second.
 ///
-/// Each field is within the digits that it is rendered with: `year` is below 10,000, `ticks`
-/// below 10,000,000, and each other field below 100. [`FileTime::fields`] and
-/// [`SysTime::fields`] make only such values, and the renderer relies on it: it writes the
-/// fields as three numbers, where a field with more digits would change the field before it.
+/// Each field is within the digits that it is rendered with (see
+/// [`within_digits`](Self::within_digits)). [`FileTime::fields`] and [`SysTime::fields`] make
+/// only such values, and the renderer relies on it: it writes the fields as three numbers, where
+/// a field with more digits would change the field before it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct DateTimeFields {
     pub(crate) year: u16,
@@ -166,6 +166,15 @@ pub(crate) struct DateTimeFields {
     pub(crate) minute: u8,
     pub(crate) second: u8,
     pub(crate) ticks: u32,
+}
+
+impl DateTimeFields {
+    /// Whether each field has no more digits than it is rendered with: four for the year, seven
+    /// for the ticks and two for each other field.
+    pub(crate) fn within_digits(&self) -> bool {
+        let two_digits = [self.month, self.day, self.hour, self.minute, self.second];
+        self.year < 10_000 && self.ticks < 10_000_000 && two_digits.iter().all(|&field| field < 100)
+    }
 }
 
 #[cfg(test)]
@@ -210,11 +219,13 @@ mod tests {
         }
     }
 
+    /// A SYSTEMTIME of these eight fields.
+    fn st(fields: [u16; 8]) -> SysTime {
+        SysTime::from_bytes(&fields.map(u16::to_le_bytes).concat().try_into().unwrap())
+    }
+
     #[test]
     fn systime_validity_follows_windows() {
-        let st = |f: [u16; 8]| {
-            SysTime::from_bytes(&f.map(u16::to_le_bytes).concat().try_into().unwrap())
-        };
         assert!(st([2019, 3, 5, 1, 12, 34, 56, 789]).is_valid());
         assert!(st([2020, 2, 0, 29, 0, 0, 0, 0]).is_valid());
         assert!(st([30827, 12, 0, 31, 23, 59, 59, 999]).is_valid());
@@ -239,35 +250,21 @@ mod tests {
 
     #[test]
     fn fields_stay_within_their_digits() {
-        let within = |fields: DateTimeFields, of: &dyn std::fmt::Debug| {
-            let DateTimeFields {
-                year,
-                month,
-                day,
-                hour,
-                minute,
-                second,
-                ticks,
-            } = fields;
-            assert!(year < 10_000 && month < 100 && day < 100, "{of:?}");
-            assert!(hour < 100 && minute < 100 && second < 100, "{of:?}");
-            assert!(ticks < 10_000_000, "{of:?}");
-        };
         // Years past 9999 too, and the values past `i64::MAX`.
         let step = u64::MAX / 100_003;
         let edges = [0, i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX];
         for ft in (0..=u64::MAX).step_by(step as usize).chain(edges) {
-            within(FileTime(ft).fields(), &ft);
+            let fields = FileTime(ft).fields();
+            assert!(fields.within_digits(), "{fields:?} of FILETIME {ft:#x}");
         }
-        for st in [
+        for fields in [
             [30827, 12, 0, 31, 23, 59, 59, 999],
             [10000, 1, 0, 1, 0, 0, 0, 0],
             [u16::MAX; 8],
             [0; 8],
         ] {
-            let bytes = st.map(u16::to_le_bytes);
-            let bytes: &[u8; 16] = bytes.as_flattened().try_into().unwrap();
-            within(SysTime::from_bytes(bytes).fields(), &st);
+            let fields = st(fields).fields();
+            assert!(fields.within_digits(), "{fields:?}");
         }
     }
 }

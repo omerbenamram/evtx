@@ -410,11 +410,9 @@ impl ValueRenderer {
 
     /// Seven fractional digits, the 100 ns that a FILETIME counts, as Windows renders them.
     fn write_datetime(&mut self, writer: &mut Vec<u8>, dt: DateTimeFields) {
-        // Each field is within its digits (see `DateTimeFields`), so the date, the time and the
-        // ticks are three numbers of at most eight digits, and no field carries into the next.
-        debug_assert!(dt.year < 10_000 && dt.month < 100 && dt.day < 100);
-        debug_assert!(dt.hour < 100 && dt.minute < 100 && dt.second < 100);
-        debug_assert!(dt.ticks < 10_000_000);
+        // Each field is within its digits, so the date, the time and the ticks are three numbers
+        // of at most eight digits, and no field carries into the next.
+        debug_assert!(dt.within_digits(), "{dt:?}");
         let digits = |value: u32| (eight_digits(u64::from(value)) | ZEROS).to_le_bytes();
         let date = u32::from(dt.year) * 10_000 + u32::from(dt.month) * 100 + u32::from(dt.day);
         let time = u32::from(dt.hour) * 10_000 + u32::from(dt.minute) * 100 + u32::from(dt.second);
@@ -721,20 +719,14 @@ mod tests {
 
     #[test]
     fn the_digit_count_is_right_at_each_edge() {
-        // For each highest bit: the first and the last number, and each power of ten between
-        // them with the number before it. `write_digits` never asks for the highest bits, which
-        // only numbers of nine and ten digits have.
-        for (bit, &entry) in DIGIT_COUNT.iter().enumerate() {
-            let (first, last) = (1_u64 << bit, (2_u64 << bit) - 1);
-            let powers = (1..10).map(|digits| 10_u64.pow(digits));
-            let powers = powers.filter(|power| (first + 1..=last).contains(power));
-            for value in [first, last]
-                .into_iter()
-                .chain(powers.flat_map(|p| [p - 1, p]))
-            {
-                let digits = (value + entry) >> 32;
-                assert_eq!(digits as usize, value.to_string().len(), "{value}");
-            }
+        // The first and the last number of each highest bit, and each power of ten with the
+        // number before it. `write_digits` never asks for the highest bits, which only numbers of
+        // nine and ten digits have.
+        let bits = (0..32).flat_map(|bit| [1_u64 << bit, (2_u64 << bit) - 1]);
+        let tens = (1..10).flat_map(|digits| [10_u64.pow(digits) - 1, 10_u64.pow(digits)]);
+        for value in bits.chain(tens) {
+            let digits = (value + DIGIT_COUNT[value.ilog2() as usize]) >> 32;
+            assert_eq!(digits as usize, value.to_string().len(), "{value}");
         }
     }
 
