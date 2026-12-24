@@ -50,7 +50,7 @@ struct EvtxDump {
     input: PathBuf,
     render: RenderOptions,
     /// Where the records go: stdout, until `open_output` has created the `-f` file.
-    output: Box<dyn Write>,
+    output: Box<dyn Write + Send>,
     /// The `-f` file, until it has been created.
     output_file: Option<PathBuf>,
     verbosity_level: Option<Level>,
@@ -217,16 +217,10 @@ impl EvtxDump {
                     self.input.display()
                 );
             }
-            let chunks = carved
-                .rendered_chunks(self.parser_settings.clone(), self.render)
-                .with_context(|| {
-                    format!(
-                        "Failed to read the chunks carved from {}",
-                        self.input.display()
-                    )
-                })?;
             self.open_output()?;
-            self.dump_chunks(chunks)?;
+            let (settings, render) = (self.parser_settings.clone(), self.render);
+            carved.try_for_each_rendered_chunk(settings, render, |chunk| self.dump_chunk(chunk))?;
+            self.flush_output()?;
             // describe_carve already reported records that were too large.
             let losses = carved.lone_record_losses();
             let left_out = losses.total() - losses.too_large;
@@ -278,9 +272,12 @@ impl EvtxDump {
 
     /// Create the `-f` output file. This comes after the input, the template cache and the
     /// `.MTA` file have been opened, so that a run that can't start leaves an existing file as
-    /// it was: creating it empties it.
+    /// it was: creating it empties it. Without `-f` the records go to standard output, and a
+    /// pipe there is enlarged on Linux.
     fn open_output(&mut self) -> Result<()> {
         let Some(path) = self.output_file.take() else {
+            #[cfg(target_os = "linux")]
+            enlarge_pipe(io::stdout());
             return Ok(());
         };
         let file = Self::create_output_file(&path).with_context(|| {
@@ -293,7 +290,7 @@ impl EvtxDump {
         Ok(())
     }
 
-    fn dump<T: Read + Seek>(&mut self, parser: EvtxParser<T>) -> Result<()> {
+    fn dump(&mut self, parser: EvtxParser<File>) -> Result<()> {
         self.open_output()?;
         let mut parser = parser.with_configuration(self.parser_settings.clone());
         let header = parser.header();
@@ -305,16 +302,13 @@ impl EvtxDump {
             );
         }
 
-        self.dump_chunks(parser.rendered_chunks(self.render))
+        parser.try_for_each_rendered_chunk(self.render, |chunk| self.dump_chunk(chunk))?;
+        self.flush_output()
     }
 
-    fn dump_chunks(&mut self, chunks: impl Iterator<Item = RenderedChunk>) -> Result<()> {
-        for chunk in chunks {
-            self.dump_chunk(chunk)?;
-        }
-        // Dropping the buffer flushes it too, but ignores a failed write.
-        self.output.flush()?;
-        Ok(())
+    /// Write what is still buffered. Dropping the buffer does that too, but ignores a failed write.
+    fn flush_output(&mut self) -> Result<()> {
+        Ok(self.output.flush()?)
     }
 
     /// Refuse an output file that this run can't or mustn't write, without touching it.
@@ -368,7 +362,7 @@ impl EvtxDump {
 
     /// Write one rendered chunk: a single `write_all` on the common path, or a
     /// per-record walk when filtering/numbering/error handling requires it.
-    fn dump_chunk(&mut self, chunk: RenderedChunk) -> Result<()> {
+    fn dump_chunk(&mut self, chunk: &mut RenderedChunk) -> Result<()> {
         let plain = self.ranges.is_none();
         let has_errors = chunk
             .items
@@ -381,7 +375,7 @@ impl EvtxDump {
         }
 
         let mut start = 0usize;
-        for item in chunk.items {
+        for item in chunk.items.drain(..) {
             match item {
                 RenderedChunkItem::Record {
                     event_record_id,
@@ -426,6 +420,21 @@ impl EvtxDump {
         }
 
         Ok(())
+    }
+}
+
+/// If `output` is a pipe, makes it hold more than a rendered chunk, which can be about 160 KiB.
+/// Linux gives a pipe 64 KiB, so each chunk would block until the reader has taken most of it,
+/// and both programs would sleep and wake several times for each chunk.
+#[cfg(target_os = "linux")]
+fn enlarge_pipe(output: impl std::os::fd::AsFd) {
+    use rustix::pipe::{fcntl_getpipe_size, fcntl_setpipe_size};
+
+    const SIZE: usize = 256 * 1024;
+    // Neither call works on a file or a terminal, and the user's limit on pipes can refuse
+    // the second. The output is the same without it, only slower.
+    if fcntl_getpipe_size(&output).is_ok_and(|size| size < SIZE) {
+        let _ = fcntl_setpipe_size(&output, SIZE);
     }
 }
 
@@ -764,7 +773,7 @@ fn test_parse_ansi_codec() {
 }
 
 /// Sets up glibc's allocator for the way `evtx_dump` uses it: several threads, each with blocks
-/// that live as long as the program, and an output buffer for each chunk.
+/// that live as long as the program, and large output buffers.
 ///
 /// - `M_TOP_PAD` gives each thread's heap almost 2 MiB of room at the start, and grows the main
 ///   heap by as much at a time. On its own, glibc grows a heap by what the next allocation needs,
@@ -774,9 +783,9 @@ fn test_parse_ansi_codec() {
 /// - `M_MMAP_THRESHOLD` and `M_TRIM_THRESHOLD` keep a block under 4 MiB in a heap, and up to
 ///   8 MiB of freed memory with it. glibc learns both values from the blocks that a program
 ///   frees, but it stops when the program sets any parameter. With the values it starts from, it
-///   maps and unmaps each buffer of 128 KiB or more that finds no room in a heap. On four cores
-///   that doubled the time of a dump whose heaps had outgrown their room. A block of 4 MiB or
-///   more is still mapped, so a vector that grows to hundreds of megabytes leaves no holes.
+///   maps and unmaps each block of 128 KiB or more that finds no room in a heap, and those calls
+///   hold up the other threads too. A block of 4 MiB or more is still mapped, so a vector that
+///   grows to hundreds of megabytes leaves no holes.
 ///
 /// A heap that outgrows its first room grows in small steps again. A build with `fast-alloc`
 /// allocates with jemalloc, so it is left alone. So is 32-bit glibc, where a heap is at most
@@ -861,7 +870,7 @@ fn parser_args() -> [Arg; 5] {
             .long("threads")
             .default_value("0")
             .value_parser(clap::value_parser!(u32))
-            .help("Use 0 for automatic parallelism or 1 for serial parsing. Higher values control how many chunks the parser queues on the shared pool."),
+            .help("Use 0 for automatic parallelism or 1 for serial parsing. A higher value is the most threads that a dump uses, up to one per core. A rebuild has the same pool of threads whatever the value, and queues up to twice that many chunks for it."),
         Arg::new("validate-checksums")
             .long("validate-checksums")
             .action(ArgAction::SetTrue)

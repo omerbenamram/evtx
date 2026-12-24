@@ -670,23 +670,27 @@ impl<R: Read + Seek> CarvedEvtx<R> {
         self.lone.planning_losses()
     }
 
-    /// Renders the records of each chunk of the virtual file into one buffer for each chunk,
-    /// in the order in which the parser reads the chunks, as `EvtxParser::chunks_json_bytes`
-    /// does for a file. A lone record that was left out of its chunk yields no error: it is
+    /// Renders the records of each chunk of the virtual file and calls `f` with them, as
+    /// [`EvtxParser::try_for_each_rendered_chunk`](crate::EvtxParser::try_for_each_rendered_chunk)
+    /// does for a file: the result is only that of `f`, and what fails to parse reaches `f` among
+    /// the items of its chunk. A lone record that was left out of its chunk yields no error: it is
     /// counted in [`lone_record_losses`](Self::lone_record_losses). `evtx_dump --carve` prints
     /// this; it is not part of the supported API.
     #[doc(hidden)]
-    pub fn rendered_chunks(
+    pub fn try_for_each_rendered_chunk<E: Send>(
         &mut self,
         settings: crate::ParserSettings,
         options: crate::RenderOptions,
-    ) -> crate::err::Result<impl Iterator<Item = crate::RenderedChunk> + '_> {
-        self.seek(SeekFrom::Start(0))?;
-        let oldest = crate::EvtxParser::from_read_seek(&mut *self)?.oldest_chunk() as usize;
+        f: impl FnMut(&mut crate::RenderedChunk) -> Result<(), E> + Send,
+    ) -> Result<(), E>
+    where
+        R: Send,
+    {
         let validate = settings.validate_checksums;
         let count = self.chunk_count();
+        let oldest = crate::evtx_parser::oldest_chunk(&mut *self, count as u64) as usize;
         let mut order = (oldest..count).chain(0..oldest);
-        let chunks = move |buffer: &mut Vec<u8>| {
+        let chunks = |buffer: &mut Vec<u8>| {
             loop {
                 let n = order.next()?;
                 let number = n as u64;
@@ -701,16 +705,18 @@ impl<R: Read + Seek> CarvedEvtx<R> {
                 }
             }
         };
-        Ok(crate::evtx_parser::rendered_chunks_over(
+        crate::evtx_parser::try_for_each_rendered(
             Arc::new(settings),
             chunks,
+            count as u64,
             options,
             |rendered, left_out: LeftOutRecords| {
                 rendered.items.retain(|item| {
                     !matches!(item, crate::RenderedChunkItem::Failed(err) if left_out.explains(err))
                 });
             },
-        ))
+            f,
+        )
     }
 
     /// Compressed chunk `index`, of which the bytes up to `end` are read: decoded from the
