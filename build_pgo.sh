@@ -71,13 +71,14 @@ llvm-profdata merge -o /tmp/pgo-data/merged.profdata /tmp/pgo-data
 # It also warns about a function whose body differs from the one that was profiled. Cargo shows
 # these warnings for the packages of this repository only, not for the other dependencies.
 #
-# A profile from a build with other features gave 3,041 warnings on Linux x86-64: one for each
-# function. A profile that matches gave none there, and 130 on macOS on Apple silicon, where the
-# profile does not name every function. Most of the 130 are functions that `evtx_dump` never
-# calls, such as `EvtxRecord::into_xml`. A few are functions that it does call, such as
-# `Preflight::scan_instance`, and why the profile lacks those is not known. The limit below sits
-# between a profile that matches and one that does not. A count of 0 is trusted: if a new
-# toolchain words the warnings differently, a profile that does not match looks fine here.
+# A profile from a build with other features gave 3,041 warnings on Linux x86-64 and 3,072 on
+# macOS on Apple silicon: one for each function. A profile that matches gave none on Linux and
+# 130 on macOS. Those 130 are functions that `evtx_dump` never runs, such as
+# `EvtxRecord::into_xml`, and the copies of generic functions that `evtx` compiles for itself:
+# the copies that run are compiled into `evtx_dump`. The profile from macOS has no entry for a
+# function that never runs, and the one from Linux has an entry with a count of zero. The limit
+# below sits between a profile that matches and one that does not. A count of 0 is trusted: if a
+# new toolchain words the warnings differently, a profile that does not match looks fine here.
 echo "Building binary with profile data"
 build "-Cprofile-use=/tmp/pgo-data/merged.profdata -Cllvm-args=-pgo-warn-missing-function" \
     2>&1 | tee /tmp/pgo-data/build.log
