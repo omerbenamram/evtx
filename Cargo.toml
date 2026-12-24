@@ -64,11 +64,15 @@ tikv-jemallocator = { version = "0.6.0", optional = true }
 [target.'cfg(target_env = "msvc")'.dependencies]
 rpmalloc = { version = "0.2.2", optional = true }
 
+# `evtx_dump` calls `mallopt` to set up glibc's allocator.
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = { version = "0.2", optional = true }
+
 
 [features]
 default = ["multithreading", "evtx_dump"]
 fast-alloc = ["tikv-jemallocator", "rpmalloc"]
-evtx_dump = ["clap", "dialoguer", "indoc", "anyhow", "glob", "dep:rustix", "wevt_templates"]
+evtx_dump = ["clap", "dialoguer", "indoc", "anyhow", "glob", "dep:rustix", "wevt_templates", "dep:libc"]
 # Preserve the names of the formerly optional dependencies.
 same-file = []
 simplelog = []
