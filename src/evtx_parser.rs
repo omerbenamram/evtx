@@ -940,7 +940,7 @@ fn rayon_pool_started() -> bool {
     *STARTED.get_or_init(|| {
         // On a target without threads, the pool that Rayon starts by itself runs on the
         // current thread. A pool that is started here has no such way out.
-        if cfg!(target_family = "wasm") {
+        if cfg!(target_arch = "wasm32") {
             return true;
         }
         let Err(err) = rayon::ThreadPoolBuilder::new().build_global() else {

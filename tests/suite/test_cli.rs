@@ -452,37 +452,32 @@ fn the_number_of_threads_changes_nothing_in_the_output() {
 #[cfg(target_os = "linux")]
 #[test]
 fn it_goes_on_when_the_system_refuses_its_threads() {
+    let sample = regular_sample();
+    let sample = sample.to_str().unwrap();
     // No thread can start with a stack that is larger than the address space.
     let stacks = [1u64 << 60, 2 << 20];
-    let evtx_dump = |stack: u64, args: &[&str]| {
-        let mut command = Command::new(assert_cmd::cargo_bin!("evtx_dump"));
-        command.args(args).arg(regular_sample());
-        command.env("RUST_MIN_STACK", stack.to_string());
-        command
-    };
-    let stdout = |command: &mut Command| {
-        let output = command.output().unwrap();
-        assert!(output.status.success(), "{command:?} {output:?}");
+    let run = |stack: u64, args: &[&str]| {
+        let output = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+            .args(args)
+            .env("RUST_MIN_STACK", stack.to_string())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?} {output:?}");
         output.stdout
     };
-    for args in [&["-o", "jsonl"][..], &["--carve"]] {
-        let [refused, given] = stacks.map(|stack| stdout(&mut evtx_dump(stack, args)));
+    for args in [&["-o", "jsonl", sample][..], &["--carve", sample]] {
+        let [refused, given] = stacks.map(|stack| run(stack, args));
         assert!(!refused.is_empty() && refused == given, "{args:?}");
     }
     for source in ["--from-log", "--from-raw"] {
         let [refused, given] = stacks.map(|stack| {
             let dir = tempdir().unwrap();
-            let mut rebuild = evtx_dump(stack, &["rebuild", source]);
-            stdout(rebuild.arg("-o").arg(dir.path()));
-            let mut files: Vec<_> = std::fs::read_dir(dir.path())
+            let out = dir.path().to_str().unwrap();
+            run(stack, &["rebuild", source, sample, "-o", out]);
+            let mut files: Vec<_> = std::fs::read_dir(out)
                 .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .map(|path| {
-                    (
-                        path.file_name().unwrap().to_owned(),
-                        std::fs::read(path).unwrap(),
-                    )
-                })
+                .map(|entry| entry.unwrap())
+                .map(|entry| (entry.file_name(), std::fs::read(entry.path()).unwrap()))
                 .collect();
             files.sort();
             files
