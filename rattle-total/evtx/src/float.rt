@@ -1,0 +1,89 @@
+//! Writing floats as the Rust parser does.
+
+/// Writes a finite float whose shortest decimal form, as `Display` writes it, is `shortest`.
+///
+/// It has an exponent when the power of ten of its first digit is below `-least` or above `most`,
+/// and it ends in `.0` when it is a whole number.
+fn finite(out: &mut String, shortest: &str, least: usize, most: usize)
+    requires { most < 100 }
+{
+    let (sign, digits) = match shortest.strip_prefix('-') {
+        Some(digits) => ("-", digits),
+        None => ("", shortest),
+    };
+    out.push_str(sign);
+    let (whole, fraction) = match digits.split_once('.') {
+        Some(parts) => parts,
+        None => (digits, ""),
+    };
+    if whole == "0" {
+        let Some(zeros) = fraction.bytes().position(|digit| digit != b'0') else {
+            out.push_str("0.0");
+            return;
+        };
+        let digits = fraction.trim_start_matches('0').trim_end_matches('0');
+        if zeros >= least {
+            scientific(out, digits, '-', zeros as u64 + 1);
+        } else {
+            out.push_str("0.");
+            put_zeros(out, zeros);
+            out.push_str(digits);
+        }
+        return;
+    }
+    let mut all = String::from(whole);
+    all.push_str(fraction);
+    let digits = all.as_str().trim_end_matches('0');
+    if whole.len() > most + 1 {
+        scientific(out, digits, '+', whole.len() as u64 - 1);
+    } else if digits.len() <= whole.len() {
+        out.push_str(digits);
+        put_zeros(out, whole.len() - digits.len());
+        out.push_str(".0");
+    } else {
+        for (i, digit) in digits.chars().enumerate() {
+            if i == whole.len() {
+                out.push('.');
+            }
+            out.push(digit);
+        }
+    }
+}
+
+fn put_zeros(out: &mut String, count: usize) {
+    for _ in 0..count {
+        out.push('0');
+    }
+}
+
+fn scientific(out: &mut String, digits: &str, sign: char, exponent: u64) {
+    for (i, digit) in digits.chars().enumerate() {
+        if i == 1 {
+            out.push('.');
+        }
+        out.push(digit);
+    }
+    out.push('e');
+    out.push(sign);
+    crate::text::decimal(out, exponent);
+}
+
+pub fn float32(out: &mut String, value: f32) {
+    if value.is_nan() {
+        out.push_str("NaN");
+    } else if value.is_infinite() {
+        out.push_str(if value.is_sign_negative() { "-inf" } else { "inf" });
+    } else {
+        finite(out, format!("{}", value).as_str(), 6, 12);
+    }
+}
+
+pub fn float64(out: &mut String, value: f64) {
+    if value.is_nan() {
+        out.push_str("NaN");
+    } else if value.is_infinite() {
+        out.push_str(if value.is_sign_negative() { "-inf" } else { "inf" });
+    } else {
+        finite(out, format!("{}", value).as_str(), 5, 15);
+    }
+}

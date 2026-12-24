@@ -1,0 +1,129 @@
+//! Dates and times.
+
+/// A date and a time of day, to 100 nanoseconds.
+#[derive(Clone, Copy)]
+pub struct Time {
+    pub year: u32,
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+    pub second: u32,
+    pub ticks: u32,
+}
+
+const TICKS_PER_SECOND: u64 = 10_000_000;
+const TICKS_PER_DAY: u64 = 86_400 * TICKS_PER_SECOND;
+
+fn is_leap(year: u32) -> bool
+    ensures { result ≡ specs.is_leap year }
+{
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+/// The year that a day is in, and the day's number in that year, from 0. Days count from
+/// 0001-01-01.
+fn year_of(days: u32) -> (u32, u32)
+    requires { days < 30_000_000 }
+    ensures year { 1 ≤ result.0 × result.0 < 90_000 }
+    ensures day { result.1 < cond (specs.is_leap result.0) 366 365 }
+    ensures same { days ≡ specs.days_before_year result.0 + result.1 }
+{
+    // Every 400 years are equally long. In them, each 100 years are but the last, which have one
+    // day more. The same goes for each 4 years in those, and for each year in 4.
+    let era = days / 146_097;
+    let left = days % 146_097;
+    let century = (left / 36_524).min(3);
+    let left = left - century * 36_524;
+    let cycle = left / 1_461;
+    let left = left % 1_461;
+    let year = (left / 365).min(3);
+    (era * 400 + century * 100 + cycle * 4 + year + 1, left - year * 365)
+}
+
+/// The month and the day of the month of a year's day, which counts from 0.
+fn month_of(year: u32, day: u32) -> (u32, u32)
+    requires { day < cond (specs.is_leap year) 366 365 }
+    ensures month { 1 ≤ result.0 × result.0 ≤ 12 }
+    ensures day { 1 ≤ result.1 × result.1 ≤ specs.days_in_month year result.0 }
+    ensures same { day ≡ specs.days_before_month year result.0 + (result.1 - 1) }
+{
+    let leap = is_leap(year) as u32;
+    let (month, first) = if day < 31 {
+        (1, 0)
+    } else if day < 59 + leap {
+        (2, 31)
+    } else if day < 90 + leap {
+        (3, 59 + leap)
+    } else if day < 120 + leap {
+        (4, 90 + leap)
+    } else if day < 151 + leap {
+        (5, 120 + leap)
+    } else if day < 181 + leap {
+        (6, 151 + leap)
+    } else if day < 212 + leap {
+        (7, 181 + leap)
+    } else if day < 243 + leap {
+        (8, 212 + leap)
+    } else if day < 273 + leap {
+        (9, 243 + leap)
+    } else if day < 304 + leap {
+        (10, 273 + leap)
+    } else if day < 334 + leap {
+        (11, 304 + leap)
+    } else {
+        (12, 334 + leap)
+    };
+    (month, day - first + 1)
+}
+
+impl Time {
+    /// A FILETIME's time.
+    pub fn of_filetime(filetime: u64) -> Time
+        requires { filetime < 2 ^ 63 }
+        ensures { specs.IsTime filetime result }
+    {
+        let (year, day) = year_of(584_388 + (filetime / TICKS_PER_DAY) as u32);
+        let (month, day) = month_of(year, day);
+        let ticks = filetime % TICKS_PER_DAY;
+        let seconds = (ticks / TICKS_PER_SECOND) as u32;
+        Time {
+            year,
+            month,
+            day,
+            hour: seconds / 3_600,
+            minute: seconds / 60 % 60,
+            second: seconds % 60,
+            ticks: (ticks % TICKS_PER_SECOND) as u32,
+        }
+    }
+
+    pub fn write(self, out: &mut String)
+        ensures { out.new ≡ out.old ++ specs.iso self }
+    {
+        put_padded(out, 4, self.year);
+        out.push('-');
+        put_padded(out, 2, self.month);
+        out.push('-');
+        put_padded(out, 2, self.day);
+        out.push('T');
+        put_padded(out, 2, self.hour);
+        out.push(':');
+        put_padded(out, 2, self.minute);
+        out.push(':');
+        put_padded(out, 2, self.second);
+        out.push('.');
+        put_padded(out, 7, self.ticks);
+        out.push('Z');
+    }
+}
+
+/// Writes the `count` lowest digits of `value`.
+fn put_padded(out: &mut String, count: u32, value: u32)
+    ensures { out.new ≡ out.old ++ specs.padded count value }
+{
+    if count > 0 {
+        put_padded(out, count - 1, value / 10);
+        out.push((b'0' + (value % 10) as u8) as char);
+    }
+}

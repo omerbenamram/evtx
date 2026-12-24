@@ -1,0 +1,32 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+use Rattle.evtx.crate.given as given
+from Rattle.evtx.crate.given use text-ansi-given, text-put_bytes-given, text-utf16-given
+from Rattle.evtx.specs use ansi, lower_digit, pairs, text, upper_digit
+from native.List use length
+from std.Bool use cond
+from std.List use ◌++◌
+from std.Path use ◌≡◌
+
+abbrev pub text-utf16 {𝓁} : text-utf16-given {𝓁, _}
+text-utf16 = record {
+  loop-rest = λ now. now.out.old ++ text now.mode now.rest.now ≡ now.args.out.old ++ text now.mode now.bytes.now;
+  loop-rest-measure = λ now. length now.rest;
+}
+
+abbrev pub text-put_bytes {𝓁} : text-put_bytes-given {𝓁, _}
+text-put_bytes = record {
+  loop-byte = λ now. now.out.old ++ pairs (cond now.upper upper_digit lower_digit) now.byte-iterator ≡ now.args.out.old ++ pairs (cond now.upper upper_digit lower_digit) now.bytes.now;
+}
+
+abbrev pub text-hex_digits-size {𝓁} : given.text-hex_digits-size-type {𝓁}
+text-hex_digits-size out value = value
+
+abbrev pub time-put_padded-size {𝓁} : given.time-put_padded-size-type {𝓁}
+time-put_padded-size out count value = count
+
+abbrev pub text-ansi {𝓁} : text-ansi-given {𝓁, _}
+text-ansi = record {
+  loop-byte = λ now. now.out.old ++ ansi now.mode now.byte-iterator ≡ now.args.out.old ++ ansi now.mode now.bytes.now;
+}

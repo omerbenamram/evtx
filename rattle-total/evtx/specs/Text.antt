@@ -1,0 +1,124 @@
+-- What text is written as: UTF-16 to UTF-8, with the escapes of JSON and XML.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.core.specs.Text.Utf16 use decode
+from Rattle.core.specs.Text.Utf8 use encode
+from Rattle.evtx.types use text-Mode
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, leb, ltb
+from native.List use get_or
+from std.Bool use cond, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- ---- What a mode writes for one character
+
+abbrev pub upper_digit : ℕ → ℕ
+upper_digit n = cond (ltb n 10) (48 + n) (55 + n)
+
+abbrev pub lower_digit : ℕ → ℕ
+lower_digit n = cond (ltb n 10) (48 + n) (87 + n)
+
+-- `\u00` and two digits
+abbrev pub control : (digit : ℕ → ℕ) → ℕ → List ℕ
+control digit c = [ 92, 117, 48, 48, digit (c / 16), digit (c % 16) ]
+
+abbrev pub in_json : (digit : ℕ → ℕ) → ℕ → List ℕ
+in_json digit c =
+    cond (eqb c 34) [ 92, 34 ] (
+      cond (eqb c 92) [ 92, 92 ] (
+        cond (eqb c 10) [ 92, 110 ] (
+          cond (eqb c 13) [ 92, 114 ] (
+            cond (eqb c 9) [ 92, 116 ] (
+              cond (eqb c 8) [ 92, 98 ] (
+                cond (eqb c 12) [ 92, 102 ] (
+                  cond (ltb c 32) (control digit c) (encode c))))))))
+
+-- XML 1.0 allows no other control characters, and neither U+FFFE nor U+FFFF. Each becomes `_`.
+abbrev pub is_forbidden : ℕ → std.Bool.Bool
+is_forbidden c = (ltb c 32 && std.Bool.not (eqb c 9 || eqb c 10 || eqb c 13)) || eqb c 0xfffe || eqb c 0xffff
+
+abbrev pub in_xml : ℕ → List ℕ
+in_xml c =
+    cond (eqb c 38) [ 38, 97, 109, 112, 59 ] (
+      cond (eqb c 60) [ 38, 108, 116, 59 ] (
+        cond (eqb c 62) [ 38, 103, 116, 59 ] (
+          cond (is_forbidden c) [ 95 ] (encode c))))
+
+abbrev pub in_attribute : ℕ → List ℕ
+in_attribute c =
+    cond (eqb c 34) [ 38, 113, 117, 111, 116, 59 ] (
+      cond (eqb c 39) [ 38, 97, 112, 111, 115, 59 ] (in_xml c))
+
+abbrev pub written : text-Mode → ℕ → List ℕ
+written text-Mode.Json = in_json upper_digit
+written text-Mode.JsonLower = in_json lower_digit
+written text-Mode.Text = in_xml
+written text-Mode.Attribute = in_attribute
+written text-Mode.Raw = encode
+
+-- ---- A whole text
+
+-- A text's bytes as 16-bit units, with the low byte first. An odd last byte is no unit.
+abbrev pub units : List ℕ → List ℕ
+units [] = []
+units (_ ∷ []) = []
+units (low ∷ high ∷ rest) = (low + high * 256) ∷ units rest
+
+abbrev pub until_nul : List ℕ → List ℕ
+until_nul [] = []
+until_nul (unit ∷ rest) = cond (eqb unit 0) [] (unit ∷ until_nul rest)
+
+-- What a surrogate with no partner is written as.
+abbrev pub lone : text-Mode → List ℕ
+lone text-Mode.Text = [ 95 ]
+lone text-Mode.Attribute = [ 95 ]
+lone mode = encode 0xfffd
+
+abbrev pub written_all : text-Mode → List (Result ℕ ℕ) → List ℕ
+written_all mode [] = []
+written_all mode (Ok c ∷ rest) = written mode c ++ written_all mode rest
+written_all mode (Err _ ∷ rest) = lone mode ++ written_all mode rest
+
+-- A UTF-16 string up to its first NUL, as UTF-8.
+abbrev pub text : text-Mode → List ℕ → List ℕ
+text mode bytes = written_all mode (decode (until_nul (units bytes)))
+
+-- ---- Numbers
+
+-- Each byte as two digits
+abbrev pub pairs : (digit : ℕ → ℕ) → List ℕ → List ℕ
+pairs digit [] = []
+pairs digit (byte ∷ rest) = digit (byte / 16) ∷ digit (byte % 16) ∷ pairs digit rest
+
+-- A hexadecimal number with no leading zeros. The fuel is more than its digits.
+abbrev pub hex_within : (fuel n : ℕ) → List ℕ
+hex_within zero n = [ lower_digit (n % 16) ]
+hex_within (suc fuel) n = cond (ltb n 16) [] (hex_within fuel (n / 16)) ++ [ lower_digit (n % 16) ]
+
+abbrev pub hexadecimal : ℕ → List ℕ
+hexadecimal n = 48 ∷ 120 ∷ hex_within 16 n
+
+-- The bytes of a GUID's three first numbers have the lowest one first.
+abbrev pub guid : List ℕ → List ℕ
+guid bytes =
+    let at = λ (i : ℕ). get_or bytes i 0 in
+    let hex = pairs lower_digit in
+    123 ∷ hex [ at 3, at 2, at 1, at 0 ] ++ 45 ∷ hex [ at 5, at 4 ] ++ 45 ∷ hex [ at 7, at 6 ]
+      ++ 45 ∷ hex [ at 8, at 9 ] ++ 45 ∷ hex [ at 10, at 11, at 12, at 13, at 14, at 15 ] ++ [ 125 ]
+
+-- ---- Windows-1252
+
+-- The characters of the bytes 0x80 to 0x9f, as the Encoding Standard has them.
+abbrev pub windows_1252 : List ℕ
+windows_1252 = [
+    0x20ac, 0x81, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039,
+    0x0152, 0x8d, 0x017d, 0x8f, 0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
+    0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0x9d, 0x017e, 0x0178 ]
+
+abbrev pub ansi_character : ℕ → ℕ
+ansi_character byte = cond (leb 0x80 byte && ltb byte 0xa0) (get_or windows_1252 (byte - 0x80) 0) byte
+
+-- The NULs aren't written.
+abbrev pub ansi : text-Mode → List ℕ → List ℕ
+ansi mode [] = []
+ansi mode (byte ∷ rest) = cond (eqb byte 0) [] (written mode (ansi_character byte)) ++ ansi mode rest

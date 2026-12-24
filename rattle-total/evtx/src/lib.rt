@@ -1,0 +1,10 @@
+//! The Windows event log format, read and written by functions that are proved to end and never to
+//! panic, whatever the file holds.
+
+#![total]
+#![targets("x86_64-linux")]
+
+pub mod bytes;
+pub mod float;
+pub mod text;
+pub mod time;

@@ -1,0 +1,269 @@
+//! Writing text: escaped UTF-16 and Windows-1252, numbers and times.
+
+/// What a piece of text is written into.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// A JSON string.
+    Json,
+    /// The same, with lowercase digits in its escapes.
+    JsonLower,
+    /// XML text.
+    Text,
+    /// A quoted XML attribute.
+    Attribute,
+    /// Text that is not escaped, such as a CDATA section's.
+    Raw,
+}
+
+/// A hexadecimal digit.
+#[inline(always)]
+fn digit(value: u32, upper: bool) -> char
+    requires { value < 16 }
+    ensures { result ≡ cond upper (specs.upper_digit value) (specs.lower_digit value) }
+{
+    let first = if value < 10 {
+        48
+    } else if upper {
+        55
+    } else {
+        87
+    };
+    (first + value as u8) as char
+}
+
+/// Writes a control character's escape.
+fn put_control(out: &mut String, code: u32, upper: bool)
+    requires { code < 32 }
+    ensures { out.new ≡ out.old ++ specs.control (cond upper specs.upper_digit specs.lower_digit) code }
+{
+    out.push_str("\\u00");
+    out.push(digit(code / 16, upper));
+    out.push(digit(code % 16, upper));
+}
+
+fn put_json(out: &mut String, c: char, upper: bool)
+    ensures { out.new ≡ out.old ++ specs.in_json (cond upper specs.upper_digit specs.lower_digit) c }
+{
+    match c {
+        '"' => out.push_str("\\\""),
+        '\\' => out.push_str("\\\\"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        '\x08' => out.push_str("\\b"),
+        '\x0c' => out.push_str("\\f"),
+        '\0'..='\x1f' => put_control(out, c as u32, upper),
+        _ => out.push(c),
+    }
+}
+
+fn put_xml(out: &mut String, c: char)
+    ensures { out.new ≡ out.old ++ specs.in_xml c }
+{
+    match c {
+        '&' => out.push_str("&amp;"),
+        '<' => out.push_str("&lt;"),
+        '>' => out.push_str("&gt;"),
+        '\t' | '\n' | '\r' => out.push(c),
+        '\0'..='\x1f' | '\u{fffe}' | '\u{ffff}' => out.push('_'),
+        _ => out.push(c),
+    }
+}
+
+fn put_attribute(out: &mut String, c: char)
+    ensures { out.new ≡ out.old ++ specs.in_attribute c }
+{
+    match c {
+        '"' => out.push_str("&quot;"),
+        '\'' => out.push_str("&apos;"),
+        _ => put_xml(out, c),
+    }
+}
+
+/// Writes one character.
+pub fn put(out: &mut String, c: char, mode: Mode)
+    ensures { out.new ≡ out.old ++ specs.written mode c }
+{
+    match mode {
+        Mode::Json => put_json(out, c, true),
+        Mode::JsonLower => put_json(out, c, false),
+        Mode::Text => put_xml(out, c),
+        Mode::Attribute => put_attribute(out, c),
+        Mode::Raw => out.push(c),
+    }
+}
+
+/// Writes what stands for a surrogate with no partner.
+#[cold]
+fn put_lone(out: &mut String, mode: Mode)
+    ensures { out.new ≡ out.old ++ specs.lone mode }
+{
+    match mode {
+        Mode::Text | Mode::Attribute => out.push('_'),
+        Mode::Json | Mode::JsonLower | Mode::Raw => out.push('\u{fffd}'),
+    }
+}
+
+/// Splits the first 16-bit unit from the text in `bytes`.
+#[inline(always)]
+fn split_unit(bytes: &[u8]) -> Option<(u16, &[u8])>
+    ensures {
+        elim result [
+        | Some it ↦ (specs.units bytes.now ≡ it.0 ∷ specs.units it.1.now) × (length it.1.now < length bytes.now)
+        | None ↦ specs.units bytes.now ≡ []
+        ]
+    }
+{
+    match bytes {
+        [low, high, rest @ ..] => Some((*low as u16 + *high as u16 * 256, rest)),
+        _ => None,
+    }
+}
+
+/// Writes the UTF-16 text in `bytes`, up to its first NUL.
+pub fn utf16(out: &mut String, bytes: &[u8], mode: Mode)
+    ensures { out.new ≡ out.old ++ specs.text mode bytes.now }
+{
+    let mut rest = bytes;
+    while let Some((unit, after)) = split_unit(rest) {
+        if unit == 0 {
+            return;
+        }
+        rest = after;
+        if unit < 0xd800 || unit > 0xdfff {
+            put(out, unit_char(unit), mode);
+            continue;
+        }
+        if unit < 0xdc00
+            && let Some((low, after)) = split_unit(rest)
+            && low >= 0xdc00
+            && low <= 0xdfff
+        {
+            put(out, pair_char(unit, low), mode);
+            rest = after;
+            continue;
+        }
+        put_lone(out, mode);
+    }
+}
+
+/// The character that is one unit.
+#[inline(always)]
+fn unit_char(unit: u16) -> char
+    requires { unit < 0xd800 ⊎ 0xe000 ≤ unit }
+    ensures { result ≡ unit }
+{
+    // SAFETY: the unit is no surrogate, and it is below 0x10000.
+    unsafe { char::from_u32_unchecked(unit as u32) }
+}
+
+/// The character that is two surrogates.
+#[inline(always)]
+fn pair_char(high: u16, low: u16) -> char
+    requires { (0xd800 ≤ high × high < 0xdc00) × (0xdc00 ≤ low × low < 0xe000) }
+    ensures { result ≡ 0x1_0000 + (high - 0xd800) * 0x400 + (low - 0xdc00) }
+{
+    let code = 0x10000 + (high as u32 - 0xd800) * 0x400 + (low as u32 - 0xdc00);
+    // SAFETY: the code is from 0x10000 to 0x10ffff.
+    unsafe { char::from_u32_unchecked(code) }
+}
+
+/// Writes `value` in decimal.
+pub fn decimal(out: &mut String, value: u64)
+    ensures { out.new ≡ out.old ++ specs.decimal.of_natural value }
+{
+    out.push_str(value.to_string().as_str());
+}
+
+pub fn signed(out: &mut String, value: i64)
+    ensures { out.new ≡ out.old ++ specs.decimal.of_integer value }
+{
+    out.push_str(value.to_string().as_str());
+}
+
+/// Writes `value` as `0x` and its lowercase hexadecimal digits.
+pub fn hexadecimal(out: &mut String, value: u64)
+    ensures { out.new ≡ out.old ++ specs.hexadecimal value }
+{
+    out.push_str("0x");
+    hex_digits(out, value);
+}
+
+fn hex_digits(out: &mut String, value: u64)
+    ensures { out.new ≡ out.old ++ specs.hex_within 16 value }
+{
+    if value >= 16 {
+        hex_digits(out, value / 16);
+    }
+    out.push(digit((value % 16) as u32, false));
+}
+
+fn put_byte(out: &mut String, byte: u8, upper: bool)
+    ensures { out.new ≡ out.old ++ specs.pairs (cond upper specs.upper_digit specs.lower_digit) [ byte ] }
+{
+    out.push(digit(byte as u32 / 16, upper));
+    out.push(digit(byte as u32 % 16, upper));
+}
+
+/// Writes each byte as two hexadecimal digits.
+#[inline(always)]
+fn put_bytes(out: &mut String, bytes: &[u8], upper: bool)
+    ensures { out.new ≡ out.old ++ specs.pairs (cond upper specs.upper_digit specs.lower_digit) bytes.now }
+{
+    for &byte in bytes {
+        put_byte(out, byte, upper);
+    }
+}
+
+pub fn binary(out: &mut String, bytes: &[u8])
+    ensures { out.new ≡ out.old ++ specs.pairs specs.upper_digit bytes.now }
+{
+    put_bytes(out, bytes, true);
+}
+
+/// Writes a GUID in braces and lowercase. Its first three numbers have their low byte first.
+pub fn guid(out: &mut String, bytes: &[u8; 16])
+    ensures { out.new ≡ out.old ++ specs.guid bytes.now }
+{
+    let [a0, a1, a2, a3, b0, b1, c0, c1, d0, d1, e0, e1, e2, e3, e4, e5] = *bytes;
+    out.push('{');
+    put_bytes(out, &[a3, a2, a1, a0], false);
+    out.push('-');
+    put_bytes(out, &[b1, b0], false);
+    out.push('-');
+    put_bytes(out, &[c1, c0], false);
+    out.push('-');
+    put_bytes(out, &[d0, d1], false);
+    out.push('-');
+    put_bytes(out, &[e0, e1, e2, e3, e4, e5], false);
+    out.push('}');
+}
+
+/// The characters of the bytes 0x80 to 0x9f in Windows-1252, as the Encoding Standard has them.
+const WINDOWS_1252: [char; 32] = [
+    '\u{20ac}', '\u{81}', '\u{201a}', '\u{192}', '\u{201e}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{2c6}', '\u{2030}', '\u{160}', '\u{2039}', '\u{152}', '\u{8d}', '\u{17d}', '\u{8f}',
+    '\u{90}', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{2dc}', '\u{2122}', '\u{161}', '\u{203a}', '\u{153}', '\u{9d}', '\u{17e}', '\u{178}',
+];
+
+/// Writes the Windows-1252 text in `bytes`, without its NULs.
+pub fn ansi(out: &mut String, bytes: &[u8], mode: Mode)
+    ensures { out.new ≡ out.old ++ specs.ansi mode bytes.now }
+{
+    for &byte in bytes {
+        if byte != 0 {
+            put(out, ansi_char(byte), mode);
+        }
+    }
+}
+
+fn ansi_char(byte: u8) -> char
+    ensures { result ≡ specs.ansi_character byte }
+{
+    if byte >= 0x80 && byte < 0xa0 {
+        WINDOWS_1252[byte as usize - 0x80]
+    } else {
+        byte as char
+    }
+}

@@ -1,0 +1,11 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from native.List use get_elem?-eq-get_or
+from std.List use append-nil, append_assoc
+
+-- For code that writes in several steps.
+pub ruleset text-default_tactic = (default_tactic, append_assoc, append-nil, get_elem?-eq-get_or)
+pub ruleset time-default_tactic = text-default_tactic

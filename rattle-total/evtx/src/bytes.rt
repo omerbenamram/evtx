@@ -1,0 +1,124 @@
+//! Reading little-endian fields, and the one error type.
+
+/// Why something in the file can't be read, and where in the chunk or the file that is.
+///
+/// This has no `Drop`, so code that loses one doesn't build. An error ends in the list that the
+/// caller of the parser reports, or in `expected`.
+pub struct Error {
+    pub what: &'static str,
+    pub at: usize,
+}
+
+pub type Res<T> = Result<T, Error>;
+
+impl Error {
+    /// Uses up an error that says nothing about the file, because the code only tried something.
+    pub fn expected(self) {
+        let Error { what: _, at: _ } = self;
+    }
+}
+
+#[cold]
+pub fn fail<T>(what: &'static str, at: usize) -> Res<T>
+    ensures { result ≡ Err (record { what = what; at = at }) }
+{
+    Err(Error { what, at })
+}
+
+#[inline(always)]
+fn array<const N: usize>(data: &[u8], at: usize) -> Option<[u8; N]> {
+    data.get(at..)?.first_chunk::<N>().copied()
+}
+
+#[inline(always)]
+pub fn u16_at(data: &[u8], at: usize) -> Option<u16> {
+    array::<2>(data, at).map(u16::from_le_bytes)
+}
+
+#[inline(always)]
+pub fn u32_at(data: &[u8], at: usize) -> Option<u32> {
+    array::<4>(data, at).map(u32::from_le_bytes)
+}
+
+#[inline(always)]
+pub fn u64_at(data: &[u8], at: usize) -> Option<u64> {
+    array::<8>(data, at).map(u64::from_le_bytes)
+}
+
+/// A position in some bytes, which is never past their end.
+#[derive(Drop)]
+pub struct Cursor<'a> {
+    data: &'a [u8],
+    at: usize,
+    ghost in_bounds: { at ≤ length data.now },
+}
+
+impl<'a> Cursor<'a> {
+    pub fn new(data: &'a [u8], at: usize) -> Res<Cursor<'a>> {
+        if at > data.len() {
+            return fail("position past the end", at);
+        }
+        Ok(Cursor { data, at })
+    }
+
+    pub fn at(&self) -> usize
+        ensures { result ≡ self.now.at }
+    {
+        self.at
+    }
+
+    pub fn data(&self) -> &'a [u8]
+        ensures { result ≡ self.now.data }
+    {
+        self.data
+    }
+
+    /// Moves to `at`, which may be the end.
+    pub fn go(&mut self, at: usize) -> Res<()>
+        ensures { self.new.data ≡ self.old.data }
+    {
+        if at > self.data.len() {
+            return fail("position past the end", at);
+        }
+        self.at = at;
+        Ok(())
+    }
+
+    /// Moves past `len` bytes and gives them.
+    #[inline(always)]
+    pub fn take(&mut self, len: usize) -> Res<&'a [u8]>
+        ensures bytes { (bytes : _) → result ≡ Ok bytes → length bytes.now ≡ len }
+        ensures forward { self.new.data ≡ self.old.data × self.old.at ≤ self.new.at }
+    {
+        let start = self.at;
+        if self.data.len() - start < len {
+            return fail("truncated", start);
+        }
+        self.at = start + len;
+        Ok(&self.data[start..start + len])
+    }
+
+    #[inline(always)]
+    pub fn u8(&mut self) -> Res<u8>
+        ensures { self.new.data ≡ self.old.data × self.old.at ≤ self.new.at }
+    {
+        let bytes = self.take(1)?;
+        Ok(bytes[0])
+    }
+
+    #[inline(always)]
+    pub fn u16(&mut self) -> Res<u16>
+        ensures { self.new.data ≡ self.old.data × self.old.at ≤ self.new.at }
+    {
+        let bytes = self.take(2)?;
+        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+    }
+
+    #[inline(always)]
+    pub fn u32(&mut self) -> Res<u32>
+        ensures { self.new.data ≡ self.old.data × self.old.at ≤ self.new.at }
+    {
+        let bytes = self.take(4)?;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+}

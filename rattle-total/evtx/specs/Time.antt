@@ -1,0 +1,64 @@
+-- Dates of the Gregorian calendar, and the times that a FILETIME and a SYSTEMTIME stand for.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.evtx.types use time-Time
+from native.Bool use eqb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub is_leap : (year : ℕ) → Bool
+is_leap year = eqb (year % 4) 0 && (not (eqb (year % 100) 0) || eqb (year % 400) 0)
+
+-- How many days there are from 0001-01-01 to the year's first day.
+abbrev pub days_before_year : (year : ℕ) → ℕ
+days_before_year year = 365 * (year - 1) + (year - 1) / 4 - (year - 1) / 100 + (year - 1) / 400
+
+abbrev pub month_lengths : (leap : Bool) → List ℕ
+month_lengths leap = [ 31, cond leap 29 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 ]
+
+abbrev pub days_in_month : (year month : ℕ) → ℕ
+days_in_month year month = get_or (month_lengths (is_leap year)) (month - 1) 0
+
+abbrev pub sum : (count : ℕ) → List ℕ → ℕ
+sum zero lengths = 0
+sum (suc count) [] = 0
+sum (suc count) (first ∷ rest) = first + sum count rest
+
+abbrev pub days_before_month : (year month : ℕ) → ℕ
+days_before_month year month = sum (month - 1) (month_lengths (is_leap year))
+
+-- `days` counts from 0001-01-01.
+abbrev pub IsDate : (days year month day : ℕ) → Type 0
+IsDate days year month day =
+    (1 ≤ month × month ≤ 12) × (1 ≤ day × day ≤ days_in_month year month)
+    × (days ≡ days_before_year year + days_before_month year month + (day - 1))
+
+-- From 0001-01-01 to 1601-01-01, where a FILETIME starts to count.
+abbrev pub epoch : ℕ
+epoch = 584_388
+
+abbrev pub IsClock : (ticks : ℕ) → time-Time → Type 0
+IsClock ticks time =
+    (time.hour < 24 × time.minute < 60 × time.second < 60 × time.ticks < 10_000_000)
+    × (ticks ≡ ((time.hour * 60 + time.minute) * 60 + time.second) * 10_000_000 + time.ticks)
+
+-- A FILETIME counts 100 nanoseconds.
+abbrev pub IsTime : (filetime : ℕ) → time-Time → Type 0
+IsTime filetime time =
+    IsDate (epoch + filetime / 864_000_000_000) time.year time.month time.day
+    × IsClock (filetime % 864_000_000_000) time
+
+-- ---- As text
+
+-- The `count` lowest decimal digits, the highest first.
+abbrev pub padded : (count n : ℕ) → List ℕ
+padded zero n = []
+padded (suc count) n = padded count (n / 10) ++ [ 48 + n % 10 ]
+
+abbrev pub iso : time-Time → List ℕ
+iso time =
+    padded 4 time.year ++ 45 ∷ padded 2 time.month ++ 45 ∷ padded 2 time.day
+      ++ 84 ∷ padded 2 time.hour ++ 58 ∷ padded 2 time.minute ++ 58 ∷ padded 2 time.second
+      ++ 46 ∷ padded 7 time.ticks ++ [ 90 ]

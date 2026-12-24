@@ -1,0 +1,7 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# The parser. It does no IO, and its theorem says that each function ends and never panics.
+rattle_library(
+    name = "evtx",
+    deps = ["@rattle//library/std"],
+)
