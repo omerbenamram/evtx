@@ -20,12 +20,11 @@ pub(crate) fn name_hash(units: impl IntoIterator<Item = u16>) -> u16 {
 /// Size of the `next_string` (u32) + `hash` (u16) link before a string-table name.
 pub(crate) const NAME_LINK_SIZE: u32 = 6;
 
+/// A name. The crate no longer makes any: a chunk's string table keeps its names together (see
+/// `string_cache::CachedName`). The type stays because it is public.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Clone, Hash)]
 pub struct BinXmlName {
     str: String,
-    /// Whether `str` is an XML name, checked once here: a chunk's records use each of its
-    /// names many times over.
-    is_xml_name: bool,
 }
 
 impl fmt::Display for BinXmlName {
@@ -139,22 +138,6 @@ fn read_wevt_inline_name(cursor: &mut ByteCursor<'_>) -> Result<ChunkOffset> {
 }
 
 impl BinXmlName {
-    pub(crate) fn from_cursor(cursor: &mut ByteCursor<'_>) -> Result<Self> {
-        let name = cursor
-            .len_prefixed_utf16_string_utf8(true, "name")?
-            .unwrap_or_default();
-        let is_xml_name = is_xml_name(&name);
-        Ok(BinXmlName {
-            str: name,
-            is_xml_name,
-        })
-    }
-
-    /// Whether the name is an XML name, which is what the renderers can write.
-    pub(crate) fn is_xml_name(&self) -> bool {
-        self.is_xml_name
-    }
-
     pub fn as_str(&self) -> &str {
         &self.str
     }

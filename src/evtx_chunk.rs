@@ -1062,12 +1062,8 @@ mod tests {
 
         let expected = crate::string_cache::StringCache::populate(&data, &header.strings_offsets);
         assert_eq!(
-            chunk
-                .string_cache
-                .get_cached_string(bucket)
-                .unwrap()
-                .as_str(),
-            expected.get_cached_string(bucket).unwrap().as_str()
+            chunk.string_cache.get_cached_string(bucket).unwrap(),
+            expected.get_cached_string(bucket).unwrap()
         );
     }
 
