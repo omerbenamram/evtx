@@ -94,7 +94,7 @@ Use plain words and full sentences: short ones, one idea each, in the active voi
 
 CI does not run clippy here.
 
-Other commands: `cargo bench` runs the benchmarks. The default features are `multithreading` and `evtx_dump`. `fast-alloc` does nothing: it is kept so that a build that asks for it still works.
+Other commands: `cargo bench` runs the benchmarks. The default features are `multithreading` and `evtx_dump`.
 
 ### Code rules
 
@@ -104,6 +104,7 @@ Other commands: `cargo bench` runs the benchmarks. The default features are `mul
 - The XML and JSON output is an API: users' pipelines compare it, and so do the `insta` snapshots in `tests/suite/snapshots`. Review a changed snapshot with `cargo insta review`, accept only the changes that you intended, and list them in `CHANGELOG.md`.
 - Timestamps use `jiff`. Do not add `chrono`: Omer prefers `jiff`, and `chrono` is out of the dependency tree since #364.
 - Speed is a feature. When you change the parse or render path, compare before and after on `samples/security_big_sample.evtx` with a release build. Use `hyperfine` for time, or `valgrind --tool=cachegrind` for instruction counts; `scripts/perf_pass.sh <tag> pre` before the change and `scripts/perf_pass.sh <tag> post --cachegrind` after it do both. Omer's bar so far is that a fix costs at most about 0.5% there. A change on the path that builds or walks the record tree must also be measured with `--separate-json-attributes`, and on a CAPI2 sample (`samples/*CAPI2*`): the default run of the big sample renders from compiled templates and uses little of that path, which hid the cost of #374 until after the merge.
+- `evtx_dump` uses the system's allocator, with the settings for glibc in `tune_glibc_allocator` in `src/bin/evtx_dump.rs`. #445 removed jemalloc and rpmalloc: jemalloc took about a third of a clean release build, and since #441 to #443 the system's allocator is as fast on most workloads. `fast-alloc` is an empty feature, kept so that a build that asks for it still works. Before you add an allocator crate, measure it against that build cost on each platform of the release.
 - A new test file goes in `tests/suite/`, with a `mod` line in its `main.rs`, so that it adds no program to link: Cargo links all of `evtx` into each file directly under `tests/`. The exception is a test that needs a process of its own, as the files directly under `tests/` do: each says why at its top.
 - Public API items have doc comments, with an example where one helps.
 - Order imports as the standard library, then external crates, then this crate's modules. `lib.rs` exports the public API.

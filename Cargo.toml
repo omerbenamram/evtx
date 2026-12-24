@@ -64,7 +64,8 @@ libc = { version = "0.2", optional = true }
 default = ["multithreading", "evtx_dump"]
 evtx_dump = ["clap", "dialoguer", "indoc", "anyhow", "glob", "dep:rustix", "wevt_templates", "dep:libc"]
 # `fast-alloc` built `evtx_dump` with jemalloc, or with rpmalloc on Windows. It does nothing now:
-# the system's allocator is as fast. The name stays so that a build that asks for it still works.
+# the system's allocator is as fast where both were measured (see `CHANGELOG.md`). The name stays
+# so that a build that asks for it still works.
 fast-alloc = []
 # Preserve the names of the formerly optional dependencies.
 rpmalloc = []
