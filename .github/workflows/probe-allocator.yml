@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, macos-15-intel, ubuntu-24.04-arm, ubuntu-22.04, windows-latest]
+        os: [ubuntu-24.04-arm, ubuntu-22.04, windows-latest]
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -29,18 +29,18 @@ jobs:
           cp target/release/evtx_dump$EXT bin/system$EXT
           time cargo build --release --bin evtx_dump --features fast-alloc
           cp target/release/evtx_dump$EXT bin/fast$EXT
-      - name: Build master without the glibc settings
-        if: runner.os == 'Linux'
+      - name: Build the fast-alloc program of master before the three changes
         run: |
-          git worktree add ../base origin/master
+          EXT=""; if [ "$RUNNER_OS" = "Windows" ]; then EXT=".exe"; fi
+          git worktree add ../base a9c35cf
           cd ../base
-          cargo build --release --bin evtx_dump --target-dir ../base-target
-          cp ../base-target/release/evtx_dump "$GITHUB_WORKSPACE/bin/before"
+          cargo build --release --bin evtx_dump --features fast-alloc --target-dir ../base-target
+          cp ../base-target/release/evtx_dump$EXT "$GITHUB_WORKSPACE/bin/before$EXT"
       - name: Compare
         run: |
           sysctl -n hw.ncpu machdep.cpu.brand_string 2>/dev/null || lscpu 2>/dev/null | head -20 || echo "$NUMBER_OF_PROCESSORS processors, $PROCESSOR_IDENTIFIER"
           PY=python3; command -v python3 >/dev/null || PY=python
           EXT=""; if [ "$RUNNER_OS" = "Windows" ]; then EXT=".exe"; fi
-          BINS="bin/fast$EXT,bin/system$EXT"; if [ -f bin/before ]; then BINS="$BINS,bin/before"; fi
+          BINS="bin/fast$EXT,bin/system$EXT,bin/before$EXT"
           $PY probe/cmp.py "$BINS" 40
           $PY probe/cmp.py "$BINS" 40
