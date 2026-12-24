@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e
+set -e -o pipefail
 
 # Function to determine the default target
 get_default_target() {
@@ -34,9 +34,15 @@ fi
 echo "Using llvm-profdata version: $(llvm-profdata --version)"
 echo "Using llvm-profdata at: $(which llvm-profdata)"
 
+# Both builds are this command, with different RUSTFLAGS and nothing else. A profile names each
+# function by its symbol, and the symbols of a crate change with its features: a profile from a
+# build with other features matches no function of `evtx`.
+build() {
+    RUSTFLAGS="$1" cargo build --release --bin evtx_dump --target "$TARGET" --features fast-alloc
+}
+
 echo "Building binary for instrumented run"
-RUSTFLAGS="-Cprofile-generate=/tmp/pgo-data" \
-    cargo build --release --bin evtx_dump --target $TARGET --features wevt_templates
+build "-Cprofile-generate=/tmp/pgo-data"
 
 # Some samples are damaged on purpose. evtx_dump writes what it can read of such a log and
 # exits with status 3, which is a good profiling run. Any other failure stops the build.
@@ -61,8 +67,32 @@ done
 echo "Merging profile data"
 llvm-profdata merge -o /tmp/pgo-data/merged.profdata /tmp/pgo-data
 
+# LLVM says nothing about a function that the profile does not name, unless it is asked to warn.
+# It also warns about a function whose body differs from the one that was profiled. Cargo shows
+# these warnings for the packages of this repository only, not for the other dependencies.
+#
+# A profile from a build with other features gave 3,041 warnings on Linux x86-64: one for each
+# function. A profile that matches gave none there, and 130 on macOS on Apple silicon, where the
+# profile does not name every function. Most of the 130 are functions that `evtx_dump` never
+# calls, such as `EvtxRecord::into_xml`. A few are functions that it does call, such as
+# `Preflight::scan_instance`, and why the profile lacks those is not known. The limit below sits
+# between a profile that matches and one that does not. A count of 0 is trusted: if a new
+# toolchain words the warnings differently, a profile that does not match looks fine here.
 echo "Building binary with profile data"
-RUSTFLAGS="-Cprofile-use=/tmp/pgo-data/merged.profdata" \
-    cargo build --release --bin evtx_dump --target $TARGET --features fast-alloc,wevt_templates
+build "-Cprofile-use=/tmp/pgo-data/merged.profdata -Cllvm-args=-pgo-warn-missing-function" \
+    2>&1 | tee /tmp/pgo-data/build.log
+unmatched=$(grep -c -e "no profile data available for function" \
+    -e "function control flow change detected" /tmp/pgo-data/build.log) || true
+case "$unmatched" in
+'' | *[!0-9]*) unmatched=unknown ;;
+esac
+echo "Functions that the profile does not match: $unmatched"
+if [ "$unmatched" = unknown ] || [ "$unmatched" -gt 1000 ]; then
+    echo "The profile does not match this build, so the binary is not optimized with it." >&2
+    # The release publishes the binary all the same. CI sets this, and fails.
+    if [ -n "$REQUIRE_PROFILE_MATCH" ]; then
+        exit 1
+    fi
+fi
 
 echo "PGO-optimized binary written to: ./target/$TARGET/release/evtx_dump"
