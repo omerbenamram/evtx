@@ -256,7 +256,7 @@ impl ValueRenderer {
             StringEscapeMode::Xml { in_attribute } => {
                 utf16_simd::append_xml_utf16le(writer, bytes, units, in_attribute)
             }
-            StringEscapeMode::Plain => utf16_simd::append_utf16le_raw(writer, bytes, units),
+            StringEscapeMode::Plain => write_utf16_plain(writer, bytes, units),
         }
     }
 
@@ -587,6 +587,14 @@ fn to_hex_digit(value: u8) -> u8 {
         0..=9 => b'0' + value,
         _ => b'A' + (value - 10),
     }
+}
+
+/// UTF-16 text as it is. Few strings are written this way, so this stays out of
+/// `write_utf16_escaped`: with it inside, that function is too large for the compiler to inline
+/// where the strings of a record are rendered, in a build with a profile.
+#[inline(never)]
+fn write_utf16_plain(writer: &mut Vec<u8>, bytes: &[u8], units: usize) {
+    utf16_simd::append_utf16le_raw(writer, bytes, units);
 }
 
 fn to_hex_digit_lower(value: u8) -> u8 {

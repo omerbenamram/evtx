@@ -342,11 +342,19 @@ fn append_with(
     escape: impl FnOnce(&mut [MaybeUninit<u8>]) -> usize,
 ) {
     let needed = max_escaped_len(max_units, need_quote);
+    // Nothing to write. With this case gone, the compiler also keeps one value fewer alive
+    // around `escape`, which shows where the text of a template is compiled.
+    if needed == 0 {
+        return;
+    }
     out.reserve(needed);
-    let len = escape(&mut out.spare_capacity_mut()[..needed]);
+    // SAFETY: `reserve` made room for `needed` bytes after the `out.len()` bytes that `out`
+    // holds. `spare_capacity_mut()[..needed]` would check that again for every string.
+    let spare =
+        unsafe { core::slice::from_raw_parts_mut(out.as_mut_ptr().add(out.len()).cast(), needed) };
+    let len = escape(spare);
     debug_assert!(len <= needed);
-    // SAFETY: `escape` initialized the first `len` bytes of the spare capacity, and
-    // `len <= needed <= out.capacity() - out.len()`.
+    // SAFETY: `escape` initialized the first `len` bytes of `spare`, and `len <= needed`.
     unsafe {
         out.set_len(out.len() + len);
     }

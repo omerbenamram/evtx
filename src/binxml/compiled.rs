@@ -1629,7 +1629,9 @@ impl<Op: CompiledOp> CompilerCore<Op> {
         }
     }
 
-    /// Append `text` to `lits`, escaped for `mode`.
+    /// Append `text` to `lits`, escaped for `mode`. Each caller names its mode, and inlining
+    /// this lets the compiler keep only the writer for that mode there.
+    #[inline(always)]
     fn push_text(&mut self, text: &Text<'_>, mode: StringEscapeMode) {
         match text {
             Text::Utf16(value) => self.vr.write_utf16_escaped(&mut self.lits, *value, mode),
@@ -2394,9 +2396,13 @@ impl<'t, 'a> XmlCompiler<'t, 'a> {
         match node {
             Node::Text(text) => self.compile_literal_text(text, in_attribute),
             Node::Value(value) => {
-                self.core
+                let mut sink = std::mem::take(&mut self.core.lits);
+                let res = self
+                    .core
                     .vr
-                    .write_xml_value_text(&mut self.core.lits, value, in_attribute)?
+                    .write_xml_value_text(&mut sink, value, in_attribute);
+                self.core.lits = sink;
+                res?
             }
             Node::EntityRef(name) => {
                 // XML defines five entities, and a record can't declare another: a reference
@@ -5374,9 +5380,10 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
             match node {
                 Node::Text(text) | Node::CData(text) => self.json_text_plain(text),
                 Node::Value(value) => {
-                    self.core
-                        .vr
-                        .write_json_value_text(&mut self.core.lits, value)?;
+                    let mut sink = std::mem::take(&mut self.core.lits);
+                    let res = self.core.vr.write_json_value_text(&mut sink, value);
+                    self.core.lits = sink;
+                    res?;
                 }
                 Node::CharRef(ch) => {
                     // In JSON, emit the resolved character (not `&#...;`). A surrogate isn't
@@ -5595,9 +5602,10 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
                     return Ok(true);
                 }
                 self.core.lits.push(b'"');
-                self.core
-                    .vr
-                    .write_json_value_text(&mut self.core.lits, value)?;
+                let mut sink = std::mem::take(&mut self.core.lits);
+                let res = self.core.vr.write_json_value_text(&mut sink, value);
+                self.core.lits = sink;
+                res?;
                 self.core.lits.push(b'"');
                 Ok(true)
             }
