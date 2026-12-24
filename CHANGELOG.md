@@ -51,6 +51,13 @@ and this project adheres to
   `GLIBC_TUNABLES`. A dump uses up to 3 MB more memory on the samples: `Application.evtx`
   with `--separate-json-attributes` went from 10 to 13 MB. No released binary changes,
   because the ones for glibc are built with `fast-alloc`.
+- Rendering a record from its tree asks the system for memory about half as often. The dump
+  does this for some records, mostly with `--separate-json-attributes`, and
+  `EvtxParser::records`, `records_json` and the other record iterators do part of it for
+  every record. With `--separate-json-attributes` on one thread, a dump of `Application.evtx`
+  makes 24,733 allocations where it made 45,915, and runs 1.6% fewer instructions. A log of
+  CAPI2 events makes 54% fewer allocations and runs 1.6% fewer instructions. The output is
+  the same.
 
 ### Fixed
 
