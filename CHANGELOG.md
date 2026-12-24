@@ -19,7 +19,9 @@ and this project adheres to
   runners, against the same code with jemalloc or rpmalloc:
   - Linux, x86-64 and ARM64: a dump takes 1 to 12% less time. The exception is
     `security_big_sample.evtx` as XML on one thread on x86-64, which takes up to 1% more.
-  - macOS: MACOS_LINE
+  - macOS on Intel: up to 16% less time. The exception is `Application.evtx` with
+    `--separate-json-attributes` on one thread, which takes 2 to 3% more. On Apple silicon
+    the runner was too noisy to tell the two apart.
   - Windows: between 8% less time and 2% more. The Security log on one thread and
     `Application.evtx` with `--separate-json-attributes` are the slower ones.
 
