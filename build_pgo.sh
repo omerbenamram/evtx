@@ -68,14 +68,20 @@ echo "Merging profile data"
 llvm-profdata merge -o /tmp/pgo-data/merged.profdata /tmp/pgo-data
 
 # LLVM says nothing about a function that the profile does not name, unless it is asked to warn.
-# Cargo shows the warnings of `evtx` and `evtx_dump` only. A profile that matches gave none, and
-# one from a build with other features about 3,000.
+# It also warns about a function whose body differs from the one that was profiled. Cargo shows
+# these warnings for this package only, not for its dependencies. On Linux x86-64 a profile that
+# matches gave none, and one from a build with other features 3,041. A count of 0 is trusted: if
+# a new toolchain words the warnings differently, a profile that does not match looks fine here.
 echo "Building binary with profile data"
 build "-Cprofile-use=/tmp/pgo-data/merged.profdata -Cllvm-args=-pgo-warn-missing-function" \
     2>&1 | tee /tmp/pgo-data/build.log
-unmatched=$(grep -c "no profile data available for function" /tmp/pgo-data/build.log || true)
-echo "Functions without profile data: $unmatched"
-if [ "$unmatched" -gt 100 ]; then
+unmatched=$(grep -c -e "no profile data available for function" \
+    -e "function control flow change detected" /tmp/pgo-data/build.log) || true
+case "$unmatched" in
+'' | *[!0-9]*) unmatched=unknown ;;
+esac
+echo "Functions that the profile does not match: $unmatched"
+if [ "$unmatched" = unknown ] || [ "$unmatched" -gt 100 ]; then
     echo "The profile does not match this build, so the binary is not optimized with it." >&2
     # The release publishes the binary all the same. CI sets this, and fails.
     if [ -n "$REQUIRE_PROFILE_MATCH" ]; then
