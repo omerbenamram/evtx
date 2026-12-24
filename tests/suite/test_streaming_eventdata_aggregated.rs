@@ -1,4 +1,4 @@
-use crate::fixtures::{self, ensure_env_logger_initialized, sample};
+use crate::fixtures::{self, RenderedChunks, ensure_env_logger_initialized, sample};
 use evtx::{EvtxParser, ParserSettings};
 use serde_json::Value;
 
