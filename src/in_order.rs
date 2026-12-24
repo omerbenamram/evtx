@@ -1,31 +1,56 @@
 //! Runs jobs on several threads and writes their outputs in the order of the jobs.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::iter;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::thread;
+
+/// What ends a run early.
+enum Failure<E> {
+    /// The error that `write` returned.
+    Error(E),
+    /// The payload of a panic in one of the closures.
+    Panic(Box<dyn Any + Send>),
+}
+
+/// Calls `f` and returns its panic as a failure.
+fn catch<T, E>(f: impl FnOnce() -> T) -> Result<T, Failure<E>> {
+    catch_unwind(AssertUnwindSafe(f)).map_err(Failure::Panic)
+}
 
 /// The outputs of a run, which its workers share.
 struct Outputs<O, W, E> {
     /// The outputs that no job uses.
     free: Vec<O>,
     /// The outputs that wait for their turn to be written, by the number of their job.
-    parked: BTreeMap<usize, O>,
+    parked: BTreeMap<u64, O>,
     /// The number of the job whose output is written next.
-    next: usize,
+    next: u64,
     /// `None` while a worker writes, and after the last write if that failed.
     write: Option<W>,
-    /// The error from `write` or the panic that ended the run early.
-    stopped: Option<thread::Result<Result<(), E>>>,
+    /// The failure of the earliest job that failed so far, with the number of that job.
+    failure: Option<(u64, Failure<E>)>,
 }
 
 impl<O, W, E> Outputs<O, W, E> {
-    /// Takes the output whose turn it is, if its job is done.
-    fn take_next(&mut self) -> Option<O> {
-        let output = self.parked.remove(&self.next)?;
+    /// Takes the output whose turn it is and the number of its job, if that job is done.
+    fn take_next(&mut self) -> Option<(u64, O)> {
+        let number = self.next;
+        let output = self.parked.remove(&number)?;
         self.next += 1;
-        Some(output)
+        Some((number, output))
+    }
+
+    /// Records the failure of job `number`, and returns the failure that doesn't count: the one
+    /// of the later job, if two have failed.
+    fn fail(&mut self, number: u64, failure: Failure<E>) -> Option<(u64, Failure<E>)> {
+        match &self.failure {
+            Some((earliest, _)) if *earliest < number => Some((number, failure)),
+            _ => self.failure.replace((number, failure)),
+        }
     }
 }
 
@@ -34,65 +59,99 @@ impl<O, W, E> Outputs<O, W, E> {
 ///
 /// - `claim` returns the next job. One worker calls it at a time.
 /// - `work` does a job, while other workers do theirs. It gets an output that can still hold what
-///   an earlier job left there, so that its memory is reused.
+///   `write` left there after an earlier job, so that its memory is reused.
 /// - `write` gets each output, in the order in which `claim` returned the jobs. One worker calls
-///   it at a time, and the others go on with their jobs. Its first error ends the run.
+///   it at a time, and the others go on with their jobs.
 ///
 /// Each worker also has a scratch value of its own for `claim` and `work`.
 ///
 /// A worker doesn't wait for the turn of its output: it parks it for the worker that writes, and
 /// goes on with the next job. There are two outputs for each worker, and only a worker that finds
-/// none of them free waits.
+/// none of them free waits. A single worker needs none of this: it writes each output itself, and
+/// uses one output for all jobs.
 ///
-/// A panic in a closure ends the run too, once the outputs of the jobs before it are written, and
-/// goes on in the caller.
+/// An error from `write` or a panic in a closure ends the run. No job starts after that. The jobs
+/// that have started are finished, and the outputs of the jobs before the failed one are written.
+/// Then the error is returned, or the panic goes on in the caller. When more than one job fails,
+/// the caller gets the failure of the earliest one, whichever came first. That is the failure that
+/// a single worker would have met. A panic in `claim` counts as a failure of the job that it would
+/// have returned.
 pub(crate) fn run<S: Default, J, O: Default + Send, E: Send>(
     workers: usize,
     mut claim: impl FnMut(&mut S) -> Option<J> + Send,
     work: impl Fn(J, &mut S, &mut O) + Sync,
-    write: impl FnMut(&mut O) -> Result<(), E> + Send,
+    mut write: impl FnMut(&mut O) -> Result<(), E> + Send,
 ) -> Result<(), E> {
-    // The number of the next job. `None` after the last one, so that no worker asks for more.
+    if workers <= 1 {
+        let mut scratch = S::default();
+        let mut output = O::default();
+        while let Some(job) = claim(&mut scratch) {
+            work(job, &mut scratch, &mut output);
+            write(&mut output)?;
+        }
+        return Ok(());
+    }
+
+    // The number of the next job. `None` after the last one and after a panic, so that no worker
+    // asks for more.
     let mut next_number = Some(0);
     let next_job = Mutex::new(move |scratch: &mut S| {
         let number = next_number.take()?;
-        let job = claim(scratch)?;
-        next_number = Some(number + 1);
+        let job = catch(|| claim(scratch)).transpose()?;
+        if job.is_ok() {
+            next_number = Some(number + 1);
+        }
         Some((number, job))
     });
-    let count = 2 * workers.max(1);
     // Nothing panics while it holds this lock.
     let outputs = Mutex::new(Outputs {
-        free: iter::repeat_with(O::default).take(count).collect(),
+        free: iter::repeat_with(O::default).take(2 * workers).collect(),
         parked: BTreeMap::new(),
         next: 0,
         write: Some(write),
-        stopped: None,
+        failure: None,
     });
     // Notified when an output becomes free, and when the run stops.
     let freed = Condvar::new();
+    // Whether there is a failure, for a worker that doesn't hold the lock of the outputs.
+    let stopped = AtomicBool::new(false);
 
-    let run_jobs = || {
+    let fail = |number, failure| {
+        let ignored = outputs.lock().unwrap().fail(number, failure);
+        stopped.store(true, Ordering::Relaxed);
+        freed.notify_all();
+        // Its destructor can be the caller's code, so it runs without the lock.
+        drop(ignored);
+    };
+    let worker = || {
         let mut scratch = S::default();
         loop {
             let mut shared = freed
                 .wait_while(outputs.lock().unwrap(), |outputs| {
-                    outputs.free.is_empty() && outputs.stopped.is_none()
+                    outputs.free.is_empty() && outputs.failure.is_none()
                 })
                 .unwrap();
-            let (Some(mut output), None) = (shared.free.pop(), &shared.stopped) else {
-                return Ok(());
+            let (Some(mut output), None) = (shared.free.pop(), &shared.failure) else {
+                return;
             };
             drop(shared);
 
-            // If the lock is poisoned, `claim` panicked on another worker.
-            let claimed = (next_job.lock().ok()).and_then(|mut next_job| next_job(&mut scratch));
+            let mut claim_next = next_job.lock().unwrap();
+            // The run can have stopped while this worker waited for the lock.
+            if stopped.load(Ordering::Relaxed) {
+                return;
+            }
+            let claimed = claim_next(&mut scratch);
+            drop(claim_next);
             let Some((number, job)) = claimed else {
                 // Its output goes with it. There is one for each worker, so none has to wait for
                 // this one.
-                return Ok(());
+                return;
             };
-            work(job, &mut scratch, &mut output);
+            let done = job.and_then(|job| catch(|| work(job, &mut scratch, &mut output)));
+            if let Err(failure) = done {
+                return fail(number, failure);
+            }
 
             let mut shared = outputs.lock().unwrap();
             shared.parked.insert(number, output);
@@ -101,21 +160,17 @@ pub(crate) fn run<S: Default, J, O: Default + Send, E: Send>(
             let Some(mut write) = shared.write.take() else {
                 continue;
             };
-            while let Some(mut output) = shared.take_next() {
+            while let Some((number, mut output)) = shared.take_next() {
                 drop(shared);
-                write(&mut output)?;
+                let written = catch(|| write(&mut output));
+                if let Err(failure) = written.and_then(|result| result.map_err(Failure::Error)) {
+                    return fail(number, failure);
+                }
                 shared = outputs.lock().unwrap();
                 shared.free.push(output);
                 freed.notify_one();
             }
             shared.write = Some(write);
-        }
-    };
-    let worker = || {
-        let result = catch_unwind(AssertUnwindSafe(run_jobs));
-        if !matches!(result, Ok(Ok(()))) {
-            outputs.lock().unwrap().stopped.get_or_insert(result);
-            freed.notify_all();
         }
     };
     thread::scope(|scope| {
@@ -127,10 +182,10 @@ pub(crate) fn run<S: Default, J, O: Default + Send, E: Send>(
         worker();
     });
 
-    match outputs.into_inner().unwrap().stopped {
+    match outputs.into_inner().unwrap().failure {
         None => Ok(()),
-        Some(Ok(result)) => result,
-        Some(Err(panic)) => resume_unwind(panic),
+        Some((_, Failure::Error(err))) => Err(err),
+        Some((_, Failure::Panic(panic))) => resume_unwind(panic),
     }
 }
 
@@ -139,8 +194,8 @@ mod tests {
     use super::*;
     use std::convert::Infallible;
     use std::ops::Range;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::mpsc::{RecvTimeoutError, channel};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
     use std::sync::{Arc, Barrier};
     use std::time::Duration;
 
@@ -336,6 +391,132 @@ mod tests {
                 let job: usize = *panic.unwrap_err().downcast().unwrap();
                 assert_eq!(*output.lock().unwrap(), Vec::from_iter(0..job), "{closure}");
             }
+        }
+    }
+
+    /// An output that tells when it is dropped, by closing the channel of its sender. `run` drops
+    /// the output of a job that failed after it recorded the failure.
+    type Tells = Option<Sender<()>>;
+
+    /// Runs three jobs on two threads. The closure `first.0` fails for job `first.1`, and
+    /// `second.0` for job `second.1` once the run has recorded the first failure. `write` fails
+    /// with an error and the others with a panic. Both failures are the number of the job.
+    fn both_fail(
+        first: (&'static str, usize),
+        second: (&'static str, usize),
+    ) -> thread::Result<Result<(), usize>> {
+        ends(move || {
+            let (reach, reached) = channel::<()>();
+            let (record, recorded) = channel::<()>();
+            let (reached, recorded) = (Mutex::new(reached), Mutex::new(recorded));
+            let record = Mutex::new(Some(record));
+            // Whether the closure has to fail for this job. Returns when it is its turn.
+            let fails = |closure, job, output: Option<&mut Tells>| {
+                if (closure, job) == first {
+                    // The second one has started, so the first failure can't keep it from that.
+                    reached.lock().unwrap().recv().unwrap();
+                    *output.unwrap() = record.lock().unwrap().take();
+                } else if (closure, job) == second {
+                    reach.send(()).unwrap();
+                    recorded.lock().unwrap().recv().unwrap_err();
+                } else {
+                    return false;
+                }
+                true
+            };
+            let mut jobs = 0..3;
+            let mut written = 0..3;
+            run(
+                2,
+                |_: &mut ()| {
+                    jobs.next().inspect(|&job| {
+                        if fails("claim", job, None) {
+                            std::panic::panic_any(job);
+                        }
+                    })
+                },
+                |job, _, output| {
+                    if fails("work", job, Some(output)) {
+                        std::panic::panic_any(job);
+                    }
+                },
+                |output| {
+                    let job = written.next().unwrap();
+                    if fails("write", job, Some(output)) {
+                        Err(job)
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+        })
+    }
+
+    #[test]
+    fn an_error_wins_over_the_panic_of_a_later_job() {
+        for (first, second) in [
+            (("write", 0), ("work", 1)),
+            (("work", 1), ("write", 0)),
+            (("write", 0), ("claim", 1)),
+        ] {
+            let result = both_fail(first, second);
+            assert_eq!(result.unwrap(), Err(0), "{first:?} before {second:?}");
+        }
+    }
+
+    #[test]
+    fn the_panic_of_the_earliest_job_wins() {
+        for (first, second) in [(("work", 1), ("work", 2)), (("work", 2), ("work", 1))] {
+            let panic = both_fail(first, second).unwrap_err();
+            let job: usize = *panic.downcast().unwrap();
+            assert_eq!(job, 1, "{first:?} before {second:?}");
+        }
+    }
+
+    #[test]
+    fn a_stopped_run_starts_no_new_job() {
+        /// All three workers start before any of them asks for a job.
+        struct Started;
+        impl Default for Started {
+            fn default() -> Self {
+                static ALL: Barrier = Barrier::new(3);
+                ALL.wait();
+                Started
+            }
+        }
+
+        // One worker claims job 1, and holds the lock for that, from before the write of job 0
+        // fails until after the failure is recorded. The third worker most likely waits for the
+        // lock then. If it does not, it finds the run stopped earlier, and the test passes too.
+        for _ in 0..20 {
+            let (result, claims) = ends(|| {
+                let (reach, reached) = channel::<()>();
+                let (record, recorded) = channel::<()>();
+                let (reached, recorded) = (Mutex::new(reached), Mutex::new(recorded));
+                let mut record = Some(record);
+                let mut claims = 0;
+                let result = run(
+                    3,
+                    |_: &mut Started| {
+                        claims += 1;
+                        if claims == 2 {
+                            reach.send(()).unwrap();
+                            recorded.lock().unwrap().recv().unwrap_err();
+                        }
+                        Some(())
+                    },
+                    |(), _, _| {},
+                    |output: &mut Tells| {
+                        reached.lock().unwrap().recv().unwrap();
+                        *output = record.take();
+                        Err("full")
+                    },
+                );
+                (result, claims)
+            })
+            .unwrap();
+            assert_eq!(result, Err("full"));
+            assert_eq!(claims, 2);
         }
     }
 }
