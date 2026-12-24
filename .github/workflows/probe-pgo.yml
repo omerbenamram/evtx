@@ -47,9 +47,9 @@ jobs:
       - name: old (the script of master, jemalloc)
         run: bash one.sh old 84a0a25 's|-Cprofile-use=/tmp/pgo-data/merged.profdata|-Cprofile-use=/tmp/pgo-data/merged.profdata -Cllvm-args=-pgo-warn-missing-function|'
       - name: new (same features in both builds, jemalloc)
-        run: bash one.sh new 5523f31
+        run: bash one.sh new 21cdf0c
       - name: sys (same features, system allocator)
-        run: bash one.sh sys 1a564e4
+        run: bash one.sh sys af56fc8
       - name: Names without profile data in sys
         run: |
           grep 'no profile data available for function' ../sys.log | sed -E 's/.*for function ([^ ]+) Hash.*/\1/' | sort | head -200
@@ -57,7 +57,7 @@ jobs:
       - name: ldc (sys, with link-dead-code in the instrumented build)
         continue-on-error: true
         run: |
-          bash one.sh ldc 1a564e4 's|build "-Cprofile-generate=/tmp/pgo-data"|build "-Cprofile-generate=/tmp/pgo-data -Clink-dead-code"|'
+          bash one.sh ldc af56fc8 's|build "-Cprofile-generate=/tmp/pgo-data"|build "-Cprofile-generate=/tmp/pgo-data -Clink-dead-code"|'
           grep 'no profile data available for function' ../ldc.log | sed -E 's/.*for function ([^ ]+) Hash.*/\1/' | sort | head -60
           grep 'function control flow change detected' ../ldc.log | head -20
       - name: Compare
