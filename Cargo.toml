@@ -67,7 +67,7 @@ rpmalloc = { version = "0.2.2", optional = true }
 [features]
 default = ["multithreading", "evtx_dump"]
 fast-alloc = ["tikv-jemallocator", "rpmalloc"]
-evtx_dump = ["simplelog", "clap", "dialoguer", "indoc", "anyhow", "glob", "rustix", "wevt_templates"]
+evtx_dump = ["simplelog", "clap", "dialoguer", "indoc", "anyhow", "glob", "dep:rustix", "wevt_templates"]
 # Preserve the names of the formerly optional disk dependencies.
 same-file = []
 tempfile = []

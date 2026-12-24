@@ -279,7 +279,8 @@ impl EvtxDump {
 
     /// Create the `-f` output file. This comes after the input, the template cache and the
     /// `.MTA` file have been opened, so that a run that can't start leaves an existing file as
-    /// it was: creating it empties it.
+    /// it was: creating it empties it. Without `-f` the records go to standard output, and a
+    /// pipe there is enlarged on Linux.
     fn open_output(&mut self) -> Result<()> {
         let Some(path) = self.output_file.take() else {
             #[cfg(target_os = "linux")]
