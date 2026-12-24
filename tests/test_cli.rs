@@ -444,6 +444,39 @@ fn it_carves_records_whose_chunk_header_is_gone() {
 }
 
 #[test]
+fn log_lines_start_with_the_time_and_the_level_and_name_the_thread_from_debug_on() {
+    let stderr_of = |verbosity: &str| {
+        let output = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+            .args([verbosity, "-t", "1"])
+            .arg(regular_sample())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    // `12:34:56 [INFO] Initializing string cache`
+    let info = stderr_of("-v");
+    for line in info.lines() {
+        let (time, message) = line.split_once(' ').unwrap();
+        let is_time = time.len() == 8
+            && time.bytes().enumerate().all(|(i, byte)| match i {
+                2 | 5 => byte == b':',
+                _ => byte.is_ascii_digit(),
+            });
+        assert!(is_time && message.starts_with("[INFO] "), "{line}");
+    }
+    assert!(
+        info.contains(" [INFO] Initializing string cache\n"),
+        "{info}"
+    );
+    // `12:34:56 [DEBUG] ThreadId(1) evtx::evtx_parser: EVTX Header: EvtxFileHeader {`
+    let debug = stderr_of("-vv");
+    let line = debug.lines().find(|line| line.contains("[DEBUG]")).unwrap();
+    let (_, after_level) = line.split_once(" [DEBUG] ThreadId(").unwrap();
+    assert!(after_level.contains(") evtx::evtx_parser: "), "{line}");
+}
+
+#[test]
 fn a_lone_record_too_large_to_write_is_counted_as_missing() {
     // A record outside any chunk whose template is lost, with so many values that its made-up
     // template doesn't fit in a chunk with it.
