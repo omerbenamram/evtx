@@ -66,7 +66,7 @@ Use the **user's stated goal** and the baseline to set the bar for this pass.
 
 - **Correctness**:
   - `cargo test` passes.
-  - No snapshot in `tests/snapshots` changes.
+  - No snapshot in `tests/suite/snapshots` changes.
 
 - **Profile**:
   - The hotspots that the pass targeted have shrunk.
