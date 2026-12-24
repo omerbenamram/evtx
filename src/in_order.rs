@@ -76,6 +76,10 @@ impl<O, W, E> Outputs<O, W, E> {
 /// the caller gets the failure of the earliest one, whichever came first. That is the failure that
 /// a single worker would have met. A panic in `claim` counts as a failure of the job that it would
 /// have returned.
+///
+/// Only the three closures are watched for a panic. `S::default()` or a destructor that panics on
+/// a thread of the run ends that thread alone, and the caller gets the panic of
+/// [`thread::scope`] in place of its own once the other workers are done.
 pub(crate) fn run<S: Default, J, O: Default + Send, E: Send>(
     workers: usize,
     mut claim: impl FnMut(&mut S) -> Option<J> + Send,
