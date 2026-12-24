@@ -70,10 +70,13 @@ and this project adheres to
   makes 24,733 allocations where it made 45,915, and runs 1.6% fewer instructions. A log of
   CAPI2 events makes 54% fewer allocations and runs 1.6% fewer instructions. The output is
   the same.
-- Numbers, dates and short strings are written faster. On one thread,
-  `security_big_sample.evtx` takes 2% to 3% less time, as XML and as JSON.
-- `evtx_dump -o xml` takes another 3% less time on one thread for the same log. The renderer
-  no longer makes a function call for each element to decide what to do with its value.
+- Numbers, dates and short strings are written faster. On one thread, a build without a
+  profile takes 2% less time for `security_big_sample.evtx`, as XML and as JSON. That is the
+  build that `cargo install evtx` and a program that uses the library get. The released
+  binaries are built with a profile: they take 2% less time as JSON and the same as XML.
+- A build without a profile takes another 3% less time as XML on one thread for the same log.
+  The renderer no longer makes a function call for each element to decide what to do with its
+  value. The released binaries, which are built with a profile, take the same time as before.
 
 ### Fixed
 
