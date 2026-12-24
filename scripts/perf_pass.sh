@@ -87,8 +87,8 @@ fi
 
 mkdir -p binaries benchmarks profile
 
-# The same build as the release: `fast-alloc` and nothing else.
-cargo build --release --features fast-alloc --bin evtx_dump
+# The same features as the release build.
+cargo build --release --bin evtx_dump
 cp target/release/evtx_dump "$BIN"
 
 # The post stage measures both binaries.
@@ -114,9 +114,10 @@ fi
 
 if [[ $SKIP_SAMPLY -eq 0 ]]; then
   # The loop binary parses the file many times in one process, which gives samply enough
-  # samples. It always renders JSON with its default settings, without indentation, on the
-  # system allocator: the profile follows `--file`, and not the evtx_dump arguments.
-  cargo build --release --features "fast-alloc bench" --bin bench_evtx_dump_loop
+  # samples. It always renders JSON with its default settings, without indentation, and
+  # without the settings that `evtx_dump` gives glibc's allocator: the profile follows
+  # `--file`, and not the evtx_dump arguments.
+  cargo build --release --features bench --bin bench_evtx_dump_loop
   PROFILE="profile/${TAG}_${STAGE}.json.gz"
   if samply record --save-only --unstable-presymbolicate -o "$PROFILE" -- \
       target/release/bench_evtx_dump_loop --file "$FILE" --loops 20 --threads 1; then

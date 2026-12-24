@@ -7,7 +7,7 @@ say() {
 
 if command -v cargo >/dev/null 2>&1; then
   say "[worktree] Prefetching Rust deps (root crate)..."
-  cargo fetch --locked --features fast-alloc || cargo fetch --locked || cargo fetch
+  cargo fetch --locked || cargo fetch
 
   if [[ -f "evtx-wasm/Cargo.toml" ]]; then
     say "[worktree] Prefetching Rust deps (evtx-wasm)..."
