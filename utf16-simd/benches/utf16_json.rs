@@ -92,17 +92,13 @@ fn bench_utf16_json(c: &mut Criterion) {
             },
         );
 
-        group.bench_with_input(
-            BenchmarkId::new("vec_zeroed", case.name),
-            &case,
-            |b, case| {
-                let mut out = Vec::with_capacity(max_len);
-                b.iter(|| {
-                    escape_json_utf16le_into(&case.utf16le, num_units, &mut out, true);
-                    black_box(out.len());
-                });
-            },
-        );
+        group.bench_with_input(BenchmarkId::new("vec_into", case.name), &case, |b, case| {
+            let mut out = Vec::with_capacity(max_len);
+            b.iter(|| {
+                escape_json_utf16le_into(&case.utf16le, num_units, &mut out, true);
+                black_box(out.len());
+            });
+        });
 
         group.bench_with_input(
             BenchmarkId::new("scratch_reuse", case.name),

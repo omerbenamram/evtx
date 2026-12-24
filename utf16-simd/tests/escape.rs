@@ -432,7 +432,7 @@ fn utf16le_clamps_oversized_num_units_before_allocating() {
 
             // `out` holds the text already, and this adds it once more.
             append_json_utf16le(&mut out, bytes, usize::MAX, need_quote);
-            assert_eq!(out, [&expected[..], &expected[..]].concat());
+            assert_eq!(out, expected.repeat(2));
         }
 
         for in_attribute in [false, true] {
@@ -449,7 +449,7 @@ fn utf16le_clamps_oversized_num_units_before_allocating() {
 
             // `out` holds the text already, and this adds it once more.
             append_xml_utf16le(&mut out, bytes, usize::MAX, in_attribute);
-            assert_eq!(out, [&expected[..], &expected[..]].concat());
+            assert_eq!(out, expected.repeat(2));
         }
 
         let expected = raw_reference(bytes, exact);
@@ -464,6 +464,6 @@ fn utf16le_clamps_oversized_num_units_before_allocating() {
         assert_eq!(out, expected);
 
         append_utf16le_raw(&mut out, bytes, usize::MAX);
-        assert_eq!(out, [&expected[..], &expected[..]].concat());
+        assert_eq!(out, expected.repeat(2));
     }
 }

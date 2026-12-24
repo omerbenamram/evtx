@@ -49,9 +49,12 @@ macro_rules! render_array_arms {
                     if idx > 0 {
                         $writer.push(b',');
                     }
-                    $self
-                        .try_write_expandable_scalar($writer, &BinXmlValue::$scalar(*item), $mode)
-                        .expect("expandable array scalar item")?;
+                    let written = $self.try_write_expandable_scalar(
+                        $writer,
+                        &BinXmlValue::$scalar(*item),
+                        $mode,
+                    );
+                    assert!(written, "expandable array scalar item");
                 }
                 Ok(())
             })*
@@ -90,8 +93,8 @@ impl ValueRenderer {
         value: &BinXmlValue<'_>,
         string_mode: StringEscapeMode,
     ) -> Result<()> {
-        if let Some(res) = self.try_write_expandable_scalar(writer, value, string_mode) {
-            return res;
+        if self.try_write_expandable_scalar(writer, value, string_mode) {
+            return Ok(());
         }
         match value {
             BinXmlValue::NullType => {}
@@ -117,15 +120,15 @@ impl ValueRenderer {
         for_each_expandable_array!(render_array_arms(self, writer, value, string_mode))
     }
 
-    /// Format one of the 19 scalar variants that also have an expandable `*ArrayType` counterpart,
-    /// returning `None` for non-expandable or array variants.
+    /// Format one of the 19 scalar variants that also have an expandable `*ArrayType` counterpart.
+    /// Returns `false`, with nothing written, for a non-expandable or array variant.
     #[inline(always)]
     fn try_write_expandable_scalar(
         &mut self,
         writer: &mut Vec<u8>,
         value: &BinXmlValue<'_>,
         string_mode: StringEscapeMode,
-    ) -> Option<Result<()>> {
+    ) -> bool {
         match value {
             BinXmlValue::StringType(s) => self.write_utf16_escaped(writer, *s, string_mode),
             BinXmlValue::AnsiStringType(s) => self.write_str_escaped(writer, s, string_mode),
@@ -150,9 +153,9 @@ impl ValueRenderer {
                 self.write_hex_prefixed_u64_lower(writer, u64::from(*v))
             }
             BinXmlValue::HexInt64Type(v) => self.write_hex_prefixed_u64_lower(writer, *v),
-            _ => return None,
+            _ => return false,
         }
-        Some(Ok(()))
+        true
     }
 
     /// Write a substitution value's text directly from its raw chunk bytes

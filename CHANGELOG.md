@@ -10,7 +10,7 @@ and this project adheres to
 
 ### Breaking changes
 
-- `utf16-simd`: the `sonic-writeext` feature is gone, with `write_json_utf16le`,
+- `utf16-simd` 0.3.0: the `sonic-writeext` feature is gone, with `write_json_utf16le`,
   `write_xml_utf16le` and `write_utf16le_raw`, which wrote to a `sonic_rs` writer. Call
   `append_json_utf16le`, `append_xml_utf16le` or `append_utf16le_raw` instead. They need no
   feature, append to a `Vec<u8>`, and return nothing, as they cannot fail. The API of `evtx`
@@ -19,9 +19,13 @@ and this project adheres to
 ### Changed
 
 - `evtx` no longer depends on `sonic-rs`, and `utf16-simd` has no dependencies at all. `evtx`
-  used that JSON library to escape one kind of string, and writes the escapes itself now. A
-  build compiles 7 fewer crates: `sonic-rs`, `sonic-simd`, `sonic-number`, `faststr`, `bytes`,
-  `ref-cast` and `ref-cast-impl`. The output is the same.
+  used that JSON library for one thing, to escape UTF-8 text for JSON. `json-escape-simd` does
+  that now: it is the escaper of `sonic-rs` as a crate of its own. A build compiles 5 fewer
+  crates and spends 7 seconds less in the compiler: `sonic-rs`, `sonic-simd`, `sonic-number`,
+  `faststr`, `bytes`, `ref-cast` and `ref-cast-impl` are gone, and `json-escape-simd` and
+  `escape-simd` are new. The output is the same.
+- `utf16-simd`: the `escape_*_into` functions no longer fill the buffer with zeros before they
+  write to it.
 - `evtx_dump` uses the system's allocator on every platform, and `tikv-jemallocator` and
   `rpmalloc` are no longer dependencies. The `fast-alloc` feature built `evtx_dump` with
   jemalloc, or with rpmalloc on Windows. The released binaries for Linux with glibc, macOS

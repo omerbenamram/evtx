@@ -1629,6 +1629,14 @@ impl<Op: CompiledOp> CompilerCore<Op> {
         }
     }
 
+    /// Append `text` to `lits`, escaped for `mode`.
+    fn push_text(&mut self, text: &Text<'_>, mode: StringEscapeMode) {
+        match text {
+            Text::Utf16(value) => self.vr.write_utf16_escaped(&mut self.lits, *value, mode),
+            Text::Utf8(value) => self.vr.write_str_escaped(&mut self.lits, value, mode),
+        }
+    }
+
     /// Compiles in the thread's buffers, which [`Self::end`] gives back.
     fn start(&mut self) {
         // Named one by one, so that a buffer left out here doesn't compile.
@@ -2384,18 +2392,11 @@ impl<'t, 'a> XmlCompiler<'t, 'a> {
     /// `XmlEmitter::render_single_node`.
     fn compile_literal_content_node(&mut self, node: &Node<'a>, in_attribute: bool) -> Result<()> {
         match node {
-            Node::Text(text) => {
-                self.compile_literal_text(text, in_attribute);
-                Ok(())
-            }
+            Node::Text(text) => self.compile_literal_text(text, in_attribute),
             Node::Value(value) => {
-                let mut sink = std::mem::take(&mut self.core.lits);
-                let res = self
-                    .core
+                self.core
                     .vr
-                    .write_xml_value_text(&mut sink, value, in_attribute);
-                self.core.lits = sink;
-                res
+                    .write_xml_value_text(&mut self.core.lits, value, in_attribute)?
             }
             Node::EntityRef(name) => {
                 // XML defines five entities, and a record can't declare another: a reference
@@ -2407,7 +2408,6 @@ impl<'t, 'a> XmlCompiler<'t, 'a> {
                     .extend_from_slice(if defined { b"&" } else { b"&amp;" });
                 self.core.lits.extend_from_slice(name.as_bytes());
                 self.core.lits.push(b';');
-                Ok(())
             }
             Node::CharRef(ch) => {
                 // A reference to a character XML doesn't allow is no more allowed than the
@@ -2420,7 +2420,6 @@ impl<'t, 'a> XmlCompiler<'t, 'a> {
                     }
                     _ => self.core.lits.push(b'_'),
                 }
-                Ok(())
             }
             Node::CData(text) => {
                 if in_attribute {
@@ -2440,22 +2439,18 @@ impl<'t, 'a> XmlCompiler<'t, 'a> {
                     self.core.lits.extend_from_slice(rest);
                     self.core.lits.extend_from_slice(b"]]>");
                 }
-                Ok(())
             }
             // PIs contribute nothing in content position (`render_single_node`).
-            Node::PITarget(_) | Node::PIData(_) => Ok(()),
-            Node::Element(_) => Err(element_in_text()),
-            Node::Placeholder(_) => Err(unresolved_placeholder()),
+            Node::PITarget(_) | Node::PIData(_) => {}
+            Node::Element(_) => return Err(element_in_text()),
+            Node::Placeholder(_) => return Err(unresolved_placeholder()),
         }
+        Ok(())
     }
 
     fn compile_literal_text(&mut self, text: &Text<'a>, in_attribute: bool) {
-        let mode = StringEscapeMode::Xml { in_attribute };
-        let CompilerCore { vr, lits, .. } = &mut self.core;
-        match text {
-            Text::Utf16(value) => vr.write_utf16_escaped(lits, *value, mode),
-            Text::Utf8(value) => vr.write_str_escaped(lits, value, mode),
-        }
+        self.core
+            .push_text(text, StringEscapeMode::Xml { in_attribute });
     }
 
     /// Text as it is, for where XML has no escapes (a CDATA section, a processing
@@ -2474,7 +2469,7 @@ impl<'t, 'a> XmlCompiler<'t, 'a> {
             }
         }
         let start = self.core.lits.len();
-        self.write_raw_text(text);
+        self.core.push_text(text, StringEscapeMode::Plain);
         let written = &self.core.lits[start..];
         if (0..written.len()).all(|at| not_allowed(written, at) == 0) {
             return;
@@ -2492,16 +2487,6 @@ impl<'t, 'a> XmlCompiler<'t, 'a> {
                     at += len;
                 }
             }
-        }
-    }
-
-    fn write_raw_text(&mut self, text: &Text<'a>) {
-        match text {
-            Text::Utf16(value) => {
-                let bytes = value.as_bytes();
-                utf16_simd::append_utf16le_raw(&mut self.core.lits, bytes, bytes.len() / 2);
-            }
-            Text::Utf8(value) => self.core.lits.extend_from_slice(value.as_bytes()),
         }
     }
 }
@@ -5311,14 +5296,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
     }
 
     fn json_text_plain(&mut self, text: &Text<'_>) {
-        match text {
-            Text::Utf16(value) => self.core.vr.write_utf16_escaped(
-                &mut self.core.lits,
-                *value,
-                StringEscapeMode::Json,
-            ),
-            Text::Utf8(value) => self.json_escaped_str_plain(value),
-        }
+        self.core.push_text(text, StringEscapeMode::Json);
     }
 
     /// Pre-render a bare JSON number/bool (see `json_bare_value`).
@@ -5396,10 +5374,9 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
             match node {
                 Node::Text(text) | Node::CData(text) => self.json_text_plain(text),
                 Node::Value(value) => {
-                    let mut sink = std::mem::take(&mut self.core.lits);
-                    let res = self.core.vr.write_json_value_text(&mut sink, value);
-                    self.core.lits = sink;
-                    res?;
+                    self.core
+                        .vr
+                        .write_json_value_text(&mut self.core.lits, value)?;
                 }
                 Node::CharRef(ch) => {
                     // In JSON, emit the resolved character (not `&#...;`). A surrogate isn't
@@ -5618,10 +5595,9 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
                     return Ok(true);
                 }
                 self.core.lits.push(b'"');
-                let mut sink = std::mem::take(&mut self.core.lits);
-                let res = self.core.vr.write_json_value_text(&mut sink, value);
-                self.core.lits = sink;
-                res?;
+                self.core
+                    .vr
+                    .write_json_value_text(&mut self.core.lits, value)?;
                 self.core.lits.push(b'"');
                 Ok(true)
             }
