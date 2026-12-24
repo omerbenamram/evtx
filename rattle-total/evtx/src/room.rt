@@ -21,15 +21,16 @@ impl Room {
         Room { budget, limit: out.len().saturating_add(MAX_OUTPUT) }
     }
 
-    pub fn check(&self, out: &String) -> Res<()> {
-        if out.len() > self.limit {
+    /// Fails if the output has become longer than it may, now that it is `len` bytes.
+    pub fn check(&self, len: usize) -> Res<()> {
+        if len > self.limit {
             return model("the record is too long");
         }
         Ok(())
     }
 
     /// Called for each element, which counts here if it can be there twice.
-    pub fn visit(&mut self, tree: &Tree, id: usize, out: &String) -> Res<()>
+    pub fn visit(&mut self, tree: &Tree, id: usize, len: usize) -> Res<()>
         requires { id < length tree.now.elements }
     {
         if tree.shared {
@@ -38,7 +39,7 @@ impl Room {
             let kids = element.kids.end - element.kids.start;
             self.budget.spend(attrs.saturating_add(kids).saturating_add(1))?;
         }
-        self.check(out)
+        self.check(len)
     }
 
     /// Counts nodes that are looked at more than once, which can't fail.

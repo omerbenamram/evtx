@@ -1,0 +1,498 @@
+//! Writing a tree as JSON.
+
+use std::rc::Rc;
+
+use crate::build::MAX_DEPTH;
+use crate::bytes::{Res, model};
+use crate::name::Role;
+use crate::object::{Items, Object, Slot, Text};
+use crate::room::Room;
+use crate::tree::{Node, Piece, Span, Tree};
+use crate::value::Value;
+use crate::xml::predefined_entity;
+
+/// The keys that aren't the names of elements.
+#[derive(Drop)]
+pub struct Words {
+    attributes: Rc<String>,
+    text: Rc<String>,
+    data: Rc<String>,
+}
+
+impl Words {
+    pub fn new() -> Words {
+        Words {
+            attributes: Rc::new(String::from("#attributes")),
+            text: Rc::new(String::from("#text")),
+            data: Rc::new(String::from("Data")),
+        }
+    }
+}
+
+/// Pieces of one value: an attribute's, or an element's children.
+#[derive(Clone, Copy)]
+enum Run {
+    Pieces(Span),
+    Kids(Span),
+}
+
+impl Run {
+    fn span(self) -> Span {
+        match self {
+            Run::Pieces(span) | Run::Kids(span) => span,
+        }
+    }
+
+    /// The piece at a place, unless there is an element.
+    fn at<'t, 'a>(self, tree: &'t Tree<'a>, at: usize) -> Option<&'t Piece<'a>> {
+        match self {
+            Run::Pieces(_) => tree.pieces.get(at),
+            Run::Kids(_) => match tree.nodes.get(at) {
+                Some(Node::Piece(piece)) => Some(piece),
+                _ => None,
+            },
+        }
+    }
+}
+
+/// How a named `Data` is written.
+enum Named {
+    /// As a member of that name.
+    Member(Span),
+    /// Not at all: it has neither a name nor text.
+    Nothing,
+    /// As any other element.
+    Element,
+}
+
+/// Writes the record whose root element is `root`, as an object with that as its only member.
+pub fn write(tree: &Tree, root: usize, out: &mut String, words: &Words, room: &mut Room) -> Res<()>
+    requires { root < length tree.now.elements }
+{
+    let mut record = Slot::new(out).object();
+    let result = put_root(tree, root, &mut record, words, room);
+    record.close();
+    result?;
+    room.check(out.len())
+}
+
+fn put_root(tree: &Tree, root: usize, record: &mut Object, words: &Words, room: &mut Room) -> Res<()>
+    requires { root < length tree.now.elements }
+{
+    room.visit(tree, root, record.len())?;
+    let slot = record.member(tree.elements[root].name.text())?;
+    put_element(tree, root, false, 0, slot, words, room)
+}
+
+/// Whether the elements named `Data` in it are written by the names in their attributes.
+fn is_container(role: Role) -> bool {
+    role == Role::EventData || role == Role::UserData
+}
+
+fn has_text(tree: &Tree, run: Run) -> bool {
+    let span = run.span();
+    for at in span.start..span.end {
+        if let Some(piece) = run.at(tree, at)
+            && piece.is_text()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether an attribute has text, besides one with the role `except`.
+fn has_attr_text(tree: &Tree, id: usize, except: Option<Role>) -> bool
+    requires { id < length tree.now.elements }
+{
+    let attrs = tree.elements[id].attrs;
+    for at in attrs.start..attrs.end {
+        let attr = &tree.attrs[at];
+        if except != Some(attr.name.role()) && has_text(tree, Run::Pieces(attr.value)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The value of an element's `Name`, if that has text.
+fn data_name(tree: &Tree, id: usize) -> Option<Span>
+    requires { id < length tree.now.elements }
+{
+    let attrs = tree.elements[id].attrs;
+    for at in attrs.start..attrs.end {
+        let attr = &tree.attrs[at];
+        if attr.name.role() == Role::Name {
+            return if has_text(tree, Run::Pieces(attr.value)) { Some(attr.value) } else { None };
+        }
+    }
+    None
+}
+
+fn same_name(tree: &Tree, a: Span, b: Span) -> bool {
+    let (Some(a), Some(b)) = (tree.pieces.get(a.start..a.end), tree.pieces.get(b.start..b.end)) else {
+        return false;
+    };
+    if a.len() != b.len() {
+        return false;
+    }
+    for at in 0..a.len() {
+        if !a[at].same(&b[at]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Writes an element's value: null, a number, a string, or an object.
+fn put_element(
+    tree: &Tree,
+    id: usize,
+    container: bool,
+    depth: usize,
+    slot: Slot,
+    words: &Words,
+    room: &mut Room,
+) -> Res<()>
+    requires { id < length tree.now.elements }
+{
+    let kids = Run::Kids(tree.elements[id].kids);
+    let has_attrs = has_attr_text(tree, id, None);
+    if !tree.elements[id].has_element && !has_attrs {
+        if !has_text(tree, kids) {
+            slot.null();
+            return Ok(());
+        }
+        return put_text(tree, kids, false, slot, room);
+    }
+    let mut object = slot.object();
+    let result = put_members(tree, id, container, has_attrs, depth, &mut object, words, room);
+    object.close();
+    result
+}
+
+/// Writes the value of a `Data`, whose key was written before it.
+fn put_data(tree: &Tree, id: usize, depth: usize, slot: Slot, words: &Words, room: &mut Room) -> Res<()>
+    requires { id < length tree.now.elements }
+{
+    if !tree.elements[id].has_element {
+        return put_text(tree, Run::Kids(tree.elements[id].kids), false, slot, room);
+    }
+    let mut object = slot.object();
+    let result = put_members(tree, id, false, false, depth, &mut object, words, room);
+    object.close();
+    result
+}
+
+/// Writes pieces as a string, or as a number if they are one. `in_object` is for the text of an
+/// object, where elements and empty values between don't count.
+fn put_text(tree: &Tree, run: Run, in_object: bool, slot: Slot, room: &Room) -> Res<()> {
+    if let Some(value) = bare(tree, run, in_object) {
+        slot.bare(value);
+        return Ok(());
+    }
+    let mut text = slot.text();
+    let result = put_pieces(tree, run, in_object, &mut text, room);
+    text.close();
+    result
+}
+
+/// The one value in `run`, if it is written without quotes.
+fn bare<'t, 'a>(tree: &'t Tree<'a>, run: Run, in_object: bool) -> Option<&'t Value<'a>> {
+    let span = run.span();
+    let mut single = None;
+    for at in span.start..span.end {
+        match run.at(tree, at) {
+            None => {
+                if !in_object {
+                    return None;
+                }
+            }
+            Some(Piece::PiTarget(_) | Piece::PiData(_)) => {
+                if !in_object {
+                    return None;
+                }
+            }
+            Some(Piece::Value(value)) => {
+                if !in_object || !value.is_empty() {
+                    if single.is_some() || !value.is_bare() {
+                        return None;
+                    }
+                    single = Some(value);
+                }
+            }
+            Some(Piece::CData(value)) => {
+                if !in_object || !value.is_empty() {
+                    return None;
+                }
+            }
+            Some(_) => return None,
+        }
+    }
+    single
+}
+
+fn put_pieces(tree: &Tree, run: Run, in_object: bool, text: &mut Text, room: &Room) -> Res<()> {
+    let span = run.span();
+    for at in span.start..span.end {
+        room.check(text.len())?;
+        match run.at(tree, at) {
+            Some(Piece::Value(value) | Piece::CData(value)) => text.value(value),
+            Some(Piece::CharRef(code)) => {
+                text.character(char::from_u32(*code as u32).unwrap_or('\u{fffd}'));
+            }
+            Some(Piece::Entity(name)) => put_entity(name.as_str(), text),
+            Some(Piece::PiTarget(_) | Piece::PiData(_)) => {}
+            Some(Piece::Hole { .. }) => return model("a substitution outside a template"),
+            None => {
+                if !in_object {
+                    return model("an element in text");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn put_entity(name: &str, text: &mut Text) {
+    if let Some(c) = predefined_entity(name) {
+        text.character(c);
+        return;
+    }
+    text.character('&');
+    for c in name.chars() {
+        text.character(c);
+    }
+    text.character(';');
+}
+
+/// Writes the members of `#attributes`. Attributes with no text aren't among them.
+fn put_attrs(tree: &Tree, id: usize, object: &mut Object, room: &Room) -> Res<()>
+    requires { id < length tree.now.elements }
+{
+    let attrs = tree.elements[id].attrs;
+    for at in attrs.start..attrs.end {
+        let attr = &tree.attrs[at];
+        let value = Run::Pieces(attr.value);
+        if has_text(tree, value) {
+            room.check(object.len())?;
+            put_text(tree, value, false, object.member(attr.name.text())?, room)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a `Data` in an element has a name.
+fn has_named_data(tree: &Tree, id: usize) -> bool
+    requires { id < length tree.now.elements }
+{
+    let kids = tree.elements[id].kids;
+    for at in kids.start..kids.end {
+        if let Node::Element(child) = &tree.nodes[at]
+            && tree.elements[*child].name.role() == Role::Data
+            && data_name(tree, *child).is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn put_members(
+    tree: &Tree,
+    id: usize,
+    container: bool,
+    has_attrs: bool,
+    depth: usize,
+    object: &mut Object,
+    words: &Words,
+    room: &mut Room,
+) -> Res<()>
+    requires { id < length tree.now.elements }
+{
+    let kids = tree.elements[id].kids;
+    let by_name = container && has_named_data(tree, id);
+    if has_attrs {
+        let mut attrs = object.member(&words.attributes)?.object();
+        let result = put_attrs(tree, id, &mut attrs, room);
+        attrs.close();
+        result?;
+    }
+    if has_text(tree, Run::Kids(kids)) {
+        put_text(tree, Run::Kids(kids), true, object.member(&words.text)?, room)?;
+    }
+
+    let mut wrote_data = false;
+    // How many of the next elements were written with the one before.
+    let mut skip = 0;
+    for at in kids.start..kids.end {
+        let Node::Element(child) = &tree.nodes[at] else { continue };
+        let child = *child;
+        if depth >= MAX_DEPTH {
+            return model("elements nested too deeply");
+        }
+        room.visit(tree, child, object.len())?;
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
+        let role = tree.elements[child].name.role();
+        if container && role == Role::Data {
+            if !by_name {
+                if !wrote_data {
+                    wrote_data = true;
+                    put_positional(tree, id, depth + 1, object, words, room)?;
+                }
+                continue;
+            }
+            match named(tree, child) {
+                Named::Nothing => continue,
+                Named::Member(name) => {
+                    let run = data_run(tree, name, Span { start: at + 1, end: kids.end });
+                    skip = run;
+                    let key = data_key(tree, name, room)?;
+                    let slot = object.member(&key)?;
+                    put_run(tree, id, at, run, depth + 1, slot, words, room)?;
+                    continue;
+                }
+                Named::Element => {}
+            }
+        }
+        let slot = object.member(tree.elements[child].name.text())?;
+        put_element(tree, child, is_container(role), depth + 1, slot, words, room)?;
+    }
+    Ok(())
+}
+
+/// The text of a `Name` as a key.
+fn data_key(tree: &Tree, name: Span, room: &Room) -> Res<Rc<String>> {
+    let mut key = String::new();
+    let mut text = Text::of_key(&mut key);
+    let result = put_pieces(tree, Run::Pieces(name), false, &mut text, room);
+    text.end_key();
+    result?;
+    Ok(Rc::new(key))
+}
+
+fn named(tree: &Tree, id: usize) -> Named
+    requires { id < length tree.now.elements }
+{
+    if let Some(name) = data_name(tree, id) {
+        return if has_attr_text(tree, id, Some(Role::Name)) { Named::Element } else { Named::Member(name) };
+    }
+    let element = &tree.elements[id];
+    if !has_attr_text(tree, id, None) && !has_text(tree, Run::Kids(element.kids)) && !element.has_element {
+        return Named::Nothing;
+    }
+    Named::Element
+}
+
+/// How many `Data` among the next `nodes` go with one of this name before them.
+fn data_run(tree: &Tree, name: Span, nodes: Span) -> usize {
+    let mut run = 0usize;
+    for at in nodes.start..nodes.end {
+        let Some(Node::Element(next)) = tree.nodes.get(at) else { continue };
+        let next = *next;
+        if next >= tree.elements.len() || tree.elements[next].name.role() != Role::Data {
+            break;
+        }
+        let Some(other) = data_name(tree, next) else { break };
+        if !same_name(tree, name, other) || has_attr_text(tree, next, Some(Role::Name)) {
+            break;
+        }
+        run = run.saturating_add(1);
+    }
+    run
+}
+
+/// Writes the value of the `Data` at `first`, or an array of it and the next `more`.
+fn put_run(
+    tree: &Tree,
+    id: usize,
+    first: usize,
+    more: usize,
+    depth: usize,
+    slot: Slot,
+    words: &Words,
+    room: &mut Room,
+) -> Res<()>
+    requires { id < length tree.now.elements }
+{
+    let kids = tree.elements[id].kids;
+    if more == 0 {
+        if first >= kids.start && first < kids.end
+            && let Node::Element(child) = &tree.nodes[first]
+        {
+            return put_data(tree, *child, depth, slot, words, room);
+        }
+        slot.null();
+        return Ok(());
+    }
+    let mut items = slot.items();
+    let result = put_items(tree, id, first, more, depth, &mut items, words, room);
+    items.close();
+    result
+}
+
+/// Writes the `Data` at `first` and the next `more`.
+fn put_items(
+    tree: &Tree,
+    id: usize,
+    first: usize,
+    more: usize,
+    depth: usize,
+    items: &mut Items,
+    words: &Words,
+    room: &mut Room,
+) -> Res<()>
+    requires { id < length tree.now.elements }
+{
+    let kids = tree.elements[id].kids;
+    let mut left = more.saturating_add(1);
+    for at in first.max(kids.start)..kids.end {
+        if left == 0 {
+            break;
+        }
+        let Node::Element(child) = &tree.nodes[at] else { continue };
+        if tree.elements[*child].name.role() != Role::Data {
+            continue;
+        }
+        left -= 1;
+        room.check(items.len())?;
+        put_data(tree, *child, depth, items.next(), words, room)?;
+    }
+    Ok(())
+}
+
+/// Writes the member for all the `Data` of an element, none of which has a name.
+fn put_positional(
+    tree: &Tree,
+    id: usize,
+    depth: usize,
+    object: &mut Object,
+    words: &Words,
+    room: &mut Room,
+) -> Res<()>
+    requires { id < length tree.now.elements }
+{
+    let kids = tree.elements[id].kids;
+    let mut first = kids.start;
+    let mut count = 0usize;
+    for at in kids.start..kids.end {
+        if let Node::Element(child) = &tree.nodes[at]
+            && tree.elements[*child].name.role() == Role::Data
+        {
+            if count == 0 {
+                first = at;
+            }
+            count = count.saturating_add(1);
+        }
+    }
+    let mut data = object.member(&words.data)?.object();
+    let result = match data.member(&words.text) {
+        Ok(slot) => put_run(tree, id, first, count.saturating_sub(1), depth, slot, words, room),
+        Err(error) => Err(error),
+    };
+    data.close();
+    result
+}

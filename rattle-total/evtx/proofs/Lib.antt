@@ -3,8 +3,10 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+mod Keys
 mod Lists
 mod Names
+from Keys use has_inserted, has_itself
 from Lists use at_after_push, at_front, at_taken, is_below
 from Names use one_more
 from Rattle.evtx.crate.needs use name-impl-Name-read-loop-rest-preserved-goal
@@ -22,6 +24,8 @@ pub ruleset build-default_tactic = tree-default_tactic
 pub ruleset fill-default_tactic = tree-default_tactic
 pub ruleset room-default_tactic = tree-default_tactic
 pub ruleset xml-default_tactic = tree-default_tactic
+pub ruleset json-default_tactic = tree-default_tactic
+pub ruleset keys-default_tactic = (text-default_tactic, has_inserted, has_itself)
 
 
 pub name-impl-Name-read-loop-rest-preserved {𝓁} : name-impl-Name-read-loop-rest-preserved-goal {𝓁}

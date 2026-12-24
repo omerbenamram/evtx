@@ -160,3 +160,28 @@ fill-copy_with = record {
 
 abbrev pub xml-put_element-size {𝓁} : given.xml-put_element-size-type {𝓁}
 xml-put_element-size tree id depth out room = id
+
+abbrev pub keys-impl-Keys-next {𝓁} : given.keys-impl-Keys-next-given {𝓁, _}
+keys-impl-Keys-next = record {
+  loop-number = λ now. now.self.old ≡ now.args.self.old;
+  loop-number-measure = λ now. 0xffff_ffff - now.number;
+}
+
+-- A child stands before its parent, so four steps for each place are enough for the ones between.
+abbrev pub json-put_element-size {𝓁} : given.json-put_element-size-type {𝓁}
+json-put_element-size tree id container depth slot words room = id * 5 + 4
+
+abbrev pub json-put_data-size {𝓁} : given.json-put_data-size-type {𝓁}
+json-put_data-size tree id depth slot words room = id * 5 + 4
+
+abbrev pub json-put_members-size {𝓁} : given.json-put_members-size-type {𝓁}
+json-put_members-size tree id container has_attrs depth object words room = id * 5 + 3
+
+abbrev pub json-put_positional-size {𝓁} : given.json-put_positional-size-type {𝓁}
+json-put_positional-size tree id depth object words room = id * 5 + 2
+
+abbrev pub json-put_run-size {𝓁} : given.json-put_run-size-type {𝓁}
+json-put_run-size tree id first more depth slot words room = id * 5 + 1
+
+abbrev pub json-put_items-size {𝓁} : given.json-put_items-size-type {𝓁}
+json-put_items-size tree id first more depth items words room = id * 5

@@ -1,0 +1,142 @@
+//! JSON as it is being written.
+//!
+//! None of these types has `Drop`, so a program that forgets one isn't a program. A `Slot` stands
+//! for one value that is due, and only writing that value uses it up. A string, an array or an
+//! object has to be closed. So what is written is always whole: a key has one value, each comma is
+//! between two items, and each bracket has its other one, also where a record is given up halfway.
+
+use std::rc::Rc;
+
+use crate::bytes::Res;
+use crate::keys::Keys;
+use crate::text::{self, Mode};
+use crate::value::Value;
+
+/// Where one value is due.
+pub struct Slot<'a> {
+    out: &'a mut String,
+}
+
+/// A string whose closing quote is due.
+pub struct Text<'a> {
+    out: &'a mut String,
+}
+
+/// An array whose closing bracket is due.
+pub struct Items<'a> {
+    out: &'a mut String,
+    is_empty: bool,
+}
+
+/// An object whose closing brace is due.
+pub struct Object<'a> {
+    out: &'a mut String,
+    keys: Keys,
+    is_empty: bool,
+}
+
+impl<'a> Slot<'a> {
+    pub fn new(out: &'a mut String) -> Slot<'a> {
+        Slot { out }
+    }
+
+    pub fn null(self) {
+        let Slot { out } = self;
+        out.push_str("null");
+    }
+
+    /// Writes a number, `true` or `false`.
+    pub fn bare(self, value: &Value) {
+        let Slot { out } = self;
+        value.write(out, Mode::Json);
+    }
+
+    pub fn text(self) -> Text<'a> {
+        let Slot { out } = self;
+        out.push('"');
+        Text { out }
+    }
+
+    pub fn items(self) -> Items<'a> {
+        let Slot { out } = self;
+        out.push('[');
+        Items { out, is_empty: true }
+    }
+
+    pub fn object(self) -> Object<'a> {
+        let Slot { out } = self;
+        out.push('{');
+        Object { out, keys: Keys::new(), is_empty: true }
+    }
+}
+
+impl<'a> Text<'a> {
+    /// The text of a key, which gets its quotes later.
+    pub fn of_key(out: &'a mut String) -> Text<'a> {
+        Text { out }
+    }
+
+    pub fn end_key(self) {
+        let Text { out: _out } = self;
+    }
+}
+
+impl Text<'_> {
+    pub fn len(&self) -> usize {
+        self.out.len()
+    }
+
+    pub fn value(&mut self, value: &Value) {
+        value.write(self.out, Mode::Json);
+    }
+
+    pub fn character(&mut self, c: char) {
+        text::put(self.out, c, Mode::Json);
+    }
+
+    pub fn close(self) {
+        let Text { out } = self;
+        out.push('"');
+    }
+}
+
+impl Items<'_> {
+    pub fn len(&self) -> usize {
+        self.out.len()
+    }
+
+    /// Where the next item is due.
+    pub fn next(&mut self) -> Slot<'_> {
+        if !self.is_empty {
+            self.out.push(',');
+        }
+        self.is_empty = false;
+        Slot { out: self.out }
+    }
+
+    pub fn close(self) {
+        let Items { out, .. } = self;
+        out.push(']');
+    }
+}
+
+impl Object<'_> {
+    pub fn len(&self) -> usize {
+        self.out.len()
+    }
+
+    /// Starts the next member of this name, whose value is due. `name` is escaped already.
+    pub fn member(&mut self, name: &Rc<String>) -> Res<Slot<'_>> {
+        let key = self.keys.next(name)?;
+        self.out.push_str(if self.is_empty { "\"" } else { ",\"" });
+        self.is_empty = false;
+        self.out.push_str(&key);
+        self.out.push_str("\":");
+        Ok(Slot { out: self.out })
+    }
+
+    pub fn close(self) {
+        let Object { out, .. } = self;
+        out.push('}');
+    }
+}

@@ -1,0 +1,18 @@
+-- The keys that a JSON object has.
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Traits.Cmp use is_eq, text_cmp
+from Rattle.evtx.types use keys-Keys
+from Rattle.std.specs.Collections.BTree use BTreeMap, has
+from std.Bool use Bool, cond, true
+from std.List use List
+
+abbrev pub has_key_in : BTreeMap (List ℕ) ℕ → (key : List ℕ) → Bool
+has_key_in numbers key = has (text_cmp key) numbers
+
+abbrev pub has_key : keys-Keys → (key : List ℕ) → Bool
+has_key keys key = has_key_in keys.numbers key
+
+-- Whether the key that is sought is `key`, or else `others`.
+abbrev pub either_key : (sought key : List ℕ) (others : Bool) → Bool
+either_key sought key others = cond (is_eq (text_cmp sought key)) true others

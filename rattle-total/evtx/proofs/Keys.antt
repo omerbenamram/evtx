@@ -1,0 +1,29 @@
+-- What an object's list of keys has after a key was put there.
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Lemmas.Traits.Cmp use equals_itself, text_total
+from Rattle.core.specs.Traits.Cmp use is_eq, text_cmp
+from Rattle.std.specs.Collections.BTree use Alters, BTreeMap, entries, has, lookup
+from Rattle.std.specs.Lemmas.Ordered use lookup-inserted
+from std.Bool use Bool, cond, true
+from std.List use List
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev Numbers : Type 0
+Numbers = BTreeMap (List ℕ) ℕ
+
+pub has_inserted : (old new : Numbers) (key : List ℕ) (number : ℕ)
+    → Alters text_cmp old new (text_cmp key) (some (key, number)) (some number)
+    → (sought : List ℕ)
+    → has (text_cmp sought) new
+      ≡ cond (is_eq (text_cmp sought key)) true (has (text_cmp sought) old)
+has_inserted old new key number alters sought =
+    let finds = lookup-inserted text_total key number sought (entries old) (alters.0).0.ascends in
+    grind_qf only (finds, alters.1)
+
+pub has_itself : (old new : Numbers) (key : List ℕ) (number : ℕ)
+    → Alters text_cmp old new (text_cmp key) (some (key, number)) (some number)
+    → has (text_cmp key) new ≡ true
+has_itself old new key number alters =
+    grind_qf only (has_inserted old new key number alters key, equals_itself text_total key)

@@ -40,6 +40,13 @@ impl Name {
         self.text.as_str()
     }
 
+    /// The same text, for a list of names to hold on to.
+    pub fn text(&self) -> &Rc<String>
+        ensures { specs.IsName result.now }
+    {
+        &self.text
+    }
+
     pub fn role(&self) -> Role {
         self.role
     }

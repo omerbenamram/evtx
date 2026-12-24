@@ -1,0 +1,61 @@
+//! The keys of a JSON object.
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use crate::bytes::{Res, model};
+use crate::text;
+
+/// The keys that an object has so far, each with the number that the next member of that name is
+/// tried with.
+#[derive(Drop)]
+pub struct Keys {
+    numbers: BTreeMap<Rc<String>, u32>,
+}
+
+impl Keys {
+    pub fn new() -> Keys {
+        Keys { numbers: BTreeMap::new() }
+    }
+
+    /// The key for the next member of this name, which is one that the object doesn't have yet:
+    /// `X`, then `X_1`, and so on.
+    pub fn next(&mut self, name: &Rc<String>) -> Res<Rc<String>>
+        ensures is_new { (key : _) → result ≡ Ok key → specs.has_key self.old key ≡ false }
+        ensures is_there { (key : _) → result ≡ Ok key → specs.has_key self.new key ≡ true }
+        ensures keeps { (key : _) → specs.has_key self.old key ≡ true → specs.has_key self.new key ≡ true }
+    {
+        let Some(number) = self.numbers.get(name) else {
+            put(&mut self.numbers, name.clone(), 1);
+            return Ok(name.clone());
+        };
+        let mut number = *number;
+        while number < u32::MAX {
+            let key = Rc::new(numbered(name, number));
+            number += 1;
+            if !self.numbers.contains_key(&key) {
+                put(&mut self.numbers, name.clone(), number);
+                put(&mut self.numbers, key.clone(), 1);
+                return Ok(key);
+            }
+        }
+        model("too many members of one name")
+    }
+}
+
+fn put(numbers: &mut BTreeMap<Rc<String>, u32>, key: Rc<String>, number: u32)
+    ensures { (sought : _) → specs.has_key_in numbers.new sought ≡ specs.either_key sought key (specs.has_key_in numbers.old sought) }
+    ensures itself { specs.has_key_in numbers.new key ≡ true }
+{
+    numbers.insert(key, number);
+}
+
+/// `name` with `_` and `number` after it.
+fn numbered(name: &str, number: u32) -> String
+    ensures { result ≡ name.now ++ 95 ∷ specs.decimal.of_natural number }
+{
+    let mut key = String::from(name);
+    key.push('_');
+    text::decimal(&mut key, number as u64);
+    key
+}

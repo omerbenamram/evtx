@@ -375,6 +375,17 @@ impl<'a> Value<'a> {
         }
     }
 
+    /// Whether the two are of one type and have the same bytes.
+    pub fn same(&self, other: &Value) -> bool {
+        match (self, other) {
+            (Value::Null, Value::Null) => true,
+            (Value::Item(a), Value::Item(b)) => a.same(b),
+            (Value::Binary(a), Value::Binary(b)) => *a == *b,
+            (Value::Array(a), Value::Array(b)) => a.same(b),
+            _ => false,
+        }
+    }
+
     /// Writes the value's text. An array's items have commas between them.
     pub fn write(&self, out: &mut String, mode: Mode) {
         match self {
@@ -408,6 +419,15 @@ impl Item<'_> {
         }
     }
 
+    fn same(&self, other: &Item) -> bool {
+        match (self, other) {
+            (Item::Text(a), Item::Text(b)) | (Item::Ansi(a), Item::Ansi(b)) => *a == *b,
+            (Item::Fixed(a), Item::Fixed(b)) => a.kind == b.kind && a.bytes == b.bytes,
+            (Item::Sid(a), Item::Sid(b)) => a.bytes == b.bytes,
+            _ => false,
+        }
+    }
+
     /// Whether it is a string with no bytes at all, which an array's element has no node for.
     pub fn is_blank(&self) -> bool {
         match self {
@@ -432,6 +452,15 @@ impl<'a> Array<'a> {
             // An odd last byte is no unit.
             Array::Text(bytes) => bytes.len() < 2,
             Array::Ansi(bytes) | Array::Fixed(_, bytes) | Array::Sid(bytes) => bytes.is_empty(),
+        }
+    }
+
+    fn same(&self, other: &Array) -> bool {
+        match (self, other) {
+            (Array::Text(a), Array::Text(b)) | (Array::Ansi(a), Array::Ansi(b)) => *a == *b,
+            (Array::Fixed(x, a), Array::Fixed(y, b)) => *x == *y && *a == *b,
+            (Array::Sid(a), Array::Sid(b)) => *a == *b,
+            _ => false,
         }
     }
 

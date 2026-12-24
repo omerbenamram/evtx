@@ -14,20 +14,20 @@ pub fn write(tree: &Tree, root: usize, out: &mut String, room: &mut Room) -> Res
 {
     out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
     put_element(tree, root, 0, out, room)?;
-    room.check(out)
+    room.check(out.len())
 }
 
 /// Writes an element on lines of its own, below `depth` others.
 fn put_element(tree: &Tree, id: usize, depth: usize, out: &mut String, room: &mut Room) -> Res<()>
     requires { id < length tree.now.elements }
 {
-    room.visit(tree, id, out)?;
+    room.visit(tree, id, out.len())?;
     let element = &tree.elements[id];
     put_indent(out, depth);
     out.push('<');
     out.push_str(element.name.as_str());
     for at in element.attrs.start..element.attrs.end {
-        room.check(out)?;
+        room.check(out.len())?;
         put_attr(tree, at, out, room)?;
     }
     if element.kids.start == element.kids.end {
@@ -53,7 +53,7 @@ fn put_element(tree: &Tree, id: usize, depth: usize, out: &mut String, room: &mu
         match &tree.nodes[kid] {
             Node::Element(child) => put_element(tree, *child, depth + 1, out, room)?,
             Node::Piece(piece) => {
-                room.check(out)?;
+                room.check(out.len())?;
                 put_indent(out, depth + 1);
                 put_piece(piece, false, out)?;
                 out.push('\n');
@@ -62,7 +62,7 @@ fn put_element(tree: &Tree, id: usize, depth: usize, out: &mut String, room: &mu
     }
     put_indent(out, depth);
     put_end_tag(&element.name, out);
-    room.check(out)
+    room.check(out.len())
 }
 
 fn put_indent(out: &mut String, depth: usize) {
@@ -84,7 +84,7 @@ fn put_inline(tree: &Tree, id: usize, out: &mut String, room: &mut Room) -> Res<
     let kids = tree.elements[id].kids;
     let mut target: Option<&Name> = None;
     for kid in kids.start..kids.end {
-        room.check(out)?;
+        room.check(out.len())?;
         let Node::Piece(piece) = &tree.nodes[kid] else {
             return model("an element in text");
         };
@@ -208,7 +208,7 @@ fn put_attr(tree: &Tree, id: usize, out: &mut String, room: &mut Room) -> Res<()
     out.push_str(attr.name.as_str());
     out.push_str("=\"");
     for at in attr.value.start..attr.value.end {
-        room.check(out)?;
+        room.check(out.len())?;
         put_piece(&tree.pieces[at], true, out)?;
     }
     out.push('"');

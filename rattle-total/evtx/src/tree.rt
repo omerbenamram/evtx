@@ -39,6 +39,20 @@ impl Piece<'_> {
     }
 }
 
+impl Piece<'_> {
+    /// Whether the two are written the same because they are the same.
+    pub fn same(&self, other: &Piece) -> bool {
+        match (self, other) {
+            (Piece::Value(a), Piece::Value(b))
+            | (Piece::CData(a), Piece::CData(b))
+            | (Piece::PiData(a), Piece::PiData(b)) => a.same(b),
+            (Piece::PiTarget(a), Piece::PiTarget(b)) | (Piece::Entity(a), Piece::Entity(b)) => a.same(b),
+            (Piece::CharRef(a), Piece::CharRef(b)) => *a == *b,
+            _ => false,
+        }
+    }
+}
+
 /// What an element holds. An attribute's value holds pieces alone.
 #[derive(Clone, Drop)]
 pub enum Node<'a> {

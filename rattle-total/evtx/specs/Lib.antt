@@ -1,11 +1,13 @@
 -- What the crate's contracts are stated with.
 
+pub mod Keys
 pub mod Name
 pub mod Text
 pub mod Time
 pub mod Tree
 pub mod Value
 
+pub from Keys use *
 pub from Name use *
 pub from Text use *
 pub from Time use *
