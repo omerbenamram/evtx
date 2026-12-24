@@ -1,0 +1,315 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+mod Calls
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Calls use seen_as, asked, from_the_start, none_yet, read_fits, string_grows, then, wrote
+from Prim.Native.Nat use ℕ
+use Rattle.dump.crate.needs as needs
+from Rattle.dump.specs use IsAsked, IsCount, IsNamed, IsOpening, IsRead, IsTransfer, IsWrite, counts, finds_end, moves, opens, reads
+from Rattle.std.specs.System.Io use Exchange
+from RattleStatements.Proofs.OwnCalls use own_steps
+from native.List use length, length-append, lengths
+from std.List use List, [], append-nil, append_assoc
+from std.Logic use inl, inr
+from std.Path use refl, subst, sym, ◌≡◌
+
+read_moves : (call : Exchange) → IsRead call → IsTransfer call
+read_moves _ is = inl is
+
+output_moves : (call : Exchange) → IsWrite 1 call → IsTransfer call
+output_moves _ is = inr (inl is)
+
+message_moves : (call : Exchange) → IsWrite 2 call → IsTransfer call
+message_moves _ is = inr (inr is)
+
+-- ---- Output
+
+pub output-put_all-loop-waiting-init {𝓁} : needs.output-put_all-loop-waiting-init-goal {𝓁}
+output-put_all-loop-waiting-init known = none_yet
+
+pub output-put_all-write-always {𝓁} : needs.output-put_all-write-always-goal {𝓁}
+output-put_all-write-always known = own_steps λ _ it. then known.loop-waiting.invariant (wrote it)
+
+pub output-put_all-loop-waiting-preserved {𝓁} : needs.output-put_all-loop-waiting-preserved-goal {𝓁}
+output-put_all-loop-waiting-preserved known = then known.loop-waiting.invariant (wrote known.write.ensures.io.0)
+
+pub output-put_all-returns-in-Err {𝓁} : needs.output-put_all-returns-in-Err-goal {𝓁}
+output-put_all-returns-in-Err known = record { plain = tt; io = then known.loop-waiting.invariant (wrote known.write.ensures.io.0) }
+
+pub output-put_all-returns {𝓁} : needs.output-put_all-returns-goal {𝓁}
+output-put_all-returns known = record { plain = tt; io = known.loop-waiting.invariant }
+
+pub output-impl-Missing-report-loop-job-init {𝓁} : needs.output-impl-Missing-report-loop-job-init-goal {𝓁}
+output-impl-Missing-report-loop-job-init known = none_yet
+
+pub output-impl-Missing-report-report-always {𝓁} : needs.output-impl-Missing-report-report-always-goal {𝓁}
+output-impl-Missing-report-report-always known = own_steps λ _ it. then known.loop-job.invariant it
+
+pub output-impl-Missing-report-loop-job-preserved {𝓁} : needs.output-impl-Missing-report-loop-job-preserved-goal {𝓁}
+output-impl-Missing-report-loop-job-preserved known = then known.loop-job.invariant known.report.ensures.io
+
+pub output-impl-Missing-report-returns {𝓁} : needs.output-impl-Missing-report-returns-goal {𝓁}
+output-impl-Missing-report-returns known = record { plain = tt; io = known.loop-job.invariant }
+
+pub output-impl-Missing-status-returns-then-chunks-eq0 {𝓁} : needs.output-impl-Missing-status-returns-then-chunks-eq0-goal {𝓁}
+output-impl-Missing-status-returns-then-chunks-eq0 known = record { plain = tt; io = none_yet }
+
+-- ---- Input
+
+pub input-read_at-loop-len-init {𝓁} : needs.input-read_at-loop-len-init-goal {𝓁}
+input-read_at-loop-len-init known = (none_yet, omega)
+
+pub input-read_at-pread64-count-always {𝓁} : needs.input-read_at-pread64-count-always-goal {𝓁}
+input-read_at-pread64-count-always known = own_steps λ _ it. then known.loop-len.invariant.0 (asked (λ _. reads _ _ _) it)
+
+pub input-read_at-returns-then-count-lt0 {𝓁} : needs.input-read_at-returns-then-count-lt0-goal {𝓁}
+input-read_at-returns-then-count-lt0 known = record {
+  plain = grind;
+  io = then known.loop-len.invariant.0 (asked (λ _. reads _ _ _) known.pread64-count.ensures.io.0);
+}
+
+pub input-read_at-returns-then-count-eq0 {𝓁} : needs.input-read_at-returns-then-count-eq0-goal {𝓁}
+input-read_at-returns-then-count-eq0 known = record {
+  plain = grind;
+  io = then known.loop-len.invariant.0 (asked (λ _. reads _ _ _) known.pread64-count.ensures.io.0);
+}
+
+pub input-read_at-loop-len-preserved {𝓁} : needs.input-read_at-loop-len-preserved-goal {𝓁}
+input-read_at-loop-len-preserved known =
+    let (made, (is, ((same, starts), _))) = known.pread64-count.ensures.io in
+    let few = read_fits made.call _ known.borrow.new made.is_call.1 starts in
+    (then known.loop-len.invariant.0 (asked (λ _. reads _ _ _) made), grind (few, is, same, lengths))
+
+pub input-impl-Input-next_chunk-loop-self-init {𝓁} : needs.input-impl-Input-next_chunk-loop-self-init-goal {𝓁}
+input-impl-Input-next_chunk-loop-self-init known = none_yet
+
+pub input-impl-Input-next_chunk-returns-then-number-oldest {𝓁} : needs.input-impl-Input-next_chunk-returns-then-number-oldest-goal {𝓁}
+input-impl-Input-next_chunk-returns-then-number-oldest known = record { plain = tt; io = known.loop-self.invariant }
+
+pub input-impl-Input-next_chunk-read_at-len-always {𝓁} : needs.input-impl-Input-next_chunk-read_at-len-always-goal {𝓁}
+input-impl-Input-next_chunk-read_at-len-always known = own_steps λ _ it. then known.loop-self.invariant it
+
+pub input-impl-Input-next_chunk-returns-in_err-len {𝓁} : needs.input-impl-Input-next_chunk-returns-in_err-len-goal {𝓁}
+input-impl-Input-next_chunk-returns-in_err-len known = record { plain = tt; io = then known.loop-self.invariant known.read_at-len.ensures.io }
+
+pub input-impl-Input-next_chunk-returns-in-Ok {𝓁} : needs.input-impl-Input-next_chunk-returns-in-Ok-goal {𝓁}
+input-impl-Input-next_chunk-returns-in-Ok known = record { plain = tt; io = then known.loop-self.invariant known.read_at-len.ensures.io }
+
+pub input-impl-Input-next_chunk-returns-then-has_wrapped {𝓁} : needs.input-impl-Input-next_chunk-returns-then-has_wrapped-goal {𝓁}
+input-impl-Input-next_chunk-returns-then-has_wrapped known = record { plain = tt; io = then known.loop-self.invariant known.read_at-len.ensures.io }
+
+pub input-impl-Input-next_chunk-returns-then-any {𝓁} : needs.input-impl-Input-next_chunk-returns-then-any-goal {𝓁}
+input-impl-Input-next_chunk-returns-then-any known = record { plain = tt; io = then known.loop-self.invariant known.read_at-len.ensures.io }
+
+pub input-oldest_chunk-loop-number-init {𝓁} : needs.input-oldest_chunk-loop-number-init-goal {𝓁}
+input-oldest_chunk-loop-number-init known = none_yet
+
+pub input-oldest_chunk-read_at-always {𝓁} : needs.input-oldest_chunk-read_at-always-goal {𝓁}
+input-oldest_chunk-read_at-always known = own_steps λ _ it. then known.loop-number.invariant it
+
+pub input-oldest_chunk-returns-in_err-read_at {𝓁} : needs.input-oldest_chunk-returns-in_err-read_at-goal {𝓁}
+input-oldest_chunk-returns-in_err-read_at known = record { plain = tt; io = then known.loop-number.invariant known.read_at.ensures.io }
+
+pub input-oldest_chunk-loop-number-preserved {𝓁} : needs.input-oldest_chunk-loop-number-preserved-goal {𝓁}
+input-oldest_chunk-loop-number-preserved known = then known.loop-number.invariant known.read_at.ensures.io
+
+pub input-impl-Input-next_chunk-loop-self-preserved {𝓁} : needs.input-impl-Input-next_chunk-loop-self-preserved-goal {𝓁}
+input-impl-Input-next_chunk-loop-self-preserved known = then known.loop-self.invariant known.read_at-len.ensures.io
+
+pub input-impl-Input-next_chunk-loop-self-preserved-2 {𝓁} : needs.input-impl-Input-next_chunk-loop-self-preserved-2-goal {𝓁}
+input-impl-Input-next_chunk-loop-self-preserved-2 known = then known.loop-self.invariant known.read_at-len.ensures.io
+
+pub input-oldest_chunk-returns-then-read_at-lt512 {𝓁} : needs.input-oldest_chunk-returns-then-read_at-lt512-goal {𝓁}
+input-oldest_chunk-returns-then-read_at-lt512 known =
+    record { plain = tt; io = then known.loop-number.invariant known.read_at.ensures.io }
+
+pub input-oldest_chunk-returns {𝓁} : needs.input-oldest_chunk-returns-goal {𝓁}
+input-oldest_chunk-returns known = record { plain = tt; io = known.loop-number.invariant }
+
+-- ---- Opening
+
+transfer_opens : {path : List ℕ} (call : Exchange) → IsTransfer call → IsOpening path call
+transfer_opens _ is = inr is
+
+read_opens : {path : List ℕ} (call : Exchange) → IsRead call → IsOpening path call
+read_opens call is = inr (read_moves call is)
+
+message_opens : {path : List ℕ} (call : Exchange) → IsWrite 2 call → IsOpening path call
+message_opens call is = inr (message_moves call is)
+
+pub input-warn-returns-else-wrong_checksum {𝓁} : needs.input-warn-returns-else-wrong_checksum-goal {𝓁}
+input-warn-returns-else-wrong_checksum known = record { plain = tt; io = none_yet }
+
+pub input-read_header-read_at-len-always {𝓁} : needs.input-read_header-read_at-len-always-goal {𝓁}
+input-read_header-read_at-len-always known = own_steps λ _ it. seen_as read_moves it
+
+pub input-read_header-report-always {𝓁} : needs.input-read_header-report-always-goal {𝓁}
+input-read_header-report-always known = own_steps λ _ it. then (seen_as read_moves known.read_at-len.ensures.io) (seen_as message_moves it)
+
+pub input-read_header-returns-else-read_at {𝓁} : needs.input-read_header-returns-else-read_at-goal {𝓁}
+input-read_header-returns-else-read_at known = record { plain = tt; io = then (seen_as read_moves known.read_at-len.ensures.io) (seen_as message_moves known.report.ensures.io) }
+
+pub input-read_header-warn-always {𝓁} : needs.input-read_header-warn-always-goal {𝓁}
+input-read_header-warn-always known = own_steps λ _ it. then (seen_as read_moves known.read_at-len.ensures.io) (seen_as message_moves it)
+
+pub input-read_header-returns {𝓁} : needs.input-read_header-returns-goal {𝓁}
+input-read_header-returns known = record { plain = tt; io = then (seen_as read_moves known.read_at-len.ensures.io) (seen_as message_moves known.warn.ensures.io) }
+
+pub input-read_header-report-in-Err-always {𝓁} : needs.input-read_header-report-in-Err-always-goal {𝓁}
+input-read_header-report-in-Err-always known = own_steps λ _ it. then (seen_as read_moves known.read_at-len.ensures.io) (seen_as message_moves it)
+
+pub input-read_header-returns-in-Err {𝓁} : needs.input-read_header-returns-in-Err-goal {𝓁}
+input-read_header-returns-in-Err known = record { plain = tt; io = then (seen_as read_moves known.read_at-len.ensures.io) (seen_as message_moves known.report-in-Err.ensures.io) }
+
+pub input-impl-Input-open-report-always {𝓁} : needs.input-impl-Input-open-report-always-goal {𝓁}
+input-impl-Input-open-report-always known = own_steps λ _ it. then (asked (λ _ is. inl is) known.openat-file.ensures.io.0) (seen_as message_opens it)
+
+pub input-impl-Input-open-returns-then-file-lt0 {𝓁} : needs.input-impl-Input-open-returns-then-file-lt0-goal {𝓁}
+input-impl-Input-open-returns-then-file-lt0 known = record { plain = tt; io = then (asked (λ _ is. inl is) known.openat-file.ensures.io.0) (seen_as message_opens known.report.ensures.io) }
+
+pub input-impl-Input-open-read_header-header-always {𝓁} : needs.input-impl-Input-open-read_header-header-always-goal {𝓁}
+input-impl-Input-open-read_header-header-always known = own_steps λ _ it. then (asked (λ _ is. inl is) known.openat-file.ensures.io.0) (seen_as transfer_opens it)
+
+pub input-impl-Input-open-returns-in_err-header {𝓁} : needs.input-impl-Input-open-returns-in_err-header-goal {𝓁}
+input-impl-Input-open-returns-in_err-header known = record { plain = tt; io = (then (asked (λ _ is. inl is) known.openat-file.ensures.io.0) (seen_as transfer_opens known.read_header-header.ensures.io)) }
+
+pub input-impl-Input-open-lseek-len-always {𝓁} : needs.input-impl-Input-open-lseek-len-always-goal {𝓁}
+input-impl-Input-open-lseek-len-always known = own_steps λ _ it. then (then (asked (λ _ is. inl is) known.openat-file.ensures.io.0) (seen_as transfer_opens known.read_header-header.ensures.io)) (asked (λ _ is. inr (inl (finds_end _ is))) it)
+
+pub input-impl-Input-open-report-then-len-first-always {𝓁} : needs.input-impl-Input-open-report-then-len-first-always-goal {𝓁}
+input-impl-Input-open-report-then-len-first-always known = own_steps λ _ it. then (then (then (asked (λ _ is. inl is) known.openat-file.ensures.io.0) (seen_as transfer_opens known.read_header-header.ensures.io)) (asked (λ _ is. inr (inl (finds_end _ is))) known.lseek-len.ensures.io.0)) (seen_as message_opens it)
+
+pub input-impl-Input-open-returns-then-len-first {𝓁} : needs.input-impl-Input-open-returns-then-len-first-goal {𝓁}
+input-impl-Input-open-returns-then-len-first known = record { plain = tt; io = then (then (then (asked (λ _ is. inl is) known.openat-file.ensures.io.0) (seen_as transfer_opens known.read_header-header.ensures.io)) (asked (λ _ is. inr (inl (finds_end _ is))) known.lseek-len.ensures.io.0)) (seen_as message_opens known.report-then-len-first.ensures.io) }
+
+pub input-impl-Input-open-oldest_chunk-oldest-always {𝓁} : needs.input-impl-Input-open-oldest_chunk-oldest-always-goal {𝓁}
+input-impl-Input-open-oldest_chunk-oldest-always known = own_steps λ _ it. then (then (then (asked (λ _ is. inl is) known.openat-file.ensures.io.0) (seen_as transfer_opens known.read_header-header.ensures.io)) (asked (λ _ is. inr (inl (finds_end _ is))) known.lseek-len.ensures.io.0)) (seen_as read_opens it)
+
+pub input-impl-Input-open-report-else-oldest_chunk-always {𝓁} : needs.input-impl-Input-open-report-else-oldest_chunk-always-goal {𝓁}
+input-impl-Input-open-report-else-oldest_chunk-always known = own_steps λ _ it. then (then (then (then (asked (λ _ is. inl is) known.openat-file.ensures.io.0) (seen_as transfer_opens known.read_header-header.ensures.io)) (asked (λ _ is. inr (inl (finds_end _ is))) known.lseek-len.ensures.io.0)) (seen_as read_opens known.oldest_chunk-oldest.ensures.io)) (seen_as message_opens it)
+
+pub input-impl-Input-open-returns-else-oldest_chunk {𝓁} : needs.input-impl-Input-open-returns-else-oldest_chunk-goal {𝓁}
+input-impl-Input-open-returns-else-oldest_chunk known = record { plain = tt; io = then (then (then (then (asked (λ _ is. inl is) known.openat-file.ensures.io.0) (seen_as transfer_opens known.read_header-header.ensures.io)) (asked (λ _ is. inr (inl (finds_end _ is))) known.lseek-len.ensures.io.0)) (seen_as read_opens known.oldest_chunk-oldest.ensures.io)) (seen_as message_opens known.report-else-oldest_chunk.ensures.io) }
+
+pub input-impl-Input-open-returns {𝓁} : needs.input-impl-Input-open-returns-goal {𝓁}
+input-impl-Input-open-returns known = record { plain = tt; io = (then (then (then (asked (λ _ is. inl is) known.openat-file.ensures.io.0) (seen_as transfer_opens known.read_header-header.ensures.io)) (asked (λ _ is. inr (inl (finds_end _ is))) known.lseek-len.ensures.io.0)) (seen_as read_opens known.oldest_chunk-oldest.ensures.io)) }
+
+-- ---- The command line
+
+pub options-to_path-loop-byte-preserved {𝓁} : needs.options-to_path-loop-byte-preserved-goal {𝓁}
+options-to_path-loop-byte-preserved known = 
+    let (whole, ends) = known.loop-byte.invariant in
+    let byte = known.in-Some.field-0.now in
+    (grind append_assoc, rw known.push.ensures.value (string_grows known.loop-byte.path byte (omega only known.if-byte-eq0.is) ends))
+
+pub options-to_path-returns {𝓁} : needs.options-to_path-returns-goal {𝓁}
+options-to_path-returns known = grind (append-nil, length-append)
+
+-- ---- The program
+
+pub read_chunks-loop-count-init {𝓁} : needs.read_chunks-loop-count-init-goal {𝓁}
+read_chunks-loop-count-init known = (none_yet, refl)
+
+pub read_chunks-next_chunk-always {𝓁} : needs.read_chunks-next_chunk-always-goal {𝓁}
+read_chunks-next_chunk-always known = own_steps λ _ it. then known.loop-count.invariant.0 it
+
+pub read_chunks-returns-in_err-next_chunk {𝓁} : needs.read_chunks-returns-in_err-next_chunk-goal {𝓁}
+read_chunks-returns-in_err-next_chunk known = record { plain = grind; io = (then known.loop-count.invariant.0 known.next_chunk.ensures.io) }
+
+pub read_chunks-returns-then-not-next_chunk {𝓁} : needs.read_chunks-returns-then-not-next_chunk-goal {𝓁}
+read_chunks-returns-then-not-next_chunk known = record { plain = grind; io = (then known.loop-count.invariant.0 known.next_chunk.ensures.io) }
+
+pub read_chunks-loop-count-preserved {𝓁} : needs.read_chunks-loop-count-preserved-goal {𝓁}
+read_chunks-loop-count-preserved known = ((then known.loop-count.invariant.0 known.next_chunk.ensures.io), grind)
+
+pub put_chunks-loop-input-init {𝓁} : needs.put_chunks-loop-input-init-goal {𝓁}
+put_chunks-loop-input-init known = none_yet
+
+pub put_chunks-read_chunks-count-always {𝓁} : needs.put_chunks-read_chunks-count-always-goal {𝓁}
+put_chunks-read_chunks-count-always known = own_steps λ _ it. then known.loop-input.invariant (seen_as read_moves it)
+
+pub put_chunks-report-always {𝓁} : needs.put_chunks-report-always-goal {𝓁}
+put_chunks-report-always known = own_steps λ _ it. then (then known.loop-input.invariant (seen_as read_moves known.read_chunks-count.ensures.io)) (seen_as message_moves it)
+
+pub put_chunks-returns-else-read_chunks {𝓁} : needs.put_chunks-returns-else-read_chunks-goal {𝓁}
+put_chunks-returns-else-read_chunks known = record { plain = tt; io = then (then known.loop-input.invariant (seen_as read_moves known.read_chunks-count.ensures.io)) (seen_as message_moves known.report.ensures.io) }
+
+pub put_chunks-status-always {𝓁} : needs.put_chunks-status-always-goal {𝓁}
+put_chunks-status-always known = own_steps λ _ it. then (then known.loop-input.invariant (seen_as read_moves known.read_chunks-count.ensures.io)) (seen_as message_moves it)
+
+pub put_chunks-returns-then-count-eq0 {𝓁} : needs.put_chunks-returns-then-count-eq0-goal {𝓁}
+put_chunks-returns-then-count-eq0 known = record { plain = tt; io = then (then known.loop-input.invariant (seen_as read_moves known.read_chunks-count.ensures.io)) (seen_as message_moves known.status.ensures.io) }
+
+pub put_chunks-loop-job-init {𝓁} : needs.put_chunks-loop-job-init-goal {𝓁}
+put_chunks-loop-job-init known = (then known.loop-input.invariant (seen_as read_moves known.read_chunks-count.ensures.io))
+
+pub put_chunks-report-2-always {𝓁} : needs.put_chunks-report-2-always-goal {𝓁}
+put_chunks-report-2-always known = own_steps λ _ it. then known.loop-job.invariant (seen_as message_moves it)
+
+pub put_chunks-put_all-always {𝓁} : needs.put_chunks-put_all-always-goal {𝓁}
+put_chunks-put_all-always known = own_steps λ _ it. then (then known.loop-job.invariant (seen_as message_moves known.report-2.ensures.io)) (seen_as output_moves it)
+
+pub put_chunks-returns-then-error-eq32 {𝓁} : needs.put_chunks-returns-then-error-eq32-goal {𝓁}
+put_chunks-returns-then-error-eq32 known = record { plain = tt; io = (then (then known.loop-job.invariant (seen_as message_moves known.report-2.ensures.io)) (seen_as output_moves known.put_all.ensures.io)) }
+
+pub put_chunks-report-in-Err-always {𝓁} : needs.put_chunks-report-in-Err-always-goal {𝓁}
+put_chunks-report-in-Err-always known = own_steps λ _ it. then (then (then known.loop-job.invariant (seen_as message_moves known.report-2.ensures.io)) (seen_as output_moves known.put_all.ensures.io)) (seen_as message_moves it)
+
+pub put_chunks-returns-in-Err {𝓁} : needs.put_chunks-returns-in-Err-goal {𝓁}
+put_chunks-returns-in-Err known = record { plain = tt; io = then (then (then known.loop-job.invariant (seen_as message_moves known.report-2.ensures.io)) (seen_as output_moves known.put_all.ensures.io)) (seen_as message_moves known.report-in-Err.ensures.io) }
+
+pub put_chunks-loop-job-preserved {𝓁} : needs.put_chunks-loop-job-preserved-goal {𝓁}
+put_chunks-loop-job-preserved known = (then (then known.loop-job.invariant (seen_as message_moves known.report-2.ensures.io)) (seen_as output_moves known.put_all.ensures.io))
+
+mod _ {arguments : List (List ℕ)} where
+  message_asked : (call : Exchange) → IsWrite 2 call → IsAsked arguments call
+  message_asked call is = moves (message_moves call is)
+
+  transfer_asked : (call : Exchange) → IsTransfer call → IsAsked arguments call
+  transfer_asked _ is = moves is
+
+  opening_asked : {path : List ℕ} → IsNamed arguments path → (call : Exchange) → IsOpening path call → IsAsked arguments call
+  opening_asked named _ (inl is) = opens _ named is
+  opening_asked _ _ (inr is) = moves is
+
+  count_asked : (call : Exchange) → IsCount call → IsAsked arguments call
+  count_asked _ is = counts is
+
+pub thread_count-returns-then-wanted-gt0 {𝓁} : needs.thread_count-returns-then-wanted-gt0-goal {𝓁}
+thread_count-returns-then-wanted-gt0 known = record { plain = tt; io = none_yet }
+
+pub thread_count-available_parallelism-always {𝓁} : needs.thread_count-available_parallelism-always-goal {𝓁}
+thread_count-available_parallelism-always known = own_steps λ _ it. asked (λ _ is. is) it
+
+pub thread_count-returns {𝓁} : needs.thread_count-returns-goal {𝓁}
+thread_count-returns known = record { plain = tt; io = asked (λ _ is. is) known.available_parallelism.ensures.io }
+
+pub main-report-always {𝓁} : needs.main-report-always-goal {𝓁}
+main-report-always known = own_steps λ _ it. from_the_start (seen_as message_asked {before = []} it)
+
+pub main-thread_count-threads-always {𝓁} : needs.main-thread_count-threads-always-goal {𝓁}
+main-thread_count-threads-always known = own_steps λ _ it. from_the_start (seen_as count_asked {before = []} it)
+
+pub main-open-input-always {𝓁} : needs.main-open-input-always-goal {𝓁}
+main-open-input-always known =
+    let options = known.in-Some.field-0 in
+    let named = (known.read-options.ensures.path options known.in-Some.is).0 in
+    let same : options.path ≡ known.deref.result.now = grind in
+    let from_inputs = subst (λ it. IsNamed it known.deref.result.now) known.args-arguments.ensures.value
+      (subst (IsNamed known.args-arguments.result) same named) in
+    own_steps λ _ it. from_the_start (
+      then {before = []} (seen_as count_asked {before = []} known.thread_count-threads.ensures.io) (seen_as (opening_asked from_inputs) it))
+
+pub main-dump-always {𝓁} : needs.main-dump-always-goal {𝓁}
+main-dump-always known =
+    let options = known.in-Some.field-0 in
+    let named = (known.read-options.ensures.path options known.in-Some.is).0 in
+    let same : options.path ≡ known.deref.result.now = grind in
+    let from_inputs = subst (λ it. IsNamed it known.deref.result.now) known.args-arguments.ensures.value
+      (subst (IsNamed known.args-arguments.result) same named) in
+    own_steps λ _ it. from_the_start (
+      then {before = []}
+        (then {before = []} (seen_as count_asked {before = []} known.thread_count-threads.ensures.io)
+          (seen_as (opening_asked from_inputs) known.open-input.ensures.io))
+        (seen_as transfer_asked it))

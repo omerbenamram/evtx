@@ -1,0 +1,70 @@
+-- What calls one after the other come to.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from Rattle.dump.specs use Among, Does, Each, IsWrite, ends_at_first_zero
+from Rattle.std.specs.System.Io use Exchange, Writes
+from Rattle.std.specs.System.Linux use Appends
+from RattleDenotation.Platform use SystemRequest
+from RattleIntegers.Integer use negsuc, pos, positive_part, ℤ
+from RattleSpecs.SystemCalls use IsAnswer, fills_bytes, returns_count, takes_u32, takes_usize
+from native.List use get_or, length, length-take, take
+from std.Bool use true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {Is : Exchange → Type 0} where
+  both : (first second : List Exchange) → Each Is first → Each Is second → Each Is (first ++ second)
+  both [] second _ is = is
+  both (_ ∷ first) second (this, others) is = (this, both first second others is)
+
+  pub none_yet : {now : List Exchange} → Does Is now now
+  none_yet {now} = ([], append-nil now, tt)
+
+  pub then : {before middle after : List Exchange} → Does Is before middle → Does Is middle after → Does Is before after
+  then {before} (first, reaches, are) (second, ends, are_too) = (
+      first ++ second,
+      sym (append_assoc before first second) ∙ ap (λ it. it ++ second) reaches ∙ ends,
+      both first second are are_too)
+
+  one : {before after : List Exchange} (call : Exchange) → before ++ [ call ] ≡ after → Is call → Does Is before after
+  one call is_next is = ([ call ], is_next, (is, tt))
+
+  pub asked : {request : SystemRequest} {before after : List Exchange}
+      → ((call : Exchange) → call.request ≡ request → Is call)
+      → Appends request before after
+      → Does Is before after
+  asked is it = one it.call it.is_next (is it.call it.is_call.0)
+
+  pub from_the_start : {calls : List Exchange} → Does Is [] calls → Each Is calls
+  from_the_start (more, is, are) = subst (Each Is) is are
+
+mod _ {Is Other : Exchange → Type 0} (follows : (call : Exchange) → Is call → Other call) where
+  each_as : (calls : List Exchange) → Each Is calls → Each Other calls
+  each_as [] _ = tt
+  each_as (call ∷ rest) (this, others) = (follows call this, each_as rest others)
+
+  pub seen_as : {before after : List Exchange} → Does Is before after → Does Other before after
+  seen_as (more, is, are) = (more, is, each_as more are)
+
+pub wrote : {file : ℕ} {bytes : List ℕ} {before after : List Exchange} → Writes file bytes before after
+    → Does (IsWrite file) before after
+wrote {bytes} it =
+    one it.call it.is_next (record { bytes = bytes; name = it.name; arguments = it.arguments; sent = it.sent })
+
+pub string_grows : (text : List ℕ) (byte : ℕ) → 0 < byte → ends_at_first_zero (text ++ [ 0 ]) ≡ true
+    → ends_at_first_zero ((text ++ [ byte ]) ++ [ 0 ]) ≡ true
+string_grows [] zero positive _ = absurd (omega only positive)
+string_grows [] (suc _) _ _ = refl
+string_grows (zero ∷ []) _ _ is = absurd (cc only is)
+string_grows (zero ∷ _ ∷ _) _ _ is = absurd (cc only is)
+string_grows (suc _ ∷ rest) byte positive is = string_grows rest byte positive is
+
+-- Linux says that it read no more bytes than the buffer has.
+pub read_fits : (call : Exchange) (answer : ℤ) (buffer : List ℕ)
+    → IsAnswer (returns_count [ takes_u32, fills_bytes, takes_usize ]) call answer
+    → take (length (get_or call.received 0 [])) buffer ≡ get_or call.received 0 []
+    → positive_part answer ≤ length buffer
+read_fits call (pos count) buffer it starts =
+    let got = get_or call.received 0 [] in
+    omega only (it.0, ap length starts, length-take (length got) buffer)
+read_fits _ (negsuc _) _ _ _ = omega

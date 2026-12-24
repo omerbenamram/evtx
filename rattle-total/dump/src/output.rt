@@ -12,8 +12,10 @@ const MESSAGES: u32 = 2;
 pub const BROKEN_PIPE: u16 = 32;
 
 /// Writes all the bytes, or gives an error's number. A write may take only some of them.
-#[unconfined]
-pub fn put_all(file: u32, bytes: &[u8]) -> Result<(), u16> {
+pub fn put_all(file: u32, bytes: &[u8]) -> Result<(), u16>
+    always io { specs.Own (specs.Does (specs.IsWrite file) io.old) io.log }
+    ensures io { specs.Does (specs.IsWrite file) io.old io.new }
+{
     let mut waiting = bytes;
     while !waiting.is_empty() {
         match io::write(file, waiting) {
@@ -25,8 +27,10 @@ pub fn put_all(file: u32, bytes: &[u8]) -> Result<(), u16> {
 }
 
 /// Nothing can be done where even a message can't be written.
-#[unconfined]
-pub fn report(message: &str) {
+pub fn report(message: &str)
+    always io { specs.Own (specs.Does (specs.IsWrite 2) io.old) io.log }
+    ensures io { specs.Does (specs.IsWrite 2) io.old io.new }
+{
     let _ = put_all(MESSAGES, message.as_bytes());
 }
 
@@ -39,8 +43,10 @@ pub struct Missing {
 
 impl Missing {
     /// Reports the errors of a chunk, and takes them away.
-    #[unconfined]
-    pub fn report(&mut self, job: &mut Job) {
+    pub fn report(&mut self, job: &mut Job)
+        always io { specs.Own (specs.Does (specs.IsWrite 2) io.old) io.log }
+        ensures io { specs.Does (specs.IsWrite 2) io.old io.new }
+    {
         job.errors.reverse();
         while let Some(error) = job.errors.pop() {
             if job.header.is_some() {
@@ -61,8 +67,10 @@ impl Missing {
     }
 
     /// The exit status, after all the chunks.
-    #[unconfined]
-    pub fn status(&self) -> u8 {
+    pub fn status(&self) -> u8
+        always io { specs.Own (specs.Does (specs.IsWrite 2) io.old) io.log }
+        ensures io { specs.Does (specs.IsWrite 2) io.old io.new }
+    {
         if self.records == 0 && self.chunks == 0 {
             return 0;
         }

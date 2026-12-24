@@ -3,6 +3,8 @@
 //! This part does all the input and output, on one thread. What it writes is made by functions
 //! that do none, because they are total.
 
+#![never_panics]
+
 mod input;
 mod options;
 mod output;
@@ -12,7 +14,7 @@ use std::thread;
 
 use evtx::batch::{self, Job};
 use evtx::chunk::Format;
-use input::Input;
+use input::{Input, Unreadable};
 use options::Options;
 use output::{Missing, put_all, report};
 
@@ -29,25 +31,39 @@ const FAILED: u8 = 1;
 const MISUSED: u8 = 2;
 const INCOMPLETE: u8 = 3;
 
-#[unconfined]
-fn main() -> u8 {
+fn main() -> u8
+    always io { specs.Own (specs.OnlyAsks this-call.inputs.arguments) io.log }
+{
     let mut arguments = env::args();
     let Some(options) = Options::read(&mut arguments) else {
         report(USAGE);
         return MISUSED;
     };
-    let threads = match options.threads {
-        0 => thread::available_parallelism().map_or(1, |count| count.get()),
-        count => count,
-    };
+    let threads = thread_count(options.threads);
     let Some(input) = Input::open(&options.path) else { return FAILED };
-    dump(input, &options, threads.min(MAX_THREADS))
+    dump(input, &options, threads)
 }
 
-#[unconfined]
-fn dump(input: Input, options: &Options, threads: usize) -> u8 {
+/// This many threads, or one for each processor if it is 0.
+fn thread_count(wanted: usize) -> usize
+    always io { specs.Own (specs.Does specs.IsCount io.old) io.log }
+    ensures io { specs.Does specs.IsCount io.old io.new }
+{
+    if wanted > 0 {
+        return wanted;
+    }
+    match thread::available_parallelism() {
+        Ok(count) => count.get(),
+        Err(_) => 1,
+    }
+}
+
+fn dump(input: Input, options: &Options, threads: usize) -> u8
+    always io { specs.Own (specs.Does specs.IsTransfer io.old) io.log }
+    ensures io { specs.Does specs.IsTransfer io.old io.new }
+{
     let mut jobs = Vec::new();
-    for _ in 0..if threads == 1 { 1 } else { threads * CHUNKS } {
+    for _ in 0..if threads == 1 { 1 } else { threads.min(MAX_THREADS) * CHUNKS } {
         jobs.push(Job::new());
     }
     let status = put_chunks(input, options.format, threads, &mut jobs);
@@ -58,25 +74,34 @@ fn dump(input: Input, options: &Options, threads: usize) -> u8 {
     status
 }
 
+/// Reads chunks into the `jobs`, and says how many it was.
+fn read_chunks(input: &mut Input, jobs: &mut Vec<Job>) -> Result<usize, Unreadable>
+    ensures { (count : ℕ) → result ≡ Ok count → count ≤ length jobs.new }
+    always io { specs.Own (specs.Does specs.IsRead io.old) io.log }
+    ensures io { specs.Does specs.IsRead io.old io.new }
+{
+    for count in 0..jobs.len() {
+        if !input.next_chunk(&mut jobs[count])? {
+            return Ok(count);
+        }
+    }
+    Ok(jobs.len())
+}
+
 /// Writes the chunks, as many at a time as there are `jobs`, and gives the exit status.
-#[unconfined]
-fn put_chunks(input: Input, format: Format, threads: usize, jobs: &mut Vec<Job>) -> u8 {
+fn put_chunks(input: Input, format: Format, threads: usize, jobs: &mut Vec<Job>) -> u8
+    always io { specs.Own (specs.Does specs.IsTransfer io.old) io.log }
+    ensures io { specs.Does specs.IsTransfer io.old io.new }
+{
     let mut input = input;
     let mut missing = Missing { records: 0, chunks: 0 };
     loop {
-        let mut count = 0;
-        while count < jobs.len() {
-            match input.next_chunk(&mut jobs[count]) {
-                Ok(true) => count += 1,
-                Ok(false) => break,
-                Err(_) => {
-                    report("Error: the file can't be read\n");
-                    return FAILED;
-                }
-            }
-        }
+        let Ok(count) = read_chunks(&mut input, jobs) else {
+            report("Error: the file can't be read\n");
+            return FAILED;
+        };
         if count == 0 {
-            break;
+            return missing.status();
         }
         batch::render(&mut jobs[..count], format, threads);
         for job in &mut jobs[..count] {
@@ -91,5 +116,4 @@ fn put_chunks(input: Input, format: Format, threads: usize, jobs: &mut Vec<Job>)
             }
         }
     }
-    missing.status()
 }

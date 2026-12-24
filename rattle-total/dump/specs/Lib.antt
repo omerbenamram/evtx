@@ -1,0 +1,76 @@
+-- What the program may ask of Linux. Its whole claim is `OnlyAsks` at the end.
+
+from Prim.Native.Nat use ℕ
+from Rattle.std.specs.System.Io use Exchange
+pub from Rattle.std.specs.System.Io use Own, all_calls
+from Rattle.std.specs.System.Linux use request
+pub from Rattle.std.specs.System.Linux use ends_at_first_zero, is_string
+from RattleGenerated.Prelude use None, Option, Some
+from native.List use length
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- ---- Single calls
+
+-- Opens the file with `O_RDONLY`, `O_CLOEXEC` and `O_NOCTTY`. The path is taken from the current directory.
+abbrev pub IsOpen : (path : List ℕ) → Exchange → Type 0
+IsOpen path call = call.request ≡ request "openat" [ 0xffff_ff9c, 0x8_0100, 0 ] [ path ]
+
+-- Reads a part of a file, or asks for its size. Neither can change a file.
+pub data IsRead (call : Exchange) : Type 0 where
+  reads : (file size offset : ℕ) → call.request ≡ request "pread64" [ file, size, offset ] [] → IsRead call
+  finds_end : (file : ℕ) → call.request ≡ request "lseek" [ file, 0, 2 ] [] → IsRead call
+
+pub record IsWrite (file : ℕ) (call : Exchange) : Type 0 where
+  pub bytes : List ℕ
+  pub name : call.request.name ≡ "write"
+  pub arguments : call.request.arguments ≡ [ file, length bytes ]
+  pub sent : call.request.sent ≡ [ bytes ]
+
+-- Asks how many processors there are.
+abbrev pub IsCount : Exchange → Type 0
+IsCount call = call.request ≡ request "sched_getaffinity" [ 0, 1024 ] []
+
+-- Standard output or standard error
+abbrev pub IsOutput : Exchange → Type 0
+IsOutput call = IsWrite 1 call ⊎ IsWrite 2 call
+
+abbrev pub IsTransfer : Exchange → Type 0
+IsTransfer call = IsRead call ⊎ IsOutput call
+
+abbrev pub IsOpening : (path : List ℕ) → Exchange → Type 0
+IsOpening path call = IsOpen path call ⊎ IsTransfer call
+
+-- ---- A function's calls
+
+abbrev pub Each : (Is : Exchange → Type 0) → List Exchange → Type 0
+Each Is [] = Unit {0}
+Each Is (call ∷ rest) = Is call × Each Is rest
+
+-- Since `before`, the program has made only calls like this.
+abbrev pub Does : (Is : Exchange → Type 0) (before after : List Exchange) → Type 0
+Does Is before after = (more : List Exchange) × (before ++ more ≡ after) × Each Is more
+
+-- ---- The command line
+
+abbrev pub Among : (argument : List ℕ) (arguments : List (List ℕ)) → Type 0
+Among argument [] = ⊥
+Among argument (first ∷ rest) = (argument ≡ first) ⊎ Among argument rest
+
+-- One of the arguments, with the zero that ends a string for Linux.
+abbrev pub IsNamed : (arguments : List (List ℕ)) (path : List ℕ) → Type 0
+IsNamed arguments path = (argument : List ℕ) × Among argument arguments × (path ≡ argument ++ [ 0 ])
+
+-- ---- The whole program
+
+pub data IsAsked (arguments : List (List ℕ)) (call : Exchange) : Type 0 where
+  opens : (path : List ℕ) → IsNamed arguments path → IsOpen path call → IsAsked arguments call
+  moves : IsTransfer call → IsAsked arguments call
+  counts : IsCount call → IsAsked arguments call
+
+-- The program opens no file but one that its command line names, and that only to read it. It writes nothing but
+-- standard output and standard error. It makes no other call.
+abbrev pub OnlyAsks : (arguments : List (List ℕ)) (calls : List Exchange) → Type 0
+OnlyAsks arguments = Each (IsAsked arguments)

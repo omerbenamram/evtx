@@ -19,8 +19,11 @@ const FROM_END: u32 = 2;
 pub struct Unreadable;
 
 /// Fills as much of `buffer` as the file has at `offset`, and says how much that is.
-#[unconfined]
-fn read_at(file: u32, offset: usize, buffer: &mut [u8]) -> Result<usize, Unreadable> {
+fn read_at(file: u32, offset: usize, buffer: &mut [u8]) -> Result<usize, Unreadable>
+    ensures { (len : ℕ) → result ≡ Ok len → len ≤ length buffer.new }
+    always io { specs.Own (specs.Does specs.IsRead io.old) io.log }
+    ensures io { specs.Does specs.IsRead io.old io.new }
+{
     let mut len = 0;
     while len < buffer.len() {
         let count = linux::pread64(file, &mut buffer[len..], offset.saturating_add(len));
@@ -28,7 +31,7 @@ fn read_at(file: u32, offset: usize, buffer: &mut [u8]) -> Result<usize, Unreada
             return Err(Unreadable);
         }
         if count == 0 {
-            break;
+            return Ok(len);
         }
         len += count as usize;
     }
@@ -53,38 +56,18 @@ pub struct Input {
 
 impl Input {
     /// Opens the file, or reports why it can't.
-    #[unconfined]
-    pub fn open(path: &[u8]) -> Option<Input> {
+    pub fn open(path: &[u8]) -> Option<Input>
+        requires { specs.is_string path.now ≡ true }
+        always io { specs.Own (specs.Does (specs.IsOpening path.now) io.old) io.log }
+        ensures io { specs.Does (specs.IsOpening path.now) io.old io.new }
+    {
         let file = linux::openat(CURRENT_DIRECTORY, path, READ_ONLY, 0);
         if file < 0 {
             report("Error: the file can't be opened\n");
             return None;
         }
         let file = file as u32;
-        let mut buffer = [0; FILE_HEADER];
-        let Ok(len) = read_at(file, 0, &mut buffer) else {
-            report("Error: the file can't be read\n");
-            return None;
-        };
-        let header = match FileHeader::read(&buffer[..len]) {
-            Ok(header) => header,
-            Err(error) => {
-                let mut message = String::from("Error: ");
-                message.push_str(error.what);
-                message.push('\n');
-                error.expected();
-                report(&message);
-                return None;
-            }
-        };
-        if let Some((stored, computed)) = header.wrong_checksum {
-            let mut message = String::from("warning: the file header's CRC32 is invalid (stored ");
-            text::hexadecimal(&mut message, stored as u64);
-            message.push_str(", computed ");
-            text::hexadecimal(&mut message, computed as u64);
-            message.push_str("); reading the file anyway\n");
-            report(&message);
-        }
+        let header = read_header(file)?;
         let len = linux::lseek(file, 0, FROM_END);
         if len < header.first as isize {
             report("Error: the file ends before its first chunk\n");
@@ -99,8 +82,10 @@ impl Input {
     }
 
     /// Reads the next chunk that has been used into `job`, if there is one.
-    #[unconfined]
-    pub fn next_chunk(&mut self, job: &mut Job) -> Result<bool, Unreadable> {
+    pub fn next_chunk(&mut self, job: &mut Job) -> Result<bool, Unreadable>
+        always io { specs.Own (specs.Does specs.IsRead io.old) io.log }
+        ensures io { specs.Does specs.IsRead io.old io.new }
+    {
         loop {
             if self.has_wrapped && self.number >= self.oldest {
                 return Ok(false);
@@ -112,7 +97,7 @@ impl Input {
             match Header::read(&job.data) {
                 Ok(header) => {
                     job.header = Some(header);
-                    self.number += 1;
+                    self.number = number.saturating_add(1);
                     job.number = number;
                     return Ok(true);
                 }
@@ -127,7 +112,7 @@ impl Input {
                         self.number = 0;
                         continue;
                     }
-                    self.number += 1;
+                    self.number = number.saturating_add(1);
                     if job.data.iter().any(|byte| *byte != 0) {
                         job.errors.push(error);
                         job.header = None;
@@ -141,15 +126,58 @@ impl Input {
     }
 }
 
+/// Reads the file's header, or reports why it can't.
+fn read_header(file: u32) -> Option<FileHeader>
+    always io { specs.Own (specs.Does specs.IsTransfer io.old) io.log }
+    ensures io { specs.Does specs.IsTransfer io.old io.new }
+{
+    let mut buffer = [0; FILE_HEADER];
+    let Ok(len) = read_at(file, 0, &mut buffer) else {
+        report("Error: the file can't be read\n");
+        return None;
+    };
+    let header = match FileHeader::read(&buffer[..len]) {
+        Ok(header) => header,
+        Err(error) => {
+            let mut message = String::from("Error: ");
+            message.push_str(error.what);
+            message.push('\n');
+            error.expected();
+            report(&message);
+            return None;
+        }
+    };
+    warn(header.wrong_checksum);
+    Some(header)
+}
+
+/// Reports a checksum that isn't the one computed.
+fn warn(wrong_checksum: Option<(u32, u32)>)
+    always io { specs.Own (specs.Does (specs.IsWrite 2) io.old) io.log }
+    ensures io { specs.Does (specs.IsWrite 2) io.old io.new }
+{
+    let Some((stored, computed)) = wrong_checksum else {
+        return;
+    };
+    let mut message = String::from("warning: the file header's CRC32 is invalid (stored ");
+    text::hexadecimal(&mut message, stored as u64);
+    message.push_str(", computed ");
+    text::hexadecimal(&mut message, computed as u64);
+    message.push_str("); reading the file anyway\n");
+    report(&message);
+}
+
 /// The number of the chunk with the oldest records, where Windows starts to read a log.
-#[unconfined]
-fn oldest_chunk(file: u32, count: usize) -> Result<usize, Unreadable> {
+fn oldest_chunk(file: u32, count: usize) -> Result<usize, Unreadable>
+    always io { specs.Own (specs.Does specs.IsRead io.old) io.log }
+    ensures io { specs.Does specs.IsRead io.old io.new }
+{
     let mut header = [0; CHUNK_HEADER];
     let mut oldest = 0;
     let mut lowest = u64::MAX;
     for number in 0..=count {
         if read_at(file, chunk_offset(number), &mut header)? < CHUNK_HEADER {
-            break;
+            return Ok(oldest);
         }
         match Header::read(&header) {
             Ok(header) => {

@@ -1,0 +1,52 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+use Rattle.dump.crate.given as given
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.dump.specs use Among, Does, IsNamed, IsRead, IsTransfer, IsWrite, ends_at_first_zero, is_string
+from RattleGenerated.Prelude use Some
+from native.List use length
+from std.Bool use true
+from std.List use List, ◌++◌, ◌∷◌, []
+from std.Path use ◌≡◌
+
+abbrev pub output-put_all {𝓁} : given.output-put_all-given {𝓁, _}
+output-put_all = record { loop-waiting = λ now. Does (IsWrite now.args.file) now.io.old now.io.now }
+
+abbrev pub output-impl-Missing-report {𝓁} : given.output-impl-Missing-report-given {𝓁, _}
+output-impl-Missing-report = record { loop-job = λ now. Does (IsWrite 2) now.io.old now.io.now }
+
+abbrev pub input-read_at {𝓁} : given.input-read_at-given {𝓁, _}
+input-read_at = record {
+  loop-len = λ now. Does IsRead now.io.old now.io.now × (now.len ≤ length now.buffer.old);
+}
+
+abbrev pub input-impl-Input-next_chunk {𝓁} : given.input-impl-Input-next_chunk-given {𝓁, _}
+input-impl-Input-next_chunk = record { loop-self = λ now. Does IsRead now.io.old now.io.now }
+
+abbrev pub input-oldest_chunk {𝓁} : given.input-oldest_chunk-given {𝓁, _}
+input-oldest_chunk = record { loop-number = λ now. Does IsRead now.io.old now.io.now }
+
+abbrev pub read_chunks {𝓁} : given.read_chunks-given {𝓁, _}
+read_chunks = record {
+  loop-count = λ now. Does IsRead now.io.old now.io.now × (length now.jobs.old ≡ length now.args.jobs.old);
+}
+
+abbrev pub put_chunks {𝓁} : given.put_chunks-given {𝓁, _}
+put_chunks = record {
+  loop-input = λ now. Does IsTransfer now.io.old now.io.now;
+  loop-job = λ now. Does IsTransfer now.io.old now.io.now;
+}
+
+abbrev pub options-to_path {𝓁} : given.options-to_path-given {𝓁, _}
+options-to_path = record {
+  loop-byte = λ now.
+      (now.path ++ now.byte-iterator ≡ now.argument.now) × (ends_at_first_zero (now.path ++ [ 0 ]) ≡ true);
+}
+
+abbrev pub options-impl-Options-read {𝓁} : given.options-impl-Options-read-given {𝓁, _}
+options-impl-Options-read = record {
+  loop-arguments = λ now.
+      ((argument : List ℕ) → Among argument now.arguments.old → Among argument now.args.arguments.old)
+      × ((path : List ℕ) → now.path ≡ Some path → IsNamed now.args.arguments.old path × (is_string path ≡ true));
+}

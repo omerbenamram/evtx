@@ -14,7 +14,12 @@ pub struct Options {
 }
 
 impl Options {
-    pub fn read(arguments: &mut Args) -> Option<Options> {
+    pub fn read(arguments: &mut Args) -> Option<Options>
+        ensures path {
+            (options : _) → result ≡ Some options
+              → specs.IsNamed arguments.old options.path × (specs.is_string options.path ≡ true)
+        }
+    {
         let mut path = None;
         let mut format = Format::Xml;
         let mut threads = 0;
@@ -55,9 +60,19 @@ fn number(digits: &[u8]) -> Option<usize> {
     Some(number)
 }
 
+/// The longest path that Linux takes, with the zero at its end.
+const LONGEST: usize = 4096;
+
 /// Linux takes a path as a string that ends with its only zero.
-fn to_path(argument: &[u8]) -> Option<Vec<u8>> {
-    let mut path = Vec::with_capacity(argument.len().saturating_add(1));
+fn to_path(argument: &[u8]) -> Option<Vec<u8>>
+    ensures {
+        (path : _) → result ≡ Some path → (path ≡ argument.now ++ [ 0 ]) × (specs.is_string path ≡ true)
+    }
+{
+    if argument.len() >= LONGEST {
+        return None;
+    }
+    let mut path = Vec::with_capacity(argument.len() + 1);
     for &byte in argument {
         if byte == 0 {
             return None;
