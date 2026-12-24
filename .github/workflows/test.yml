@@ -46,19 +46,6 @@ jobs:
         run: cargo test
       - name: Run utf16-simd tests
         run: cargo test --manifest-path utf16-simd/Cargo.toml --all-features
-      # The release builds evtx_dump with the allocator of each platform: jemalloc, or rpmalloc
-      # on Windows, whose link failed only there (0.15.0).
-      - name: Build evtx_dump with fast-alloc
-        run: cargo build --bin evtx_dump --features fast-alloc
-      # The allocators depend on two conditions: Windows, and MSVC. The step above covers the
-      # targets without Windows and the one with MSVC. This covers Windows without MSVC, where
-      # `evtx_dump` must not name an allocator that `Cargo.toml` does not provide. No job builds
-      # for that target, and a check needs no C compiler for it.
-      - name: Check evtx_dump with fast-alloc for Windows with GNU
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          rustup target add x86_64-pc-windows-gnu
-          cargo check --bin evtx_dump --features fast-alloc --target x86_64-pc-windows-gnu
       # Only the paths in `include` in Cargo.toml are published. This builds the crate from
       # them alone, so a file that the build needs and the list lacks fails here, not at release.
       - name: Build the crate as published

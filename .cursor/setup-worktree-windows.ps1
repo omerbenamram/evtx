@@ -7,13 +7,9 @@ function Say([string] $Message) {
 if (Get-Command cargo -ErrorAction SilentlyContinue) {
   Say "[worktree] Prefetching Rust deps (root crate)..."
   try {
-    cargo fetch --locked --features fast-alloc | Out-Null
+    cargo fetch --locked | Out-Null
   } catch {
-    try {
-      cargo fetch --locked | Out-Null
-    } catch {
-      cargo fetch | Out-Null
-    }
+    cargo fetch | Out-Null
   }
 
   if (Test-Path "evtx-wasm/Cargo.toml") {

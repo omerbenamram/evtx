@@ -158,13 +158,13 @@ jobs:
 
       - name: Build release binary (Windows)
         if: matrix.build == 'windows'
-        run: cargo build --target ${{ matrix.target }} --release --features fast-alloc,wevt_templates
+        run: cargo build --target ${{ matrix.target }} --release --features wevt_templates
 
       - name: Build release binary (Linux AARCH64)
         if: matrix.build == 'linux-aarch64'
         run: |
           cargo install cargo-zigbuild
-          cargo zigbuild --target ${{ matrix.target }} --release --features fast-alloc,wevt_templates
+          cargo zigbuild --target ${{ matrix.target }} --release --features wevt_templates
 
       - name: Build archive
         shell: bash

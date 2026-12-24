@@ -63,6 +63,6 @@ llvm-profdata merge -o /tmp/pgo-data/merged.profdata /tmp/pgo-data
 
 echo "Building binary with profile data"
 RUSTFLAGS="-Cprofile-use=/tmp/pgo-data/merged.profdata" \
-    cargo build --release --bin evtx_dump --target $TARGET --features fast-alloc,wevt_templates
+    cargo build --release --bin evtx_dump --target $TARGET --features wevt_templates
 
 echo "PGO-optimized binary written to: ./target/$TARGET/release/evtx_dump"
