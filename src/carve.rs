@@ -672,20 +672,10 @@ impl<R: Read + Seek> CarvedEvtx<R> {
 
     /// Renders the records of each chunk of the virtual file and calls `f` with them, as
     /// [`EvtxParser::try_for_each_rendered_chunk`](crate::EvtxParser::try_for_each_rendered_chunk)
-    /// does for a file. A lone record that was left out of its chunk yields no error: it is
-    /// counted in [`lone_record_losses`](Self::lone_record_losses).
-    ///
-    /// The result is only that of `f`. `Ok` does not mean that everything was parsed: a chunk or a
-    /// record that fails to parse does not end the walk. `f` gets its error as a
-    /// [`RenderedChunkItem::Failed`](crate::RenderedChunkItem::Failed) in
-    /// [`RenderedChunk::items`](crate::RenderedChunk::items), in its place among the records. A
-    /// chunk that fails as a whole arrives as a chunk with that one item.
-    /// [`RenderedChunk::records`](crate::RenderedChunk::records) leaves the failed ones out, so a
-    /// caller that must not miss them reads `items`. A chunk without a record or an error is
-    /// passed over.
-    ///
-    /// `f` is called for one chunk at a time, but not always from the same thread.
-    /// `evtx_dump --carve` prints this; it is not part of the supported API.
+    /// does for a file: the result is only that of `f`, and what fails to parse reaches `f` among
+    /// the items of its chunk. A lone record that was left out of its chunk yields no error: it is
+    /// counted in [`lone_record_losses`](Self::lone_record_losses). `evtx_dump --carve` prints
+    /// this; it is not part of the supported API.
     #[doc(hidden)]
     pub fn try_for_each_rendered_chunk<E: Send>(
         &mut self,

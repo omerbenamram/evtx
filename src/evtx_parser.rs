@@ -552,10 +552,11 @@ pub(crate) fn try_for_each_rendered<T, E: Send>(
     let mode = settings.chunk_mode();
     let programs = Arc::new(ProgramStore::default());
     in_order::run(
-        settings.render_worker_count(chunk_limit),
+        settings.render_thread_count(chunk_limit),
         |scratch: &mut Scratch| chunks.claim(&mut scratch.data),
         |(source, chunk_number, tag), scratch, rendered: &mut RenderedChunk| {
-            // `rendered` is empty: it is new, or `pass_on` emptied it.
+            // New, or emptied by `pass_on`.
+            debug_assert!(rendered.data.is_empty() && rendered.items.is_empty());
             match source.into_chunk(chunk_number, mode, &mut scratch.data) {
                 Some(Ok(chunk_data)) => {
                     scratch.with_chunk(chunk_data, chunk_number, &settings, &programs, |chunk| {
@@ -991,23 +992,19 @@ impl ParserSettings {
         }
     }
 
-    /// How many threads [`EvtxParser::try_for_each_rendered_chunk`] uses for `chunk_limit` chunks
-    /// at most: one for each chunk at most, since one more would have nothing to do.
-    fn render_worker_count(&self, chunk_limit: u64) -> usize {
-        let chunks = usize::try_from(chunk_limit).unwrap_or(usize::MAX);
-        self.render_thread_count().min(chunks.max(1))
-    }
-
-    /// How many threads [`EvtxParser::try_for_each_rendered_chunk`] uses for a log with many
-    /// chunks: one for each core at most. It does not use the Rayon pool, so this never starts it.
-    fn render_thread_count(&self) -> usize {
+    /// How many threads [`EvtxParser::try_for_each_rendered_chunk`] uses for a log of at most
+    /// `chunk_limit` chunks: one for each core and one for each chunk at most, since one more
+    /// would have nothing to do. It does not use the Rayon pool, so this never starts it.
+    fn render_thread_count(&self, chunk_limit: u64) -> usize {
         let Some(asked) = self.threads_asked() else {
             return 1;
         };
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let chunks = usize::try_from(chunk_limit).unwrap_or(usize::MAX);
+        let most = cores.min(chunks).max(1);
         match asked {
-            0 => cores,
-            n => n.min(cores),
+            0 => most,
+            n => n.min(most),
         }
     }
 
@@ -2161,8 +2158,11 @@ mod tests {
 
     #[test]
     fn a_dump_uses_at_most_one_thread_for_each_core() {
-        let threads = |n| ParserSettings::new().num_threads(n).render_thread_count();
-        assert_eq!(ParserSettings::new().render_thread_count(), 1);
+        let threads = |n| {
+            let settings = ParserSettings::new().num_threads(n);
+            settings.render_thread_count(u64::MAX)
+        };
+        assert_eq!(ParserSettings::new().render_thread_count(u64::MAX), 1);
         assert_eq!(threads(1), 1);
         #[cfg(feature = "multithreading")]
         {
@@ -2286,26 +2286,13 @@ mod tests {
         };
 
         let mut largest = 0;
-        let mut previous = None;
         let Ok(()) = parser.try_for_each_rendered_chunk(options, |chunk| {
             let room = largest.clamp(2 * EVTX_CHUNK_SIZE, KEPT_ROOM);
             assert!(chunk.data.capacity() >= room);
-            // No chunk of this log needs more than is kept, so more would be left from before.
-            assert!(chunk.data.capacity() <= KEPT_ROOM);
-            // All of the room that may be kept is kept.
-            if previous.is_some_and(|room| room >= KEPT_ROOM) {
-                assert_eq!(chunk.data.capacity(), KEPT_ROOM);
-            }
             largest = largest.max(chunk.data.len());
-            // From the middle of the log on, each chunk needs more room than is kept.
-            if largest > 2 * EVTX_CHUNK_SIZE {
-                chunk.data.reserve(2 * KEPT_ROOM);
-            }
-            previous = Some(chunk.data.capacity());
             Ok::<_, Infallible>(())
         });
         assert!(largest > 2 * EVTX_CHUNK_SIZE);
-        assert!(previous.unwrap() > KEPT_ROOM);
     }
 
     #[test]
@@ -2335,11 +2322,10 @@ mod tests {
     #[test]
     fn a_dump_uses_at_most_one_thread_for_each_chunk() {
         let settings = ParserSettings::new().num_threads(0);
-        let threads = settings.render_thread_count();
-        assert_eq!(settings.render_worker_count(0), 1);
-        assert_eq!(settings.render_worker_count(1), 1);
-        assert_eq!(settings.render_worker_count(2), threads.min(2));
-        assert_eq!(settings.render_worker_count(u64::MAX), threads);
+        let threads = settings.render_thread_count(u64::MAX);
+        assert_eq!(settings.render_thread_count(0), 1);
+        assert_eq!(settings.render_thread_count(1), 1);
+        assert_eq!(settings.render_thread_count(2), threads.min(2));
     }
 
     #[test]

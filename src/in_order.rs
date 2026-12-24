@@ -121,8 +121,8 @@ pub(crate) fn run<S: Default, J, O: Default + Send, E: Send>(
     let stopped = AtomicBool::new(false);
 
     let fail = |number, failure| {
-        let ignored = outputs.lock().unwrap().fail(number, failure);
         stopped.store(true, Ordering::Relaxed);
+        let ignored = outputs.lock().unwrap().fail(number, failure);
         freed.notify_all();
         // Its destructor can be the caller's code, so it runs without the lock.
         drop(ignored);
@@ -410,18 +410,17 @@ mod tests {
         second: (&'static str, usize),
     ) -> thread::Result<Result<(), usize>> {
         ends(move || {
-            let (reach, reached) = channel::<()>();
+            let both_started = Barrier::new(2);
             let (record, recorded) = channel::<()>();
-            let (reached, recorded) = (Mutex::new(reached), Mutex::new(recorded));
-            let record = Mutex::new(Some(record));
+            let (record, recorded) = (Mutex::new(Some(record)), Mutex::new(recorded));
             // Whether the closure has to fail for this job. Returns when it is its turn.
             let fails = |closure, job, output: Option<&mut Tells>| {
                 if (closure, job) == first {
                     // The second one has started, so the first failure can't keep it from that.
-                    reached.lock().unwrap().recv().unwrap();
+                    both_started.wait();
                     *output.unwrap() = record.lock().unwrap().take();
                 } else if (closure, job) == second {
-                    reach.send(()).unwrap();
+                    both_started.wait();
                     recorded.lock().unwrap().recv().unwrap_err();
                 } else {
                     return false;
@@ -494,9 +493,9 @@ mod tests {
         // lock then. If it does not, it finds the run stopped earlier, and the test passes too.
         for _ in 0..20 {
             let (result, claims) = ends(|| {
-                let (reach, reached) = channel::<()>();
+                let both_started = Barrier::new(2);
                 let (record, recorded) = channel::<()>();
-                let (reached, recorded) = (Mutex::new(reached), Mutex::new(recorded));
+                let recorded = Mutex::new(recorded);
                 let mut record = Some(record);
                 let mut claims = 0;
                 let result = run(
@@ -504,14 +503,14 @@ mod tests {
                     |_: &mut Started| {
                         claims += 1;
                         if claims == 2 {
-                            reach.send(()).unwrap();
+                            both_started.wait();
                             recorded.lock().unwrap().recv().unwrap_err();
                         }
                         Some(())
                     },
                     |(), _, _| {},
                     |output: &mut Tells| {
-                        reached.lock().unwrap().recv().unwrap();
+                        both_started.wait();
                         *output = record.take();
                         Err("full")
                     },
