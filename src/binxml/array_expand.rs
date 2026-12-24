@@ -31,13 +31,14 @@ pub(crate) fn node_needs_array_expansion(node: &Node<'_>) -> bool {
 ///
 /// The input element (`element_id`) is expected to already be cloned into `arena`
 /// (with placeholders resolved). If no expandable arrays are found, this returns
-/// `None` (caller should keep `element_id` as-is). `budget` pays for the copies.
+/// `None` (caller should keep `element_id` as-is). `budget` pays for the copies. The list of
+/// copies is in `bump`, like the copies.
 pub(crate) fn expand_array_substitutions_in_element<'a>(
     arena: &mut IrArena<'a>,
     bump: &'a Bump,
     element_id: ElementId,
     budget: &Budget,
-) -> Result<Option<Vec<ElementId>>> {
+) -> Result<Option<IrVec<'a, ElementId>>> {
     // Expand one array occurrence at a time. If an element contains multiple arrays,
     // this produces a deterministic expansion (potentially a cross-product).
     let Some(expanded_once) = expand_first_array_in_element(arena, bump, element_id, budget)?
@@ -45,10 +46,10 @@ pub(crate) fn expand_array_substitutions_in_element<'a>(
         return Ok(None);
     };
 
-    let mut out = Vec::with_capacity(expanded_once.len());
+    let mut out = IrVec::with_capacity_in(expanded_once.len(), bump);
     for id in expanded_once {
         if let Some(expanded) = expand_array_substitutions_in_element(arena, bump, id, budget)? {
-            out.extend(expanded);
+            out.extend_from_slice_copy(&expanded);
         } else {
             out.push(id);
         }
@@ -67,7 +68,7 @@ fn expand_first_array_in_element<'a>(
     bump: &'a Bump,
     element_id: ElementId,
     budget: &Budget,
-) -> Result<Option<Vec<ElementId>>> {
+) -> Result<Option<IrVec<'a, ElementId>>> {
     let (loc, array_value, len, nodes, has_element_child) = {
         let element = arena
             .get(element_id)
@@ -96,7 +97,7 @@ fn expand_first_array_in_element<'a>(
         }
     }
 
-    let mut out = Vec::with_capacity(len);
+    let mut out = IrVec::with_capacity_in(len, bump);
     for idx in 0..len {
         let Some(replacement) = scalar_replacement_from_array_value(&array_value, idx) else {
             // Unknown/unsupported array representation: don't expand.

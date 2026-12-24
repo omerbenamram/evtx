@@ -233,6 +233,14 @@ impl<'a> IrArena<'a> {
         id
     }
 
+    /// The bump allocator that holds the arena, which keeps what it takes until its chunk is
+    /// done. A working list may go there only when no input can make it large against the tree
+    /// that the arena holds anyway. One that a crafted record can make large belongs on the
+    /// heap, which frees it with the record.
+    pub(crate) fn bump(&self) -> &'a Bump {
+        self.elements.bump()
+    }
+
     /// Reserve space for at least `additional` elements.
     pub(crate) fn reserve(&mut self, additional: usize) {
         self.elements.reserve(additional);
