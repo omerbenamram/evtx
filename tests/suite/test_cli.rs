@@ -275,6 +275,48 @@ fn it_stops_quietly_when_the_reader_closes_the_pipe() {
     }
 }
 
+/// `evtx_dump` enlarges the pipe that it writes to as far as the system allows, and does not
+/// shrink a larger one. Its output is the same when the system refuses.
+#[cfg(target_os = "linux")]
+#[test]
+fn it_enlarges_the_pipe_it_writes_to() {
+    use rustix::pipe::{fcntl_getpipe_size, fcntl_setpipe_size};
+
+    // A pipe that was asked to hold `size`. The system rounds a size up, and it refuses one above
+    // `/proc/sys/fs/pipe-max-size` or above what the user's pipes may hold together. The pipe
+    // then keeps the size that it had.
+    let pipe_of = |size: usize| {
+        let (reader, writer) = std::io::pipe().unwrap();
+        let _ = fcntl_setpipe_size(&writer, size);
+        (reader, writer)
+    };
+    // What `evtx_dump` asks for (`SIZE` in its `enlarge_pipe`).
+    const ASKED: usize = 256 << 10;
+    for size in [4 << 10, 512 << 10] {
+        let (mut reader, writer) = pipe_of(size);
+        let before = fcntl_getpipe_size(&reader).unwrap();
+        // What a pipe of this size becomes when it is asked for that.
+        let after = if before < ASKED {
+            let (probe, writer) = pipe_of(before);
+            let _ = fcntl_setpipe_size(&writer, ASKED);
+            fcntl_getpipe_size(&probe).unwrap()
+        } else {
+            before
+        };
+        let mut child = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+            .args(["-o", "jsonl", "--events=1"])
+            .arg(regular_sample())
+            .stdout(writer)
+            .spawn()
+            .unwrap();
+        let mut output = String::new();
+        reader.read_to_string(&mut output).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(output.lines().count(), 1, "{output}");
+        assert_eq!(fcntl_getpipe_size(&reader).unwrap(), after, "from {before}");
+    }
+}
+
 /// Output still buffered at the end is written before `evtx_dump` exits, and a failure to
 /// write it is an error, not lost.
 #[cfg(target_os = "linux")]

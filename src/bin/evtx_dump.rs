@@ -278,9 +278,12 @@ impl EvtxDump {
 
     /// Create the `-f` output file. This comes after the input, the template cache and the
     /// `.MTA` file have been opened, so that a run that can't start leaves an existing file as
-    /// it was: creating it empties it.
+    /// it was: creating it empties it. Without `-f` the records go to standard output, and a
+    /// pipe there is enlarged on Linux.
     fn open_output(&mut self) -> Result<()> {
         let Some(path) = self.output_file.take() else {
+            #[cfg(target_os = "linux")]
+            enlarge_pipe(io::stdout());
             return Ok(());
         };
         let file = Self::create_output_file(&path).with_context(|| {
@@ -426,6 +429,21 @@ impl EvtxDump {
         }
 
         Ok(())
+    }
+}
+
+/// If `output` is a pipe, makes it hold more than a rendered chunk, which can be about 160 KiB.
+/// Linux gives a pipe 64 KiB, so each chunk would block until the reader has taken most of it,
+/// and both programs would sleep and wake several times for each chunk.
+#[cfg(target_os = "linux")]
+fn enlarge_pipe(output: impl std::os::fd::AsFd) {
+    use rustix::pipe::{fcntl_getpipe_size, fcntl_setpipe_size};
+
+    const SIZE: usize = 256 * 1024;
+    // Neither call works on a file or a terminal, and the user's limit on pipes can refuse
+    // the second. The output is the same without it, only slower.
+    if fcntl_getpipe_size(&output).is_ok_and(|size| size < SIZE) {
+        let _ = fcntl_setpipe_size(&output, SIZE);
     }
 }
 
