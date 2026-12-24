@@ -17,8 +17,8 @@ and this project adheres to
 
 ### Performance
 
-- Decimal numbers, hexadecimal numbers and short strings are written faster. On one thread,
-  `security_big_sample.evtx` takes about 4% less time as XML and 1% less as JSON.
+- Numbers, dates and short strings are written faster. On one thread,
+  `security_big_sample.evtx` takes 2% to 3% less time, as XML and as JSON.
 
 ## [0.17.0 - 2026-12-12]
 
