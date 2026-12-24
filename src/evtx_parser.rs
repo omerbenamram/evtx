@@ -675,7 +675,7 @@ fn render_chunk<P: StoredProgram>(
         if record_numbers {
             // The CLI's banner, here so that the consumer writes the chunk at once.
             data.extend_from_slice(b"Record ");
-            let _ = write_uint(&mut data, event_record_id);
+            write_uint(&mut data, event_record_id);
             if raw.recovered {
                 data.extend_from_slice(b" (recovered)");
             }
