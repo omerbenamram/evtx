@@ -34,9 +34,14 @@ fi
 echo "Using llvm-profdata version: $(llvm-profdata --version)"
 echo "Using llvm-profdata at: $(which llvm-profdata)"
 
+# Both builds get the same features. A profile names each function by its symbol, and the symbols
+# of a crate change with its features. A profile from a build with other features matches no
+# function of `evtx`, and the second build is then no faster than one without a profile.
+FEATURES="fast-alloc,wevt_templates"
+
 echo "Building binary for instrumented run"
 RUSTFLAGS="-Cprofile-generate=/tmp/pgo-data" \
-    cargo build --release --bin evtx_dump --target $TARGET --features wevt_templates
+    cargo build --release --bin evtx_dump --target $TARGET --features "$FEATURES"
 
 # Some samples are damaged on purpose. evtx_dump writes what it can read of such a log and
 # exits with status 3, which is a good profiling run. Any other failure stops the build.
@@ -63,6 +68,6 @@ llvm-profdata merge -o /tmp/pgo-data/merged.profdata /tmp/pgo-data
 
 echo "Building binary with profile data"
 RUSTFLAGS="-Cprofile-use=/tmp/pgo-data/merged.profdata" \
-    cargo build --release --bin evtx_dump --target $TARGET --features fast-alloc,wevt_templates
+    cargo build --release --bin evtx_dump --target $TARGET --features "$FEATURES"
 
 echo "PGO-optimized binary written to: ./target/$TARGET/release/evtx_dump"
