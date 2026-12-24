@@ -2394,8 +2394,12 @@ impl<'t, 'a> XmlCompiler<'t, 'a> {
     /// `XmlEmitter::render_single_node`.
     fn compile_literal_content_node(&mut self, node: &Node<'a>, in_attribute: bool) -> Result<()> {
         match node {
-            Node::Text(text) => self.compile_literal_text(text, in_attribute),
+            Node::Text(text) => self
+                .core
+                .push_text(text, StringEscapeMode::Xml { in_attribute }),
             Node::Value(value) => {
+                // Taken out of `self` on purpose. Writing through `&mut self.core.lits` is
+                // shorter, and cost 0.1% on the CAPI2 sample in a build with a profile.
                 let mut sink = std::mem::take(&mut self.core.lits);
                 let res = self
                     .core
@@ -2429,7 +2433,8 @@ impl<'t, 'a> XmlCompiler<'t, 'a> {
             }
             Node::CData(text) => {
                 if in_attribute {
-                    self.compile_literal_text(text, true);
+                    self.core
+                        .push_text(text, StringEscapeMode::Xml { in_attribute: true });
                 } else {
                     let start = self.core.lits.len();
                     self.compile_raw_text(text);
@@ -2452,11 +2457,6 @@ impl<'t, 'a> XmlCompiler<'t, 'a> {
             Node::Placeholder(_) => return Err(unresolved_placeholder()),
         }
         Ok(())
-    }
-
-    fn compile_literal_text(&mut self, text: &Text<'a>, in_attribute: bool) {
-        self.core
-            .push_text(text, StringEscapeMode::Xml { in_attribute });
     }
 
     /// Text as it is, for where XML has no escapes (a CDATA section, a processing
@@ -5301,10 +5301,6 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
             .write_str_escaped(&mut self.core.lits, s, StringEscapeMode::Json);
     }
 
-    fn json_text_plain(&mut self, text: &Text<'_>) {
-        self.core.push_text(text, StringEscapeMode::Json);
-    }
-
     /// Pre-render a bare JSON number/bool (see `json_bare_value`).
     fn value_as_number_plain(&mut self, value: &BinXmlValue<'_>) -> Result<bool> {
         if !json_bare_value(value) {
@@ -5378,7 +5374,9 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         for node in nodes {
             self.core.check_size()?;
             match node {
-                Node::Text(text) | Node::CData(text) => self.json_text_plain(text),
+                Node::Text(text) | Node::CData(text) => {
+                    self.core.push_text(text, StringEscapeMode::Json)
+                }
                 Node::Value(value) => {
                     let mut sink = std::mem::take(&mut self.core.lits);
                     let res = self.core.vr.write_json_value_text(&mut sink, value);
@@ -5588,7 +5586,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
                     self.core.lits.extend_from_slice(empty);
                 } else {
                     self.core.lits.push(b'"');
-                    self.json_text_plain(text);
+                    self.core.push_text(text, StringEscapeMode::Json);
                     self.core.lits.push(b'"');
                 }
                 Ok(true)

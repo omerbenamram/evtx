@@ -26,18 +26,6 @@ impl Scratch {
         Scratch { buf: Vec::new() }
     }
 
-    #[inline]
-    fn escape_with(
-        &mut self,
-        max_units: usize,
-        need_quote: bool,
-        escape: impl FnOnce(&mut [MaybeUninit<u8>]) -> usize,
-    ) -> &[u8] {
-        self.buf.clear();
-        append_with(&mut self.buf, max_units, need_quote, escape);
-        &self.buf
-    }
-
     /// JSON-escape UTF-16LE data and return a borrowed UTF-8 slice.
     #[inline]
     pub fn escape_json_utf16le<'a>(
@@ -46,10 +34,8 @@ impl Scratch {
         num_units: usize,
         need_quote: bool,
     ) -> &'a [u8] {
-        let max_units = scalar::max_units(num_units, utf16le.len());
-        self.escape_with(max_units, need_quote, |dst| {
-            escape_json_utf16le(utf16le, max_units, dst, need_quote)
-        })
+        escape_json_utf16le_into(utf16le, num_units, &mut self.buf, need_quote);
+        &self.buf
     }
 
     /// XML-escape UTF-16LE data and return a borrowed UTF-8 slice.
@@ -60,41 +46,36 @@ impl Scratch {
         num_units: usize,
         in_attribute: bool,
     ) -> &'a [u8] {
-        let max_units = scalar::max_units(num_units, utf16le.len());
-        self.escape_with(max_units, false, |dst| {
-            escape_xml_utf16le(utf16le, max_units, dst, in_attribute)
-        })
+        escape_xml_utf16le_into(utf16le, num_units, &mut self.buf, in_attribute);
+        &self.buf
     }
 
     /// Convert UTF-16LE data to raw UTF-8 and return a borrowed slice.
     #[inline]
     pub fn escape_utf16le_raw<'a>(&'a mut self, utf16le: &[u8], num_units: usize) -> &'a [u8] {
-        let max_units = scalar::max_units(num_units, utf16le.len());
-        self.escape_with(max_units, false, |dst| {
-            escape_utf16le_raw(utf16le, max_units, dst)
-        })
+        escape_utf16le_raw_into(utf16le, num_units, &mut self.buf);
+        &self.buf
     }
 
     /// JSON-escape UTF-16 code units (`u16`) and return a borrowed UTF-8 slice.
     #[inline]
     pub fn escape_json_utf16<'a>(&'a mut self, utf16: &[u16], need_quote: bool) -> &'a [u8] {
-        self.escape_with(utf16.len(), need_quote, |dst| {
-            escape_json_utf16(utf16, dst, need_quote)
-        })
+        escape_json_utf16_into(utf16, &mut self.buf, need_quote);
+        &self.buf
     }
 
     /// XML-escape UTF-16 code units (`u16`) and return a borrowed UTF-8 slice.
     #[inline]
     pub fn escape_xml_utf16<'a>(&'a mut self, utf16: &[u16], in_attribute: bool) -> &'a [u8] {
-        self.escape_with(utf16.len(), false, |dst| {
-            escape_xml_utf16(utf16, dst, in_attribute)
-        })
+        escape_xml_utf16_into(utf16, &mut self.buf, in_attribute);
+        &self.buf
     }
 
     /// Convert UTF-16 code units (`u16`) to raw UTF-8 bytes and return a borrowed slice.
     #[inline]
     pub fn escape_utf16_raw<'a>(&'a mut self, utf16: &[u16]) -> &'a [u8] {
-        self.escape_with(utf16.len(), false, |dst| escape_utf16_raw(utf16, dst))
+        escape_utf16_raw_into(utf16, &mut self.buf);
+        &self.buf
     }
 
     /// Write JSON-escaped UTF-16LE bytes into an `io::Write`, reusing this scratch buffer.
@@ -342,8 +323,8 @@ fn append_with(
     escape: impl FnOnce(&mut [MaybeUninit<u8>]) -> usize,
 ) {
     let needed = max_escaped_len(max_units, need_quote);
-    // Nothing to write. With this case gone, the compiler also keeps one value fewer alive
-    // around `escape`, which shows where the text of a template is compiled.
+    // Nothing to write. Every other call gains from this return too: with it, the compiler
+    // does not keep the overflow flag of `needed` alive around `escape`.
     if needed == 0 {
         return;
     }

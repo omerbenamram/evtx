@@ -240,6 +240,8 @@ impl ValueRenderer {
         Ok(())
     }
 
+    /// Keep this small. The compiler inlines it where the strings of a record are rendered, and
+    /// stops when it grows: see `write_utf16_plain`.
     pub(crate) fn write_utf16_escaped(
         &mut self,
         writer: &mut Vec<u8>,
@@ -276,16 +278,22 @@ impl ValueRenderer {
     }
 
     fn write_json_escaped_str(&mut self, writer: &mut Vec<u8>, text: &str) {
+        if text.is_empty() {
+            return;
+        }
         // `escape_into` writes the text in quotes, and this text may be one part of a string.
         // So its opening quote goes over the last byte of `writer`, which is put back, and its
-        // closing quote is dropped. Nothing moves.
+        // closing quote is dropped. Nothing moves, unless `writer` was empty: a renderer has
+        // always written a `{`, a key or a quote before.
         let before = writer.pop();
         let start = writer.len();
         json_escape_simd::escape_into(text, writer);
         writer.pop();
         match before {
             Some(byte) => writer[start] = byte,
-            None => drop(writer.remove(0)),
+            None => {
+                writer.remove(0);
+            }
         }
     }
 
@@ -582,19 +590,19 @@ fn short_unescaped_ascii(bytes: &[u8]) -> Option<([u8; SHORT_ASCII_BYTES / 2], u
     (rejected == 0).then_some((text, len))
 }
 
-fn to_hex_digit(value: u8) -> u8 {
-    match value {
-        0..=9 => b'0' + value,
-        _ => b'A' + (value - 10),
-    }
-}
-
 /// UTF-16 text as it is. Few strings are written this way, so this stays out of
 /// `write_utf16_escaped`: with it inside, that function is too large for the compiler to inline
 /// where the strings of a record are rendered, in a build with a profile.
 #[inline(never)]
 fn write_utf16_plain(writer: &mut Vec<u8>, bytes: &[u8], units: usize) {
     utf16_simd::append_utf16le_raw(writer, bytes, units);
+}
+
+fn to_hex_digit(value: u8) -> u8 {
+    match value {
+        0..=9 => b'0' + value,
+        _ => b'A' + (value - 10),
+    }
 }
 
 fn to_hex_digit_lower(value: u8) -> u8 {
@@ -624,11 +632,11 @@ mod tests {
         // Every ASCII character, and some longer ones, at each place around the ends of the
         // blocks of 16 and of 32 bytes that the escaper reads.
         for ch in ('\0'..='\x7f').chain("é日😀\u{2028}\u{ffff}".chars()) {
-            for before in (0..36).chain(60..68) {
-                let before = "a".repeat(before);
-                assert_escaped(&format!("{before}{ch}"));
-                assert_escaped(&format!("{before}{ch}{ch}b"));
-                assert_escaped(&format!("{before}{ch}{before}{ch}"));
+            for pad in (0..36).chain(60..68) {
+                let pad = "a".repeat(pad);
+                assert_escaped(&format!("{pad}{ch}"));
+                assert_escaped(&format!("{pad}{ch}{ch}b"));
+                assert_escaped(&format!("{pad}{ch}{pad}{ch}"));
             }
         }
     }

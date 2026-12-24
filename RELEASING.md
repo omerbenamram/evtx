@@ -23,7 +23,9 @@ binaries attached to a GitHub release.
    itself. No check catches a requirement that is left behind, because CI builds against the
    `utf16-simd` of the repository. The published `evtx` then builds on the old `utf16-simd`,
    or, when `evtx` needs what the old one lacks, `cargo publish` fails after the tag.
-   Run `cargo publish --dry-run` before you open it; CI runs the tests.
+   Run `cargo publish --dry-run` before you open it; CI runs the tests. When the version of
+   `utf16-simd` is not on crates.io yet, the dry run cannot find it: add
+   `--config "patch.crates-io.utf16-simd.path=\"$PWD/utf16-simd\""`, as CI does.
 3. Merge it.
 
 The merge runs `.github/workflows/auto-tag.yml`. It sees a `Cargo.toml` version with no tag,

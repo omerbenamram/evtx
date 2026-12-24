@@ -20,55 +20,22 @@ fn utf16le_from_str(s: &str) -> Vec<u8> {
 }
 
 fn build_cases() -> Vec<Case> {
-    let mut cases = Vec::new();
-
-    let ascii = utf16le_from_str("Hello &<>\"' World");
-    cases.push(Case {
-        name: "ascii",
-        utf16le: ascii,
-    });
-
-    let long_ascii = utf16le_from_str("aaaaaaa&bbbbbbb&ccccccc<dddddd>eeeeee\"fffffff'gggggg");
-    cases.push(Case {
-        name: "long_ascii",
-        utf16le: long_ascii,
-    });
-
-    let mixed = utf16le_from_str("Hello \u{20AC} \u{00E9} \u{1F600} World");
-    cases.push(Case {
-        name: "mixed",
-        utf16le: mixed,
-    });
-
-    let win_path = utf16le_from_str(r#"C:\Windows\System32\drivers\etc\hosts"#);
-    cases.push(Case {
-        name: "win_path",
-        utf16le: win_path,
-    });
-
-    let controls = vec![
-        0x00, 0x00, // NUL
-        0x08, 0x00, // backspace
-        0x0A, 0x00, // newline
-        0x1F, 0x00, // unit separator
-        b'"', 0x00, b'\\', 0x00,
-    ];
-    cases.push(Case {
-        name: "controls",
-        utf16le: controls,
-    });
-
-    let mut dirty_block_str = String::new();
-    for _ in 0..1000 {
-        dirty_block_str.push_str("aaaa\"bbb");
-    }
-    let dirty_block = utf16le_from_str(&dirty_block_str);
-    cases.push(Case {
-        name: "dirty_block_repetitive",
-        utf16le: dirty_block,
-    });
-
-    cases
+    let case = |name, text: &str| Case {
+        name,
+        utf16le: utf16le_from_str(text),
+    };
+    vec![
+        case("ascii", "Hello &<>\"' World"),
+        case(
+            "long_ascii",
+            "aaaaaaa&bbbbbbb&ccccccc<dddddd>eeeeee\"fffffff'gggggg",
+        ),
+        case("mixed", "Hello \u{20AC} \u{00E9} \u{1F600} World"),
+        case("win_path", r#"C:\Windows\System32\drivers\etc\hosts"#),
+        // NUL, backspace, newline, unit separator, quote, backslash.
+        case("controls", "\0\u{8}\n\u{1F}\"\\"),
+        case("dirty_block_repetitive", &"aaaa\"bbb".repeat(1000)),
+    ]
 }
 
 fn bench_utf16_json(c: &mut Criterion) {
@@ -99,18 +66,6 @@ fn bench_utf16_json(c: &mut Criterion) {
                 black_box(out.len());
             });
         });
-
-        group.bench_with_input(
-            BenchmarkId::new("scratch_reuse", case.name),
-            &case,
-            |b, case| {
-                let mut scratch = Scratch::new();
-                b.iter(|| {
-                    let out = scratch.escape_json_utf16le(&case.utf16le, num_units, true);
-                    black_box(out.len());
-                });
-            },
-        );
 
         group.bench_with_input(
             BenchmarkId::new("write_vec", case.name),
