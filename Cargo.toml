@@ -67,9 +67,11 @@ evtx_dump = ["clap", "dialoguer", "indoc", "anyhow", "glob", "dep:rustix", "wevt
 # the system's allocator is as fast. The name stays so that a build that asks for it still works.
 fast-alloc = []
 # Preserve the names of the formerly optional dependencies.
+rpmalloc = []
 same-file = []
 simplelog = []
 tempfile = []
+tikv-jemallocator = []
 multithreading = ["rayon"]
 # Extract templates and message tables from PE files. Existing caches need no feature.
 wevt_templates = ["goblin"]
