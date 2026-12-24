@@ -15,6 +15,13 @@ and this project adheres to
   itself, without `simplelog`. Log lines from `-v` are the same. The lines that
   `-vv` adds name the thread as `ThreadId(1)`, where they had `(1)`.
 
+### Fixed
+
+- `--features fast-alloc` builds for Windows with the GNU toolchain
+  (`x86_64-pc-windows-gnu`). The build failed there with "unresolved import
+  `tikv_jemallocator`". The feature has no effect on that target, which keeps
+  the system allocator.
+
 ## [0.17.0 - 2026-12-12]
 
 The new `evtx_dump rebuild` command combines damaged logs and raw bytes
