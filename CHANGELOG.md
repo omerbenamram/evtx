@@ -60,18 +60,16 @@ and this project adheres to
   makes 24,733 allocations where it made 45,915, and runs 1.6% fewer instructions. A log of
   CAPI2 events makes 54% fewer allocations and runs 1.6% fewer instructions. The output is
   the same.
-- The released binaries for Linux x86-64 and macOS get the gain of their profile. They are
-  built twice: a first build runs the sample logs and records a profile, and the second build
-  is optimized with it. `build_pgo.sh` made the first build without `fast-alloc` and the
-  second with it. A profile names each function by its symbol, and the symbols of a crate
-  change with its features, so the profile matched no function of `evtx`. The binary then
-  ran more instructions than one built without a profile: 4% more for
-  `security_big_sample.evtx` as XML. Both builds now get the same features. On Linux x86-64
-  on one thread, that log runs 14.5% fewer instructions as XML and 6.6% fewer as JSONL, and
-  `Application.evtx` as XML 16.5% fewer. A dump takes 8 to 13% less time for the Security
-  log, and 2 to 13% less for the other samples measured. The releases from 0.9.0 to 0.17.0
-  were built with a profile that did not match. The binaries for Windows, Linux ARM64 and
-  musl are built without a profile, as before.
+- The released `evtx_dump` binaries for Linux x86-64 and macOS are faster. They are built
+  twice: the first build runs the sample logs and records a profile, and the second build is
+  optimized with it. From 0.9.0 to 0.17.0, `build_pgo.sh` made the first build without
+  `fast-alloc` and the second with it. The profile then matched no function of `evtx`, and
+  the binary ran 4% more instructions for `security_big_sample.evtx` as XML than one built
+  without a profile. Both builds now get the same features, and the script reports a profile
+  that does not match. On Linux x86-64 on one thread, against a binary from the script as it
+  was, `security_big_sample.evtx` runs 14.5% fewer instructions as XML and 6.6% fewer as
+  JSONL, and takes 8 to 13% less time. `Application.evtx` runs 16.5% fewer as XML. The
+  binaries for Windows, Linux ARM64 and musl are built without a profile, as before.
 
 ### Fixed
 

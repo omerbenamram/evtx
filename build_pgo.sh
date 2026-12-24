@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e
+set -e -o pipefail
 
 # Function to determine the default target
 get_default_target() {
@@ -34,14 +34,15 @@ fi
 echo "Using llvm-profdata version: $(llvm-profdata --version)"
 echo "Using llvm-profdata at: $(which llvm-profdata)"
 
-# Both builds get the same features. A profile names each function by its symbol, and the symbols
-# of a crate change with its features. A profile from a build with other features matches no
-# function of `evtx`, and the second build is then no faster than one without a profile.
-FEATURES="fast-alloc,wevt_templates"
+# Both builds are this command, with different RUSTFLAGS and nothing else. A profile names each
+# function by its symbol, and the symbols of a crate change with its features: a profile from a
+# build with other features matches no function of `evtx`.
+build() {
+    RUSTFLAGS="$1" cargo build --release --bin evtx_dump --target "$TARGET" --features fast-alloc
+}
 
 echo "Building binary for instrumented run"
-RUSTFLAGS="-Cprofile-generate=/tmp/pgo-data" \
-    cargo build --release --bin evtx_dump --target $TARGET --features "$FEATURES"
+build "-Cprofile-generate=/tmp/pgo-data"
 
 # Some samples are damaged on purpose. evtx_dump writes what it can read of such a log and
 # exits with status 3, which is a good profiling run. Any other failure stops the build.
@@ -66,8 +67,20 @@ done
 echo "Merging profile data"
 llvm-profdata merge -o /tmp/pgo-data/merged.profdata /tmp/pgo-data
 
+# LLVM says nothing about a function that the profile does not name, unless it is asked to warn.
+# Cargo shows the warnings of `evtx` and `evtx_dump` only. A profile that matches gave none, and
+# one from a build with other features about 3,000.
 echo "Building binary with profile data"
-RUSTFLAGS="-Cprofile-use=/tmp/pgo-data/merged.profdata" \
-    cargo build --release --bin evtx_dump --target $TARGET --features "$FEATURES"
+build "-Cprofile-use=/tmp/pgo-data/merged.profdata -Cllvm-args=-pgo-warn-missing-function" \
+    2>&1 | tee /tmp/pgo-data/build.log
+unmatched=$(grep -c "no profile data available for function" /tmp/pgo-data/build.log || true)
+echo "Functions without profile data: $unmatched"
+if [ "$unmatched" -gt 100 ]; then
+    echo "The profile does not match this build, so the binary is not optimized with it." >&2
+    # The release publishes the binary all the same. CI sets this, and fails.
+    if [ -n "$REQUIRE_PROFILE_MATCH" ]; then
+        exit 1
+    fi
+fi
 
 echo "PGO-optimized binary written to: ./target/$TARGET/release/evtx_dump"
