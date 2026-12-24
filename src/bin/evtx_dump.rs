@@ -772,7 +772,44 @@ fn test_parse_ansi_codec() {
     assert!(parse_ansi_codec("no-such-encoding").is_err());
 }
 
+/// Sets up glibc's allocator for the way `evtx_dump` uses it: several threads, each with blocks
+/// that live as long as the program, and large output buffers.
+///
+/// - `M_TOP_PAD` gives each thread's heap almost 2 MiB of room at the start, and grows the main
+///   heap by as much at a time. On its own, glibc grows a heap by what the next allocation needs,
+///   often one page, and each step is a system call that holds up the page faults of the other
+///   threads. The room stays under 2 MiB so that a kernel that uses huge pages wherever it can
+///   does not spend one on a thread that fills a tenth of it.
+/// - `M_MMAP_THRESHOLD` and `M_TRIM_THRESHOLD` keep a block under 4 MiB in a heap, and up to
+///   8 MiB of freed memory with it. glibc learns both values from the blocks that a program
+///   frees, but it stops when the program sets any parameter. With the values it starts from, it
+///   maps and unmaps each block of 128 KiB or more that finds no room in a heap, and those calls
+///   hold up the other threads too. A block of 4 MiB or more is still mapped, so a vector that
+///   grows to hundreds of megabytes leaves no holes.
+///
+/// A heap that outgrows its first room grows in small steps again. A build with `fast-alloc`
+/// allocates with jemalloc, so it is left alone. So is 32-bit glibc, where a heap is at most
+/// 1 MiB and nothing was measured.
+fn tune_glibc_allocator() {
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        target_pointer_width = "64",
+        not(feature = "fast-alloc")
+    ))]
+    // SAFETY: `mallopt` only sets a parameter of the allocator. It is safe to call at any time.
+    unsafe {
+        // The threshold goes first, and the rest only follows it: glibc must not stop learning
+        // the threshold without getting one. glibc before 2.35 refuses one above 32 MiB.
+        if libc::mallopt(libc::M_MMAP_THRESHOLD, 4 << 20) == 1 {
+            libc::mallopt(libc::M_TRIM_THRESHOLD, 8 << 20);
+            libc::mallopt(libc::M_TOP_PAD, (2 << 20) - (64 << 10));
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    tune_glibc_allocator();
     match run_cli() {
         // A reader that stops early, such as `head`, closes the pipe: that ends the output, as
         // it does for other command-line tools, rather than being an error.
