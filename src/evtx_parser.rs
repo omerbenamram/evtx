@@ -938,6 +938,11 @@ impl PartialEq for ParserSettings {
 fn rayon_pool_started() -> bool {
     static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *STARTED.get_or_init(|| {
+        // On a target without threads, the pool that Rayon starts by itself runs on the
+        // current thread. A pool that is started here has no such way out.
+        if cfg!(target_family = "wasm") {
+            return true;
+        }
         let Err(err) = rayon::ThreadPoolBuilder::new().build_global() else {
             return true;
         };
