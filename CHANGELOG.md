@@ -95,7 +95,8 @@ and this project adheres to
   without a profile. Both builds now get the same features, and the script reports a profile
   that does not match. On Linux x86-64 on one thread, against a binary from the script as it
   was, `security_big_sample.evtx` runs 14.5% fewer instructions as XML and 6.6% fewer as
-  JSONL, and takes 8 to 13% less time. `Application.evtx` runs 16.5% fewer as XML. The
+  JSONL, and takes 8 to 13% less time. `Application.evtx` runs 16.5% fewer as XML. On macOS
+  on Apple silicon, `security_big_sample.evtx` takes 15 to 18% less time on one thread. The
   binaries for Windows, Linux ARM64 and musl are built without a profile, as before.
 
 ### Fixed
