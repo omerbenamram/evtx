@@ -273,50 +273,17 @@ impl ValueRenderer {
     }
 
     fn write_json_escaped_str(&mut self, writer: &mut Vec<u8>, text: &str) {
-        // The escaped characters are ASCII, so they are never part of a longer UTF-8 sequence.
-        let is_escaped = |byte: u8| byte < 0x20 || byte == b'"' || byte == b'\\';
-        let bytes = text.as_bytes();
-        let (blocks, rest) = bytes.as_chunks::<32>();
-        let mut last = [b' '; 32];
-        last[..rest.len()].copy_from_slice(rest);
-        // The text up to `run` is written.
-        let mut run = 0;
-        for (block_index, block) in blocks.iter().chain([&last]).enumerate() {
-            // 1 for each escaped byte. This compiles to vector instructions, and most blocks
-            // have none.
-            let escaped = block.map(|byte| u8::from(is_escaped(byte)));
-            if escaped == [0; 32] {
-                continue;
-            }
-            for (half_index, half) in escaped.as_chunks::<16>().0.iter().enumerate() {
-                let mut escaped = u128::from_le_bytes(*half);
-                while escaped != 0 {
-                    let in_half = escaped.trailing_zeros() as usize / 8;
-                    escaped &= escaped - 1;
-                    let at = block_index * 32 + half_index * 16 + in_half;
-                    writer.extend_from_slice(&bytes[run..at]);
-                    writer.push(b'\\');
-                    run = at + 1;
-                    match bytes[at] {
-                        // The character itself follows the backslash: it starts the next run.
-                        b'"' | b'\\' => run = at,
-                        b'\n' => writer.push(b'n'),
-                        b'\r' => writer.push(b'r'),
-                        b'\t' => writer.push(b't'),
-                        0x08 => writer.push(b'b'),
-                        0x0C => writer.push(b'f'),
-                        control => writer.extend_from_slice(&[
-                            b'u',
-                            b'0',
-                            b'0',
-                            to_hex_digit_lower(control >> 4),
-                            to_hex_digit_lower(control & 0x0F),
-                        ]),
-                    }
-                }
-            }
+        // `escape_into` writes the text in quotes, and this text may be one part of a string.
+        // So its opening quote goes over the last byte of `writer`, which is put back, and its
+        // closing quote is dropped. Nothing moves.
+        let before = writer.pop();
+        let start = writer.len();
+        json_escape_simd::escape_into(text, writer);
+        writer.pop();
+        match before {
+            Some(byte) => writer[start] = byte,
+            None => drop(writer.remove(0)),
         }
-        writer.extend_from_slice(&bytes[run..]);
     }
 
     fn write_xml_escaped_str(&mut self, writer: &mut Vec<u8>, text: &str, in_attribute: bool) {
@@ -633,14 +600,18 @@ mod tests {
     #[test]
     fn json_escapes_utf8_text() {
         let assert_escaped = |text: &str| {
-            let mut out = b"before".to_vec();
-            ValueRenderer::new().write_str_escaped(&mut out, text, StringEscapeMode::Json);
             let quoted = serde_json::to_string(text).unwrap();
-            let expected = format!("before{}", &quoted[1..quoted.len() - 1]);
-            assert_eq!(String::from_utf8(out).unwrap(), expected, "{text:?}");
+            // The text follows other output, or it is the first output.
+            for before in ["before", ""] {
+                let mut out = before.as_bytes().to_vec();
+                ValueRenderer::new().write_str_escaped(&mut out, text, StringEscapeMode::Json);
+                let expected = format!("{before}{}", &quoted[1..quoted.len() - 1]);
+                assert_eq!(String::from_utf8(out).unwrap(), expected, "{text:?}");
+            }
         };
         assert_escaped("");
-        // Every ASCII character, and some longer ones, at each place around the ends of a block of 32.
+        // Every ASCII character, and some longer ones, at each place around the ends of the
+        // blocks of 16 and of 32 bytes that the escaper reads.
         for ch in ('\0'..='\x7f').chain("é日😀\u{2028}\u{ffff}".chars()) {
             for before in (0..36).chain(60..68) {
                 let before = "a".repeat(before);
