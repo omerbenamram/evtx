@@ -3050,8 +3050,8 @@ enum SlotClass<'v, T> {
     Element(&'v T),
 }
 
-/// What an element does with the value of its slot. `exec` asks for every element, so this must
-/// not become a call: it did as a closure.
+/// What an element does with the value of its slot. `exec` asks for each element that has a slot
+/// (`Body` and `ChildSlot`), so this must not become a call: it did as a closure.
 #[inline(always)]
 fn classify<'a, 'v, V: ValueSource<'a>>(
     pf: &V,
