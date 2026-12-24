@@ -20,6 +20,13 @@ and this project adheres to
 - Numbers, dates and short strings are written faster. On one thread,
   `security_big_sample.evtx` takes 2% to 3% less time, as XML and as JSON.
 
+### Fixed
+
+- `--features fast-alloc` builds for Windows with the GNU toolchain
+  (`x86_64-pc-windows-gnu`). The build failed there with "unresolved import
+  `tikv_jemallocator`". The feature has no effect on that target, which keeps
+  the system allocator.
+
 ## [0.17.0 - 2026-12-12]
 
 The new `evtx_dump rebuild` command combines damaged logs and raw bytes
