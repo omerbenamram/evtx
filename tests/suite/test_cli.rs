@@ -291,13 +291,15 @@ fn it_enlarges_the_pipe_it_writes_to() {
         let _ = fcntl_setpipe_size(&writer, size);
         (reader, writer)
     };
+    // What `evtx_dump` asks for (`SIZE` in its `enlarge_pipe`).
+    const ASKED: usize = 256 << 10;
     for size in [4 << 10, 512 << 10] {
         let (mut reader, writer) = pipe_of(size);
         let before = fcntl_getpipe_size(&reader).unwrap();
-        // What a pipe of this size becomes when it is asked for what `evtx_dump` asks for.
-        let after = if before < 256 << 10 {
+        // What a pipe of this size becomes when it is asked for that.
+        let after = if before < ASKED {
             let (probe, writer) = pipe_of(before);
-            let _ = fcntl_setpipe_size(&writer, 256 << 10);
+            let _ = fcntl_setpipe_size(&writer, ASKED);
             fcntl_getpipe_size(&probe).unwrap()
         } else {
             before
