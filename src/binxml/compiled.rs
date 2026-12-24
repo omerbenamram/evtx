@@ -677,13 +677,13 @@ type SlotEntry = (u16, u16);
 /// lists have an entry or two, or none.
 #[derive(Debug)]
 pub(crate) struct SlotTable {
-    /// The lists one after the other, in the order of the fields below, each the end of its
-    /// list. `deps` is the rest.
+    /// The lists one after the other, in the order of the fields below, which hold where each
+    /// ends. `deps` is the rest.
     entries: Vec<SlotEntry>,
-    elems: u32,
-    constraints: u32,
-    expand: u32,
-    guarded: u32,
+    elems_end: u32,
+    constraints_end: u32,
+    expand_end: u32,
+    guarded_end: u32,
 }
 
 impl SlotTable {
@@ -691,39 +691,35 @@ impl SlotTable {
     /// this to resolve nested-instance programs up front.
     #[inline(always)]
     fn elems(&self) -> &[(u16, u16)] {
-        &self.entries[..self.elems as usize]
+        &self.entries[..self.elems_end as usize]
     }
 
-    /// `self.elems()[index]`, for an `index` known to be one of its entries.
+    /// What the pre-flight checks of the slots' values.
     #[inline(always)]
-    fn elem(&self, index: usize) -> (u16, u16) {
-        debug_assert!(index < self.elems as usize);
-        self.entries[index]
+    fn constraints(&self) -> impl Iterator<Item = SlotConstraint> {
+        self.entries[self.elems_end as usize..self.constraints_end as usize]
+            .iter()
+            .map(|&entry| SlotConstraint::from_entry(entry))
     }
 
-    /// The `SlotConstraint`s (see `SlotConstraint::from_entry`).
-    #[inline(always)]
-    fn constraints(&self) -> &[SlotEntry] {
-        &self.entries[self.elems as usize..self.constraints as usize]
-    }
-
-    /// Whether `slot` is one whose ops handle string arrays.
+    /// Whether `slot` is one whose ops handle string arrays (element repetition /
+    /// positional-Data aggregation; arrays anywhere else bail).
     fn expands(&self, slot: u16) -> bool {
-        self.entries[self.constraints as usize..self.expand as usize]
+        self.entries[self.constraints_end as usize..self.expand_end as usize]
             .iter()
             .any(|&(expand, _)| expand == slot)
     }
 
     /// Whether a guard op skips the ops of `slot` when it leaves their element out.
     fn guards(&self, slot: u16) -> bool {
-        self.entries[self.expand as usize..self.guarded as usize]
+        self.entries[self.expand_end as usize..self.guarded_end as usize]
             .binary_search_by_key(&slot, |&(guarded, _)| guarded)
             .is_ok()
     }
 
     /// The values that `XOp::LeftOut` and `JOp::LeftOut` ops test, which `deps` ranges index.
     fn deps(&self) -> &[SlotEntry] {
-        &self.entries[self.guarded as usize..]
+        &self.entries[self.guarded_end as usize..]
     }
 
     fn heap_size(&self) -> usize {
@@ -751,16 +747,16 @@ impl SlotLists {
             &self.deps,
         ];
         let mut entries = Vec::with_capacity(lists.iter().map(|list| list.len()).sum());
-        let [elems, constraints, expand, guarded, _] = lists.map(|list| {
+        let [elems_end, constraints_end, expand_end, guarded_end, _] = lists.map(|list| {
             entries.extend_from_slice(list);
             entries.len() as u32
         });
         SlotTable {
             entries,
-            elems,
-            constraints,
-            expand,
-            guarded,
+            elems_end,
+            constraints_end,
+            expand_end,
+            guarded_end,
         }
     }
 }
@@ -775,8 +771,9 @@ enum XOp {
     /// 2.2.12).
     Depends { slot: u16, len: u32, open: LitRange },
     /// `open` and the next `len` ops write an element whose children are elements that each
-    /// depend on a value, `deps` (a range of the program's `SlotTable::deps`): when every one is NULL, all
-    /// of them are left out, so write `empty`, the element as `<Tag ...></Tag>`, instead.
+    /// depend on a value, `deps` (a range of the program's `SlotTable::deps`): when every one
+    /// is NULL, all of them are left out, so write `empty`, the element as `<Tag ...></Tag>`,
+    /// instead.
     LeftOut {
         deps: LitRange,
         len: u32,
@@ -833,11 +830,6 @@ impl XOp {
             | XOp::ChildSlot { slot, .. } => Some(*slot),
         }
     }
-}
-
-thread_local! {
-    static XML_BUFFERS: Cell<Buffers<XOp>> = Cell::default();
-    static JSON_BUFFERS: Cell<Buffers<JOp>> = Cell::default();
 }
 
 impl CompiledOp for XOp {
@@ -1032,20 +1024,13 @@ struct NameRefs {
     outside: Arc<[ChunkOffset]>,
 }
 
-/// Collects the names of a template body as [`walk_tokens`] reads it.
-struct NameWalk {
-    body: std::ops::Range<usize>,
-    /// Some name starts inside `body`.
-    inside: bool,
-    /// Each name once.
-    names: Vec<ChunkOffset>,
-}
+/// Collects the names of a template body, each once, as [`walk_tokens`] reads it.
+struct NameWalk(Vec<ChunkOffset>);
 
 impl NameWalk {
     fn name(&mut self, offset: ChunkOffset) -> Result<()> {
-        self.inside |= self.body.contains(&(offset as usize));
-        if !self.names.contains(&offset) {
-            self.names.push(offset);
+        if !self.0.contains(&offset) {
+            self.0.push(offset);
         }
         Ok(())
     }
@@ -1066,23 +1051,23 @@ impl NameRefs {
             data: chunk.data.get(..body.end)?,
             ..Stream::chunk(chunk, &bump)
         };
-        let mut walk = NameWalk {
-            body: body.clone(),
-            inside: false,
-            names: take_buffer(&NAMES),
-        };
+        let mut walk = NameWalk(take_buffer(&NAMES));
         let walked = walk_tokens(src, start, len, true, &mut walk);
+        let NameWalk(mut names) = walk;
+        let inside = names
+            .iter()
+            .any(|&offset| body.contains(&(offset as usize)));
         // Entries wholly inside the body are covered by the body hash.
-        walk.names.retain(|&offset| {
+        names.retain(|&offset| {
             name_entry(chunk.data, offset)
                 .is_none_or(|e| (offset as usize) < body.start || e.end > body.end)
         });
         let refs = walked.is_ok().then(|| NameRefs {
             body,
-            inside: walk.inside,
-            outside: walk.names.as_slice().into(),
+            inside,
+            outside: names.as_slice().into(),
         });
-        put_buffer(&NAMES, emptied(walk.names));
+        put_buffer(&NAMES, emptied(names));
         refs
     }
 
@@ -1314,14 +1299,11 @@ pub(crate) trait TemplateProgram: Sized {
     fn separate_attributes(&self) -> bool {
         false
     }
-    /// The slots rendered in element position, those whose ops handle string-array values
-    /// (element repetition / positional-Data aggregation; arrays anywhere else bail), and
-    /// those the executor may pass over without rendering them, because their element is left
-    /// out.
+    /// The slots the program lists (see [`SlotTable`]).
     fn slots(&self) -> &SlotTable;
     /// The table's constraints on the slots' values, for a format that has any.
-    fn constraints(&self) -> &[SlotEntry] {
-        &[]
+    fn constraints(&self) -> impl Iterator<Item = SlotConstraint> {
+        std::iter::empty()
     }
     /// The template's root element name.
     fn root_name(&self) -> &[u8];
@@ -1508,6 +1490,11 @@ impl<Op> Buffers<Op> {
     }
 }
 
+thread_local! {
+    static XML_BUFFERS: Cell<Buffers<XOp>> = Cell::default();
+    static JSON_BUFFERS: Cell<Buffers<JOp>> = Cell::default();
+}
+
 /// Shared literal buffer, op buffer, guard helpers, and budget tracking for
 /// [`XmlCompiler`] and [`JsonCompiler`].
 struct CompilerCore<Op> {
@@ -1524,6 +1511,8 @@ struct CompilerCore<Op> {
     /// Whether the tree shares elements, so that the walk counts the nodes it visits (see
     /// [`MAX_RENDER_NODES`]).
     shared: bool,
+    /// The slots that the ops render, for [`each_slot_once`].
+    used: Vec<u16>,
 }
 
 impl<Op: CompiledOp> CompilerCore<Op> {
@@ -1537,29 +1526,37 @@ impl<Op: CompiledOp> CompilerCore<Op> {
             vr: ValueRenderer::new(),
             budget,
             shared,
+            used: Vec::new(),
         }
     }
 
-    /// Compiles in the thread's buffers, which `used` is one of and [`Self::end`] gives back.
-    fn start(&mut self) -> Vec<u16> {
-        let buffers = take_buffer(Op::buffers());
-        self.lits = buffers.lits;
-        self.ops = buffers.ops;
-        self.parts = buffers.parts;
-        self.slots = buffers.slots;
+    /// Compiles in the thread's buffers, which [`Self::end`] gives back.
+    fn start(&mut self) {
+        // Named one by one, so that a buffer left out here doesn't compile.
+        let Buffers {
+            lits,
+            ops,
+            parts,
+            slots,
+            used,
+        } = take_buffer(Op::buffers());
+        self.lits = lits;
+        self.ops = ops;
+        self.parts = parts;
+        self.slots = slots;
+        self.used = used;
         self.lits.reserve(512);
         self.ops.reserve(32);
-        buffers.used
     }
 
     /// Ends the compilation that [`Self::start`] began.
-    fn end(self, used: Vec<u16>) {
+    fn end(self) {
         let buffers = Buffers {
             lits: self.lits,
             ops: self.ops,
             parts: self.parts,
             slots: self.slots,
-            used,
+            used: self.used,
         };
         put_buffer(Op::buffers(), buffers.emptied());
     }
@@ -1797,7 +1794,7 @@ fn compile_xml_template(
         false,
         Budget::program(),
     );
-    let mut used = c.core.start();
+    c.core.start();
     if is_root {
         c.core.lits.extend_from_slice(XML_DECL);
     }
@@ -1806,7 +1803,7 @@ fn compile_xml_template(
     let program = match compiled {
         Ok(())
             if c.core.check_size().is_ok()
-                && each_slot_once(&mut used, c.core.ops.iter().filter_map(XOp::slot)) =>
+                && each_slot_once(&mut c.core.used, c.core.ops.iter().filter_map(XOp::slot)) =>
         {
             let root_name = c.core.root_name(tree.root_element());
             let guarded = &mut c.core.slots.guarded;
@@ -1830,7 +1827,7 @@ fn compile_xml_template(
         }
         _ => None,
     };
-    c.core.end(used);
+    c.core.end();
     *budget = budget.saturating_sub(program.as_ref().map_or(written, XmlProgram::size));
     program
 }
@@ -2927,7 +2924,7 @@ impl<'a> Preflight<'a> {
         // Resolve nested instances for slots this program renders as elements.
         // Recursive scans may append programs; keep indices, not a borrow of the cache.
         for element in elements {
-            let (slot_id, child_indent) = progs.programs[prog].slots().elem(element);
+            let (slot_id, child_indent) = progs.programs[prog].slots().elems()[element];
             if u32::from(slot_id) >= slot_range.1 - slot_range.0 {
                 continue; // out-of-range -> Skip at exec
             }
@@ -2972,8 +2969,7 @@ impl<'a> Preflight<'a> {
         }
 
         // Per-slot constraints (kept rare; violations route to the fallback).
-        for &entry in progs.programs[prog].constraints() {
-            let c = SlotConstraint::from_entry(entry);
+        for c in progs.programs[prog].constraints() {
             if u32::from(c.slot()) >= slot_range.1 - slot_range.0 {
                 continue; // out-of-range resolves to Skip everywhere
             }
@@ -3048,7 +3044,7 @@ fn get_or_compile<'a, P: StoredProgram>(
             .ok()
             .and_then(|(tree, has_literal_array)| {
                 P::compile(
-                    &tree,
+                    tree,
                     has_literal_array,
                     base_indent,
                     is_root,
@@ -3645,7 +3641,7 @@ impl TemplateProgram for JsonProgram {
         &self.slots
     }
     #[inline(always)]
-    fn constraints(&self) -> &[SlotEntry] {
+    fn constraints(&self) -> impl Iterator<Item = SlotConstraint> {
         self.slots.constraints()
     }
     fn root_name(&self) -> &[u8] {
@@ -3757,7 +3753,7 @@ fn compile_json_template(
     let root = tree.root_element();
     let root_container = is_data_container_name(root.name.as_str());
     let mut c = JsonCompiler::new(Some(tree), Vec::new(), separate, Budget::program());
-    let mut used = c.core.start();
+    c.core.start();
     // Template stats aren't at hand, and compiling happens once.
     c.data_names = true;
     let compiled = (|| {
@@ -3788,7 +3784,7 @@ fn compile_json_template(
         Ok(())
             if c.core.check_size().is_ok()
                 && each_slot_once(
-                    &mut used,
+                    &mut c.core.used,
                     c.core.ops.iter().flat_map(|op| op.slots(&c.core.parts)),
                 ) =>
         {
@@ -3809,7 +3805,7 @@ fn compile_json_template(
         }
         _ => None,
     };
-    c.core.end(used);
+    c.core.end();
     *budget = budget.saturating_sub(program.as_ref().map_or(written, JsonProgram::size));
     program
 }
@@ -4738,7 +4734,7 @@ impl<'a> DecodedValues<'_, 'a> {
             chunk,
             (input.offset, indent, root),
             progs,
-            TemplateSource::Validated(&input.template, input.stats.has_literal_array),
+            TemplateSource::Validated(input.template, input.stats.has_literal_array),
         )?;
         if (input.has_templates || input.has_fragments)
             && progs.programs[prog].separate_attributes()
@@ -4774,7 +4770,7 @@ impl<'a> DecodedValues<'_, 'a> {
         }
         if input.has_templates || input.has_fragments {
             for item in 0..progs.programs[prog].slots().elems().len() {
-                let (id, child_indent) = progs.programs[prog].slots().elem(item);
+                let (id, child_indent) = progs.programs[prog].slots().elems()[item];
                 match input.values.get(usize::from(id)) {
                     Some(ValidatedValue::Template(id)) => {
                         let child =
@@ -4786,8 +4782,7 @@ impl<'a> DecodedValues<'_, 'a> {
                 }
             }
         }
-        for &entry in progs.programs[prog].constraints() {
-            let constraint = SlotConstraint::from_entry(entry);
+        for constraint in progs.programs[prog].constraints() {
             if let Some(slot) = input.values.get(usize::from(constraint.slot()))
                 && constraint.violated(self.element(slot), || self.empty(slot))
             {
@@ -5919,6 +5914,16 @@ mod tests {
     /// template that doesn't compile, gets into the next, and a large one's memory is freed.
     #[test]
     fn a_program_is_the_same_whatever_compiled_before_it() {
+        /// The bytes that the thread keeps for the literals of the next program.
+        fn kept_lits<Op: CompiledOp>() -> usize {
+            Op::buffers().with(|kept| {
+                let buffers = kept.take();
+                let size = heap_size(&buffers.lits);
+                kept.set(buffers);
+                size
+            })
+        }
+
         let bump = Bump::new();
         // `<Parent a="%1"><Static/>%0…</Parent>`, with a name of `name_len` bytes.
         let tree = |name_len: usize, holes: u16| {
@@ -5958,20 +5963,15 @@ mod tests {
         let small = tree(4, 1);
         let first = compile(&small);
         assert!(first.0.is_some() && first.1.is_some());
+        // The thread keeps what they compiled in for the next.
+        assert!(kept_lits::<XOp>() > 0);
+        assert!(kept_lits::<JOp>() > 0);
         // Too large to compile, and a shape that JSON gives up on part way through.
         assert!(compile(&tree(MAX_PROGRAM_SIZE, 1)).0.is_none());
         assert!(compile(&tree(4, 2)).1.is_none());
         assert!(compile(&tree(MAX_KEPT_BUFFER, 1)).1.is_some());
-        XML_BUFFERS.with(|kept| {
-            let buffers = kept.take();
-            assert!(heap_size(&buffers.lits) <= MAX_KEPT_BUFFER);
-            kept.set(buffers);
-        });
-        JSON_BUFFERS.with(|kept| {
-            let buffers = kept.take();
-            assert!(heap_size(&buffers.lits) <= MAX_KEPT_BUFFER);
-            kept.set(buffers);
-        });
+        assert!(kept_lits::<XOp>() <= MAX_KEPT_BUFFER);
+        assert!(kept_lits::<JOp>() <= MAX_KEPT_BUFFER);
         assert_eq!(compile(&small), first);
     }
 
@@ -6006,11 +6006,7 @@ mod tests {
             ansi_codec: encoding_rs::WINDOWS_1252,
             bump: &bump,
         };
-        let mut walk = NameWalk {
-            body: 0..body.len(),
-            inside: false,
-            names: Vec::new(),
-        };
+        let mut walk = NameWalk(Vec::new());
         assert!(walk_tokens(src, 0, body.len(), true, &mut walk).is_err());
     }
 

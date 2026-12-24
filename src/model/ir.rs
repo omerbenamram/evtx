@@ -107,9 +107,13 @@ pub enum Node<'a> {
 // `binxml::ir::TemplateContent::frags`): skipping their drop glue is only
 // leak-free while node payloads own no heap memory. Adding an owning variant
 // (e.g. `String`) to `Node`/`Name` or their payloads must fail compilation
-// here rather than silently leak per record.
-const _: () =
-    assert!(!std::mem::needs_drop::<Node<'static>>() && !std::mem::needs_drop::<Name<'static>>());
+// here rather than silently leak per record. A chunk's template trees are in its bump arena,
+// which runs no destructor either, so `IrTree` as a whole must have none.
+const _: () = assert!(
+    !std::mem::needs_drop::<Node<'static>>()
+        && !std::mem::needs_drop::<Name<'static>>()
+        && !std::mem::needs_drop::<IrTree<'static>>()
+);
 
 /// Template substitution placeholder captured during template parsing.
 ///
