@@ -2023,7 +2023,7 @@ fn log_name(record: &EvtxRecord<'_>, naming: &ChunkBudget) -> Option<LogName> {
     let from_template = match &record.content {
         RecordContent::Tree(tree) => log_name_in(tree, &[]),
         RecordContent::Template(content) => {
-            log_name_in(&content.root.template, &content.root.values)
+            log_name_in(&content.root.template, content.root.values)
         }
     };
     let fields = match from_template {

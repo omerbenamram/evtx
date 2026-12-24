@@ -78,7 +78,7 @@ use crate::binxml::array_expand::{
 use crate::binxml::compiled::{Budget, MAX_SUBSTITUTIONS, data_names_may_repeat};
 use crate::binxml::name::NAME_LINK_SIZE;
 use crate::binxml::tokens::{
-    BinXmlTemplateValues, Stream, TemplateHeader, TokenSink, ends_stream, read_template_header,
+    Stream, TemplateHeader, TokenSink, ends_stream, read_template_header,
     read_template_values_cursor, walk_tokens,
 };
 use crate::binxml::value_variant::BinXmlValue;
@@ -421,7 +421,9 @@ impl<'a> TokenSink<'a> for TreeBuilder<'a, '_, '_> {
         }
     }
 
-    fn template_instance(&mut self, template: BinXmlTemplateValues<'a>) -> Result<()> {
+    fn template_instance(&mut self, src: Stream<'a>, cursor: &mut ByteCursor<'a>) -> Result<()> {
+        let mut values = IrVec::new_in(src.bump);
+        let template = read_template_values_cursor(cursor, src.ansi_codec, src.bump, &mut values)?;
         if self.mode != BuildMode::Record {
             return Err(EvtxError::FailedToCreateRecordModel(
                 "template instance inside template definition",
@@ -440,7 +442,8 @@ impl<'a> TokenSink<'a> for TreeBuilder<'a, '_, '_> {
         // No nested-instance list: nested BinXML is built in stream order (as
         // `build_in` does), so errors surface in the same order as a full walk.
         let instance = validate_tpl_instance(
-            template,
+            template.def_offset,
+            values,
             chunk,
             self.cache,
             self.arena,
@@ -698,6 +701,13 @@ pub(crate) enum ValidatedValue<'a> {
     Fragment(&'a [ElementId]),
 }
 
+impl<'a> From<BinXmlValue<'a>> for ValidatedValue<'a> {
+    #[inline(always)]
+    fn from(value: BinXmlValue<'a>) -> Self {
+        ValidatedValue::Scalar(value)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ValidatedInstance<'a> {
     pub(crate) offset: u32,
@@ -708,7 +718,8 @@ pub(crate) struct ValidatedInstance<'a> {
     pub(crate) has_templates: bool,
     /// Some value is a `ValidatedValue::Fragment`.
     pub(crate) has_fragments: bool,
-    pub(crate) values: Vec<ValidatedValue<'a>>,
+    /// In the chunk's arena, as the template and the fragments are.
+    pub(crate) values: &'a [ValidatedValue<'a>],
 }
 
 /// Nested templates are stored deepest-first; child IDs remain valid when a
@@ -763,7 +774,7 @@ fn materialize_instance<'a>(
     let resolved;
     let values: &[ValidatedValue<'a>] = if instance.has_templates {
         let mut copy = IrVec::with_capacity_in(instance.values.len(), bump);
-        for value in &instance.values {
+        for value in instance.values {
             copy.push(match value {
                 ValidatedValue::Template(id) => {
                     let root = materialize_instance(&nested[*id], nested, bump, arena, budget)?;
@@ -776,7 +787,7 @@ fn materialize_instance<'a>(
         &resolved
     } else {
         // Nothing to swap in: resolve against the validated values directly.
-        &instance.values
+        instance.values
     };
     arena.reserve(instance.template.arena().count());
     clone_and_resolve(
@@ -797,11 +808,12 @@ pub(crate) fn build_record_content<'a>(
     cache: &mut IrTemplateCache<'a>,
     budget: &Budget,
 ) -> Result<RecordContent<'a>> {
-    if let Some(template_ref) = read_single_instance_stream(bytes, chunk)? {
+    if let Some((offset, values)) = read_single_instance_stream(bytes, chunk)? {
         let mut frags = IrArena::new_in(&chunk.arena);
         let mut nested = Vec::new();
         let root = validate_tpl_instance(
-            template_ref,
+            offset,
+            values,
             chunk,
             cache,
             &mut frags,
@@ -818,12 +830,14 @@ pub(crate) fn build_record_content<'a>(
     build_tree_from_binxml_bytes_direct(bytes, chunk, cache, budget).map(RecordContent::Tree)
 }
 
-/// Validate a template instance's substitution values. With `nested`, values that are
+/// Validate the substitution values of an instance of the template defined at `offset`. With `nested`, values that are
 /// themselves single-instance streams are validated recursively and pushed there (as
 /// `ValidatedValue::Template`); without it, every non-empty BinXML value is built in place,
 /// within `budget`.
+#[allow(clippy::too_many_arguments)]
 fn validate_tpl_instance<'a>(
-    template_ref: BinXmlTemplateValues<'a>,
+    offset: ChunkOffset,
+    mut values: IrVec<'a, ValidatedValue<'a>>,
     chunk: &'a EvtxChunk<'a>,
     cache: &mut IrTemplateCache<'a>,
     frags: &mut IrArena<'a>,
@@ -831,25 +845,7 @@ fn validate_tpl_instance<'a>(
     depth: usize,
     budget: &Budget,
 ) -> Result<ValidatedInstance<'a>> {
-    let (template, stats) = cache.get_or_parse_template_direct(
-        chunk,
-        template_ref.template_def_offset,
-        depth,
-        budget,
-    )?;
-    // Collected in place (same allocation as `values`), then rewritten. A
-    // single fallible `map(..).collect::<Result<Vec<_>>>()` measured ~4.5% more
-    // instructions on the records API (`records_json`, security_big_sample).
-    const _: () = assert!(
-        size_of::<BinXmlValue>() == size_of::<ValidatedValue>()
-            && align_of::<BinXmlValue>() == align_of::<ValidatedValue>(),
-        "in-place collect needs equal layouts"
-    );
-    let mut values: Vec<_> = template_ref
-        .values
-        .into_iter()
-        .map(ValidatedValue::Scalar)
-        .collect();
+    let (template, stats) = cache.get_or_parse_template_direct(chunk, offset, depth, budget)?;
     let mut has_arrays = false;
     let mut has_templates = false;
     let mut has_fragments = false;
@@ -867,10 +863,18 @@ fn validate_tpl_instance<'a>(
         }
         if let Some(nested) = nested.as_deref_mut()
             && depth < MAX_BINXML_NESTING
-            && let Some(inner) = read_single_instance_stream(bytes, chunk)?
+            && let Some((offset, values)) = read_single_instance_stream(bytes, chunk)?
         {
-            let child =
-                validate_tpl_instance(inner, chunk, cache, frags, Some(nested), depth + 1, budget)?;
+            let child = validate_tpl_instance(
+                offset,
+                values,
+                chunk,
+                cache,
+                frags,
+                Some(nested),
+                depth + 1,
+                budget,
+            )?;
             *value = ValidatedValue::Template(nested.len());
             has_templates = true;
             nested.push(child);
@@ -897,30 +901,35 @@ fn validate_tpl_instance<'a>(
         };
     }
     Ok(ValidatedInstance {
-        offset: template_ref.template_def_offset,
+        offset,
         template,
         stats,
         has_arrays,
         has_templates,
         has_fragments,
-        values,
+        values: values.into_bump_slice(),
     })
 }
 
 /// Parse `bytes` as a `[0x0f fragment header] 0x0c TemplateInstance (EOF | end)`
-/// stream. Returns `Ok(None)` for any other shape.
+/// stream: its template's offset and its values. Returns `Ok(None)` for any other shape.
 fn read_single_instance_stream<'a>(
     bytes: &'a [u8],
     chunk: &'a EvtxChunk<'a>,
-) -> Result<Option<BinXmlTemplateValues<'a>>> {
+) -> Result<Option<(ChunkOffset, IrVec<'a, ValidatedValue<'a>>)>> {
     let Some(instance_offset) = crate::binxml::tokens::single_instance_offset(bytes) else {
         return Ok(None);
     };
 
     let stream_offset = binxml_slice_offset_in(chunk.data, bytes)? as usize;
     let mut cursor = ByteCursor::with_pos(chunk.data, stream_offset + instance_offset)?;
-    let template_ref =
-        read_template_values_cursor(&mut cursor, chunk.settings.get_ansi_codec(), &chunk.arena)?;
+    let mut values = IrVec::new_in(&chunk.arena);
+    let template = read_template_values_cursor(
+        &mut cursor,
+        chunk.settings.get_ansi_codec(),
+        &chunk.arena,
+        &mut values,
+    )?;
 
     // Anything after the instance other than EOF is a shape we don't handle
     // here. An instance that read past the record is accepted.
@@ -928,7 +937,7 @@ fn read_single_instance_stream<'a>(
     if ends_stream(bytes, consumed) == Some(false) {
         return Ok(None);
     }
-    Ok(Some(template_ref))
+    Ok(Some((template.def_offset, values)))
 }
 
 /// Build an IR tree from a WEVT_TEMPLATE BinXML fragment (inline-name encoding).

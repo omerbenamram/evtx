@@ -4,12 +4,12 @@ use crate::binxml::compiled::Budget;
 use crate::binxml::ir::{
     MAX_BINXML_NESTING, RecordContent, binxml_slice_offset_in, read_template_definition_header_at,
 };
-use crate::binxml::tokens::{Stream, TokenSink, walk_tokens};
+use crate::binxml::tokens::{Stream, TokenSink, read_template_values_cursor, walk_tokens};
 use crate::binxml::value_variant::BinXmlValue;
 use crate::err::{DeserializationError, DeserializationResult, EvtxError, Result};
 use crate::guid::Guid;
-use crate::utils::bytes;
 use crate::utils::windows::filetime_to_timestamp;
+use crate::utils::{ByteCursor, bytes};
 use std::borrow::Cow;
 use std::ops::RangeInclusive;
 
@@ -317,15 +317,27 @@ fn collect_template_instances<'a>(
     }
 
     impl<'a> TokenSink<'a> for Sink<'a, '_> {
-        fn template_instance(&mut self, mut instance: BinXmlTemplateValues<'a>) -> Result<()> {
+        fn template_instance(
+            &mut self,
+            src: Stream<'a>,
+            cursor: &mut ByteCursor<'a>,
+        ) -> Result<()> {
+            let mut values = Vec::new();
+            let instance =
+                read_template_values_cursor(cursor, src.ansi_codec, src.bump, &mut values)?;
             // An instance carries the GUID itself only where the definition is inline.
-            if instance.template_guid.is_none() {
-                let offset = instance.template_def_offset;
-                let header = read_template_definition_header_at(self.chunk.data, offset);
-                instance.template_guid = header.ok().map(|h| Guid::from_bytes(h.guid));
-            }
+            let template_guid = instance.inline_guid.or_else(|| {
+                let header =
+                    read_template_definition_header_at(self.chunk.data, instance.def_offset);
+                header.ok().map(|h| Guid::from_bytes(h.guid))
+            });
             let at = self.instances.len();
-            self.instances.push(instance);
+            self.instances.push(BinXmlTemplateValues {
+                template_id: instance.template_id,
+                template_def_offset: instance.def_offset,
+                template_guid,
+                values,
+            });
             for value in 0..self.instances[at].values.len() {
                 if let BinXmlValue::BinXmlType(bytes) = self.instances[at].values[value] {
                     self.embedded(bytes)?;
@@ -417,15 +429,15 @@ mod validated_content_tests {
             let RecordContent::Template(content) = &mut record.content else {
                 panic!("template fixture")
             };
-            let value = content
-                .root
-                .values
+            let mut values = content.root.values.to_vec();
+            let value = values
                 .iter_mut()
                 .find(|value| matches!(value, ValidatedValue::Scalar(BinXmlValue::StringType(_))))
                 .unwrap();
             // Both JSON formats must use the retained value even if the
             // original record bytes still hold the old value.
             *value = ValidatedValue::Scalar(BinXmlValue::AnsiStringType("validated-substitution"));
+            content.root.values = record.chunk.arena.alloc_slice_clone(&values);
             assert!(
                 record
                     .clone()
@@ -478,9 +490,9 @@ mod validated_content_tests {
                 has_arrays: false,
                 has_templates: false,
                 has_fragments: true,
-                values: vec![ValidatedValue::Fragment(
+                values: bump.alloc([ValidatedValue::Fragment(
                     bump.alloc_slice_copy(&[child, sibling]),
-                )],
+                )]),
             },
             nested: Vec::new(),
             frags: ManuallyDrop::new(frags),
@@ -543,7 +555,7 @@ mod validated_content_tests {
                 has_arrays: true,
                 has_templates: false,
                 has_fragments: false,
-                values: vec![ValidatedValue::Scalar(BinXmlValue::StringArrayType(items))],
+                values: bump.alloc([ValidatedValue::Scalar(BinXmlValue::StringArrayType(items))]),
             },
             nested: Vec::new(),
             frags: ManuallyDrop::new(IrArena::new_in(bump)),
