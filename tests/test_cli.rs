@@ -282,9 +282,8 @@ fn it_stops_quietly_when_the_reader_closes_the_pipe() {
     }
 }
 
-/// Linux gives a pipe 64 KiB, less than one rendered chunk. `evtx_dump` makes its output's
-/// larger, and never makes one that is larger already smaller.
-#[cfg(target_os = "linux")]
+/// `evtx_dump` enlarges the pipe that it writes to, and does not shrink a larger one.
+#[cfg(all(target_os = "linux", feature = "evtx_dump"))]
 #[test]
 fn it_enlarges_the_pipe_it_writes_to() {
     use rustix::pipe::{fcntl_getpipe_size, fcntl_setpipe_size};
