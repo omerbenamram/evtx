@@ -14,7 +14,7 @@ SKIP_BUILD=0
 SKIP_SAMPLY=0
 SKIP_HYPERFINE=0
 NO_REDIRECT=0
-RUST_FEATURES="fast-alloc"
+RUST_FEATURES="bench"
 
 ZIG_ROOT="${ZIG_ROOT:-/Users/omerba/Workspace/zig-evtx}"
 ZIG_BIN="${ZIG_BIN:-$ZIG_ROOT/zig-out/bin/evtx_dump_zig}"
@@ -31,7 +31,7 @@ Options:
   --runs <n>             Hyperfine runs (default: 10)
   --profile-loops <n>    Loop count for samply profile (default: 20)
   --no-redirect          Do not redirect output to /dev/null
-  --features <list>      Cargo features (default: fast-alloc; `bench` auto-added unless --skip-samply)
+  --features <list>      Cargo features (default: bench, which is always added)
   --weight <cpu|wall|samples>  Weight mode for tables (default: cpu)
   --out-dir <dir>        Output directory (default: perf)
   --skip-build           Skip cargo/zig builds
@@ -75,11 +75,7 @@ fi
 mkdir -p "$OUT_DIR"
 
 if [[ $SKIP_BUILD -eq 0 ]]; then
-  if [[ -n "$RUST_FEATURES" ]]; then
-    (cd "$ROOT" && cargo build --release --features "$RUST_FEATURES" --bin evtx_dump --bin bench_evtx_dump_loop)
-  else
-    (cd "$ROOT" && cargo build --release --bin evtx_dump --bin bench_evtx_dump_loop)
-  fi
+  (cd "$ROOT" && cargo build --release --features "$RUST_FEATURES" --bin evtx_dump --bin bench_evtx_dump_loop)
   (cd "$ZIG_ROOT" && zig build -Doptimize=ReleaseFast)
 fi
 

@@ -29,22 +29,6 @@ mod info;
 #[path = "evtx_dump/rebuild.rs"]
 mod rebuild;
 
-// Keep each condition the same as in `Cargo.toml`, which provides the allocator.
-#[cfg(all(not(windows), feature = "fast-alloc"))]
-#[global_allocator]
-static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-
-#[cfg(all(target_env = "msvc", feature = "fast-alloc"))]
-#[global_allocator]
-static ALLOC: rpmalloc::RpMalloc = rpmalloc::RpMalloc;
-
-// rpmalloc calls advapi32's OpenProcessToken, LookupPrivilegeValueA and AdjustTokenPrivileges, to
-// use large pages, without linking advapi32. The windows-sys 0.59 import library that other
-// dependencies used to bring in happened to provide them.
-#[cfg(all(target_env = "msvc", feature = "fast-alloc"))]
-#[link(name = "advapi32")]
-unsafe extern "system" {}
-
 struct EvtxDump {
     parser_settings: ParserSettings,
     input: PathBuf,
@@ -787,16 +771,10 @@ fn test_parse_ansi_codec() {
 ///   hold up the other threads too. A block of 4 MiB or more is still mapped, so a vector that
 ///   grows to hundreds of megabytes leaves no holes.
 ///
-/// A heap that outgrows its first room grows in small steps again. A build with `fast-alloc`
-/// allocates with jemalloc, so it is left alone. So is 32-bit glibc, where a heap is at most
-/// 1 MiB and nothing was measured.
+/// A heap that outgrows its first room grows in small steps again. 32-bit glibc is left alone:
+/// a heap is at most 1 MiB there, and nothing was measured.
 fn tune_glibc_allocator() {
-    #[cfg(all(
-        target_os = "linux",
-        target_env = "gnu",
-        target_pointer_width = "64",
-        not(feature = "fast-alloc")
-    ))]
+    #[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
     // SAFETY: `mallopt` only sets a parameter of the allocator. It is safe to call at any time.
     unsafe {
         // The threshold goes first, and the rest only follows it: glibc must not stop learning
