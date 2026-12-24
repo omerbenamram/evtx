@@ -36,9 +36,6 @@ and this project adheres to
 
 - `evtx_dump` no longer panics when the system refuses to start a thread to dump a log. It goes
   on with the threads that it has. The scan of `--carve` still needs its own.
-
-### Fixed
-
 - `--features fast-alloc` builds for Windows with the GNU toolchain
   (`x86_64-pc-windows-gnu`). The build failed there with "unresolved import
   `tikv_jemallocator`". The feature has no effect on that target, which keeps
