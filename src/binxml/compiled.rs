@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::thread::LocalKey;
 
 use ahash::AHashMap;
+use bumpalo::Bump;
 
 use crate::ChunkOffset;
 use crate::ParserSettings;
@@ -38,7 +39,7 @@ use crate::binxml::value_render::{SHORT_ASCII_BYTES, StringEscapeMode, ValueRend
 use crate::binxml::value_variant::{BinXmlValue, BinXmlValueType, decode_ansi_value, value_ty};
 use crate::err::{EvtxError, Result};
 use crate::evtx_chunk::{EvtxChunk, RawRecord};
-use crate::model::ir::{Attr, Element, ElementId, IrArena, IrTree, Node, Placeholder, Text};
+use crate::model::ir::{Attr, Element, ElementId, IrArena, IrTree, IrVec, Node, Placeholder, Text};
 use crate::mta::{self, RenderingInfo, SystemFields};
 use crate::utils::{ByteCursor, Utf16LeSlice, heap_size};
 use prefix::{Plan, Start};
@@ -276,49 +277,112 @@ fn skip<T>(ops: &mut std::slice::Iter<'_, T>, len: u32) {
 /// A `Preflight::slots` index range (one instance's slots).
 type SlotRange = (u32, u32);
 
+/// What `NameCounts` needs of its list, a `Vec` or an [`IrVec`].
+trait List<T>: std::ops::DerefMut<Target = [T]> {
+    fn push(&mut self, item: T);
+    fn reserve_exact(&mut self, additional: usize);
+    fn truncate(&mut self, len: usize);
+}
+
+macro_rules! impl_list {
+    ($($list:ty),*) => {$(
+        impl<T> List<T> for $list {
+            #[inline(always)]
+            fn push(&mut self, item: T) {
+                <$list>::push(self, item);
+            }
+            #[inline(always)]
+            fn reserve_exact(&mut self, additional: usize) {
+                <$list>::reserve_exact(self, additional);
+            }
+            #[inline(always)]
+            fn truncate(&mut self, len: usize) {
+                <$list>::truncate(self, len);
+            }
+        }
+    )*};
+}
+impl_list!(Vec<T>, IrVec<'_, T>);
+
 /// Duplicate-key `_N` suffix counter. Shared by the JSON compiler (compile
 /// time) and the materialized layer (per record) so the rule cannot drift.
 /// The first names go in a list, as many as real elements have, the rest in a
 /// map: a crafted element can have thousands of children of as many names.
+///
+/// It counts the names of one object at a time. `open` begins one inside it, and
+/// `close` goes back to it. The list is a stack that all the open objects share: the innermost
+/// has the end of it, from `start`.
+///
+/// The walker's list is in the chunk's arena, because it runs for each record. The counts that
+/// run once for a template (the compiler's, and [`data_names_may_repeat`]) use a `Vec`: in the
+/// arena each would stay until the chunk is done.
 #[derive(Default)]
-struct NameCounts<K> {
-    list: Vec<(K, u32)>,
-    map: Option<AHashMap<K, u32>>,
+struct NameCounts<K, L = Vec<(K, u32)>> {
+    list: L,
+    start: usize,
+    map: Option<Box<AHashMap<K, u32>>>,
 }
 
-impl<K: Copy + Eq + std::hash::Hash> NameCounts<K> {
-    /// Names the list holds.
+/// What `NameCounts` keeps of an object while one inside it is open.
+struct OuterNames<K> {
+    start: usize,
+    map: Option<Box<AHashMap<K, u32>>>,
+}
+
+impl<K: Copy + Eq + std::hash::Hash, L: List<(K, u32)>> NameCounts<K, L> {
+    /// Names the list holds for one object.
     const LIST_LEN: usize = 16;
 
-    fn new() -> Self {
+    /// Counts into `list`, which is empty.
+    fn new(list: L) -> Self {
         NameCounts {
-            list: Vec::new(),
+            list,
+            start: 0,
             map: None,
         }
+    }
+
+    /// Begins an object inside the current one, with no names yet.
+    #[inline(always)]
+    fn open(&mut self) -> OuterNames<K> {
+        OuterNames {
+            start: std::mem::replace(&mut self.start, self.list.len()),
+            map: self.map.take(),
+        }
+    }
+
+    /// Ends the current object and goes back to `outer`, which `open` gave.
+    #[inline(always)]
+    fn close(&mut self, outer: OuterNames<K>) {
+        self.list.truncate(self.start);
+        self.start = outer.start;
+        self.map = outer.map;
     }
 
     /// 0 the first time `name` is seen (no suffix), then 1, 2, … for repeats.
     #[inline(always)]
     fn next_suffix(&mut self, name: K) -> u32 {
-        let count = if let Some(at) = self.list.iter().position(|(seen, _)| *seen == name) {
-            &mut self.list[at].1
-        } else if self.list.len() < Self::LIST_LEN {
+        let names = &mut self.list[self.start..];
+        if let Some((_, count)) = names.iter_mut().find(|(seen, _)| *seen == name) {
+            *count += 1;
+            return *count - 1;
+        }
+        if names.len() < Self::LIST_LEN {
             if self.list.is_empty() {
                 // One allocation: growing the list as it fills takes three.
                 self.list.reserve_exact(Self::LIST_LEN);
             }
-            self.list.push((name, 0));
-            &mut self.list.last_mut().expect("just pushed").1
-        } else {
-            self.map.get_or_insert_default().entry(name).or_insert(0)
-        };
+            self.list.push((name, 1));
+            return 0;
+        }
+        let count = self.map.get_or_insert_default().entry(name).or_insert(0);
         *count += 1;
         *count - 1
     }
 
     /// How many times `name` was seen.
     fn count(&self, name: K) -> u32 {
-        match self.list.iter().find(|(seen, _)| *seen == name) {
+        match (self.list[self.start..].iter()).find(|(seen, _)| *seen == name) {
             Some((_, count)) => *count,
             None => self
                 .map
@@ -331,8 +395,8 @@ impl<K: Copy + Eq + std::hash::Hash> NameCounts<K> {
 
     /// Each name seen, with how many times.
     fn iter(&self) -> impl Iterator<Item = (K, u32)> + '_ {
-        let map = self.map.iter().flatten();
-        self.list
+        let map = self.map.iter().flat_map(|map| map.iter());
+        self.list[self.start..]
             .iter()
             .copied()
             .chain(map.map(|(&name, &count)| (name, count)))
@@ -351,20 +415,57 @@ impl<K: Copy + Eq + std::hash::Hash> NameCounts<K> {
 /// Counting each name is enough until a key could be made two ways, which takes a name that
 /// ends as a made key does (`_1`, `_attributes`) or a key that isn't an element's name. From
 /// then on each key written is kept.
+///
+/// These are the keys of one object at a time, the innermost that is open, as for `NameCounts`.
+/// The names are in the chunk's arena, so that an object costs no call to the allocator.
 struct Keys<'k> {
-    names: NameCounts<&'k [u8]>,
+    names: NameCounts<&'k [u8], IrVec<'k, (&'k [u8], u32)>>,
     /// Whether a member counted in `names` has an attributes key.
     attributes: bool,
     kept: Option<Box<KeptKeys>>,
 }
 
+/// What `Keys` keeps of an object while one inside it is open.
+struct OuterKeys<'k> {
+    names: OuterNames<&'k [u8]>,
+    attributes: bool,
+    kept: Option<Box<KeptKeys>>,
+}
+
 impl<'k> Keys<'k> {
-    fn new() -> Self {
+    fn new_in(bump: &'k Bump) -> Self {
         Keys {
-            names: NameCounts::new(),
+            names: NameCounts::new(IrVec::new_in(bump)),
             attributes: false,
             kept: None,
         }
+    }
+
+    /// Begins an object inside the current one, with no keys yet.
+    #[inline(always)]
+    fn open(&mut self) -> OuterKeys<'k> {
+        OuterKeys {
+            names: self.names.open(),
+            attributes: std::mem::take(&mut self.attributes),
+            kept: self.kept.take(),
+        }
+    }
+
+    /// Ends the current object and goes back to `outer`, which `open` gave.
+    #[inline(always)]
+    fn close(&mut self, outer: OuterKeys<'k>) {
+        self.names.close(outer.names);
+        self.attributes = outer.attributes;
+        self.kept = outer.kept;
+    }
+
+    /// Whether every object that `open` began was ended with `close`, and the outermost one
+    /// has no keys: so after a walk that opened one object for each one it wrote.
+    fn all_closed(&self) -> bool {
+        self.names.start == 0
+            && self.names.list.is_empty()
+            && self.names.map.is_none()
+            && self.kept.is_none()
     }
 
     /// The number to write after the element name `name`, so that `name_N` isn't a key of the
@@ -573,7 +674,7 @@ pub(crate) fn data_names_may_repeat(arena: &IrArena<'_>, element: &Element<'_>) 
     if !is_data_container_name(element.name.as_str()) {
         return false;
     }
-    let mut names = NameCounts::new();
+    let mut names = NameCounts::new(Vec::new());
     let mut named = false;
     let mut other_elements = false;
     for node in &element.children {
@@ -649,8 +750,8 @@ struct BodyPlain<'t> {
     positional_data_count: usize,
     positional_data_emitted: bool,
     wrote_any: bool,
-    /// The keys of the object's members so far.
-    keys: Keys<'t>,
+    /// The keys of the object this one is in. `JsonCompiler::keys` has this one's.
+    outer_keys: OuterKeys<'t>,
     /// The `Data` children left in the run the last named one began, written with it.
     skip: usize,
 }
@@ -1213,8 +1314,10 @@ impl StoredProgram for JsonProgram {
             std::mem::take(out),
             false,
             Budget::new(start),
+            fragment.arena().bump(),
         );
         let rendered = c.render_member_plain();
+        debug_assert!(rendered.is_err() || c.keys.all_closed());
         *out = c.core.lits;
         out.extend_from_slice(b"}}");
         rendered.is_ok()
@@ -3691,9 +3794,11 @@ impl TemplateProgram for JsonProgram {
             std::mem::take(out),
             settings.should_separate_json_attributes(),
             budget.clone(),
+            tree.arena().bump(),
         );
         let res = c.render_root_plain();
         debug_assert!(c.core.ops.is_empty(), "materialized walk produced ops");
+        debug_assert!(res.is_err() || c.keys.all_closed());
         budget.nodes.set(c.core.budget.nodes.get());
         *out = c.core.lits;
         res
@@ -3719,10 +3824,19 @@ struct JsonCompiler<'t, 'a> {
     data_names: bool,
     /// Elements open in the materialized walk (see [`MAX_RENDER_DEPTH`]).
     depth: u16,
+    /// The keys of the innermost open object.
+    keys: Keys<'t>,
 }
 
 impl<'t, 'a> JsonCompiler<'t, 'a> {
-    fn new(tree: Option<&'t IrTree<'a>>, lits: Vec<u8>, separate: bool, budget: Budget) -> Self {
+    /// `bump` holds the names of the objects' members while the compiler lives.
+    fn new(
+        tree: Option<&'t IrTree<'a>>,
+        lits: Vec<u8>,
+        separate: bool,
+        budget: Budget,
+        bump: &'t Bump,
+    ) -> Self {
         let shared = tree.is_some_and(|tree| tree.arena().shared());
         JsonCompiler {
             tree,
@@ -3730,6 +3844,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
             separate,
             data_names: tree.is_some_and(|tree| tree.arena().repeated_names()),
             depth: 0,
+            keys: Keys::new_in(bump),
         }
     }
 }
@@ -3752,7 +3867,13 @@ fn compile_json_template(
     };
     let root = tree.root_element();
     let root_container = is_data_container_name(root.name.as_str());
-    let mut c = JsonCompiler::new(Some(tree), Vec::new(), separate, Budget::program());
+    let mut c = JsonCompiler::new(
+        Some(tree),
+        Vec::new(),
+        separate,
+        Budget::program(),
+        tree.arena().bump(),
+    );
     c.core.start();
     // Template stats aren't at hand, and compiling happens once.
     c.data_names = true;
@@ -3779,6 +3900,7 @@ fn compile_json_template(
         }
         Ok(())
     })();
+    debug_assert!(compiled.is_err() || c.keys.all_closed());
     let written = c.core.lits.len() + std::mem::size_of_val(c.core.ops.as_slice());
     let program = match compiled {
         Ok(())
@@ -4130,14 +4252,15 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         }
 
         // The compiler numbers element names and `Data` names apart, each as often as it
-        // repeats. `keys` are the members' keys as the materialized layer writes them: where
-        // the two differ (a key that two kinds of member would share, or a name that is a
-        // numbered key), that layer writes the record.
-        let mut keys = Keys::new();
-        let mut data_names = NameCounts::new();
+        // repeats. `self.keys` are the members' keys as the materialized layer writes them:
+        // where the two differ (a key that two kinds of member would share, or a name that is a
+        // numbered key), that layer writes the record. (Bailing leaves the object open, and
+        // ends the compilation.)
+        let outer_keys = self.keys.open();
+        let mut data_names = NameCounts::new(Vec::new());
         if has_attributes && flatten_named {
             // A `Data` can be named anything, this key too. No element can.
-            keys.reserve(b"#attributes");
+            self.keys.reserve(b"#attributes");
         }
         let positional_data: Vec<ElementId> = if container && !flatten_named {
             element
@@ -4161,7 +4284,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         let mut positional_emitted = false;
 
         // Compile-time `_N` suffix counting for static members.
-        let mut static_names = NameCounts::new();
+        let mut static_names = NameCounts::new(Vec::new());
 
         let mut seen_slot_child = false;
         for (index, node) in element.children.iter().enumerate() {
@@ -4192,9 +4315,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
                                 return Err(Bail);
                             }
                             self.member_comma(&mut members, false);
-                            let suffix = self
-                                .data_key_plain(name, Some(&mut keys))
-                                .map_err(|_| Bail)?;
+                            let suffix = self.data_key_plain(name).map_err(|_| Bail)?;
                             if suffix != data_names.next_suffix(DataName::new(name)) {
                                 return Err(Bail);
                             }
@@ -4234,10 +4355,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
                     if self.separate && (flatten_named || ends_as_a_made_key(cname.as_bytes())) {
                         return Err(Bail);
                     }
-                    let suffix = static_names.next_suffix(cname.as_bytes());
-                    if keys.suffix(cname.as_bytes(), false) != suffix {
-                        return Err(Bail);
-                    }
+                    let suffix = self.static_suffix(&mut static_names, cname.as_bytes())?;
                     if suffix > 0
                         && (dependency.is_some()
                             || element.children[..index].iter().any(|node| {
@@ -4299,6 +4417,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
                 }
             }
         }
+        self.keys.close(outer_keys);
         self.core.lits.push(b'}');
         if let Some(at) = left_out {
             self.core.flush_lit_run();
@@ -4312,6 +4431,22 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
             });
         }
         Ok(())
+    }
+
+    /// The number of the element name `name` in the open object, by its count in `static_names`,
+    /// if the materialized layer numbers it the same. Each level of a deep template keeps
+    /// `compile_object_body`'s frame on the stack, and `NameCounts::next_suffix`, which is always
+    /// inlined, would make it larger in a debug build.
+    fn static_suffix(
+        &mut self,
+        static_names: &mut NameCounts<&'t [u8]>,
+        name: &'t [u8],
+    ) -> std::result::Result<u32, Bail> {
+        let suffix = static_names.next_suffix(name);
+        if self.keys.suffix(name, false) != suffix {
+            return Err(Bail);
+        }
+        Ok(suffix)
     }
 
     /// The comma before an object member: none before the first, a literal one after a member
@@ -5062,7 +5197,8 @@ fn exec_json<'a, V: ValueSource<'a>>(
 #[cfg(feature = "bench")]
 pub(crate) fn bench_json_text_content(out: &mut Vec<u8>, nodes: &[Node<'_>]) -> Result<()> {
     let budget = Budget::new(out.len());
-    let mut c = JsonCompiler::new(None, std::mem::take(out), false, budget);
+    let bump = Bump::new();
+    let mut c = JsonCompiler::new(None, std::mem::take(out), false, budget, &bump);
     let res = c.text_content_plain(nodes, false);
     *out = c.core.lits;
     res
@@ -5125,15 +5261,17 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
     }
 
     /// A named `Data` member's key: its escaped name, numbered as `key_with_suffix_plain` numbers
-    /// elements when `keys` are the object's, and that number. Without them the name is known
-    /// to be the only member of that name (see [`data_names_may_repeat`]).
-    fn data_key_plain(&mut self, name: &[Node<'a>], keys: Option<&mut Keys<'_>>) -> Result<u32> {
+    /// elements when `data_names` is set, and that number. Otherwise the name is known to be
+    /// the only member of that name (see [`data_names_may_repeat`]).
+    fn data_key_plain(&mut self, name: &[Node<'a>]) -> Result<u32> {
         self.core.lits.push(b'"');
         let start = self.core.lits.len();
         self.text_content_plain(name, false)?;
-        let suffix = keys.map_or(0, |keys| {
-            keys.suffix_of_any(&self.core.lits[start..], false)
-        });
+        let suffix = if self.data_names {
+            self.keys.suffix_of_any(&self.core.lits[start..], false)
+        } else {
+            0
+        };
         finish_json_key(&mut self.core.lits, suffix);
         Ok(suffix)
     }
@@ -5564,6 +5702,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
             let member = self.member_key_plain(child, following, &mut body)?;
             self.member_value_plain(element, child, following, member)?;
         }
+        self.keys.close(body.outer_keys);
         self.core.lits.push(b'}');
         self.depth -= 1;
         Ok(())
@@ -5614,7 +5753,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
 
         self.core.lits.push(b'{');
         let mut wrote_any = false;
-        let mut keys = Keys::new();
+        let outer_keys = self.keys.open();
         // A `Data` can be named anything, these keys too. No element can.
         let data_keys = should_flatten_named_data && self.data_names;
 
@@ -5624,7 +5763,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         {
             wrote_any = true;
             if data_keys {
-                keys.reserve(b"#attributes");
+                self.keys.reserve(b"#attributes");
             }
         }
 
@@ -5634,7 +5773,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
             }
             wrote_any = true;
             if data_keys {
-                keys.reserve(b"#text");
+                self.keys.reserve(b"#text");
             }
             self.core.lits.extend_from_slice(b"\"#text\":");
             self.content_as_json_value_plain(&element.children, true)?;
@@ -5658,7 +5797,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
             positional_data_count,
             positional_data_emitted: false,
             wrote_any,
-            keys,
+            outer_keys,
             skip: 0,
         })
     }
@@ -5697,14 +5836,13 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
                         self.core.lits.push(b',');
                     }
                     body.wrote_any = true;
-                    let (run, keys) = if self.data_names {
-                        let run = self.data_run(name, following);
-                        body.skip = run - 1;
-                        (run, Some(&mut body.keys))
+                    let run = if self.data_names {
+                        self.data_run(name, following)
                     } else {
-                        (1, None)
+                        1
                     };
-                    self.data_key_plain(name, keys)?;
+                    body.skip = run - 1;
+                    self.data_key_plain(name)?;
                     return Ok(MemberPlain::Data { run });
                 }
                 // A member as any other element is.
@@ -5717,7 +5855,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         // In separate-attributes mode an element with attributes is two members.
         let attributes =
             self.separate && !child.attrs.is_empty() && self.attr_flags_plain(&child.attrs).1;
-        let suffix = body.keys.suffix(cname.as_bytes(), attributes);
+        let suffix = self.keys.suffix(cname.as_bytes(), attributes);
 
         if body.wrote_any {
             self.core.lits.push(b',');
@@ -5819,7 +5957,40 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
 mod tests {
     use super::*;
     use crate::model::ir::{IrVec, Name};
-    use bumpalo::Bump;
+
+    /// The open objects share one list of names, and each numbers only its own, also past the
+    /// names the list holds for one.
+    #[test]
+    fn an_object_numbers_its_keys_apart_from_the_ones_in_and_around_it() {
+        let names: Vec<String> = (0..40).map(|i| format!("Name{i}x")).collect();
+        let bump = Bump::new();
+        let mut keys = Keys::new_in(&bump);
+        for name in &names {
+            assert_eq!(keys.suffix(name.as_bytes(), false), 0);
+        }
+        let outer = keys.open();
+        for number in 0..2 {
+            for name in &names {
+                assert_eq!(keys.suffix(name.as_bytes(), false), number);
+            }
+        }
+        let middle = keys.open();
+        // The keys of this one are kept, by their hashes.
+        keys.reserve(b"#text");
+        for name in &names {
+            assert_eq!(keys.suffix(name.as_bytes(), false), 0);
+        }
+        assert!(keys.kept.is_some());
+        keys.close(middle);
+        for name in &names {
+            assert_eq!(keys.suffix(name.as_bytes(), false), 2);
+        }
+        keys.close(outer);
+        for name in &names {
+            assert_eq!(keys.suffix(name.as_bytes(), false), 1);
+        }
+        assert!(keys.kept.is_none() && keys.names.list.len() == 16);
+    }
 
     #[test]
     fn chunk_remains_send() {
