@@ -1199,8 +1199,9 @@ fn clone_and_resolve<'a>(
     // The elements being cloned, from the root down to the one whose children are being
     // resolved. This walks the template with its own stack rather than recursing, since a
     // template can nest elements `MAX_ELEMENT_DEPTH` deep and a debug build's frames are large.
-    // Event templates are rarely more than a few elements deep.
-    let mut stack = Vec::with_capacity(8);
+    // Event templates are rarely more than a few elements deep. The stack is in the chunk's
+    // arena, like the tree it builds, so that an instance costs no call to the allocator.
+    let mut stack = IrVec::with_capacity_in(4, bump);
     CloneFrame::push(&mut stack, template_arena, element_id, values, bump, budget)?;
     loop {
         let frame = stack
@@ -1275,7 +1276,7 @@ impl<'t, 'a> CloneFrame<'t, 'a> {
     /// stack, so nothing attaches it.
     #[inline(always)]
     fn push(
-        stack: &mut Vec<Self>,
+        stack: &mut IrVec<'_, Self>,
         template_arena: &'t IrArena<'a>,
         element_id: ElementId,
         values: &[ValidatedValue<'a>],
