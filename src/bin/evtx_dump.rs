@@ -29,12 +29,10 @@ mod info;
 #[path = "evtx_dump/rebuild.rs"]
 mod rebuild;
 
-#[cfg(all(not(target_env = "msvc"), feature = "fast-alloc"))]
-use tikv_jemallocator::Jemalloc;
-
-#[cfg(all(not(target_env = "msvc"), feature = "fast-alloc"))]
+// Keep each condition the same as in `Cargo.toml`, which provides the allocator.
+#[cfg(all(not(windows), feature = "fast-alloc"))]
 #[global_allocator]
-static GLOBAL: Jemalloc = Jemalloc;
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 #[cfg(all(target_env = "msvc", feature = "fast-alloc"))]
 #[global_allocator]
