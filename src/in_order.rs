@@ -52,17 +52,15 @@ pub(crate) fn run<S: Default, J, O: Default + Send, E: Send>(
     work: impl Fn(J, &mut S, &mut O) + Sync,
     write: impl FnMut(&mut O) -> Result<(), E> + Send,
 ) -> Result<(), E> {
-    // Numbers the jobs. `None` after the last one, so that no worker asks for more.
-    let mut numbers = Some(0..);
+    // The number of the next job. `None` after the last one, so that no worker asks for more.
+    let mut next_number = Some(0);
     let next_job = Mutex::new(move |scratch: &mut S| {
-        let number = numbers.as_mut()?.next()?;
-        let job = claim(scratch);
-        if job.is_none() {
-            numbers = None;
-        }
-        Some((number, job?))
+        let number = next_number.take()?;
+        let job = claim(scratch)?;
+        next_number = Some(number + 1);
+        Some((number, job))
     });
-    let count = if workers > 1 { 2 * workers } else { 1 };
+    let count = 2 * workers.max(1);
     // Nothing panics while it holds this lock.
     let outputs = Mutex::new(Outputs {
         free: iter::repeat_with(O::default).take(count).collect(),

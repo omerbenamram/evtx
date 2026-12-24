@@ -1,7 +1,7 @@
 mod fixtures;
 
 use evtx::{EvtxParser, ParserSettings};
-use fixtures::ensure_env_logger_initialized;
+use fixtures::{RenderedChunks, ensure_env_logger_initialized};
 use serde_json::Value;
 
 /// Regression test for aggregated `<EventData><Data>...</Data>...</EventData>`

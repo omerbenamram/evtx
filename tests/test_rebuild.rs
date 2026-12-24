@@ -13,8 +13,8 @@ use evtx::{EvtxParser, ParserSettings};
 mod fixtures;
 use fixtures::{
     BinXml, CLUSTER, Counted, EVTX_CHUNK_HEADER_SIZE, EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE,
-    EVTX_RECORD_MAGIC, FailsAfter, crafted_instance, crafted_record, json_by_id, noise, records_in,
-    sample, samples_dir, synthetic_evtx, synthetic_evtx_records, value,
+    EVTX_RECORD_MAGIC, FailsAfter, RenderedChunks, crafted_instance, crafted_record, json_by_id,
+    noise, records_in, sample, samples_dir, synthetic_evtx, synthetic_evtx_records, value,
 };
 
 /// A rebuild of the EVTX file `log`, held in memory.

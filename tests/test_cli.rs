@@ -329,16 +329,16 @@ fn it_reports_a_failure_to_write_the_output() {
 #[cfg(feature = "multithreading")]
 #[test]
 fn the_number_of_threads_changes_nothing_in_the_output() {
-    let failures_in_the_middle =
-        "2-vss_0-Microsoft-Windows-RemoteDesktopServices-RdpCoreTS%4Operational.evtx";
+    // Records in the middle of it fail.
+    let failures = sample_with_a_bad_checksum();
     // Two of its chunks have no magic, and a record in another fails.
-    let damaged_chunks = "sample_with_a_bad_chunk_magic.evtx";
+    let damaged_chunks = sample_with_a_bad_chunk_magic();
     for (sample, args, status) in [
-        ("security.evtx", &[][..], 0),
-        (failures_in_the_middle, &[], 3),
-        (failures_in_the_middle, &["--stop-after-one-error"], 1),
-        (damaged_chunks, &["--recover-records"], 3),
-        (damaged_chunks, &["--carve"], 3),
+        (&regular_sample(), &[][..], 0),
+        (&failures, &[], 3),
+        (&failures, &["--stop-after-one-error"], 1),
+        (&damaged_chunks, &["--recover-records"], 3),
+        (&damaged_chunks, &["--carve"], 3),
     ] {
         for format in ["xml", "jsonl"] {
             let run = |threads: &[&str]| {
@@ -346,7 +346,7 @@ fn the_number_of_threads_changes_nothing_in_the_output() {
                     .args(["-o", format])
                     .args(args)
                     .args(threads)
-                    .arg(samples_dir().join(sample))
+                    .arg(sample)
                     // An error's backtrace shows the thread it is from.
                     .env_remove("RUST_BACKTRACE")
                     .env_remove("RUST_LIB_BACKTRACE")
@@ -359,12 +359,12 @@ fn the_number_of_threads_changes_nothing_in_the_output() {
                 )
             };
             let one = run(&["-t", "1"]);
-            assert_eq!(one.0, Some(status), "{sample} {args:?}: {}", one.2);
+            assert_eq!(one.0, Some(status), "{sample:?} {args:?}: {}", one.2);
             assert!(!one.1.is_empty());
             for threads in [&["-t", "2"][..], &[]] {
                 assert!(
                     run(threads) == one,
-                    "{sample} {args:?} {format} {threads:?}"
+                    "{sample:?} {args:?} {format} {threads:?}"
                 );
             }
         }
