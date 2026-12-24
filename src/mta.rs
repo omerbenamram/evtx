@@ -1500,7 +1500,7 @@ mod tests {
     /// compiled templates, and through the record API, which adds it to each record's tree.
     /// Returns how many renderings had one.
     fn compare_renderers(path: &Path) -> usize {
-        use crate::{EvtxParser, ParserSettings};
+        use crate::{EvtxParser, ParserSettings, RenderFormat, RenderOptions};
         use std::sync::Arc;
 
         const RECORDS: usize = 2000;
@@ -1525,22 +1525,28 @@ mod tests {
             let mut parser = EvtxParser::from_path(path)
                 .unwrap()
                 .with_configuration(settings);
-            let chunks: Box<dyn Iterator<Item = _>> = if json {
-                Box::new(parser.chunks_json_bytes(false))
-            } else {
-                Box::new(parser.chunks_xml_bytes(false))
+            let options = RenderOptions {
+                format: if json {
+                    RenderFormat::Json
+                } else {
+                    RenderFormat::Xml
+                },
+                record_numbers: false,
             };
             let mut compiled = Vec::new();
-            for chunk in chunks {
+            // The error ends the walk once there are enough records.
+            let _ = parser.try_for_each_rendered_chunk(options, |chunk| {
                 compiled.extend(
                     chunk
                         .records()
                         .map(|(id, data)| (id, String::from_utf8(data.to_vec()).unwrap())),
                 );
-                if compiled.len() >= RECORDS {
-                    break;
+                if compiled.len() < RECORDS {
+                    Ok(())
+                } else {
+                    Err(())
                 }
-            }
+            });
             let records: Box<dyn Iterator<Item = _>> = if json {
                 Box::new(parser.records_json())
             } else {
