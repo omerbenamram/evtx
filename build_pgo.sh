@@ -74,11 +74,12 @@ llvm-profdata merge -o /tmp/pgo-data/merged.profdata /tmp/pgo-data
 # A profile from a build with other features gave 3,041 warnings on Linux x86-64 and 3,072 on
 # macOS on Apple silicon: one for each function. A profile that matches gave none on Linux and
 # 130 on macOS. Those 130 are functions that `evtx_dump` never runs, such as
-# `EvtxRecord::into_xml`, and the copies of generic functions that `evtx` compiles for itself:
-# the copies that run are compiled into `evtx_dump`. The profile from macOS has no entry for a
-# function that never runs, and the one from Linux has an entry with a count of zero. The limit
-# below sits between a profile that matches and one that does not. A count of 0 is trusted: if a
-# new toolchain words the warnings differently, a profile that does not match looks fine here.
+# `EvtxRecord::into_xml`. Some of them are the copies of generic functions that the compiler
+# makes in the `evtx` crate: `evtx_dump` runs the copies that the compiler makes in its own
+# crate. The profile from macOS does not name a function that never runs, and the profile from
+# Linux names it with a count of zero. The limit below sits between a profile that matches and
+# one that does not. A count of 0 is trusted: if a new toolchain words the warnings differently,
+# a profile that does not match looks fine here.
 echo "Building binary with profile data"
 build "-Cprofile-use=/tmp/pgo-data/merged.profdata -Cllvm-args=-pgo-warn-missing-function" \
     2>&1 | tee /tmp/pgo-data/build.log
