@@ -41,6 +41,13 @@ and this project adheres to
   `security_big_sample.evtx` takes 26% less time as XML and 34% less as JSONL, and
   `Application.evtx` 15% less. Into a file the JSONL takes 13% less, and into a pipe 4% to
   12% less.
+- Rendering a record from its tree asks the system for memory about half as often. The dump
+  does this for some records, mostly with `--separate-json-attributes`, and
+  `EvtxParser::records`, `records_json` and the other record iterators do part of it for
+  every record. With `--separate-json-attributes` on one thread, a dump of `Application.evtx`
+  makes 24,733 allocations where it made 45,915, and runs 1.6% fewer instructions. A log of
+  CAPI2 events makes 54% fewer allocations and runs 1.6% fewer instructions. The output is
+  the same.
 - Numbers, dates and short strings are written faster. On one thread,
   `security_big_sample.evtx` takes 2% to 3% less time, as XML and as JSON.
 - `evtx_dump -o xml` takes another 3% less time on one thread for the same log. The renderer
