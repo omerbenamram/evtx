@@ -79,6 +79,12 @@ impl<'a> Utf16LeSlice<'a> {
 
     /// Decode the UTF-16LE slice into a UTF-8 string.
     pub fn to_string(&self) -> Result<String, Utf16LeDecodeError> {
+        let (units, tail) = self.as_bytes().as_chunks::<2>();
+        if tail.is_empty()
+            && let Some(text) = ascii_string(units)
+        {
+            return Ok(text);
+        }
         let mut out = String::with_capacity(self.as_bytes().len() / 2);
         self.push_to(&mut out)?;
         Ok(out)
@@ -91,7 +97,9 @@ impl<'a> Utf16LeSlice<'a> {
         if tail.is_empty()
             && let Some(text) = ascii_units(units)
         {
-            out.extend(text.map(char::from));
+            // The mask changes nothing: each unit is below 0x80. It shows the compiler that
+            // each char is one byte of UTF-8, so that it leaves out the longer encodings.
+            out.extend(text.map(|low| char::from(low & 0x7F)));
             return Ok(());
         }
         let start = out.len();
@@ -108,6 +116,13 @@ fn ascii_units(units: &[[u8; 2]]) -> Option<impl Iterator<Item = u8>> {
         .iter()
         .fold(0u16, |acc, unit| acc | u16::from_le_bytes(*unit));
     (bits < 0x80).then(|| units.iter().map(|&[low, _]| low))
+}
+
+/// [`ascii_units`] as a string of its own. The check cannot fail on ASCII: collecting the bytes
+/// and checking them once is faster than pushing a char for each.
+#[inline]
+fn ascii_string(units: &[[u8; 2]]) -> Option<String> {
+    String::from_utf8(ascii_units(units)?.collect()).ok()
 }
 
 /// The one UTF-16LE decoder: push each char of `bytes` (stopping at the first
@@ -171,9 +186,7 @@ pub(crate) fn decode_utf16le_lossy_z(bytes: &[u8]) -> String {
     if units.is_empty() {
         return String::new();
     }
-    if let Some(text) = ascii_units(units)
-        && let Ok(mut text) = String::from_utf8(text.collect())
-    {
+    if let Some(mut text) = ascii_string(units) {
         if let Some(nul) = text.find('\0') {
             text.truncate(nul);
         }
