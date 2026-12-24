@@ -72,9 +72,10 @@ jobs:
         with:
           toolchain: 1.92.0
           components: llvm-tools
-      # No cache: the release builds from nothing too.
+      # No cache: the release builds from nothing too. The script counts the functions that the
+      # profile does not name, and with this variable it fails when the profile does not match.
       - name: Build evtx_dump as the release does
-        run: ./build_pgo.sh
+        run: REQUIRE_PROFILE_MATCH=1 ./build_pgo.sh
 
   fuzz:
     name: Check fuzz targets
