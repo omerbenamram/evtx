@@ -22,8 +22,9 @@ thiserror = "2"
 log = { version = "0.4.17", features = ["release_max_level_debug"] }
 ahash = "0.8"
 memchr = "2"
-# Optional: PE parsing for `evtx_dump extract-wevt-templates` resource extraction.
-goblin = { version = "0.10", optional = true }
+# Optional: PE parsing for `evtx_dump extract-wevt-templates` resource extraction. Its default
+# features also parse ELF, Mach-O and archives, which triples its compile time.
+goblin = { version = "0.10", optional = true, default-features = false, features = ["std", "pe32", "pe64"] }
 # Optional: used by `evtx_dump extract-wevt-templates` for cross-platform glob expansion.
 glob = { version = "0.3", optional = true }
 # Optional for multithreading.
@@ -31,9 +32,8 @@ rayon = { version = "1.7", optional = true }
 
 # `evtx_dump` dependencies
 anyhow = { version = "1", optional = true }
-simplelog = { version = "0.12.0", optional = true }
 clap = { version = "4", optional = true }
-dialoguer = { version = "0.12", optional = true }
+dialoguer = { version = "0.12", optional = true, default-features = false }
 indoc = { version = "2", optional = true }
 serde = { version = "1", features = ["derive"] }
 
@@ -67,9 +67,10 @@ rpmalloc = { version = "0.2.2", optional = true }
 [features]
 default = ["multithreading", "evtx_dump"]
 fast-alloc = ["tikv-jemallocator", "rpmalloc"]
-evtx_dump = ["simplelog", "clap", "dialoguer", "indoc", "anyhow", "glob", "dep:rustix", "wevt_templates"]
-# Preserve the names of the formerly optional disk dependencies.
+evtx_dump = ["clap", "dialoguer", "indoc", "anyhow", "glob", "dep:rustix", "wevt_templates"]
+# Preserve the names of the formerly optional dependencies.
 same-file = []
+simplelog = []
 tempfile = []
 multithreading = ["rayon"]
 # Extract templates and message tables from PE files. Existing caches need no feature.

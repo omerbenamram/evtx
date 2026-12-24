@@ -7,7 +7,7 @@ use evtx::carve::{CarveOptions, CarvedEvtx, ChunkOrigin};
 use evtx::err::EvtxError;
 use evtx::{
     AnsiCodec, EvtxParser, ParserSettings, RenderFormat, RenderOptions, RenderedChunk,
-    RenderedChunkItem,
+    RenderedChunkItem, Timestamp,
 };
 use log::Level;
 use std::fs::{self, File};
@@ -15,6 +15,7 @@ use std::io::{self, BufWriter, Read, Seek, Write};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::thread;
 use tempfile::tempfile;
 
 #[path = "evtx_dump/apply_wevt_cache.rs"]
@@ -459,15 +460,40 @@ fn init_logging(level: Option<Level>) {
     let Some(level) = level else {
         return;
     };
-    if let Err(err) = simplelog::WriteLogger::init(
-        level.to_level_filter(),
-        simplelog::Config::default(),
-        io::stderr(),
-    )
-    .context("Failed to initialize logging")
-    {
-        eprintln!("{err:?}");
+    match log::set_logger(&StderrLogger) {
+        Ok(()) => log::set_max_level(level.to_level_filter()),
+        Err(err) => eprintln!("Failed to initialize logging: {err}"),
     }
+}
+
+/// Writes each log line to stderr: the time and the level, then the thread and the target for
+/// debug and trace lines, and the source line for trace lines.
+struct StderrLogger;
+
+impl log::Log for StderrLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::max_level()
+    }
+
+    fn log(&self, record: &log::Record) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let time = Timestamp::now().strftime("%H:%M:%S");
+        let mut line = format!("{time} [{}] ", record.level());
+        if record.level() >= Level::Debug {
+            line += &format!("{:?} {}: ", thread::current().id(), record.target());
+        }
+        if let (Level::Trace, Some(file), Some(at)) = (record.level(), record.file(), record.line())
+        {
+            line += &format!("[{file}:{at}] ");
+        }
+        line += &format!("{}\n", record.args());
+        // One write for each line, so that the lines of several threads don't mix.
+        let _ = io::stderr().write_all(line.as_bytes());
+    }
+
+    fn flush(&self) {}
 }
 
 fn is_stdin_input(path: &Path) -> bool {
