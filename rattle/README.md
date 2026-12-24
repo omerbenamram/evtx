@@ -1,6 +1,6 @@
 # The EVTX parser in Rattle
 
-This is a port of the `evtx_dump FILE` command to [Rattle](https://github.com/anthropics/rattle), Anthropic's Rust-like language with proofs. It is an experiment, made to compare Rattle with Rust and with [Blood](https://github.com/anomalyco/blood), which the parser was also ported to. The Rust crate is the parser to use.
+This is a port of the `evtx_dump FILE` command to [Rattle](https://github.com/anthropics/rattle), Anthropic's Rust-like language with proofs. It is an experiment, made to compare Rattle with Rust and with [Blood](https://github.com/anomalyco/blood), which the parser was also ported to. The Rust crate is the parser to use. [`rattle-total/`](../rattle-total) is a second version, written around the features that only Rattle has.
 
 The port prints the same bytes as the Rust `evtx_dump`, is faster in every test, and has a proof that no input can make it corrupt memory. Most of the speed isn't the language: rustc builds the same source, and on one core and a large log that build takes the same time.
 

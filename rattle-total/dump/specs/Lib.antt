@@ -71,6 +71,7 @@ pub data IsAsked (arguments : List (List ℕ)) (call : Exchange) : Type 0 where
   counts : IsCount call → IsAsked arguments call
 
 -- The program opens no file but one that its command line names, and that only to read it. It writes nothing but
--- standard output and standard error. It makes no other call.
+-- standard output and standard error. It makes no other call. This is about the program's own calls, and not those of
+-- Rattle's runtime, for memory, threads, starting and ending.
 abbrev pub OnlyAsks : (arguments : List (List ℕ)) (calls : List Exchange) → Type 0
 OnlyAsks arguments = Each (IsAsked arguments)
