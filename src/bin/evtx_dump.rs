@@ -763,26 +763,39 @@ fn test_parse_ansi_codec() {
     assert!(parse_ansi_codec("no-such-encoding").is_err());
 }
 
-/// Has glibc's allocator give each thread's heap 4 MiB at the start, and grow the main heap by
-/// as much at a time.
+/// Sets up glibc's allocator for the way `evtx_dump` uses it: several threads, each with blocks
+/// that live as long as the program, and large output buffers.
 ///
-/// On its own it grows a heap by what the next allocation needs, often one page. Each step is a
-/// system call that holds up the page faults of the other threads. A dump of
-/// `samples/Application.evtx` on four cores made about 180 of them and took 15% longer than it does
-/// with this. Pages that nothing writes to use no memory, so the process is no larger for it.
+/// - `M_TOP_PAD` gives each thread's heap almost 2 MiB of room at the start, and grows the main
+///   heap by as much at a time. On its own, glibc grows a heap by what the next allocation needs,
+///   often one page, and each step is a system call that holds up the page faults of the other
+///   threads. The room stays under 2 MiB so that a kernel that uses huge pages wherever it can
+///   does not spend one on a thread that fills a tenth of it.
+/// - `M_MMAP_THRESHOLD` and `M_TRIM_THRESHOLD` keep a large block in the heap, and keep its
+///   memory there when it is freed. glibc learns both values from the program, up to the two set
+///   here, but only until a program sets any parameter. Its first values would then stay, and
+///   with them it maps and unmaps each buffer of 128 KiB or more that finds no room in a heap.
 ///
-/// A build with `fast-alloc` allocates with jemalloc, so it does not need this.
-#[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "fast-alloc")))]
-fn grow_heaps_in_big_steps() {
+/// A heap that outgrows its first room grows in small steps again. A build with `fast-alloc`
+/// allocates with jemalloc, so it is left alone. So is 32-bit glibc, where a heap is at most
+/// 1 MiB and nothing was measured.
+fn tune_glibc_allocator() {
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        target_pointer_width = "64",
+        not(feature = "fast-alloc")
+    ))]
     // SAFETY: `mallopt` only sets a parameter of the allocator. It is safe to call at any time.
     unsafe {
-        libc::mallopt(libc::M_TOP_PAD, 4 << 20);
+        libc::mallopt(libc::M_TOP_PAD, (2 << 20) - (64 << 10));
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 32 << 20);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 64 << 20);
     }
 }
 
 fn main() -> Result<()> {
-    #[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "fast-alloc")))]
-    grow_heaps_in_big_steps();
+    tune_glibc_allocator();
     match run_cli() {
         // A reader that stops early, such as `head`, closes the pipe: that ends the output, as
         // it does for other command-line tools, rather than being an error.
