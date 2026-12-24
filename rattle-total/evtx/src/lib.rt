@@ -4,7 +4,9 @@
 #![total]
 #![targets("x86_64-linux")]
 
+pub mod build;
 pub mod bytes;
+pub mod fill;
 pub mod float;
 pub mod name;
 pub mod text;

@@ -18,6 +18,8 @@ pub ruleset text-default_tactic = (default_tactic, append_assoc, append-nil, get
 pub ruleset time-default_tactic = text-default_tactic
 pub ruleset value-default_tactic = text-default_tactic
 pub ruleset tree-default_tactic = (default_tactic, at_after_push, at_front, at_taken, is_below)
+pub ruleset build-default_tactic = tree-default_tactic
+pub ruleset fill-default_tactic = tree-default_tactic
 
 
 pub name-impl-Name-read-loop-rest-preserved {𝓁} : name-impl-Name-read-loop-rest-preserved-goal {𝓁}

@@ -1,0 +1,229 @@
+//! Putting a template instance's values into the template's holes.
+
+use crate::build::Budget;
+use crate::bytes::{Res, model};
+use crate::tree::{Element, Node, Piece, Span, Tree};
+use crate::value::{Array, Item, Value};
+
+ghost { from native.List use get_elem? };
+
+/// One of a template instance's values.
+#[derive(Drop)]
+pub enum Arg<'a> {
+    Value(Value<'a>),
+    /// The elements of a document, by their places in the record's tree.
+    Built(Vec<usize>),
+}
+
+/// What a template's piece is in an instance.
+enum Filled<'x, 'a> {
+    /// An optional value that is empty, or one that the instance doesn't have.
+    Nothing,
+    Piece(Piece<'a>),
+    Built(&'x [usize]),
+}
+
+fn fill<'x, 'a>(piece: &Piece<'a>, args: &'x [Arg<'a>]) -> Filled<'x, 'a>
+    ensures {
+        (places : _) → result ≡ types.fill-Filled.Built places
+          → (at : ℕ) × (get_elem? args.now at ≡ Some (types.fill-Arg.Built places.now))
+    }
+{
+    let Piece::Hole { id, optional } = piece else {
+        return Filled::Piece(piece.clone());
+    };
+    match args.get(*id as usize) {
+        None => Filled::Nothing,
+        Some(Arg::Built(places)) => Filled::Built(places.as_slice()),
+        Some(Arg::Value(value)) => {
+            if *optional && value.is_empty() {
+                Filled::Nothing
+            } else {
+                Filled::Piece(Piece::Value(*value))
+            }
+        }
+    }
+}
+
+/// The items of an array that has some, which its element is repeated for.
+fn repeats<'a>(piece: &Piece<'a>) -> Option<Array<'a>> {
+    match piece {
+        Piece::Value(Value::Array(array)) if !array.is_empty() => Some(*array),
+        _ => None,
+    }
+}
+
+/// Copies the element `id` of `template` into `tree`, with `args` in its holes. Gives the copy's
+/// place, and how many arrays are among its own values.
+pub fn resolve<'a>(
+    template: &Tree<'a>,
+    id: usize,
+    args: &[Arg<'a>],
+    tree: &mut Tree<'a>,
+    budget: &mut Budget,
+) -> Res<(usize, usize)>
+    requires id { id < length template.now.elements }
+    requires args { specs.ArgsBelow (length tree.old.elements) args.now }
+    ensures grows { specs.Grows tree.old tree.new }
+    ensures place { (it : _) → result ≡ Ok it → it.0 < length tree.new.elements }
+{
+    let source = &template.elements[id];
+    let mut arrays = 0usize;
+    let first = tree.attrs.len();
+    for at in source.attrs.start..source.attrs.end {
+        let attr = &template.attrs[at];
+        let from = tree.pieces.len();
+        for piece in attr.value.start..attr.value.end {
+            match fill(&template.pieces[piece], args) {
+                Filled::Nothing => {}
+                Filled::Built(_) => return model("an element in an attribute"),
+                Filled::Piece(piece) => {
+                    if repeats(&piece).is_some() {
+                        arrays = arrays.saturating_add(1);
+                    }
+                    tree.add_piece(piece);
+                }
+            }
+        }
+        tree.end_attr(&attr.name, from);
+    }
+    let attrs = Span { start: first, end: tree.attrs.len() };
+
+    let kids = tree.waiting.len();
+    for kid in source.kids.start..source.kids.end {
+        let piece = match &template.nodes[kid] {
+            Node::Element(child) => {
+                if !is_left_out(&template.elements[*child], args) {
+                    let (place, arrays) = resolve(template, *child, args, tree, budget)?;
+                    repeat(tree, place, arrays, budget)?;
+                }
+                continue;
+            }
+            Node::Piece(piece) => piece,
+        };
+        match fill(piece, args) {
+            Filled::Nothing => {}
+            Filled::Built(places) => {
+                budget.spend(places.len())?;
+                for at in 0..places.len() {
+                    tree.wait_element(places[at]);
+                }
+            }
+            Filled::Piece(piece) => {
+                if repeats(&piece).is_some() {
+                    arrays = arrays.saturating_add(1);
+                }
+                tree.wait_piece(piece);
+            }
+        }
+    }
+    let mut element = Element::new(source.name.clone(), None, attrs);
+    element.self_closing = source.self_closing;
+    Ok((tree.close(element, kids), arrays))
+}
+
+/// Whether the value that an element depends on is NULL.
+fn is_left_out(element: &Element, args: &[Arg]) -> bool {
+    match element.dependency {
+        Some(id) => matches!(args.get(id as usize), Some(Arg::Value(Value::Null))),
+        None => false,
+    }
+}
+
+/// Where one of an element's own values is.
+#[derive(Clone, Copy)]
+enum Place {
+    Kid(usize),
+    /// In an attribute.
+    Piece(usize),
+}
+
+/// Makes the element `id` wait, with one copy of it for each item of its first array, and so on
+/// for the arrays after it. It has `arrays` of them.
+fn repeat<'a>(tree: &mut Tree<'a>, id: usize, arrays: usize, budget: &mut Budget) -> Res<()>
+    requires { id < length tree.old.elements }
+    ensures { specs.Grows tree.old tree.new }
+{
+    if arrays > 0
+        && let Some((place, array)) = first_array(tree, id)
+    {
+        let items = array.items();
+        budget.spend(items.len().saturating_mul(tree.count(id)))?;
+        let has_element = tree.elements[id].has_element;
+        tree.share(items.len() > 1 && has_element);
+        for &item in &items {
+            let copy = copy_with(tree, id, place, item);
+            repeat(tree, copy, arrays - 1, budget)?;
+        }
+        return Ok(());
+    }
+    tree.wait_element(id);
+    Ok(())
+}
+
+/// The first array that has items, of an element's children and then of its attributes.
+fn first_array<'a>(tree: &Tree<'a>, id: usize) -> Option<(Place, Array<'a>)>
+    requires { id < length tree.now.elements }
+{
+    let element = &tree.elements[id];
+    for at in element.kids.start..element.kids.end {
+        if let Node::Piece(piece) = &tree.nodes[at]
+            && let Some(array) = repeats(piece)
+        {
+            return Some((Place::Kid(at), array));
+        }
+    }
+    for at in element.attrs.start..element.attrs.end {
+        let value = tree.attrs[at].value;
+        for piece in value.start..value.end {
+            if let Some(array) = repeats(&tree.pieces[piece]) {
+                return Some((Place::Piece(piece), array));
+            }
+        }
+    }
+    None
+}
+
+/// Adds a copy of an element with `item` in the place of an array. An empty string is no node.
+fn copy_with<'a>(tree: &mut Tree<'a>, id: usize, place: Place, item: Item<'a>) -> usize
+    requires { id < length tree.old.elements }
+    ensures { specs.Grows tree.old tree.new × result < length tree.new.elements }
+{
+    let source = tree.elements[id].clone();
+    let Element { attrs, kids, .. } = tree.elements[id];
+    let first = tree.attrs.len();
+    for at in attrs.start..attrs.end {
+        let attr = tree.attrs[at].clone();
+        let Span { start, end } = tree.attrs[at].value;
+        let from = tree.pieces.len();
+        for piece in start..end {
+            if matches!(place, Place::Piece(replaced) if replaced == piece) {
+                if !item.is_blank() {
+                    tree.add_piece(Piece::Value(Value::Item(item)));
+                }
+            } else {
+                let piece = tree.pieces[piece].clone();
+                tree.add_piece(piece);
+            }
+        }
+        tree.end_attr(&attr.name, from);
+    }
+    let waiting = tree.waiting.len();
+    for at in kids.start..kids.end {
+        if matches!(place, Place::Kid(replaced) if replaced == at) {
+            if !item.is_blank() {
+                tree.wait_piece(Piece::Value(Value::Item(item)));
+            }
+            continue;
+        }
+        if let Node::Element(child) = tree.nodes[at] {
+            tree.wait_element(child);
+        } else if let Node::Piece(piece) = tree.nodes[at].clone() {
+            tree.wait_piece(piece);
+        }
+    }
+    let attrs = Span { start: first, end: tree.attrs.len() };
+    let mut element = Element::new(source.name, source.dependency, attrs);
+    element.self_closing = source.self_closing;
+    tree.close(element, waiting)
+}

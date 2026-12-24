@@ -3,8 +3,8 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 use Rattle.evtx.crate.given as given
 from Rattle.evtx.crate.given use text-ansi-given, text-put_bytes-given, text-utf16-given, value-write_sid-given
-from Rattle.evtx.specs use Extends, IsNameSoFar, ansi, array_size, lower_digit, pairs, sid, sid_parts, text, upper_digit
-from Prim.Native.Nat use ◌-◌, ◌≤◌
+from Rattle.evtx.specs use AllBelow, ArgsBelow, Extends, Grows, IsNameSoFar, OpenFits, TagFits, ansi, array_size, lower_digit, pairs, sid, sid_parts, text, upper_digit
+from Prim.Native.Nat use ◌*◌, ◌+◌, ◌-◌, ◌≤◌
 from native.List use length
 from std.Bool use cond
 from std.List use ◌++◌
@@ -77,4 +77,81 @@ abbrev pub name-impl-Name-read {𝓁} : given.name-impl-Name-read-given {𝓁, _
 name-impl-Name-read = record {
   loop-rest = λ now. IsNameSoFar now.text;
   loop-rest-measure = λ now. length now.rest;
+}
+
+-- ---- Parsing
+
+abbrev pub build-read_args {𝓁} : given.build-read_args-given {𝓁, _}
+build-read_args = record {
+  loop-descriptors = λ now. Unit {0};
+  loop-descriptors-measure = λ now. length now.descriptors;
+  loop-size = λ now. (now.cursor.old.data ≡ now.args.cursor.old.data) × (now.args.cursor.old.at ≤ now.cursor.old.at);
+}
+
+abbrev pub build-impl-Builder-a-build {𝓁} : given.build-impl-Builder-a-build-given {𝓁, _}
+build-impl-Builder-a-build = record {
+  loop-cursor = λ now.
+      Grows now.args.tree.old now.tree.old × AllBelow (length now.tree.old.elements) now.roots
+      × TagFits now.tree.old now.tag × OpenFits now.tree.old now.open;
+  loop-cursor-measure = λ now. length now.cursor.data.now - now.cursor.at;
+  loop-at = λ now.
+      Grows now.args.tree.old now.tree.old × AllBelow (length now.tree.old.elements) now.roots
+      × TagFits now.tree.old now.tag × OpenFits now.tree.old now.open
+      × AllBelow (length now.tree.old.elements) now.inner;
+}
+
+abbrev pub build-impl-Builder-a-instance {𝓁} : given.build-impl-Builder-a-instance-given {𝓁, _}
+build-impl-Builder-a-instance = record {
+  loop-value = λ now. Grows now.args.tree.old now.tree.old × ArgsBelow (length now.tree.old.elements) now.args-2;
+}
+
+-- An instance needs its template and its values, a value may be a document, and a document may have instances. Only a
+-- document in another takes from the levels, and a definition holds no instance outside a document.
+abbrev pub build-impl-Builder-a-build-size {𝓁} : given.build-impl-Builder-a-build-size-type {𝓁}
+build-impl-Builder-a-build-size self tree start len in_definition levels = levels * 4 + cond in_definition 0 3
+
+abbrev pub build-impl-Builder-a-instance-size {𝓁} : given.build-impl-Builder-a-instance-size-type {𝓁}
+build-impl-Builder-a-instance-size self tree cursor levels = levels * 4 + 2
+
+abbrev pub build-impl-Builder-a-template-size {𝓁} : given.build-impl-Builder-a-template-size-type {𝓁}
+build-impl-Builder-a-template-size self offset levels = levels * 4 + 1
+
+abbrev pub fill-resolve-size {𝓁} : given.fill-resolve-size-type {𝓁}
+fill-resolve-size template id args tree budget = id
+
+abbrev pub fill-repeat-size {𝓁} : given.fill-repeat-size-type {𝓁}
+fill-repeat-size tree id arrays budget = arrays
+
+abbrev pub build-impl-Template-a-new {𝓁} : given.build-impl-Template-a-new-given {𝓁, _}
+build-impl-Template-a-new = record {
+  loop-node = λ now. Unit {0};
+  loop-piece = λ now. Unit {0};
+  loop-at = λ now. length now.sizes ≡ now.at;
+  loop-kid = λ now. length now.sizes ≡ now.at;
+}
+
+abbrev pub fill-resolve {𝓁} : given.fill-resolve-given {𝓁, _}
+fill-resolve = record {
+  loop-at = λ now. Grows now.args.tree.old now.tree.old × now.first ≤ length now.tree.old.attrs;
+  loop-piece = λ now.
+      Grows now.args.tree.old now.tree.old × now.first ≤ length now.tree.old.attrs
+      × now.from ≤ length now.tree.old.pieces;
+  loop-kid = λ now. Grows now.args.tree.old now.tree.old × now.attrs.start ≤ now.attrs.end × now.attrs.end ≤ length now.tree.old.attrs;
+  loop-at-in-Built = λ now.
+      Grows now.args.tree.old now.tree.old × now.attrs.start ≤ now.attrs.end × now.attrs.end ≤ length now.tree.old.attrs
+      × AllBelow (length now.tree.old.elements) now.places.now;
+}
+
+abbrev pub fill-repeat {𝓁} : given.fill-repeat-given {𝓁, _}
+fill-repeat = record {
+  loop-item = λ now. Grows now.args.tree.old now.tree.old;
+}
+
+abbrev pub fill-copy_with {𝓁} : given.fill-copy_with-given {𝓁, _}
+fill-copy_with = record {
+  loop-at = λ now. Grows now.args.tree.old now.tree.old × now.first ≤ length now.tree.old.attrs;
+  loop-piece = λ now.
+      Grows now.args.tree.old now.tree.old × now.first ≤ length now.tree.old.attrs
+      × now.from ≤ length now.tree.old.pieces;
+  loop-at-2 = λ now. Grows now.args.tree.old now.tree.old × now.first ≤ length now.tree.old.attrs;
 }

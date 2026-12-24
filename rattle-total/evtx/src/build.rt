@@ -1,0 +1,471 @@
+//! The walk over a chunk's tokens that builds trees.
+
+use std::rc::Rc;
+
+use crate::bytes::{Cursor, Res, fail, model, u32_at};
+use crate::fill::{Arg, resolve};
+use crate::name::Name;
+use crate::tree::{Element, Node, Piece, Span, Tree};
+use crate::value::{Type, Value};
+
+/// The most nodes that one record may be built from.
+pub const MAX_NODES: usize = 1 << 18;
+/// How deep elements may be nested.
+pub const MAX_DEPTH: usize = 512;
+/// How deep documents may be embedded in one another.
+const MAX_NESTING: usize = 64;
+
+/// How many more nodes the record may take.
+#[derive(Drop)]
+pub struct Budget {
+    pub nodes: usize,
+}
+
+impl Budget {
+    pub fn spend(&mut self, nodes: usize) -> Res<()> {
+        if nodes > self.nodes {
+            return model("the record has too many nodes");
+        }
+        self.nodes -= nodes;
+        Ok(())
+    }
+}
+
+/// A template definition's tree, and what a use of it needs to know.
+#[derive(Drop)]
+struct Template<'a> {
+    offset: usize,
+    tree: Tree<'a>,
+    root: usize,
+    /// How many nodes an instance has, before its values.
+    nodes: usize,
+    /// Whether it uses a value twice.
+    reuses_value: bool,
+    ghost has_root: { root < length tree.elements },
+}
+
+/// A start tag that is being read.
+#[derive(Drop)]
+struct StartTag {
+    name: Name,
+    dependency: Option<u16>,
+    attr: Option<Name>,
+    /// Where its attributes start in the tree's list, and the last one's value.
+    attrs: usize,
+    value: usize,
+}
+
+/// An element whose end hasn't come yet.
+#[derive(Drop)]
+struct Open {
+    element: Element,
+    /// Where its children start among the nodes that wait.
+    kids: usize,
+}
+
+/// Builds the trees of one chunk's records.
+#[derive(Drop)]
+pub struct Builder<'a> {
+    data: &'a [u8],
+    templates: Vec<Rc<Template<'a>>>,
+    pub budget: Budget,
+}
+
+/// The header of a template definition, before the tokens of its body.
+const DEFINITION: usize = 24;
+
+/// Where the body of the template definition at `offset` is.
+fn template_body(data: &[u8], offset: usize) -> Res<(usize, usize)> {
+    let Some(size) = u32_at(data, offset.saturating_add(DEFINITION - 4)) else {
+        return fail("a truncated template definition", offset);
+    };
+    let start = offset.saturating_add(DEFINITION);
+    let size = size as usize;
+    if start > data.len() || data.len() - start < size {
+        return fail("a template definition past the end of the chunk", offset);
+    }
+    Ok((start, size))
+}
+
+/// Reads a reference to a name, and passes the name where it follows.
+fn name_at(cursor: &mut Cursor) -> Res<Name>
+    ensures { cursor.new.data ≡ cursor.old.data × cursor.old.at ≤ cursor.new.at }
+{
+    let offset = cursor.u32()? as usize;
+    if cursor.at() == offset {
+        let _ = cursor.take(6)?;
+        let count = cursor.u16()? as usize;
+        let _ = cursor.take(count * 2 + 2)?;
+    }
+    Name::at(cursor.data(), offset)
+}
+
+/// Reads one of a template instance's values, which takes `size` bytes whatever it is.
+fn read_arg<'a>(cursor: &mut Cursor<'a>, size: u16, ty: Type) -> Res<Value<'a>>
+    ensures same { cursor.new.data ≡ cursor.old.data }
+    ensures forward { (value : _) → result ≡ Ok value → cursor.old.at ≤ cursor.new.at }
+{
+    let start = cursor.at();
+    let end = start.saturating_add(size as usize);
+    let mut value = Value::Null;
+    if ty != Type::Null {
+        value = Value::read(cursor, ty, Some(size))?;
+        if cursor.at() > end {
+            if size != 0 {
+                return fail("a value longer than its size", start);
+            }
+            value = Value::Null;
+        }
+    }
+    cursor.go(end)?;
+    Ok(value)
+}
+
+/// Reads the values of a template instance.
+fn read_args<'a>(cursor: &mut Cursor<'a>) -> Res<Vec<Value<'a>>>
+    ensures same { cursor.new.data ≡ cursor.old.data }
+    ensures forward { (values : _) → result ≡ Ok values → cursor.old.at ≤ cursor.new.at }
+{
+    let count = cursor.u32()? as usize;
+    let mut descriptors = cursor.take(count * 4)?;
+    let mut types = Vec::with_capacity(count);
+    while let [a, b, ty, _, rest @ ..] = descriptors {
+        let Some(ty) = Type::of(*ty) else {
+            return fail("a value of an unknown type", cursor.at());
+        };
+        types.push((*a as u16 + *b as u16 * 256, ty));
+        descriptors = rest;
+    }
+    let mut values = Vec::with_capacity(count);
+    for &(size, ty) in &types {
+        values.push(read_arg(cursor, size, ty)?);
+    }
+    Ok(values)
+}
+
+impl<'a> Builder<'a> {
+    pub fn new(data: &'a [u8]) -> Builder<'a> {
+        Builder { data, templates: Vec::new(), budget: Budget { nodes: 0 } }
+    }
+
+    /// Builds the record whose tokens are the `len` bytes at `start`, and gives its root element.
+    pub fn record(&mut self, tree: &mut Tree<'a>, start: usize, len: usize) -> Res<usize>
+        ensures { (root : _) → result ≡ Ok root → root < length tree.new.elements }
+    {
+        tree.clear();
+        self.budget = Budget { nodes: MAX_NODES };
+        if len == 0 {
+            return fail("a record with no tokens", start);
+        }
+        let roots = self.build(tree, start, len, false, MAX_NESTING)?;
+        if let Some(&root) = roots.first() {
+            return Ok(root);
+        }
+        let attrs = Span { start: 0, end: 0 };
+        let event = Element::new(Name::event(), None, attrs);
+        let from = tree.waiting.len();
+        Ok(tree.close(event, from))
+    }
+
+    /// The template whose definition is at `offset`.
+    fn template(&mut self, offset: usize, levels: usize) -> Res<Rc<Template<'a>>> {
+        for template in &self.templates {
+            if template.offset == offset {
+                return Ok(template.clone());
+            }
+        }
+        let (start, size) = template_body(self.data, offset)?;
+        if size == 0 {
+            return fail("an empty template definition", start);
+        }
+        let mut tree = Tree::new();
+        let roots = self.build(&mut tree, start, size, true, levels)?;
+        let [root] = roots.as_slice() else {
+            return fail("a template definition without one root element", start);
+        };
+        let template = Rc::new(Template::new(offset, tree, *root)?);
+        self.templates.push(template.clone());
+        Ok(template)
+    }
+
+    /// Adds the elements of the `len` bytes of tokens at `start` to `tree`, and gives the places
+    /// of those that aren't in another one.
+    fn build(
+        &mut self,
+        tree: &mut Tree<'a>,
+        start: usize,
+        len: usize,
+        in_definition: bool,
+        levels: usize,
+    ) -> Res<Vec<usize>>
+        ensures grows { specs.Grows tree.old tree.new }
+        ensures roots { (roots : _) → result ≡ Ok roots → specs.AllBelow (length tree.new.elements) roots }
+    {
+        let mut roots = Vec::new();
+        let mut open: Vec<Open> = Vec::new();
+        let mut tag: Option<StartTag> = None;
+        let mut cursor = Cursor::new(self.data, start)?;
+        let end = start.saturating_add(len);
+        while cursor.at() < end {
+            let at = cursor.at();
+            let token = cursor.u8()?;
+            let piece = match token {
+                0x00 => break,
+                0x01 | 0x41 => {
+                    let mut dependency = None;
+                    if in_definition {
+                        let id = cursor.u16()?;
+                        if id != 0xffff {
+                            dependency = Some(id);
+                        }
+                    }
+                    let _ = cursor.u32()?;
+                    let name = name_at(&mut cursor)?;
+                    if token == 0x41 {
+                        let _ = cursor.u32()?;
+                    }
+                    if tag.is_some() {
+                        return fail("a start tag in a start tag", at);
+                    }
+                    tag = Some(StartTag {
+                        name,
+                        dependency,
+                        attr: None,
+                        attrs: tree.attrs.len(),
+                        value: tree.pieces.len(),
+                    });
+                    continue;
+                }
+                0x02 => {
+                    if open.len() >= MAX_DEPTH {
+                        return fail("elements nested too deeply", at);
+                    }
+                    let Some(start) = tag.take() else {
+                        return fail("the end of a start tag outside one", at);
+                    };
+                    let element = end_start(tree, start);
+                    open.push(Open { element, kids: tree.waiting.len() });
+                    continue;
+                }
+                0x03 => {
+                    let Some(start) = tag.take() else {
+                        return fail("the end of an empty element outside one", at);
+                    };
+                    let mut element = end_start(tree, start);
+                    element.self_closing = true;
+                    let from = tree.waiting.len();
+                    let id = tree.close(element, from);
+                    attach(tree, !open.is_empty(), &mut roots, id);
+                    continue;
+                }
+                0x04 => {
+                    let Some(Open { element, kids }) = open.pop() else {
+                        return fail("an end tag with no start tag", at);
+                    };
+                    let id = tree.close(element, kids);
+                    attach(tree, !open.is_empty(), &mut roots, id);
+                    continue;
+                }
+                0x05 | 0x45 => {
+                    let Some(ty) = Type::of(cursor.u8()?) else {
+                        return fail("a value of an unknown type", at);
+                    };
+                    let value = Value::read(&mut cursor, ty, None)?;
+                    if let Value::Document { start, len } = value {
+                        if tag.is_some() {
+                            return fail("a document in an attribute", at);
+                        }
+                        if len != 0 {
+                            if levels == 0 {
+                                return fail("documents embedded too deeply", start);
+                            }
+                            let inner = self.build(tree, start, len, false, levels - 1)?;
+                            for at in 0..inner.len() {
+                                attach(tree, !open.is_empty(), &mut roots, inner[at]);
+                            }
+                        }
+                        continue;
+                    }
+                    Piece::Value(value)
+                }
+                0x06 | 0x46 => {
+                    let name = name_at(&mut cursor)?;
+                    let Some(start) = tag.as_mut() else {
+                        return fail("an attribute outside a start tag", at);
+                    };
+                    end_attr(tree, start);
+                    start.attr = Some(name);
+                    start.value = tree.pieces.len();
+                    continue;
+                }
+                0x07 | 0x47 => Piece::CData(Value::read(&mut cursor, Type::Text, None)?),
+                0x08 | 0x48 => Piece::CharRef(cursor.u16()?),
+                0x09 | 0x49 => Piece::Entity(name_at(&mut cursor)?),
+                0x0a => Piece::PiTarget(name_at(&mut cursor)?),
+                0x0b => Piece::PiData(Value::read(&mut cursor, Type::Text, None)?),
+                0x0c => {
+                    if in_definition || tag.is_some() {
+                        return fail("a template instance out of place", at);
+                    }
+                    let id = self.instance(tree, &mut cursor, levels)?;
+                    attach(tree, !open.is_empty(), &mut roots, id);
+                    continue;
+                }
+                0x0d | 0x0e => {
+                    let id = cursor.u16()?;
+                    if Type::of(cursor.u8()?).is_none() || !in_definition {
+                        return fail("a substitution out of place", at);
+                    }
+                    Piece::Hole { id, optional: token == 0x0e }
+                }
+                0x0f => {
+                    let _ = cursor.take(3)?;
+                    continue;
+                }
+                _ => return fail("an unknown token", at),
+            };
+            if let Some(start) = &tag {
+                if start.attr.is_some() {
+                    tree.add_piece(piece);
+                }
+            } else if !open.is_empty() {
+                tree.wait_piece(piece);
+            } else {
+                return fail("a value outside an element", at);
+            }
+        }
+        if tag.is_some() || !open.is_empty() {
+            return fail("an element without an end", start);
+        }
+        Ok(roots)
+    }
+
+    /// Builds the template instance at `cursor`, after its token.
+    fn instance(&mut self, tree: &mut Tree<'a>, cursor: &mut Cursor<'a>, levels: usize) -> Res<usize>
+        ensures grows { specs.Grows tree.old tree.new }
+        ensures same { cursor.new.data ≡ cursor.old.data }
+        ensures forward { (id : _) → result ≡ Ok id → cursor.old.at ≤ cursor.new.at × id < length tree.new.elements }
+    {
+        let _ = cursor.u8()?;
+        let _ = cursor.u32()?;
+        let definition = cursor.u32()? as usize;
+        if cursor.at() == definition {
+            let (_, size) = template_body(cursor.data(), definition)?;
+            let _ = cursor.take(DEFINITION.saturating_add(size))?;
+        }
+        let values = read_args(cursor)?;
+        let template = self.template(definition, levels)?;
+        let mut args = Vec::with_capacity(values.len());
+        for value in &values {
+            let Value::Document { start, len } = *value else {
+                args.push(Arg::Value(*value));
+                continue;
+            };
+            let mut arg = Arg::Value(Value::Null);
+            if len != 0 {
+                if levels == 0 {
+                    return fail("documents embedded too deeply", start);
+                }
+                let roots = self.build(tree, start, len, false, levels - 1)?;
+                if !roots.is_empty() {
+                    arg = Arg::Built(roots);
+                }
+            }
+            args.push(arg);
+        }
+        self.budget.spend(template.nodes)?;
+        tree.share(template.reuses_value);
+        let (id, _) = resolve(&template.tree, template.root, args.as_slice(), tree, &mut self.budget)?;
+        Ok(id)
+    }
+}
+
+/// Puts a finished element into the one that is open, or among the roots.
+fn attach(tree: &mut Tree, in_element: bool, roots: &mut Vec<usize>, id: usize)
+    requires new { id < length tree.old.elements }
+    requires roots { specs.AllBelow (length tree.old.elements) roots.old }
+    ensures grows { specs.Grows tree.old tree.new }
+    ensures roots { specs.AllBelow (length tree.new.elements) roots.new }
+{
+    if in_element {
+        tree.wait_element(id);
+    } else {
+        roots.push(id);
+    }
+}
+
+/// Ends the start tag's last attribute, if it has one.
+fn end_attr(tree: &mut Tree, start: &StartTag)
+    requires { start.now.value ≤ length tree.old.pieces }
+    ensures { specs.Grows tree.old tree.new }
+{
+    if let Some(name) = &start.attr {
+        tree.end_attr(name, start.value);
+    }
+}
+
+/// Ends a start tag, and gives its element without children.
+fn end_start(tree: &mut Tree, start: StartTag) -> Element
+    requires { start.attrs ≤ length tree.old.attrs × start.value ≤ length tree.old.pieces }
+    ensures grows { specs.Grows tree.old tree.new }
+    ensures attrs { result.attrs.start ≤ result.attrs.end × result.attrs.end ≤ length tree.new.attrs }
+{
+    end_attr(tree, &start);
+    let attrs = Span { start: start.attrs, end: tree.attrs.len() };
+    Element::new(start.name, start.dependency, attrs)
+}
+
+impl<'a> Template<'a> {
+    fn new(offset: usize, tree: Tree<'a>, root: usize) -> Res<Template<'a>>
+        requires { root < length tree.elements }
+    {
+        let mut used = Used { ids: [0; 1024], twice: false };
+        for node in &tree.nodes {
+            if let Node::Piece(piece) = node {
+                used.add(piece);
+            }
+        }
+        for piece in &tree.pieces {
+            used.add(piece);
+        }
+        // How many nodes each element is made of, and how deep it is. An element that is there
+        // twice counts twice.
+        let mut sizes: Vec<(usize, usize)> = Vec::with_capacity(tree.elements.len());
+        for at in 0..tree.elements.len() {
+            let mut nodes = tree.count(at);
+            let mut depth = 0;
+            let kids = tree.elements[at].kids;
+            for kid in kids.start..kids.end {
+                if let Node::Element(child) = tree.nodes[kid] {
+                    let (inner_nodes, inner_depth) = sizes[child];
+                    nodes = nodes.saturating_add(inner_nodes);
+                    depth = depth.max(inner_depth.saturating_add(1));
+                }
+            }
+            sizes.push((nodes, depth));
+        }
+        let (nodes, depth) = sizes[root];
+        if depth > MAX_DEPTH {
+            return model("elements nested too deeply");
+        }
+        Ok(Template { offset, tree, root, nodes, reuses_value: used.twice })
+    }
+}
+
+/// The values that a template uses, a bit for each.
+#[derive(Drop)]
+struct Used {
+    ids: [u64; 1024],
+    twice: bool,
+}
+
+impl Used {
+    fn add(&mut self, piece: &Piece) {
+        if let Piece::Hole { id, .. } = piece {
+            let word = *id as usize / 64;
+            let bit = 1u64 << (*id as u32 % 64);
+            self.twice = self.twice || self.ids[word] & bit != 0;
+            self.ids[word] = self.ids[word] | bit;
+        }
+    }
+}

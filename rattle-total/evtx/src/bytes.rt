@@ -45,6 +45,14 @@ pub fn u64_at(data: &[u8], at: usize) -> Option<u64> {
     array::<8>(data, at).map(u64::from_le_bytes)
 }
 
+/// An error about a record's structure rather than a place in it.
+#[cold]
+pub fn model<T>(what: &'static str) -> Res<T>
+    ensures { result ≡ Err (record { what = what; at = 0 }) }
+{
+    fail(what, 0)
+}
+
 /// A position in some bytes, which is never past their end.
 #[derive(Clone, Copy)]
 pub struct Cursor<'a> {
@@ -75,7 +83,8 @@ impl<'a> Cursor<'a> {
 
     /// Moves to `at`, which may be the end.
     pub fn go(&mut self, at: usize) -> Res<()>
-        ensures { self.new.data ≡ self.old.data }
+        ensures same { self.new.data ≡ self.old.data }
+        ensures moved { (done : _) → result ≡ Ok done → self.new.at ≡ at }
     {
         if at > self.data.len() {
             return fail("position past the end", at);
@@ -102,6 +111,7 @@ impl<'a> Cursor<'a> {
     #[inline(always)]
     pub fn u8(&mut self) -> Res<u8>
         ensures { self.new.data ≡ self.old.data × self.old.at ≤ self.new.at }
+        ensures moved { (byte : _) → result ≡ Ok byte → self.new.at ≡ self.old.at + 1 }
     {
         let bytes = self.take(1)?;
         Ok(bytes[0])

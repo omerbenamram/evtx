@@ -1,10 +1,10 @@
 -- How a tree's lists refer to each other.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
-from Rattle.evtx.types use tree-Attr, tree-Element, tree-Node, tree-Tree
+from Rattle.evtx.types use build-Open, build-StartTag, fill-Arg, tree-Attr, tree-Element, tree-Node, tree-Tree
 from native.List use get_elem?, length
 from std.List use List
-from std.Option use some
+from std.Option use Option, some
 from std.Path use ◌≡◌
 
 -- Every element among the nodes stands before `limit`.
@@ -27,14 +27,36 @@ ElementsFit elements attrs nodes =
         × ((kid child : ℕ) → element.kids.start ≤ kid → kid < element.kids.end
             → get_elem? nodes kid ≡ some (tree-Node.Element child) → child < at)
 
--- No list of what is finished gets shorter.
+-- No list of what is finished gets shorter, and the elements stay as they are.
 abbrev pub Grows : (old new : tree-Tree) → Type 0
 Grows old new =
     (length old.elements ≤ length new.elements) × (length old.attrs ≤ length new.attrs)
-    × (length old.pieces ≤ length new.pieces)
+    × (length old.pieces ≤ length new.pieces) × (length old.nodes ≤ length new.nodes)
+    × ((at : ℕ) → at < length old.elements → get_elem? new.elements at ≡ get_elem? old.elements at)
 
 -- How far `close` got: it has put some nodes after the `old` ones, whose elements stand before `limit`.
 abbrev pub Extends : (limit : ℕ) (old new : List tree-Node) → Type 0
 Extends limit old new =
     (length old ≤ length new) × ((at : ℕ) → at < length old → get_elem? new at ≡ get_elem? old at)
     × ((at child : ℕ) → length old ≤ at → get_elem? new at ≡ some (tree-Node.Element child) → child < limit)
+
+abbrev pub AllBelow : (limit : ℕ) (places : List ℕ) → Type 0
+AllBelow limit places = (at place : ℕ) → get_elem? places at ≡ some place → place < limit
+
+-- The same of the elements that a template's values were built as.
+abbrev pub ArgsBelow : (limit : ℕ) (args : List fill-Arg) → Type 0
+ArgsBelow limit args =
+    (at : ℕ) (places : List ℕ) → get_elem? args at ≡ some (fill-Arg.Built places) → AllBelow limit places
+
+-- ---- While tokens are read
+
+-- Where a start tag's attributes begin is in their list, and so is where the last one's value does.
+abbrev pub TagFits : tree-Tree → Option build-StartTag → Type 0
+TagFits tree tag =
+    (start : build-StartTag) → tag ≡ some start
+      → start.attrs ≤ length tree.attrs × start.value ≤ length tree.pieces
+
+abbrev pub OpenFits : tree-Tree → List build-Open → Type 0
+OpenFits tree all =
+    (at : ℕ) (one : build-Open) → get_elem? all at ≡ some one
+      → one.element.attrs.start ≤ one.element.attrs.end × one.element.attrs.end ≤ length tree.attrs

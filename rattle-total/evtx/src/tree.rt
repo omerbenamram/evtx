@@ -55,14 +55,30 @@ pub struct Element {
     pub self_closing: bool,
 }
 
+impl Element {
+    /// An element with no children yet.
+    pub fn new(name: Name, dependency: Option<u16>, attrs: Span) -> Element
+        ensures { result.attrs ≡ attrs }
+    {
+        Element {
+            name,
+            dependency,
+            attrs,
+            kids: Span { start: 0, end: 0 },
+            has_element: false,
+            self_closing: false,
+        }
+    }
+}
+
 #[derive(Drop)]
 pub struct Tree<'a> {
-    elements: Vec<Element>,
-    attrs: Vec<Attr>,
-    nodes: Vec<Node<'a>>,
-    pieces: Vec<Piece<'a>>,
+    pub elements: Vec<Element>,
+    pub attrs: Vec<Attr>,
+    pub nodes: Vec<Node<'a>>,
+    pub pieces: Vec<Piece<'a>>,
     /// The children so far of the elements that have no end yet, the innermost one's last.
-    waiting: Vec<Node<'a>>,
+    pub waiting: Vec<Node<'a>>,
     /// Whether an element may be the child of two others.
     pub shared: bool,
     ghost attrs_fit: { specs.AttrsFit attrs (length pieces) },
@@ -82,6 +98,19 @@ impl<'a> Tree<'a> {
         }
     }
 
+    /// How many nodes an element is made of, without what its children are made of.
+    pub fn count(&self, id: usize) -> usize
+        requires { id < length self.now.elements }
+    {
+        let element = &self.elements[id];
+        let mut nodes = 1usize.saturating_add(element.kids.end - element.kids.start);
+        for at in element.attrs.start..element.attrs.end {
+            let value = self.attrs[at].value;
+            nodes = nodes.saturating_add(1).saturating_add(value.end - value.start);
+        }
+        nodes
+    }
+
     pub fn clear(&mut self)
         ensures { length self.new.elements ≡ 0 }
     {
@@ -91,6 +120,13 @@ impl<'a> Tree<'a> {
         self.pieces.clear();
         self.waiting.clear();
         self.shared = false;
+    }
+
+    /// Notes whether an element may now be the child of two others.
+    pub fn share(&mut self, shared: bool)
+        ensures { specs.Grows self.old self.new }
+    {
+        self.shared = self.shared || shared;
     }
 
     /// Adds a piece to the last attribute's value.
