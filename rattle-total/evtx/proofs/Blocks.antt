@@ -1,0 +1,165 @@
+-- Plain ASCII in UTF-16 text is written as it is, a block at a time.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Text.Characters use utf8_of_ascii
+from Rattle.core.specs.Numbers.Simd use Picks, replicate
+from Rattle.core.specs.Text.Str use IsAscii
+from Rattle.core.specs.Text.Utf16 use alone, decode
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.evtx.specs use is_plain, text, units, until_nul, written, written_all
+from Rattle.evtx.types use text-Mode
+from RattleGenerated.Prelude use Ok
+from native.Bool use ltb
+from native.List use
+    drop, get_elem?, get_elem?-eq-get_or, get_or, get_or-append, get_or-append_right, get_or-drop, get_or-replicate,
+    get_or-take, length, length-append, length-take, take
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- One character
+
+as_it_is : (mode : text-Mode) (c : ℕ) → is_plain mode c ≡ true → written mode c ≡ [ c ]
+as_it_is text-Mode.Json c plain = grind only (plain)
+as_it_is text-Mode.JsonLower c plain = grind only (plain)
+as_it_is text-Mode.Text c plain = grind only (plain)
+as_it_is text-Mode.Attribute c plain = grind only (plain)
+as_it_is text-Mode.Raw c plain = grind only (plain)
+
+decoded : (mode : text-Mode) (c : ℕ) (later : List ℕ) → is_plain mode c ≡ true → decode (c ∷ later) ≡ Ok c ∷ decode later
+decoded mode c [] plain = grind only (plain)
+decoded mode c (_ ∷ _) plain = grind only (plain)
+
+one_plain : (mode : text-Mode) (c : ℕ) (rest : List ℕ) → is_plain mode c ≡ true
+    → text mode (c ∷ 0 ∷ rest) ≡ c ∷ text mode rest
+one_plain mode c rest plain =
+    let later = until_nul (units rest) in
+    let is_unit : until_nul (units (c ∷ 0 ∷ rest)) ≡ c ∷ later = grind only (plain) in
+    ap (λ it. written_all mode (decode it)) is_unit
+    ∙ ap (written_all mode) (decoded mode c later plain)
+    ∙ ap (λ it. it ++ written_all mode (decode later)) (as_it_is mode c plain)
+
+-- ---- The first `count` of them
+
+abbrev pub Reads : (mode : text-Mode) (bytes lows : List ℕ) (count : ℕ) → Type 0
+Reads mode bytes lows count =
+    (i : ℕ)
+    → i < count
+    → (2 * i + 1 < length bytes) × (get_or bytes (2 * i) 0 ≡ get_or lows i 0) × (get_or bytes (2 * i + 1) 0 ≡ 0)
+      × (is_plain mode (get_or lows i 0) ≡ true)
+
+pub plain_text : (mode : text-Mode) (count : ℕ) (bytes lows : List ℕ) → count ≤ length lows → Reads mode bytes lows count
+    → text mode bytes ≡ take count lows ++ text mode (drop (count * 2) bytes)
+plain_text mode zero bytes lows _ _ = refl
+plain_text mode (suc count) bytes [] fits _ = absurd (omega only fits)
+plain_text mode (suc count) [] (_ ∷ _) _ reads = absurd (omega only (reads 0 omega))
+plain_text mode (suc count) (_ ∷ []) (_ ∷ _) _ reads = absurd (omega only (reads 0 omega))
+plain_text mode (suc count) (low ∷ high ∷ rest) (c ∷ lows) fits reads =
+    let (_, is_low, is_high, plain) = reads 0 omega in
+    let even : suc (suc (count * 2)) ≡ suc count * 2 = omega in
+    ap (λ it. text mode (it ∷ high ∷ rest)) is_low
+    ∙ ap (λ it. text mode (c ∷ it ∷ rest)) is_high
+    ∙ one_plain mode c rest plain
+    ∙ ap (λ it. c ∷ it) (plain_text mode count rest lows (omega only fits) λ i below. grind only (reads (suc i) (omega only below)))
+    ∙ ap (λ it. c ∷ take count lows ++ text mode (drop it (low ∷ high ∷ rest))) even
+
+pub reads_fit : (mode : text-Mode) (count : ℕ) (bytes lows : List ℕ) → Reads mode bytes lows count → count * 2 ≤ length bytes
+reads_fit mode zero bytes lows _ = omega
+reads_fit mode (suc count) bytes lows reads = omega only ((reads count omega).0)
+
+is_small : (mode : text-Mode) (c : ℕ) → is_plain mode c ≡ true → c < 0x80
+is_small mode c plain = grind only (plain)
+
+pub plain_utf8 : (mode : text-Mode) (count : ℕ) (bytes lows : List ℕ) → Reads mode bytes lows count → IsUtf8 (take count lows)
+plain_utf8 mode count bytes lows reads = utf8_of_ascii (take count lows) λ i byte below is.
+    let before : i < count = omega only (below, length-take count lows) in
+    let is_lane : get_or lows i 0 ≡ byte = grind only (is, get_elem?-eq-get_or (take count lows) 0 below, get_or-take count lows i 0 before) in
+    grind only (is_small mode (get_or lows i 0) (reads i before).3, is_lane)
+
+-- ---- From lanes to bytes
+
+-- The second vector holds what follows the first in the text, or zeros.
+abbrev pub Loaded : (bytes first second : List ℕ) → Type 0
+Loaded bytes first second =
+    (first ≡ take 16 bytes) × (((32 ≤ length bytes) × (second ≡ take 16 (drop 16 bytes))) ⊎ (second ≡ replicate 16 0))
+
+picked : {source lanes : List ℕ} (i at : ℕ) → get_elem? lanes i ≡ get_elem? source at → i < length lanes → at < length source
+    → get_or lanes i 0 ≡ get_or source at 0
+picked {source} {lanes} i at same in_lanes in_source =
+    grind only (same, get_elem?-eq-get_or lanes 0 in_lanes, get_elem?-eq-get_or source 0 in_source)
+
+mod _ {bytes first second : List ℕ} (long : 16 ≤ length bytes) (is_first : length first ≡ 16) (is_second : length second ≡ 16) where
+  in_first : first ≡ take 16 bytes → (at : ℕ) → at < 16 → get_or (first ++ second) at 0 ≡ get_or bytes at 0
+  in_first same at below =
+      get_or-append first second 0 at (omega only (below, is_first)) ∙ ap (λ it. get_or it at 0) same ∙ get_or-take 16 bytes at 0 below
+
+  in_second : (at : ℕ) → 16 ≤ at → get_or (first ++ second) at 0 ≡ get_or second (at - 16) 0
+  in_second at above =
+      get_or-append_right first second 0 at (omega only (above, is_first)) ∙ ap (λ it. get_or second (at - it) 0) is_first
+
+  in_either : first ≡ take 16 bytes → second ≡ take 16 (drop 16 bytes) → (at : ℕ) → at < 32 → get_or (first ++ second) at 0 ≡ get_or bytes at 0
+  in_either same follows at below = by_test (ltb at 16) refl
+    where
+      by_test : (test : Bool) → ltb at 16 ≡ test → get_or (first ++ second) at 0 ≡ get_or bytes at 0
+      by_test true is = in_first same at (grind only (is))
+      by_test false is =
+          let above : 16 ≤ at = grind only (is) in
+          let whole : 16 + (at - 16) ≡ at = omega only (above) in
+          in_second at above
+          ∙ ap (λ it. get_or it (at - 16) 0) follows
+          ∙ get_or-take 16 (drop 16 bytes) (at - 16) 0 (omega only (below, above))
+          ∙ get_or-drop 16 bytes (at - 16) 0
+          ∙ ap (λ it. get_or bytes it 0) whole
+
+  in_zeros : second ≡ replicate 16 0 → (at : ℕ) → 16 ≤ at → at < 32 → get_or (first ++ second) at 0 ≡ 0
+  in_zeros same at above below =
+      in_second at above ∙ ap (λ it. get_or it (at - 16) 0) same ∙ get_or-replicate 0 0 16 (omega only (below, above))
+
+  pub loaded_reads : (mode : text-Mode) (lows highs : List ℕ) (count : ℕ)
+      → Loaded bytes first second
+      → length lows ≡ 16
+      → length highs ≡ 16
+      → Picks 16 lows (first ++ second) (λ i. 2 * i)
+      → Picks 16 highs (first ++ second) (λ i. 2 * i + 1)
+      → count ≤ 16
+      → ((i : ℕ) → i < count → (get_or highs i 0 ≡ 0) × (is_plain mode (get_or lows i 0) ≡ true))
+      → Reads mode bytes lows count
+  loaded_reads mode lows highs count (same, rest) are_lows are_highs evens odds fits plain i below = by_shape rest
+    where
+      in_block : i < 16
+      in_block = omega only (below, fits)
+
+      together : length (first ++ second) ≡ 32
+      together = omega only (length-append first second, is_first, is_second)
+
+      low : get_or lows i 0 ≡ get_or (first ++ second) (2 * i) 0
+      low = picked i (2 * i) (evens i in_block) (omega only (in_block, are_lows)) (omega only (in_block, together))
+
+      high : get_or highs i 0 ≡ get_or (first ++ second) (2 * i + 1) 0
+      high = picked i (2 * i + 1) (odds i in_block) (omega only (in_block, are_highs)) (omega only (in_block, together))
+
+      Answer : Type 0
+      Answer =
+          (2 * i + 1 < length bytes) × (get_or bytes (2 * i) 0 ≡ get_or lows i 0) × (get_or bytes (2 * i + 1) 0 ≡ 0)
+          × (is_plain mode (get_or lows i 0) ≡ true)
+
+      by_shape : ((32 ≤ length bytes) × (second ≡ take 16 (drop 16 bytes))) ⊎ (second ≡ replicate 16 0) → Answer
+      by_shape (inl (longer, follows)) = (
+          omega only (in_block, longer),
+          sym (low ∙ in_either same follows (2 * i) (omega only in_block)),
+          sym (in_either same follows (2 * i + 1) (omega only in_block)) ∙ sym high ∙ (plain i below).0,
+          (plain i below).1)
+      by_shape (inr zeros) = by_test (ltb i 8) refl
+        where
+          by_test : (test : Bool) → ltb i 8 ≡ test → Answer
+          by_test true is =
+              let front : i < 8 = grind only (is) in (
+                omega only (front, long),
+                sym (low ∙ in_first same (2 * i) (omega only front)),
+                sym (in_first same (2 * i + 1) (omega only front)) ∙ sym high ∙ (plain i below).0,
+                (plain i below).1)
+          by_test false is =
+              let back : 8 ≤ i = grind only (is) in
+              let is_zero : get_or lows i 0 ≡ 0 = low ∙ in_zeros zeros (2 * i) (omega only back) (omega only in_block) in
+              absurd (grind only ((plain i below).1, is_zero))

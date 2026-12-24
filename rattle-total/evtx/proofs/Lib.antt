@@ -3,15 +3,23 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+mod Blocks
 mod Keys
 mod Lists
 mod Names
+mod Vectors
+from Blocks use loaded_reads, plain_text, plain_utf8, reads_fit
 from Keys use has_inserted, has_itself
 from Lists use at_after_push, at_front, at_taken, is_below
 from Names use one_more
-from Rattle.evtx.crate.needs use name-impl-Name-read-loop-rest-preserved-goal
+from Vectors use before_first, compared, compared_back, either, neither
+from native.Bool use eqb, leb, ltb
+from std.Path use refl
+from Rattle.evtx.crate.needs use name-impl-Name-read-loop-rest-preserved-goal, text-count_plain-returns-clause-plain-goal,
+    text-put_block-from_utf8_unchecked-requires-goal, text-put_block-returns-clause-fits-goal, text-put_block-returns-clause-text-goal
 from Rattle.evtx.specs use IsNameSoFar
-from native.List use get_elem?-eq-get_or
+from Prim.Native.Nat use ◌≤◌
+from native.List use get_elem?-eq-get_or, length
 from std.List use append-nil, append_assoc
 from std.Path use subst, sym
 
@@ -34,3 +42,64 @@ pub name-impl-Name-read-loop-rest-preserved {𝓁} : name-impl-Name-read-loop-re
 name-impl-Name-read-loop-rest-preserved known =
     subst IsNameSoFar (sym known.push.ensures.value)
       (one_more known.loop-rest.text known.after-if-unit-lt55296.c known.loop-rest.invariant grind_qf)
+
+pub text-count_plain-returns-clause-plain {𝓁} : text-count_plain-returns-clause-plain-goal {𝓁}
+text-count_plain-returns-clause-plain known i below =
+    let low = known.ranges.low-length in
+    let is_wide = neither known.simd_ne.ensures.value (compared eqb refl known.ranges.high-length known.splat.ensures.value) in
+    let is_control = compared ltb known.simd_lt.ensures.value low known.splat-2.ensures.value in
+    let is_far = compared_back leb known.simd_ge.ensures.value low known.splat-3.ensures.value in
+    let is_a = compared eqb known.simd_eq.ensures.value low known.splat-4.ensures.value in
+    let is_b = compared eqb known.simd_eq-2.ensures.value low known.splat-5.ensures.value in
+    let is_c = compared eqb known.simd_eq-3.ensures.value low known.splat-6.ensures.value in
+    let is_d = compared eqb known.simd_eq-4.ensures.value low known.splat-7.ensures.value in
+    let is_e = compared eqb known.simd_eq-5.ensures.value low known.splat-8.ensures.value in
+    let marks =
+      either known.bitor-is_other.ensures.value
+        (either known.bitor-6.ensures.value
+          (either known.bitor-5.ensures.value
+            (either known.bitor-4.ensures.value
+              (either known.bitor-3.ensures.value
+                (either known.bitor-2.ensures.value (either known.bitor.ensures.value is_wide is_control) is_far)
+                is_a)
+              is_b)
+            is_c)
+          is_d)
+        is_e in
+    let none = before_first marks i grind grind in
+    grind
+
+pub text-put_block-from_utf8_unchecked-requires {𝓁} : text-put_block-from_utf8_unchecked-requires-goal {𝓁}
+text-put_block-from_utf8_unchecked-requires known =
+    let plain = known.count_plain-count.ensures in
+    let reads =
+      loaded_reads known.requires known.from_slice-first.range-length known.ranges-if-len-ge32.second-length
+        known.args.mode known.deinterleave-low.result.0 known.deinterleave-low.result.1 known.count_plain-count.result
+        (known.from_slice-first.ensures.value, grind) known.deinterleave-low.range-field-0-length known.deinterleave-low.range-field-1-length
+        known.deinterleave-low.ensures.even known.deinterleave-low.ensures.odd plain.fits plain.plain in
+    grind only (plain_utf8 _ _ _ _ reads, known.index-2.ensures.value, known.to_array-text.ensures.value)
+
+pub text-put_block-returns-clause-fits {𝓁} : text-put_block-returns-clause-fits-goal {𝓁}
+text-put_block-returns-clause-fits known =
+    let plain = known.count_plain-count.ensures in
+    let reads =
+      loaded_reads known.requires known.from_slice-first.range-length known.ranges-if-len-ge32.second-length
+        known.args.mode known.deinterleave-low.result.0 known.deinterleave-low.result.1 known.count_plain-count.result
+        (known.from_slice-first.ensures.value, grind) known.deinterleave-low.range-field-0-length known.deinterleave-low.range-field-1-length
+        known.deinterleave-low.ensures.even known.deinterleave-low.ensures.odd plain.fits plain.plain in
+    reads_fit _ _ _ _ reads
+
+pub text-put_block-returns-clause-text {𝓁} : text-put_block-returns-clause-text-goal {𝓁}
+text-put_block-returns-clause-text known =
+    let plain = known.count_plain-count.ensures in
+    let reads =
+      loaded_reads known.requires known.from_slice-first.range-length known.ranges-if-len-ge32.second-length
+        known.args.mode known.deinterleave-low.result.0 known.deinterleave-low.result.1 known.count_plain-count.result
+        (known.from_slice-first.ensures.value, grind) known.deinterleave-low.range-field-0-length known.deinterleave-low.range-field-1-length
+        known.deinterleave-low.ensures.even known.deinterleave-low.ensures.odd plain.fits plain.plain in
+    let lows = known.deinterleave-low.result.0 in
+    let fits : known.count_plain-count.result ≤ length lows = omega only (plain.fits, known.deinterleave-low.range-field-0-length) in
+    grind only (
+      plain_text known.args.mode known.count_plain-count.result known.args.bytes.now lows fits reads,
+      known.push_str.ensures.value, known.from_utf8_unchecked.ensures.value, known.index-2.ensures.value,
+      known.to_array-text.ensures.value, append_assoc)

@@ -1,5 +1,7 @@
 //! Writing text: escaped UTF-16 and Windows-1252, numbers and times.
 
+use core::simd::prelude::*;
+
 /// What a piece of text is written into.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -130,11 +132,85 @@ pub fn split_unit(bytes: &[u8]) -> Option<(u16, &[u8])>
     }
 }
 
+/// The ASCII characters that `mode` can't write as they are, besides the control characters.
+#[inline(always)]
+fn specials(mode: Mode) -> [u8; 5]
+    ensures { result ≡ specs.specials mode }
+{
+    match mode {
+        Mode::Json => [b'"', b'\\', b'"', b'"', b'"'],
+        Mode::JsonLower => [b'"', b'\\', b'"', b'"', b'"'],
+        Mode::Text => [b'&', b'<', b'>', b'&', b'&'],
+        Mode::Attribute => [b'&', b'<', b'>', b'"', b'\''],
+        Mode::Raw => [0, 0, 0, 0, 0],
+    }
+}
+
+/// How many of these 16 units, from the first on, are ASCII characters that `mode` writes as they are.
+#[inline(always)]
+fn count_plain(low: u8x16, high: u8x16, mode: Mode) -> usize
+    ensures fits { result ≤ 16 }
+    ensures plain {
+        (i : ℕ) → i < result → (specs.get_or high i 0 ≡ 0) × (specs.is_plain mode (specs.get_or low i 0) ≡ true)
+    }
+{
+    let [a, b, c, d, e] = specials(mode);
+    let is_other = high.simd_ne(u8x16::splat(0))
+        | low.simd_lt(u8x16::splat(0x20))
+        | low.simd_ge(u8x16::splat(0x80))
+        | low.simd_eq(u8x16::splat(a))
+        | low.simd_eq(u8x16::splat(b))
+        | low.simd_eq(u8x16::splat(c))
+        | low.simd_eq(u8x16::splat(d))
+        | low.simd_eq(u8x16::splat(e));
+    match is_other.first_set() {
+        Some(count) => count,
+        None => 16,
+    }
+}
+
+/// Writes the plain characters that UTF-16 text starts with, up to 16 or 8 of them, and gives how many they are.
+#[inline(always)]
+fn put_block(out: &mut String, bytes: &[u8], mode: Mode) -> usize
+    requires { 16 ≤ length bytes.now }
+    ensures fits { result * 2 ≤ length bytes.now }
+    ensures text { out.new ++ specs.text mode (drop (result * 2) bytes.now) ≡ out.old ++ specs.text mode bytes.now }
+{
+    let first = u8x16::from_slice(bytes);
+    let second = if bytes.len() >= 32 {
+        u8x16::from_slice(&bytes[16..])
+    } else {
+        u8x16::splat(0)
+    };
+    let (low, high) = first.deinterleave(second);
+    let count = count_plain(low, high, mode);
+    let text = low.to_array();
+    // SAFETY: each of the characters is below 0x80.
+    out.push_str(unsafe { str::from_utf8_unchecked(&text[..count]) });
+    count
+}
+
+/// Writes the plain characters that UTF-16 text starts with, and gives the text after them. It can stop early.
+#[inline(always)]
+fn put_plain<'a>(out: &mut String, bytes: &'a [u8], mode: Mode) -> &'a [u8]
+    ensures { out.new ++ specs.text mode result.now ≡ out.old ++ specs.text mode bytes.now }
+{
+    let mut rest = bytes;
+    while rest.len() >= 16 {
+        let count = put_block(out, rest, mode);
+        rest = &rest[count * 2..];
+        if count < 8 {
+            break;
+        }
+    }
+    rest
+}
+
 /// Writes the UTF-16 text in `bytes`, up to its first NUL.
 pub fn utf16(out: &mut String, bytes: &[u8], mode: Mode)
     ensures { out.new ≡ out.old ++ specs.text mode bytes.now }
 {
-    let mut rest = bytes;
+    let mut rest = put_plain(out, bytes, mode);
     while let Some((unit, after)) = split_unit(rest) {
         if unit == 0 {
             return;

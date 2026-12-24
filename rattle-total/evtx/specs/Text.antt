@@ -6,7 +6,7 @@ from Rattle.core.specs.Text.Utf8 use encode
 from Rattle.evtx.types use text-Mode
 from RattleGenerated.Prelude use Err, Ok, Result
 from native.Bool use eqb, leb, ltb
-from native.List use get_or
+pub from native.List use get_or
 from std.Bool use cond, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 
@@ -58,6 +58,21 @@ written text-Mode.JsonLower = in_json lower_digit
 written text-Mode.Text = in_xml
 written text-Mode.Attribute = in_attribute
 written text-Mode.Raw = in_raw
+
+-- The ASCII characters that a mode doesn't write as they are, besides the control characters. Some are here twice,
+-- because each mode has five.
+abbrev pub specials : text-Mode → List ℕ
+specials text-Mode.Json = [ 34, 92, 34, 34, 34 ]
+specials text-Mode.JsonLower = [ 34, 92, 34, 34, 34 ]
+specials text-Mode.Text = [ 38, 60, 62, 38, 38 ]
+specials text-Mode.Attribute = [ 38, 60, 62, 34, 39 ]
+specials text-Mode.Raw = [ 0, 0, 0, 0, 0 ]
+
+-- An ASCII character that is written as itself
+abbrev pub is_plain : text-Mode → ℕ → std.Bool.Bool
+is_plain mode c =
+    let is = λ (i : ℕ). eqb c (get_or (specials mode) i 0) in
+    leb 32 c && ltb c 128 && std.Bool.not (is 0 || is 1 || is 2 || is 3 || is 4)
 
 -- ---- A whole text
 

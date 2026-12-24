@@ -1,0 +1,54 @@
+-- What a vector's lanes say of the text that they hold.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Numbers.Simd use earlier_are_unset, get_or-zip_with, none_set
+from Rattle.core.specs.Numbers.Simd use any, leading_unset, map, replicate, zip_with
+from Rattle.evtx.specs use is_plain, specials
+from Rattle.evtx.types use text-Mode
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, get_or-map_of_lt, get_or-replicate, length, length-map, length-replicate, length-zip_with
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What each of a mask's 16 lanes is
+abbrev pub Marks : (mask : List Bool) (mark : ℕ → Bool) → Type 0
+Marks mask mark = (length mask ≡ 16) × ((i : ℕ) → i < 16 → get_or mask i false ≡ mark i)
+
+pub either : {mask a b : List Bool} {f g : ℕ → Bool} → mask ≡ zip_with ◌||◌ a b → Marks a f → Marks b g → Marks mask λ i. f i || g i
+either {a} {b} {f} {g} same is_a is_b = subst (λ it. Marks it λ i. f i || g i) (sym same) (
+    grind only (length-zip_with ◌||◌ a b, is_a.0, is_b.0),
+    λ i below.
+      get_or-zip_with ◌||◌ a b i false false false (omega only (below, is_a.0)) (omega only (below, is_b.0))
+      ∙ λ j. is_a.1 i below j || is_b.1 i below j)
+
+pub compared : {mask : List Bool} (f : ℕ → ℕ → Bool) {lanes other : List ℕ} {x : ℕ} → mask ≡ zip_with f lanes other
+    → length lanes ≡ 16 → other ≡ replicate 16 x → Marks mask λ i. f (get_or lanes i 0) x
+compared f {lanes} {x} same full is = subst (λ it. Marks it λ i. f (get_or lanes i 0) x) (sym (same ∙ ap (zip_with f lanes) is)) (
+    grind only (length-zip_with f lanes (replicate 16 x), full, length-replicate 16 x),
+    λ i below.
+      get_or-zip_with f lanes (replicate 16 x) i 0 0 false (omega only (below, full)) (omega only (below, length-replicate 16 x))
+      ∙ λ j. f (get_or lanes i 0) (get_or-replicate x 0 16 below j))
+
+pub compared_back : {mask : List Bool} (f : ℕ → ℕ → Bool) {lanes other : List ℕ} {x : ℕ} → mask ≡ zip_with f other lanes
+    → length lanes ≡ 16 → other ≡ replicate 16 x → Marks mask λ i. f x (get_or lanes i 0)
+compared_back f {lanes} {x} same full is = subst (λ it. Marks it λ i. f x (get_or lanes i 0)) (sym (same ∙ ap (λ it. zip_with f it lanes) is)) (
+    grind only (length-zip_with f (replicate 16 x) lanes, full, length-replicate 16 x),
+    λ i below.
+      get_or-zip_with f (replicate 16 x) lanes i 0 0 false (omega only (below, length-replicate 16 x)) (omega only (below, full))
+      ∙ λ j. f (get_or-replicate x 0 16 below j) (get_or lanes i 0))
+
+pub neither : {mask a : List Bool} {f : ℕ → Bool} → mask ≡ map not a → Marks a f → Marks mask λ i. not (f i)
+neither {a} {f} same is_a = subst (λ it. Marks it λ i. not (f i)) (sym same) (length-map a not ∙ is_a.0, λ i below.
+    get_or-map_of_lt a false false i not (omega only (below, is_a.0)) ∙ ap not (is_a.1 i below))
+
+unmarked : (mask : List Bool) (i : ℕ) → i < cond (any mask) (leading_unset mask) 16 → get_or mask i false ≡ false
+unmarked mask i below = by_test (any mask) refl
+  where
+    by_test : (test : Bool) → any mask ≡ test → get_or mask i false ≡ false
+    by_test true is = earlier_are_unset mask i (grind only (below, is))
+    by_test false is = none_set mask i is
+
+pub before_first : {mask : List Bool} {f : ℕ → Bool} → Marks mask f → (i : ℕ) → i < 16
+    → i < cond (any mask) (leading_unset mask) 16 → f i ≡ false
+before_first {mask} marks i below before = sym (marks.1 i below) ∙ unmarked mask i before

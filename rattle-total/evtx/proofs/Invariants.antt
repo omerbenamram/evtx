@@ -11,6 +11,12 @@ from std.List use ◌++◌
 from std.Path use ◌≡◌
 from std.Option use some
 
+abbrev pub text-put_plain {𝓁} : given.text-put_plain-given {𝓁, _}
+text-put_plain = record {
+  loop-rest = λ now. now.out.old ++ text now.mode now.rest.now ≡ now.args.out.old ++ text now.mode now.bytes.now;
+  loop-rest-measure = λ now. length now.rest;
+}
+
 abbrev pub text-utf16 {𝓁} : text-utf16-given {𝓁, _}
 text-utf16 = record {
   loop-rest = λ now. now.out.old ++ text now.mode now.rest.now ≡ now.args.out.old ++ text now.mode now.bytes.now;
