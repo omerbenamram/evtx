@@ -82,14 +82,11 @@ assert_cmd = "2.1.1"
 env_logger = "0.11.0"
 roxmltree = "0.21"
 
-# Debug info for backtraces with file and line, and none for dependencies. Full debug info costs
-# a sixth of a clean build and twice the disk. A debugger needs it to show variables:
-# `CARGO_PROFILE_DEV_DEBUG=full` builds `evtx` with it, and
-# `--config 'profile.dev.package."*".debug="full"'` builds the dependencies with it.
+# No debug info in debug builds. It takes a quarter of a clean build of the tests, half of a
+# rebuild after an edit, and half of the disk. A panic names its file and line without it, and a
+# backtrace names each function. `CARGO_PROFILE_DEV_DEBUG=line-tables-only` adds the file and line
+# of each frame, and `CARGO_PROFILE_DEV_DEBUG=full` is what a debugger needs.
 [profile.dev]
-debug = "line-tables-only"
-
-[profile.dev.package."*"]
 debug = false
 
 [profile.release]

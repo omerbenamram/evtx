@@ -1,4 +1,4 @@
-use crate::fixtures::ensure_env_logger_initialized;
+use crate::fixtures::{self, ensure_env_logger_initialized, sample};
 use evtx::{EvtxParser, ParserSettings};
 use serde_json::Value;
 
@@ -11,9 +11,7 @@ use serde_json::Value;
 fn test_json_multiple_data_elements_are_aggregated() {
     ensure_env_logger_initialized();
 
-    let evtx_file = include_bytes!("../../samples/MSExchange_Management_wec.evtx");
-
-    let mut parser = EvtxParser::from_buffer(evtx_file.to_vec())
+    let mut parser = EvtxParser::from_buffer(sample("MSExchange_Management_wec.evtx"))
         .unwrap()
         .with_configuration(ParserSettings::new().num_threads(1));
 
@@ -60,7 +58,7 @@ fn json_records(path: &std::path::Path, settings: ParserSettings) -> Vec<(u64, S
 #[test]
 fn test_json_array_substitutions_become_arrays() {
     ensure_env_logger_initialized();
-    let windows = crate::fixtures::samples_dir().join("windows");
+    let windows = fixtures::samples_dir().join("windows");
 
     // Windows' XML of each event: the Data names it repeats, and how often.
     let mut repeated = std::collections::HashMap::new();
@@ -120,7 +118,7 @@ fn test_json_array_substitutions_become_arrays() {
 #[test]
 fn test_json_repeated_data_names_are_numbered() {
     ensure_env_logger_initialized();
-    let path = crate::fixtures::samples_dir().join("Security_with_size_t.evtx");
+    let path = fixtures::samples_dir().join("Security_with_size_t.evtx");
     for separate in [false, true] {
         let settings = ParserSettings::new().separate_json_attributes(separate);
         let records = json_records(&path, settings);
@@ -148,7 +146,7 @@ fn test_json_repeated_data_names_are_numbered() {
 /// that repeat a name in a row render the slower way, from their tree, in both APIs.
 #[test]
 fn test_json_template_repeating_a_data_name() {
-    let evtx = crate::fixtures::synthetic_evtx(|record| {
+    let evtx = fixtures::synthetic_evtx(|record| {
         record
             .fragment_header()
             .template_instance(
@@ -168,7 +166,7 @@ fn test_json_template_repeating_a_data_name() {
                 },
                 (1..=4)
                     .map(|n| {
-                        crate::fixtures::value(0x01, move |text| {
+                        fixtures::value(0x01, move |text| {
                             text.utf16(&n.to_string());
                         })
                     })
@@ -176,7 +174,7 @@ fn test_json_template_repeating_a_data_name() {
             )
             .eof();
     });
-    let (xml, json) = crate::fixtures::render_record(&evtx, 1);
+    let (xml, json) = fixtures::render_record(&evtx, 1);
     assert_eq!(xml.matches("<Data Name=\"A\">").count(), 3, "{xml}");
     assert!(
         json.contains(r#""EventData":{"A":["1","2"],"B":"3","A_1":"4"}"#),

@@ -1,20 +1,10 @@
-#![allow(dead_code)]
 use std::path::PathBuf;
 
-use std::sync::{Mutex, MutexGuard, Once, PoisonError};
+use std::sync::Once;
 
 use evtx::{EvtxParser, ParserSettings};
 
 static LOGGER_INIT: Once = Once::new();
-
-static CLI_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-/// CLI tests can behave flakily when multiple `evtx_dump` subprocesses run concurrently
-/// (especially when using pty-based interaction), so those tests hold this lock. A test that
-/// failed while it held the lock does not fail the next one.
-pub fn cli_test_lock() -> MutexGuard<'static, ()> {
-    CLI_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 // Rust runs the tests concurrently, so unless we synchronize logging access
 // it will crash when attempting to run `cargo test` with some logging facilities.

@@ -146,7 +146,6 @@ fn info_shows_what_is_damaged() {
 
 #[test]
 fn it_respects_directory_output() {
-    let _guard = cli_test_lock();
     let d = tempdir().unwrap();
     let f = d.as_ref().join("test.out");
 
@@ -171,7 +170,6 @@ fn it_respects_directory_output() {
 
 #[test]
 fn test_it_refuses_to_overwrite_directory() {
-    let _guard = cli_test_lock();
     let d = tempdir().unwrap();
 
     let sample = regular_sample();
@@ -183,7 +181,6 @@ fn test_it_refuses_to_overwrite_directory() {
 
 #[test]
 fn dump_overwrites_with_either_spelling() {
-    let _guard = cli_test_lock();
     let d = tempdir().unwrap();
     let output = d.path().join("test.out");
     let sample = samples_dir().join("new-user-security.evtx");
@@ -201,7 +198,6 @@ fn dump_overwrites_with_either_spelling() {
 
 #[test]
 fn it_supports_stdin_input_with_dash() {
-    let _guard = cli_test_lock();
     let sample = regular_sample();
 
     // Pick a single record id to keep CLI output small/deterministic.
@@ -597,7 +593,6 @@ fn failing_dump_to(output: &std::path::Path, args: &[&str]) -> String {
 
 #[test]
 fn a_run_that_cannot_start_leaves_the_output_file_as_it_was() {
-    let _guard = cli_test_lock();
     let d = tempdir().unwrap();
     let output = d.as_ref().join("kept.xml");
     let missing = d.as_ref().join("missing");
@@ -622,7 +617,6 @@ fn a_run_that_cannot_start_leaves_the_output_file_as_it_was() {
 
 #[test]
 fn a_file_the_run_reads_is_refused_as_the_output_file() {
-    let _guard = cli_test_lock();
     let d = tempdir().unwrap();
     let log = d.as_ref().join("log.evtx");
     std::fs::copy(regular_sample(), &log).unwrap();
@@ -651,7 +645,6 @@ fn a_file_the_run_reads_is_refused_as_the_output_file() {
 
 #[test]
 fn a_bad_output_path_fails_before_the_input_is_read() {
-    let _guard = cli_test_lock();
     let d = tempdir().unwrap();
     // The input doesn't exist, and the complaint is about the output.
     let missing = d.as_ref().join("missing.evtx");

@@ -376,7 +376,6 @@ fn rendered_xml_and_json() {
 fn cli_mta_flag() {
     use std::process::Command;
 
-    let _lock = cli_test_lock();
     let output = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
         .args(["-o", "jsonl", "--mta"])
         .arg(mta_path("classic", 1033))
