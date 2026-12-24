@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use std::sync::Once;
 
-use evtx::{EvtxParser, ParserSettings};
+use evtx::{EvtxParser, ParserSettings, RenderFormat, RenderOptions, RenderedChunk};
 
 static LOGGER_INIT: Once = Once::new();
 
@@ -18,6 +18,40 @@ pub fn ensure_env_logger_initialized() {
             .format(|buf, record| writeln!(buf, "[{}] - {}", record.level(), record.args()))
             .init();
     });
+}
+
+/// Every chunk of a log as `evtx_dump` renders it, with or without its `Record N` lines.
+/// Both methods render all the chunks before they return the first one.
+pub trait RenderedChunks {
+    fn chunks_xml_bytes(&mut self, record_numbers: bool) -> std::vec::IntoIter<RenderedChunk>;
+    fn chunks_json_bytes(&mut self, record_numbers: bool) -> std::vec::IntoIter<RenderedChunk>;
+}
+
+impl<T: std::io::Read + std::io::Seek + Send> RenderedChunks for EvtxParser<T> {
+    fn chunks_xml_bytes(&mut self, record_numbers: bool) -> std::vec::IntoIter<RenderedChunk> {
+        rendered_chunks(self, RenderFormat::Xml, record_numbers)
+    }
+
+    fn chunks_json_bytes(&mut self, record_numbers: bool) -> std::vec::IntoIter<RenderedChunk> {
+        rendered_chunks(self, RenderFormat::Json, record_numbers)
+    }
+}
+
+fn rendered_chunks<T: std::io::Read + std::io::Seek + Send>(
+    parser: &mut EvtxParser<T>,
+    format: RenderFormat,
+    record_numbers: bool,
+) -> std::vec::IntoIter<RenderedChunk> {
+    let options = RenderOptions {
+        format,
+        record_numbers,
+    };
+    let mut chunks = Vec::new();
+    let Ok(()) = parser.try_for_each_rendered_chunk(options, |chunk| {
+        chunks.push(std::mem::take(chunk));
+        Ok::<_, std::convert::Infallible>(())
+    });
+    chunks.into_iter()
 }
 
 pub fn samples_dir() -> PathBuf {

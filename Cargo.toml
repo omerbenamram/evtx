@@ -52,6 +52,9 @@ same-file = "1"
 # 3.18 added no-clobber renames on Apple platforms.
 tempfile = "3.18"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", optional = true, features = ["pipe"] }
+
 # The allocators of `fast-alloc`, which are much faster than the system's: jemalloc, or rpmalloc
 # with MSVC. Windows with GNU has neither, since neither is tested there. Keep each condition the
 # same as in `src/bin/evtx_dump.rs`, which uses the allocator.
@@ -65,7 +68,7 @@ rpmalloc = { version = "0.2.2", optional = true }
 [features]
 default = ["multithreading", "evtx_dump"]
 fast-alloc = ["tikv-jemallocator", "rpmalloc"]
-evtx_dump = ["clap", "dialoguer", "indoc", "anyhow", "glob", "wevt_templates"]
+evtx_dump = ["clap", "dialoguer", "indoc", "anyhow", "glob", "dep:rustix", "wevt_templates"]
 # Preserve the names of the formerly optional dependencies.
 same-file = []
 simplelog = []
