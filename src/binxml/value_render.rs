@@ -37,18 +37,9 @@ impl StringEscapeMode {
 }
 
 /// Stateful BinXmlValue formatter (owns reusable scratch buffers).
+#[derive(Default)]
 pub(crate) struct ValueRenderer {
     float_buf: ZmijBuffer,
-    formatter: CompactFormatter,
-}
-
-impl Default for ValueRenderer {
-    fn default() -> Self {
-        ValueRenderer {
-            float_buf: ZmijBuffer::new(),
-            formatter: CompactFormatter,
-        }
-    }
 }
 
 macro_rules! render_array_arms {
@@ -238,10 +229,6 @@ impl ValueRenderer {
         }
     }
 
-    pub(crate) fn write_u64(&mut self, writer: &mut Vec<u8>, v: u64) -> Result<()> {
-        write_uint(writer, v)
-    }
-
     fn write_bytes(&mut self, writer: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
         writer.extend_from_slice(bytes);
         Ok(())
@@ -284,8 +271,7 @@ impl ValueRenderer {
         mode: StringEscapeMode,
     ) -> Result<()> {
         match mode {
-            StringEscapeMode::Json => self
-                .formatter
+            StringEscapeMode::Json => CompactFormatter
                 .write_string_fast(writer, value, false)
                 .map_err(EvtxError::from),
             StringEscapeMode::Xml { in_attribute } => {
@@ -431,14 +417,20 @@ impl ValueRenderer {
 
     /// Seven fractional digits, the 100 ns that a FILETIME counts, as Windows renders them.
     fn write_datetime(&mut self, writer: &mut Vec<u8>, dt: DateTimeFields) -> Result<()> {
+        // Each field is within its digits, so the date, the time and the ticks are three numbers
+        // of at most eight digits.
+        let digits = |value: u32| (eight_digits(u64::from(value)) | ZEROS).to_le_bytes();
+        let date = u32::from(dt.year) * 10_000 + u32::from(dt.month) * 100 + u32::from(dt.day);
+        let time = u32::from(dt.hour) * 10_000 + u32::from(dt.minute) * 100 + u32::from(dt.second);
+        let (date, time, ticks) = (digits(date), digits(time), digits(dt.ticks));
         let mut buf = *b"0000-00-00T00:00:00.0000000Z";
-        pack_digits(&mut buf[0..4], u32::from(dt.year));
-        pack_digits(&mut buf[5..7], u32::from(dt.month));
-        pack_digits(&mut buf[8..10], u32::from(dt.day));
-        pack_digits(&mut buf[11..13], u32::from(dt.hour));
-        pack_digits(&mut buf[14..16], u32::from(dt.minute));
-        pack_digits(&mut buf[17..19], u32::from(dt.second));
-        pack_digits(&mut buf[20..27], dt.ticks);
+        buf[0..4].copy_from_slice(&date[0..4]);
+        buf[5..7].copy_from_slice(&date[4..6]);
+        buf[8..10].copy_from_slice(&date[6..8]);
+        buf[11..13].copy_from_slice(&time[2..4]);
+        buf[14..16].copy_from_slice(&time[4..6]);
+        buf[17..19].copy_from_slice(&time[6..8]);
+        buf[20..27].copy_from_slice(&ticks[1..8]);
         writer.extend_from_slice(&buf);
         Ok(())
     }
@@ -447,7 +439,7 @@ impl ValueRenderer {
 /// Appends the first `len` bytes of `text`. A copy of a constant size costs a few moves, and one
 /// of `len` bytes a call to `memcpy`, so this copies all of `text` and drops the rest.
 #[inline(always)]
-fn put_short<const N: usize>(out: &mut Vec<u8>, text: &[u8; N], len: usize) {
+pub(super) fn put_short<const N: usize>(out: &mut Vec<u8>, text: &[u8; N], len: usize) {
     let end = out.len() + len;
     out.extend_from_slice(text);
     out.truncate(end);
@@ -464,7 +456,7 @@ fn write_int(out: &mut Vec<u8>, value: i64) -> Result<()> {
 
 /// Appends an unsigned integer in decimal.
 #[inline(always)]
-fn write_uint(out: &mut Vec<u8>, value: u64) -> Result<()> {
+pub(crate) fn write_uint(out: &mut Vec<u8>, value: u64) -> Result<()> {
     // Many values have a single digit.
     if value < 10 {
         out.push(b'0' + value as u8);
@@ -474,34 +466,66 @@ fn write_uint(out: &mut Vec<u8>, value: u64) -> Result<()> {
     Ok(())
 }
 
+/// The text of eight zeros, which turns the digits of [`eight_digits`] into text.
+const ZEROS: u64 = u64::from_le_bytes(*b"00000000");
+
 /// Appends the digits of `value`, which isn't 0, eight at a time.
 #[inline(never)]
 fn write_digits(out: &mut Vec<u8>, value: u64) {
     const EIGHT_DIGITS: u64 = 100_000_000;
-    const ZEROS: u64 = u64::from_le_bytes(*b"00000000");
-    let digits = eight_digits(value % EIGHT_DIGITS);
-    let text = digits | ZEROS;
     if value >= EIGHT_DIGITS {
         write_digits(out, value / EIGHT_DIGITS);
+        let text = eight_digits(value % EIGHT_DIGITS) | ZEROS;
         out.extend_from_slice(&text.to_le_bytes());
-    } else {
-        // The leading zeros are the lowest bytes.
-        let zeros = digits.trailing_zeros() / 8;
-        put_short(
-            out,
-            &(text >> (8 * zeros)).to_le_bytes(),
-            8 - zeros as usize,
-        );
+        return;
     }
+    // Counted from the value and not from its digits: what is written after this number waits
+    // for the length, and would wait for the multiplications of the digits too.
+    let highest_bit = 31 - (value as u32).leading_zeros();
+    let len = ((value + DIGIT_COUNT[highest_bit as usize]) >> 32) as usize;
+    let text = eight_digits(value) | ZEROS;
+    // The leading zeros are the lowest bytes.
+    put_short(out, &(text >> (8 * (8 - len))).to_le_bytes(), len);
 }
+
+/// For each highest bit `i` of a number: `(n + DIGIT_COUNT[i]) >> 32` is the number of decimal
+/// digits of an `n` below 2^32 that isn't 0.
+///
+/// The numbers from 2^i to 2^(i+1) have the same number of digits `d`, or the larger of them
+/// have one more, from the power of ten `p` on. Adding `d << 32` gives the first, and adding
+/// `((d + 1) << 32) - p` gives the second: the sum reaches `(d + 1) << 32` when `n` reaches `p`.
+const DIGIT_COUNT: [u64; 32] = {
+    let mut table = [0; 32];
+    let mut i = 0;
+    while i < 32 {
+        // The digits of 2^i, and the first number with one more.
+        let (mut digits, mut power) = (1, 10_u64);
+        while power <= 1 << i {
+            digits += 1;
+            power *= 10;
+        }
+        table[i] = if power < 1 << (i + 1) {
+            ((digits + 1) << 32) - power
+        } else {
+            digits << 32
+        };
+        i += 1;
+    }
+    table
+};
 
 /// The eight digits of `value`, which has no more, one in each byte, the first in the lowest.
 #[inline(always)]
 fn eight_digits(value: u64) -> u64 {
+    debug_assert!(value < 100_000_000);
     // Splits the value into two numbers of four digits, those into four of two, and those into
     // eight digits. The numbers are side by side in one word, so that one multiplication divides
     // them all: `n * 10_486 >> 20` is `n / 100` for four digits, and `n * 103 >> 10` is `n / 10`
-    // for two.
+    // for two. 10_486 is 2^20 / 100 rounded up, and 103 is 2^10 / 10 rounded up.
+    //
+    // A product stays in the field of its number: 9_999 * 10_486 is less than 2^27, and
+    // 99 * 103 less than 2^14. The shift brings low bits of the next field into each field, so
+    // the mask keeps the quotient alone: seven bits for at most 99, then four for at most 9.
     let first = value / 10_000;
     let fours = first | (value - first * 10_000) << 32;
     let first = (fours * 10_486 >> 20) & 0x7f_0000_007f;
@@ -546,14 +570,6 @@ fn short_unescaped_ascii(bytes: &[u8]) -> Option<([u8; SHORT_ASCII_BYTES / 2], u
         text[i] = lo;
     }
     (rejected == 0).then_some((text, len))
-}
-
-/// Fill `out` with the zero-padded decimal digits of `value` (lowest digit last).
-fn pack_digits(out: &mut [u8], mut value: u32) {
-    for b in out.iter_mut().rev() {
-        *b = b'0' + (value % 10) as u8;
-        value /= 10;
-    }
 }
 
 fn to_hex_digit(value: u8) -> u8 {
@@ -688,6 +704,46 @@ mod tests {
             }
         }
         check(u64::MAX);
+        // `write_uint` writes a single digit itself.
+        for digit in 1..10 {
+            let mut out = Vec::new();
+            write_digits(&mut out, digit);
+            assert_eq!(String::from_utf8(out).unwrap(), digit.to_string());
+        }
+    }
+
+    #[test]
+    fn a_date_and_time_has_each_field_in_its_place() {
+        let fields = |year, month, day, hour, minute, second, ticks| DateTimeFields {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            ticks,
+        };
+        for (fields, text) in [
+            (DateTimeFields::default(), "0000-00-00T00:00:00.0000000Z"),
+            (
+                fields(1601, 1, 2, 3, 4, 5, 6),
+                "1601-01-02T03:04:05.0000006Z",
+            ),
+            (
+                fields(2024, 10, 20, 10, 20, 30, 1_234_567),
+                "2024-10-20T10:20:30.1234567Z",
+            ),
+            (
+                fields(9999, 12, 31, 23, 59, 59, 9_999_999),
+                "9999-12-31T23:59:59.9999999Z",
+            ),
+        ] {
+            let mut out = Vec::new();
+            ValueRenderer::new()
+                .write_datetime(&mut out, fields)
+                .unwrap();
+            assert_eq!(String::from_utf8(out).unwrap(), text);
+        }
     }
 
     #[test]
