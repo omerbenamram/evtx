@@ -14,6 +14,11 @@ and this project adheres to
   brings its ELF, Mach-O and archive code, and `evtx_dump` writes its log lines
   itself, without `simplelog`. Log lines from `-v` are the same. The lines that
   `-vv` adds name the thread as `ThreadId(1)`, where they had `(1)`.
+- `evtx_dump -t N` dumps a log on at most N threads, and on no more than there are cores. N
+  used to limit only the chunks queued for a pool with a thread for each core, to 2N, so
+  `-t 2` could keep four cores busy. The default is still a thread for each core. The dump
+  no longer uses that pool, so `RAYON_NUM_THREADS` does not affect it. `evtx_dump rebuild
+  -t N` and the record iterators of `EvtxParser` work as before.
 
 ### Performance
 
@@ -24,16 +29,8 @@ and this project adheres to
 - `evtx_dump` dumps a log faster on several threads. Each thread now reads a chunk, renders
   it and writes it when its turn comes, where one thread used to write what the others had
   rendered. On four cores, with the output to `/dev/null`, `security_big_sample.evtx` takes
-  25% less time as XML and 27% less as JSON, `Application.evtx` 15% less, and a `--carve`
-  of the first 12% less. Into a pipe the time is the same, and the CPU time a little lower.
-
-### Changed
-
-- `evtx_dump -t N` dumps a log on at most N threads, and on no more than there are cores. N
-  used to limit only the chunks queued for a pool with a thread for each core, to 2N, so
-  `-t 2` could keep four cores busy. The default is still a thread for each core. The dump
-  no longer uses that pool, so `RAYON_NUM_THREADS` does not affect it. `evtx_dump rebuild
-  -t N` and the record iterators of `EvtxParser` work as before.
+  26% less time as XML and 34% less as JSONL, and `Application.evtx` 15% less. Into a file
+  the JSONL takes 13% less, and into a pipe 4% to 12% less.
 
 ### Fixed
 
