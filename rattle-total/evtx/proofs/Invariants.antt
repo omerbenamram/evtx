@@ -185,3 +185,17 @@ json-put_run-size tree id first more depth slot words room = id * 5 + 1
 
 abbrev pub json-put_items-size {𝓁} : given.json-put_items-size-type {𝓁}
 json-put_items-size tree id first more depth items words room = id * 5
+
+-- ---- Chunks
+
+abbrev pub chunk-find_record {𝓁} : given.chunk-find_record-given {𝓁, _}
+chunk-find_record = record {
+  loop-at = λ now. now.args.from ≤ now.at;
+  loop-at-measure = λ now. now.end - now.at;
+}
+
+abbrev pub chunk-write {𝓁} : given.chunk-write-given {𝓁, _}
+chunk-write = record {
+  loop-at = λ now. Unit {0};
+  loop-at-measure = λ now. now.live_end - now.at;
+}

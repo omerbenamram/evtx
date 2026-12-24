@@ -11,19 +11,16 @@ pub const MAX_OUTPUT: usize = 16 << 20;
 pub struct Room {
     /// Nodes that are looked at more than once. The others were counted when they were built.
     pub budget: Budget,
-    /// The most bytes that the output may have.
-    limit: usize,
 }
 
 impl Room {
-    /// Room for a record after what `out` has.
-    pub fn new(budget: Budget, out: &String) -> Room {
-        Room { budget, limit: out.len().saturating_add(MAX_OUTPUT) }
+    pub fn new(budget: Budget) -> Room {
+        Room { budget }
     }
 
     /// Fails if the output has become longer than it may, now that it is `len` bytes.
     pub fn check(&self, len: usize) -> Res<()> {
-        if len > self.limit {
+        if len > MAX_OUTPUT {
             return model("the record is too long");
         }
         Ok(())

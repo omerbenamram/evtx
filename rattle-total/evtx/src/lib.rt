@@ -6,6 +6,7 @@
 
 pub mod build;
 pub mod bytes;
+pub mod chunk;
 pub mod fill;
 pub mod float;
 pub mod json;

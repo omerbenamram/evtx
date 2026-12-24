@@ -1,0 +1,243 @@
+//! A chunk's header, and its records.
+
+use crate::build::{Budget, Builder, MAX_NODES};
+use crate::bytes::{Error, Res, fail, u32_at, u64_at};
+use crate::json::{self, Words};
+use crate::room::{MAX_OUTPUT, Room};
+use crate::text;
+use crate::tree::Tree;
+use crate::xml;
+
+/// The size of a chunk, and of its header.
+pub const CHUNK: usize = 0x10000;
+pub const CHUNK_HEADER: usize = 512;
+const RECORD_HEADER: usize = 24;
+/// A record's header, and the copy of its size at its end.
+const SMALLEST_RECORD: usize = RECORD_HEADER + 4;
+
+/// What the records of one chunk may be written as, and be built from, in all.
+const MAX_CHUNK_OUTPUT: usize = 4 * MAX_OUTPUT;
+const MAX_CHUNK_NODES: usize = 4 * MAX_NODES;
+
+/// How the records are written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    /// Indented, each after a line with its number.
+    Xml,
+    /// One to a line.
+    Jsonl,
+}
+
+/// A chunk's header.
+#[derive(Clone, Copy)]
+pub struct Header {
+    pub first_id: u64,
+    last_id: u64,
+    last_record: u32,
+    free_space: u32,
+}
+
+impl Header {
+    pub fn read(chunk: &[u8]) -> Res<Header> {
+        if chunk.len() < CHUNK_HEADER {
+            return fail("a chunk that ends in its header", chunk.len());
+        }
+        if !chunk.starts_with(b"ElfChnk\0") {
+            return fail("no chunk header", 0);
+        }
+        Ok(Header {
+            first_id: u64_at(chunk, 24).unwrap_or(0),
+            last_id: u64_at(chunk, 32).unwrap_or(0),
+            last_record: u32_at(chunk, 44).unwrap_or(0),
+            free_space: u32_at(chunk, 48).unwrap_or(0),
+        })
+    }
+
+    pub fn has_ids(&self) -> bool {
+        self.first_id <= self.last_id
+    }
+}
+
+/// A record's place in its chunk.
+#[derive(Clone, Copy)]
+struct Record {
+    id: u64,
+    /// Where its tokens are.
+    start: usize,
+    len: usize,
+    end: usize,
+}
+
+/// Whether the time is one that the Rust parser's time type can hold.
+fn is_time(filetime: u64) -> bool {
+    filetime / 10_000_000 <= 253_402_207_200 + 11_644_473_600
+}
+
+/// A record's header: its size and its number.
+fn record_header(data: &[u8], at: usize) -> Res<(usize, u64)>
+    ensures { (it : _) → result ≡ Ok it → at + 24 ≤ length data.now × it.0 < 2 ^ 32 }
+{
+    if at > data.len() || data.len() - at < RECORD_HEADER {
+        return fail("a truncated record", at);
+    }
+    if !data[at..].starts_with(b"**\0\0") {
+        return fail("no record header", at);
+    }
+    if !is_time(u64_at(data, at + 16).unwrap_or(0)) {
+        return fail("a record with an impossible time", at);
+    }
+    let size = u32_at(data, at + 4).unwrap_or(0) as usize;
+    Ok((size, u64_at(data, at + 8).unwrap_or(0)))
+}
+
+fn record_at(data: &[u8], at: usize) -> Res<Record>
+    ensures { (it : _) → result ≡ Ok it → at < it.end × it.end ≤ length data.now }
+{
+    let (size, id) = record_header(data, at)?;
+    if size < SMALLEST_RECORD {
+        return fail("a record shorter than its header", at);
+    }
+    let start = at + RECORD_HEADER;
+    let len = size - SMALLEST_RECORD;
+    if data.len() - at < size {
+        return fail("a record that ends after its chunk", at);
+    }
+    Ok(Record { id, start, len, end: at + size })
+}
+
+/// Whether a whole record that belongs to the chunk is at `at`.
+fn is_record(data: &[u8], header: &Header, live_end: usize, at: usize) -> bool {
+    let (size, id) = match record_header(data, at) {
+        Ok(it) => it,
+        Err(error) => {
+            error.expected();
+            return false;
+        }
+    };
+    size >= SMALLEST_RECORD
+        && at + size <= live_end
+        && u32_at(data, at + size - 4) == Some(size as u32)
+        && (!header.has_ids() || id >= header.first_id && id <= header.last_id)
+}
+
+/// The next whole record from `from` on, after one that can't be read.
+fn find_record(data: &[u8], header: &Header, live_end: usize, from: usize) -> Option<usize>
+    requires { live_end ≤ length data.now }
+    ensures { (at : _) → result ≡ Some at → from ≤ at }
+{
+    let end = live_end.min(header.last_record as usize + 4).saturating_sub(3);
+    let mut at = from;
+    while at < end {
+        if data[at] == b'*' && is_record(data, header, live_end, at) {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Whether what can't be read at `at` is no record at all, but space that wasn't used.
+fn is_blank(data: &[u8], at: usize) -> bool
+    requires { at ≤ length data.now }
+{
+    let rest = &data[at..];
+    if rest.len() < RECORD_HEADER {
+        return data.len() == CHUNK || rest.iter().all(|byte| *byte == 0);
+    }
+    rest.starts_with(&[0; 4])
+}
+
+/// What writing the records of one chunk needs.
+#[derive(Drop)]
+struct Writer<'a> {
+    format: Format,
+    words: Words,
+    builder: Builder<'a>,
+    tree: Tree<'a>,
+    /// The record that is being written.
+    text: String,
+}
+
+impl Writer<'_> {
+    /// Writes the record whose tokens are the `len` bytes at `start` to `text`, and gives how many
+    /// nodes it took.
+    fn record(&mut self, start: usize, len: usize) -> Res<usize> {
+        self.text.clear();
+        let root = self.builder.record(&mut self.tree, start, len)?;
+        let left = Budget { nodes: self.builder.budget.nodes };
+        let mut room = Room::new(left);
+        match self.format {
+            Format::Xml => xml::write(&self.tree, root, &mut self.text, &mut room)?,
+            Format::Jsonl => {
+                json::write(&self.tree, root, &mut self.text, &self.words, &mut room)?;
+            }
+        }
+        Ok(MAX_NODES.saturating_sub(room.budget.nodes))
+    }
+}
+
+/// Writes the records of the chunk `data` to `out`, after what is there. The errors of those that
+/// can't be read go to `errors`, and nothing else can be done with them: an `Error` that is lost
+/// is a compile error.
+pub fn write(data: &[u8], header: &Header, format: Format, out: &mut String, errors: &mut Vec<Error>) {
+    let mut writer = Writer {
+        format,
+        words: Words::new(),
+        builder: Builder::new(data),
+        tree: Tree::new(),
+        text: String::new(),
+    };
+    let live_end = data.len().min(header.free_space as usize);
+    let mut nodes = MAX_CHUNK_NODES;
+    let mut written = 0usize;
+    let mut at = CHUNK_HEADER;
+    while at < live_end {
+        let record = match record_at(data, at) {
+            Ok(record) => record,
+            Err(error) => {
+                let next = find_record(data, header, live_end, at + 1);
+                if next.is_some() || !is_blank(data, at) {
+                    errors.push(error);
+                } else {
+                    error.expected();
+                }
+                match next {
+                    Some(next) => at = next,
+                    None => return,
+                }
+                continue;
+            }
+        };
+        // Few chunks come near these. One that does is made to keep the parser busy.
+        let result = if written > MAX_CHUNK_OUTPUT - MAX_OUTPUT || nodes < MAX_NODES {
+            fail("a record of a chunk that is too long", at)
+        } else {
+            writer.record(record.start, record.len)
+        };
+        match result {
+            Ok(spent) => {
+                nodes = nodes.saturating_sub(spent);
+                written = written.saturating_add(writer.text.len());
+                if format == Format::Xml {
+                    out.push_str("Record ");
+                    text::decimal(out, record.id);
+                    out.push('\n');
+                }
+                out.push_str(&writer.text);
+                out.push('\n');
+            }
+            Err(error) => errors.push(error),
+        }
+        if header.has_ids() && record.id == header.last_id {
+            return;
+        }
+        at = record.end;
+    }
+    // A chunk that was cut off may end in a record.
+    if data.len() < CHUNK && at < header.free_space as usize {
+        match record_header(data, at) {
+            Ok(_) => {}
+            Err(error) => errors.push(error),
+        }
+    }
+}

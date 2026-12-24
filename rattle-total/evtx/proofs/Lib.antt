@@ -25,6 +25,7 @@ pub ruleset fill-default_tactic = tree-default_tactic
 pub ruleset room-default_tactic = tree-default_tactic
 pub ruleset xml-default_tactic = tree-default_tactic
 pub ruleset json-default_tactic = tree-default_tactic
+pub ruleset chunk-default_tactic = tree-default_tactic
 pub ruleset keys-default_tactic = (text-default_tactic, has_inserted, has_itself)
 
 
