@@ -1187,6 +1187,34 @@ impl EvtxParser<Cursor<Vec<u8>>> {
     }
 }
 
+/// The chunk that holds the oldest records of the log in `data`, which has `chunk_count` whole
+/// chunks. Windows starts reading a log there: it is the chunk whose header names the lowest
+/// record ID. A full log writes each new chunk over its oldest one, so once it has wrapped around,
+/// its oldest chunk can be anywhere in the file. The file header names that chunk too, but a log
+/// that wasn't closed cleanly can be ahead of its header: the LiveId sample's header names the
+/// chunk after its oldest.
+pub(crate) fn oldest_chunk(data: &mut (impl Read + Seek), chunk_count: u64) -> u64 {
+    let mut oldest = (u64::MAX, 0);
+    let mut header = [0; EVTX_CHUNK_HEADER_SIZE];
+    // One more than the whole chunks, for a last chunk that the end of the file cuts off.
+    for chunk_number in 0..=chunk_count {
+        let Some(offset) = chunk_offset(chunk_number) else {
+            break;
+        };
+        if data.seek(SeekFrom::Start(offset)).is_err() || data.read_exact(&mut header).is_err() {
+            break;
+        }
+        // A header whose range is reversed says nothing about where its records belong.
+        if let Ok(chunk) = EvtxChunkHeader::from_bytes(&header)
+            && let Some(ids) = chunk.record_id_range()
+            && *ids.start() < oldest.0
+        {
+            oldest = (*ids.start(), chunk_number);
+        }
+    }
+    oldest.1
+}
+
 impl<T: ReadSeek> EvtxParser<T> {
     /// Loads an evtx file from any seekable reader, such as a `File` or a `Cursor`. Fails if it
     /// doesn't start with an EVTX file header.
@@ -1274,33 +1302,9 @@ impl<T: ReadSeek> EvtxParser<T> {
         }
     }
 
-    /// The chunk that holds the oldest records, where Windows starts reading a log: the one
-    /// whose header names the lowest record ID. A full log writes each new chunk over its oldest
-    /// one, so once it has wrapped around, its oldest chunk can be anywhere in the file. The file
-    /// header names that chunk too, but a log that wasn't closed cleanly can be ahead of its
-    /// header: the LiveId sample's header names the chunk after its oldest.
+    /// The chunk that holds the oldest records: see [`oldest_chunk`].
     pub(crate) fn oldest_chunk(&mut self) -> u64 {
-        let mut oldest = (u64::MAX, 0);
-        let mut header = [0; EVTX_CHUNK_HEADER_SIZE];
-        // One more than the whole chunks, for a last chunk that the end of the file cuts off.
-        for chunk_number in 0..=self.calculated_chunk_count {
-            let Some(offset) = chunk_offset(chunk_number) else {
-                break;
-            };
-            if self.data.seek(SeekFrom::Start(offset)).is_err()
-                || self.data.read_exact(&mut header).is_err()
-            {
-                break;
-            }
-            // A header whose range is reversed says nothing about where its records belong.
-            if let Ok(chunk) = EvtxChunkHeader::from_bytes(&header)
-                && let Some(ids) = chunk.record_id_range()
-                && *ids.start() < oldest.0
-            {
-                oldest = (*ids.start(), chunk_number);
-            }
-        }
-        oldest.1
+        oldest_chunk(&mut self.data, self.calculated_chunk_count)
     }
 
     /// Return an iterator over all the chunks, in record order: from the chunk that holds the

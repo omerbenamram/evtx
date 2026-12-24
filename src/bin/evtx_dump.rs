@@ -220,14 +220,7 @@ impl EvtxDump {
             }
             self.open_output()?;
             let (settings, render) = (self.parser_settings.clone(), self.render);
-            carved
-                .try_for_each_rendered_chunk(settings, render, |chunk| self.dump_chunk(chunk))
-                .with_context(|| {
-                    format!(
-                        "Failed to read the chunks carved from {}",
-                        self.input.display()
-                    )
-                })??;
+            carved.try_for_each_rendered_chunk(settings, render, |chunk| self.dump_chunk(chunk))?;
             self.flush_output()?;
             // describe_carve already reported records that were too large.
             let losses = carved.lone_record_losses();

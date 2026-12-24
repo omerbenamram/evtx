@@ -55,12 +55,10 @@ fn carved_reader_makes_progress_inside_rayon() {
             record_numbers: false,
         };
         let mut records = 0;
-        let Ok(()) = carved
-            .try_for_each_rendered_chunk(settings, options, |chunk| {
-                records += chunk.records().count();
-                Ok::<_, Infallible>(())
-            })
-            .unwrap();
+        let Ok(()) = carved.try_for_each_rendered_chunk(settings, options, |chunk| {
+            records += chunk.records().count();
+            Ok::<_, Infallible>(())
+        });
         records
     });
 }

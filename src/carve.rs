@@ -675,23 +675,19 @@ impl<R: Read + Seek> CarvedEvtx<R> {
     /// does for a file. A lone record that was left out of its chunk yields no error: it is
     /// counted in [`lone_record_losses`](Self::lone_record_losses). `evtx_dump --carve` prints
     /// this; it is not part of the supported API.
-    ///
-    /// The outer error is one reading the virtual file, before the first chunk. The inner one is
-    /// the error that `f` returned.
     #[doc(hidden)]
     pub fn try_for_each_rendered_chunk<E: Send>(
         &mut self,
         settings: crate::ParserSettings,
         options: crate::RenderOptions,
         f: impl FnMut(&mut crate::RenderedChunk) -> Result<(), E> + Send,
-    ) -> crate::err::Result<Result<(), E>>
+    ) -> Result<(), E>
     where
         R: Send,
     {
-        self.seek(SeekFrom::Start(0))?;
-        let oldest = crate::EvtxParser::from_read_seek(&mut *self)?.oldest_chunk() as usize;
         let validate = settings.validate_checksums;
         let count = self.chunk_count();
+        let oldest = crate::evtx_parser::oldest_chunk(&mut *self, count as u64) as usize;
         let mut order = (oldest..count).chain(0..oldest);
         let chunks = |buffer: &mut Vec<u8>| {
             loop {
@@ -708,7 +704,7 @@ impl<R: Read + Seek> CarvedEvtx<R> {
                 }
             }
         };
-        Ok(crate::evtx_parser::try_for_each_rendered(
+        crate::evtx_parser::try_for_each_rendered(
             Arc::new(settings),
             chunks,
             options,
@@ -718,7 +714,7 @@ impl<R: Read + Seek> CarvedEvtx<R> {
                 });
             },
             f,
-        ))
+        )
     }
 
     /// Compressed chunk `index`, of which the bytes up to `end` are read: decoded from the

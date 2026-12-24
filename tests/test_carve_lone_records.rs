@@ -864,19 +864,17 @@ fn printing_a_carve_counts_a_lone_record_left_out_once() {
             record_numbers: false,
         };
         let (mut ids, mut errors) = (Vec::new(), 0);
-        let Ok(()) = carved
-            .try_for_each_rendered_chunk(settings, options, |chunk| {
-                for item in &chunk.items {
-                    match item {
-                        evtx::RenderedChunkItem::Record {
-                            event_record_id, ..
-                        } => ids.push(*event_record_id),
-                        evtx::RenderedChunkItem::Failed(_) => errors += 1,
-                    }
+        let Ok(()) = carved.try_for_each_rendered_chunk(settings, options, |chunk| {
+            for item in &chunk.items {
+                match item {
+                    evtx::RenderedChunkItem::Record {
+                        event_record_id, ..
+                    } => ids.push(*event_record_id),
+                    evtx::RenderedChunkItem::Failed(_) => errors += 1,
                 }
-                Ok::<_, std::convert::Infallible>(())
-            })
-            .unwrap();
+            }
+            Ok::<_, std::convert::Infallible>(())
+        });
         let expected: Vec<u64> = (1..=10).filter(|&id| id != 4).collect();
         assert_eq!(ids, expected, "validate {validate}");
         assert_eq!(errors, 0);
