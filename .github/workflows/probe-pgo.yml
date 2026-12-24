@@ -1,0 +1,72 @@
+# Temporary: builds evtx_dump with a profile as the release does, from four trees, on macOS, and
+# times them against each other. No pull request opens for this branch.
+name: probe-pgo
+on:
+  push:
+    branches: [claude/probe-macos-allocator]
+permissions:
+  contents: read
+jobs:
+  pgo:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.92.0
+          components: llvm-tools
+      - name: Prepare
+        run: |
+          mkdir bin
+          cat > one.sh <<'SH'
+          # one.sh <name> <commit> [sed expression for build_pgo.sh]
+          set -e -o pipefail
+          T=$(rustc -vV | sed -n 's/host: //p')
+          git worktree add "../$1" "$2"
+          cd "../$1"
+          if [ -n "$3" ]; then sed -i.bak "$3" build_pgo.sh; diff build_pgo.sh.bak build_pgo.sh || true; fi
+          SECONDS=0
+          ./build_pgo.sh > "../$1.log" 2>&1 || { tail -40 "../$1.log"; exit 1; }
+          echo "$1: built in $SECONDS s"
+          grep -E "^(Functions that|The profile does)" "../$1.log" || true
+          echo "$1: no profile data: $(grep -c 'no profile data available for function' "../$1.log" || true)"
+          echo "$1: control flow change: $(grep -c 'function control flow change detected' "../$1.log" || true)"
+          cp "target/$T/release/evtx_dump" "$GITHUB_WORKSPACE/bin/$1"
+          SH
+      # master: the first build without fast-alloc and the second with it. The sed only asks LLVM
+      # for the warnings, so that the functions without a match can be counted.
+      - name: old (the script of master, jemalloc)
+        run: bash one.sh old 84a0a25 's|-Cprofile-use=/tmp/pgo-data/merged.profdata|-Cprofile-use=/tmp/pgo-data/merged.profdata -Cllvm-args=-pgo-warn-missing-function|'
+      - name: new (same features in both builds, jemalloc)
+        run: bash one.sh new 5523f31
+      - name: sys (same features, system allocator)
+        run: bash one.sh sys 1a564e4
+      - name: Names without profile data in sys
+        run: |
+          grep 'no profile data available for function' ../sys.log | sed -E 's/.*for function ([^ ]+) Hash.*/\1/' | sort | head -200
+      # The same as sys, but the instrumented build keeps the functions that nothing calls.
+      - name: ldc (sys, with link-dead-code in the instrumented build)
+        continue-on-error: true
+        run: |
+          bash one.sh ldc 1a564e4 's|build "-Cprofile-generate=/tmp/pgo-data"|build "-Cprofile-generate=/tmp/pgo-data -Clink-dead-code"|'
+          grep 'no profile data available for function' ../ldc.log | sed -E 's/.*for function ([^ ]+) Hash.*/\1/' | sort | head -60
+          grep 'function control flow change detected' ../ldc.log | head -20
+      - name: Compare
+        run: |
+          sysctl -n hw.ncpu machdep.cpu.brand_string
+          BINS=""
+          for b in old new sys ldc; do
+            if [ -x "bin/$b" ]; then BINS="$BINS${BINS:+,}bin/$b"; fi
+          done
+          echo "$BINS"
+          python3 probe/cmp.py "$BINS" 40
+          python3 probe/cmp.py "$BINS" 40
