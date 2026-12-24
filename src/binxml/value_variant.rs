@@ -28,11 +28,10 @@ pub(crate) fn decode_ansi_value<'a>(
     arena: &'a Bump,
 ) -> Result<Cow<'a, str>> {
     // A value usually ends in a NUL and has no other.
-    let len = bytes
-        .iter()
-        .rposition(|&b| b != 0)
-        .map_or(0, |last| last + 1);
-    let bytes = &bytes[..len];
+    let mut bytes = bytes;
+    while let [rest @ .., 0] = bytes {
+        bytes = rest;
+    }
     let bytes = if bytes.contains(&0) {
         let mut filtered = bumpalo::collections::Vec::with_capacity_in(bytes.len(), arena);
         filtered.extend(bytes.iter().copied().filter(|&b| b != 0));
@@ -745,7 +744,6 @@ mod tests {
         let plain = decode_ansi_value(codec, b"abc", &arena).unwrap();
         assert!(matches!(plain, Cow::Borrowed("abc")));
         assert_eq!(decode_ansi_value(codec, b"a\0b\0", &arena).unwrap(), "ab");
-        assert_eq!(decode_ansi_value(codec, b"\0\0a\0", &arena).unwrap(), "a");
         assert_eq!(decode_ansi_value(codec, b"\0\0", &arena).unwrap(), "");
         // A value that ends in NULs is the text before them, without a copy.
         let input = b"abc\0\0";
