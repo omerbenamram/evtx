@@ -99,12 +99,13 @@ Other commands: `cargo bench` runs the benchmarks. The default features are `mul
 
 ### Code rules
 
-- The input is evidence, and it is often damaged or crafted. No file may make the parser panic, hang, overflow the stack or allocate without bound. Each fix of that kind adds a crafted-input test (see `tests/test_crafted_records.rs`).
+- The input is evidence, and it is often damaged or crafted. No file may make the parser panic, hang, overflow the stack or allocate without bound. Each fix of that kind adds a crafted-input test (see `tests/suite/test_crafted_records.rs`).
 - The library has `#![forbid(unsafe_code)]`. Keep it.
 - Errors use `thiserror` and say where in the file the problem is.
-- The XML and JSON output is an API: users' pipelines compare it, and so do the `insta` snapshots in `tests/snapshots`. Review a changed snapshot with `cargo insta review`, accept only the changes that you intended, and list them in `CHANGELOG.md`.
+- The XML and JSON output is an API: users' pipelines compare it, and so do the `insta` snapshots in `tests/suite/snapshots`. Review a changed snapshot with `cargo insta review`, accept only the changes that you intended, and list them in `CHANGELOG.md`.
 - Timestamps use `jiff`. Do not add `chrono`: Omer prefers `jiff`, and `chrono` is out of the dependency tree since #364.
 - Speed is a feature. When you change the parse or render path, compare before and after on `samples/security_big_sample.evtx` with a release build with `--features fast-alloc`. Use `hyperfine` for time, or `valgrind --tool=cachegrind` for instruction counts; `scripts/perf_pass.sh <tag> pre` before the change and `scripts/perf_pass.sh <tag> post --cachegrind` after it do both. Omer's bar so far is that a fix costs at most about 0.5% there. A change on the path that builds or walks the record tree must also be measured with `--separate-json-attributes`, and on a CAPI2 sample (`samples/*CAPI2*`): the default run of the big sample renders from compiled templates and uses little of that path, which hid the cost of #374 until after the merge.
+- A new test file goes in `tests/suite/`, with a `mod` line in its `main.rs`, so that it adds no program to link: Cargo links all of `evtx` into each file directly under `tests/`. The exception is a test that needs a process of its own, as the files directly under `tests/` do: each says why at its top.
 - Public API items have doc comments, with an example where one helps.
 - Order imports as the standard library, then external crates, then this crate's modules. `lib.rs` exports the public API.
 - A pull request that changes behaviour adds an entry under `## [Unreleased]` in `CHANGELOG.md`, and puts a breaking change under `### Breaking changes`. Open pull requests therefore conflict in that file: merge `master` and keep both entries.

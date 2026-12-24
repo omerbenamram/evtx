@@ -52,7 +52,7 @@ A selection of the artifact's `samples/` folder from run
 [40960741052](https://github.com/omerbenamram/evtx/actions/runs/40960741052), on the same Windows
 version: for each log in `samples/` that Windows reads, the first record of each event (provider,
 event ID and version), and of each difference from evtx that
-[`test_windows_samples.rs`](../../tests/test_windows_samples.rs) allows. That is 645 records of 27
+[`test_windows_samples.rs`](../../tests/suite/test_windows_samples.rs) allows. That is 645 records of 27
 logs. Windows can't read 8 of the samples at all (`query_error`), and
 `Microsoft-Windows-WorkFolders%4WHC.evtx` has no live records, so they have none here.
 
@@ -60,8 +60,8 @@ Each line has the log's path under `samples/` (`sample`), and `record_id` and `x
 `types.evtx.jsonl`. To make a new one, run the workflow, then the test on its artifact's
 `samples/` folder, which compares every record Windows rendered and writes the selection. It
 leaves out `types.evtx`, which holds values evtx renders differently on purpose, such as floats
-and ANSI text; [`test_windows_types.rs`](../../tests/test_windows_types.rs) checks it.
+and ANSI text; [`test_windows_types.rs`](../../tests/suite/test_windows_types.rs) checks it.
 
 ```
-EVTX_WINDOWS_XML=<artifact>/samples EVTX_WINDOWS_XML_SAVE=1 cargo test --test test_windows_samples
+EVTX_WINDOWS_XML=<artifact>/samples EVTX_WINDOWS_XML_SAVE=1 cargo test --test suite test_windows_samples
 ```

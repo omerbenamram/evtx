@@ -1,3 +1,7 @@
+//! These tests have a program of their own. `a_reader_moved_onto_a_worker_finishes_in_order` waits,
+//! with a time limit, for chunks that it queued on the global pool, and no other test should fill
+//! that pool meanwhile.
+
 #![cfg(feature = "multithreading")]
 
 use std::convert::Infallible;
