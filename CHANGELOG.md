@@ -104,6 +104,10 @@ and this project adheres to
   the released binaries for Windows, Linux ARM64 and musl. The released binaries for Linux
   x86-64 and macOS are built with a profile: the one for Linux takes the same time as before,
   and the ones for macOS were not measured.
+- An ANSI string that ends in a NUL is read without a copy. Each of the 501 ANSI strings in the
+  sample logs ends in one, and the copy went byte by byte. The LiveId log of the samples, which
+  is mostly such strings, runs 35% fewer instructions as XML and 58% fewer as JSONL. Logs
+  without them are as fast as before, and the output is the same.
 
 ### Fixed
 

@@ -21,12 +21,18 @@ fn decode_ansi_strict<'a>(ansi_codec: AnsiCodec, bytes: &'a [u8]) -> Result<Cow<
 }
 
 /// [`decode_ansi_strict`] with embedded NULs dropped (historical behavior).
-/// Copies into `arena` only when there is a NUL to drop.
+/// Copies into `arena` only when there is a NUL to drop before the end of the text.
 pub(crate) fn decode_ansi_value<'a>(
     ansi_codec: AnsiCodec,
     bytes: &'a [u8],
     arena: &'a Bump,
 ) -> Result<Cow<'a, str>> {
+    // A value usually ends in a NUL and has no other.
+    let len = bytes
+        .iter()
+        .rposition(|&b| b != 0)
+        .map_or(0, |last| last + 1);
+    let bytes = &bytes[..len];
     let bytes = if bytes.contains(&0) {
         let mut filtered = bumpalo::collections::Vec::with_capacity_in(bytes.len(), arena);
         filtered.extend(bytes.iter().copied().filter(|&b| b != 0));
@@ -739,6 +745,13 @@ mod tests {
         let plain = decode_ansi_value(codec, b"abc", &arena).unwrap();
         assert!(matches!(plain, Cow::Borrowed("abc")));
         assert_eq!(decode_ansi_value(codec, b"a\0b\0", &arena).unwrap(), "ab");
+        assert_eq!(decode_ansi_value(codec, b"\0\0a\0", &arena).unwrap(), "a");
+        assert_eq!(decode_ansi_value(codec, b"\0\0", &arena).unwrap(), "");
+        // A value that ends in NULs is the text before them, without a copy.
+        let input = b"abc\0\0";
+        let ended = decode_ansi_value(codec, input, &arena).unwrap();
+        assert_eq!(ended, "abc");
+        assert_eq!(ended.as_ptr(), input.as_ptr());
     }
 
     /// WHATWG windows-1252 mappings for bytes 0x80..=0x9F.
