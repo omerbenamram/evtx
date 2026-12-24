@@ -167,6 +167,11 @@ impl ValueRenderer {
     ///
     /// `bytes` is exactly the descriptor-sized value window. `decoded_ansi` is
     /// the pre-decoded ANSI payload for `value_ty::ANSI_STRING` (pre-flight).
+    ///
+    /// Always inlined, because `exec` and `Plan::replay` call it for every value. Left to the
+    /// compiler, a profile-guided build keeps this function out of `exec`, and a dump then runs
+    /// 6% more instructions.
+    #[inline(always)]
     pub(crate) fn write_raw_value_text(
         &mut self,
         writer: &mut Vec<u8>,
