@@ -1588,3 +1588,35 @@ fn records_that_repeat_sids_and_trailing_values_render_as_decoded() {
         assert!(xml[i].contains(expected), "{i}: {}", xml[i]);
     }
 }
+
+/// A nested template's root is numbered when a member before it has its name, whether that
+/// is the first of them or the last, and not otherwise.
+#[test]
+fn a_nested_root_with_the_name_of_a_member_is_numbered() {
+    for (name, key) in [("A", "A_1"), ("B", "B_1"), ("C", "C")] {
+        let nested = |values: &mut BinXml| {
+            values
+                .fragment_header()
+                .template_instance(|root| el(root, true, name, "nested"), vec![])
+                .eof();
+        };
+        let evtx = synthetic_evtx(|record| {
+            record
+                .fragment_header()
+                .template_instance(
+                    |root| {
+                        root.open("Event", true).close_start();
+                        el(root, true, "A", "a");
+                        el(root, true, "B", "b");
+                        root.substitution(0, 0x21).end_element();
+                    },
+                    vec![value(0x21, nested)],
+                )
+                .eof();
+        });
+        let [_, json, _, chunk_json] = render_everywhere(&evtx).map(Result::unwrap);
+        let expected = format!(r#"{{"Event":{{"A":"a","B":"b","{key}":"nested"}}}}"#);
+        assert_eq!(chunk_json.trim_end(), expected);
+        assert_eq!(json.trim_end(), expected);
+    }
+}

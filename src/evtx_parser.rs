@@ -689,7 +689,7 @@ fn render_chunk<P: StoredProgram>(
     data.reserve(2 * EVTX_CHUNK_SIZE);
     let mut ir_cache =
         IrTemplateCache::with_capacity(chunk_ref.estimated_template_buckets(), &chunk_ref.arena);
-    let mut progs = ProgramCache::<P>::default();
+    let mut progs = ProgramCache::<P>::with_capacity(chunk_ref.estimated_template_buckets());
     let mut renderer = CompiledRenderer::default();
     let mut values = ValueRenderer::new();
     let budget = ChunkBudget::default();

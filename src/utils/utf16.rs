@@ -79,30 +79,35 @@ impl<'a> Utf16LeSlice<'a> {
 
     /// Decode the UTF-16LE slice into a UTF-8 string.
     pub fn to_string(&self) -> Result<String, Utf16LeDecodeError> {
-        // Most names are ASCII: when every code unit is below 0x80, each low byte is the
-        // character. A NUL is kept, as the decoder below keeps it.
+        let mut out = String::with_capacity(self.as_bytes().len() / 2);
+        self.push_to(&mut out)?;
+        Ok(out)
+    }
+
+    /// Decode the UTF-16LE slice onto the end of `out`, which an error leaves as it was.
+    pub(crate) fn push_to(&self, out: &mut String) -> Result<(), Utf16LeDecodeError> {
+        // Most names are ASCII. A NUL is kept, as the decoder below keeps it.
         let (units, tail) = self.as_bytes().as_chunks::<2>();
         if tail.is_empty()
-            && let Some(text) = ascii_string(units)
+            && let Some(text) = ascii_units(units)
         {
-            return Ok(text);
+            out.extend(text.map(char::from));
+            return Ok(());
         }
-        let mut out = String::with_capacity(self.as_bytes().len() / 2);
-        decode_utf16le(self.as_bytes(), false, |ch| out.push(ch))?;
-        Ok(out)
+        let start = out.len();
+        decode_utf16le(self.as_bytes(), false, |ch| out.push(ch))
+            .inspect_err(|_| out.truncate(start))
     }
 }
 
-/// Keep NULs here. Each caller decides whether a NUL ends its string.
+/// The low bytes of `units` when every one is ASCII, each then a character. NULs are kept:
+/// each caller decides whether a NUL ends its string.
 #[inline]
-fn ascii_string(units: &[[u8; 2]]) -> Option<String> {
+fn ascii_units(units: &[[u8; 2]]) -> Option<impl Iterator<Item = u8>> {
     let bits = units
         .iter()
         .fold(0u16, |acc, unit| acc | u16::from_le_bytes(*unit));
-    if bits >= 0x80 {
-        return None;
-    }
-    String::from_utf8(units.iter().map(|&[low, _]| low).collect()).ok()
+    (bits < 0x80).then(|| units.iter().map(|&[low, _]| low))
 }
 
 /// The one UTF-16LE decoder: push each char of `bytes` (stopping at the first
@@ -166,7 +171,9 @@ pub(crate) fn decode_utf16le_lossy_z(bytes: &[u8]) -> String {
     if units.is_empty() {
         return String::new();
     }
-    if let Some(mut text) = ascii_string(units) {
+    if let Some(text) = ascii_units(units)
+        && let Ok(mut text) = String::from_utf8(text.collect())
+    {
         if let Some(nul) = text.find('\0') {
             text.truncate(nul);
         }
@@ -263,6 +270,14 @@ mod tests {
             Err(E::OddLength)
         );
         assert_eq!(Utf16LeSlice::new(&[0x41], 1).to_string(), Err(E::OddLength));
+
+        // Onto what is there, which an error part way through leaves as it was.
+        let mut out = "x".to_string();
+        let text = le(&[0x141, 0x41]);
+        assert_eq!(Utf16LeSlice::new(&text, 2).push_to(&mut out), Ok(()));
+        let text = le(&[0x141, 0xDC00]);
+        assert!(Utf16LeSlice::new(&text, 2).push_to(&mut out).is_err());
+        assert_eq!(out, "x\u{141}A");
     }
 
     #[test]

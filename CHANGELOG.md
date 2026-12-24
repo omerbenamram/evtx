@@ -30,6 +30,13 @@ and this project adheres to
 
 ### Performance
 
+- Compiling an event template calls the allocator about 5 times, where it took about 24, and
+  the names of a chunk's string table share one allocation. On one thread,
+  `evtx_dump -o xml Application.evtx`, a log of 632 templates, allocates 4,800 blocks where
+  it took 15,300, and runs 4% fewer instructions with glibc's allocator. With
+  `--separate-json-attributes` the same log runs 3% fewer. A log of few templates, such as
+  `security_big_sample.evtx`, takes as many instructions as before for XML and 1.7% fewer for
+  JSONL. The output is the same.
 - `evtx_dump` writes to a pipe faster on Linux. It now asks the system for a pipe of 256 KiB
   instead of 64 KiB, so that a whole rendered chunk fits and the program does not wait for
   the reader several times for each one. `evtx_dump -o jsonl security_big_sample.evtx | cat`

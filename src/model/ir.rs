@@ -10,8 +10,9 @@
 //!   is resolved during template instantiation (IR build), before rendering.
 //! - `Element::has_element_child` is maintained to optimize rendering decisions.
 
-use crate::binxml::name::{BinXmlName, is_xml_name};
+use crate::binxml::name::is_xml_name;
 use crate::binxml::value_variant::BinXmlValue;
+use crate::string_cache::CachedName;
 use crate::utils::Utf16LeSlice;
 use bumpalo::Bump;
 use bumpalo::collections::Vec as BumpVec;
@@ -40,10 +41,8 @@ impl<'a> Name<'a> {
 
     /// A name of a chunk's string table as a name, if it is an XML name: as `parse`, with the
     /// check made when the table was read.
-    pub(crate) fn from_table(name: &'a BinXmlName) -> Option<Self> {
-        name.is_xml_name().then_some(Name {
-            value: name.as_str(),
-        })
+    pub(crate) fn from_table(name: CachedName<'a>) -> Option<Self> {
+        name.is_xml_name.then_some(Name { value: name.value })
     }
 
     /// Returns the name as a UTF-8 string slice.

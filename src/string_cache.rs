@@ -5,7 +5,7 @@ use ahash::AHashMap;
 use log::{trace, warn};
 
 use crate::ChunkOffset;
-use crate::binxml::name::{BinXmlName, read_name_link};
+use crate::binxml::name::{is_xml_name, read_name_link};
 use crate::err::DeserializationResult;
 use crate::utils::ByteCursor;
 
@@ -48,7 +48,7 @@ impl<'chunk> LazyStringCache<'chunk> {
             .get_or_init(|| StringCache::read(self.data, self.offsets, false))
     }
 
-    pub(crate) fn get_cached_string(&self, offset: ChunkOffset) -> Option<&BinXmlName> {
+    pub(crate) fn get_cached_string(&self, offset: ChunkOffset) -> Option<CachedName<'_>> {
         self.cache().get_cached_string(offset)
     }
 }
@@ -59,8 +59,37 @@ impl fmt::Debug for LazyStringCache<'_> {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct StringCache(AHashMap<ChunkOffset, BinXmlName>);
+/// A name of a chunk's string table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CachedName<'t> {
+    pub(crate) value: &'t str,
+    /// Whether `value` is an XML name, which is what the renderers can write. It is checked
+    /// once, when the table is read: a chunk's records use each of its names many times over.
+    pub(crate) is_xml_name: bool,
+}
+
+/// Where a name is in the table's `text`.
+struct NameSpan {
+    start: usize,
+    len: u32,
+    is_xml_name: bool,
+}
+
+/// The names of a chunk's string table by their offsets, in one buffer for all of them.
+#[derive(Default)]
+pub(crate) struct StringCache {
+    text: String,
+    names: AHashMap<ChunkOffset, NameSpan>,
+}
+
+impl fmt::Debug for StringCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names = self.names.iter();
+        f.debug_map()
+            .entries(names.map(|(offset, span)| (offset, self.name(span).value)))
+            .finish()
+    }
+}
 
 impl StringCache {
     /// Read the names of the chunk's string table: `offsets` are its buckets, each the offset
@@ -71,31 +100,35 @@ impl StringCache {
 
     /// Like [`StringCache::populate`], with a switch for warnings and trace messages.
     fn read(data: &[u8], offsets: &[ChunkOffset], log: bool) -> Self {
-        // Room for about two names in each used bucket, so that the map rarely grows. There
-        // are 64 buckets at most, which bounds the initial reservation at 128 entries.
+        // Room for about two names in each used bucket, of about 16 letters, so that neither
+        // grows often. There are 64 buckets at most, which bounds the initial reservation at
+        // 128 entries and 2 KiB.
         let used = offsets.iter().filter(|&&offset| offset > 0).count();
-        let mut cache = AHashMap::with_capacity(used * 2);
+        let mut cache = StringCache {
+            text: String::with_capacity(used * 2 * 16),
+            names: AHashMap::with_capacity(used * 2),
+        };
 
         for &offset in offsets.iter().filter(|&&offset| offset > 0) {
             // The cache only saves decoding a name again: a name that isn't in it is read
             // from the chunk when a record uses it. So a damaged bucket ends its own chain
             // and nothing else, and the records that don't use its names are unaffected.
-            if let Err(err) = Self::read_chain(data, offset, &mut cache, log)
+            if let Err(err) = cache.read_chain(data, offset, log)
                 && log
             {
                 warn!("String table chain at offset {offset} is damaged: {err}");
             }
         }
 
-        StringCache(cache)
+        cache
     }
 
     /// Cache the names of the chain that starts at `offset`, up to its end or the first name
     /// that can't be read.
     fn read_chain(
+        &mut self,
         data: &[u8],
         offset: ChunkOffset,
-        cache: &mut AHashMap<ChunkOffset, BinXmlName>,
         log: bool,
     ) -> DeserializationResult<()> {
         let mut cursor = ByteCursor::with_pos(data, offset as usize)?;
@@ -103,9 +136,15 @@ impl StringCache {
         loop {
             let string_position = cursor.pos() as ChunkOffset;
             let next_string = read_name_link(&mut cursor)?;
-            let name = BinXmlName::from_cursor(&mut cursor)?;
-
-            cache.insert(string_position, name);
+            let start = self.text.len();
+            cursor.push_len_prefixed_utf16_string(true, "name", &mut self.text)?;
+            let name = &self.text[start..];
+            let span = NameSpan {
+                start,
+                len: name.len() as u32,
+                is_xml_name: is_xml_name(name),
+            };
+            self.names.insert(string_position, span);
 
             if log {
                 trace!("\tNext string will be at {:?}", next_string);
@@ -114,7 +153,7 @@ impl StringCache {
             match next_string {
                 // A string read already ends the chain: the strings after it were read with
                 // it, and a damaged chain that links back to it would go round forever.
-                Some(offset) if !cache.contains_key(&offset) => {
+                Some(offset) if !self.names.contains_key(&offset) => {
                     cursor.set_pos(offset as usize, "next xml string")?;
                 }
                 _ => return Ok(()),
@@ -122,8 +161,15 @@ impl StringCache {
         }
     }
 
-    pub(crate) fn get_cached_string(&self, offset: ChunkOffset) -> Option<&BinXmlName> {
-        self.0.get(&offset)
+    pub(crate) fn get_cached_string(&self, offset: ChunkOffset) -> Option<CachedName<'_>> {
+        self.names.get(&offset).map(|span| self.name(span))
+    }
+
+    fn name(&self, span: &NameSpan) -> CachedName<'_> {
+        CachedName {
+            value: &self.text[span.start..][..span.len as usize],
+            is_xml_name: span.is_xml_name,
+        }
     }
 }
 
@@ -160,7 +206,7 @@ mod tests {
             .expect("the walk ends");
 
         for (offset, name) in [(16, "A"), (48, "B"), (80, "C")] {
-            assert_eq!(cache.get_cached_string(offset).unwrap().as_str(), name);
+            assert_eq!(cache.get_cached_string(offset).unwrap().value, name);
         }
     }
 
@@ -177,7 +223,7 @@ mod tests {
         let cache = StringCache::populate(&data, &[16, 4096, 80, 48]);
 
         for (offset, name) in [(16, "A"), (48, "B")] {
-            assert_eq!(cache.get_cached_string(offset).unwrap().as_str(), name);
+            assert_eq!(cache.get_cached_string(offset).unwrap().value, name);
         }
         assert!(cache.get_cached_string(80).is_none());
     }
@@ -192,10 +238,11 @@ mod tests {
         let lazy = LazyStringCache::with_eager(&data, &offsets, false);
         assert!(lazy.cache.get().is_none());
         let first = lazy.get_cached_string(48).unwrap();
-        assert_eq!(first.as_str(), "B");
+        assert_eq!(first.value, "B");
         assert!(lazy.cache.get().is_some());
-        assert!(std::ptr::eq(first, lazy.get_cached_string(48).unwrap()));
-        assert_eq!(lazy.get_cached_string(16).unwrap().as_str(), "A");
+        let again = lazy.get_cached_string(48).unwrap();
+        assert!(std::ptr::eq(first.value, again.value));
+        assert_eq!(lazy.get_cached_string(16).unwrap().value, "A");
         assert!(lazy.get_cached_string(80).is_none());
         assert_eq!(
             format!("{lazy:?}"),
@@ -203,6 +250,6 @@ mod tests {
         );
 
         let eager = LazyStringCache::with_eager(&data, &offsets, true);
-        assert_eq!(eager.cache.get().unwrap().0.len(), 2);
+        assert_eq!(eager.cache.get().unwrap().names.len(), 2);
     }
 }

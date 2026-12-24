@@ -91,7 +91,6 @@ use crate::utils::{ByteCursor, Utf16LeSlice};
 use ahash::AHashMap;
 use bumpalo::Bump;
 use std::mem::ManuallyDrop;
-use std::rc::Rc;
 
 /// Incremental element builder for streaming token parsing.
 ///
@@ -165,7 +164,7 @@ pub(crate) const TEMPLATE_DEFINITION_HEADER_SIZE: usize = 24;
 pub(crate) struct IrTemplateCache<'a> {
     /// Cached definition trees, with their stats (precomputed once so per-record expansion
     /// gating and budgeting are lookups).
-    templates: AHashMap<u32, (Rc<IrTree<'a>>, TemplateStats)>,
+    templates: AHashMap<u32, (&'a IrTree<'a>, TemplateStats)>,
     arena: &'a Bump,
 }
 
@@ -189,7 +188,7 @@ impl<'a> IrTemplateCache<'a> {
         chunk: &'a EvtxChunk<'a>,
         template_def_offset: u32,
         budget: &Budget,
-    ) -> Result<(Rc<IrTree<'a>>, bool)> {
+    ) -> Result<(&'a IrTree<'a>, bool)> {
         self.get_or_parse_template_direct(chunk, template_def_offset, 0, budget)
             .map(|(template, stats)| (template, stats.has_literal_array))
     }
@@ -206,9 +205,9 @@ impl<'a> IrTemplateCache<'a> {
         template_def_offset: u32,
         depth: usize,
         budget: &Budget,
-    ) -> Result<(Rc<IrTree<'a>>, TemplateStats)> {
+    ) -> Result<(&'a IrTree<'a>, TemplateStats)> {
         if let Some(existing) = self.templates.get(&template_def_offset) {
-            return Ok(existing.clone());
+            return Ok(*existing);
         }
         let header = read_template_definition_header_at(chunk.data, template_def_offset)?;
 
@@ -219,10 +218,11 @@ impl<'a> IrTemplateCache<'a> {
             // Only fall back to the offline cache if the embedded template failed.
             .or_else(|err| self.wevt_template(chunk, &header, depth, budget).ok_or(err));
 
-        let template = Rc::new(parsed?);
-        let stats = TemplateStats::of(&template)?;
+        // The tree's own memory is in the arena too, so it needs no drop.
+        let template = &*self.arena.alloc(parsed?);
+        let stats = TemplateStats::of(template)?;
         self.templates
-            .insert(template_def_offset, (Rc::clone(&template), stats));
+            .insert(template_def_offset, (template, stats));
         Ok((template, stats))
     }
 
@@ -537,7 +537,7 @@ impl<'a, 'cache, 'arena> TreeBuilder<'a, 'cache, 'arena> {
             .chunk
             .and_then(|chunk| chunk.string_cache.get_cached_string(offset));
         if let Some(name) = listed {
-            return Name::from_table(name).ok_or_else(|| not_a_name(name.as_str()));
+            return Name::from_table(name).ok_or_else(|| not_a_name(name.value));
         }
         let name = match self.src.chunk {
             Some(chunk) => read_string_at(offset, chunk, self.src.bump),
@@ -701,7 +701,7 @@ pub(crate) enum ValidatedValue<'a> {
 #[derive(Debug, Clone)]
 pub(crate) struct ValidatedInstance<'a> {
     pub(crate) offset: u32,
-    pub(crate) template: Rc<IrTree<'a>>,
+    pub(crate) template: &'a IrTree<'a>,
     pub(crate) stats: TemplateStats,
     pub(crate) has_arrays: bool,
     /// Some value is a `ValidatedValue::Template`.
