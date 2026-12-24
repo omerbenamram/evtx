@@ -5,7 +5,7 @@ use crate::binxml::compiled::{
     ChunkBudget, CompiledRenderer, JsonProgram, MAX_RENDER_NODES, ProgramCache, StoredProgram,
     XmlProgram, try_render_cached, try_render_compiled,
 };
-use crate::binxml::value_render::ValueRenderer;
+use crate::binxml::value_render::write_uint;
 use crate::evtx_chunk::{
     ChunkMode, EVTX_CHUNK_HEADER_SIZE, EvtxChunk, EvtxChunkData, EvtxChunkHeader, RawRecord,
 };
@@ -659,7 +659,6 @@ fn render_chunk<P: StoredProgram>(
         IrTemplateCache::with_capacity(chunk_ref.estimated_template_buckets(), &chunk_ref.arena);
     let mut progs = ProgramCache::<P>::default();
     let mut renderer = CompiledRenderer::default();
-    let mut values = ValueRenderer::new();
     let budget = ChunkBudget::default();
 
     let mut raw_records = chunk_ref.iter_raw();
@@ -676,7 +675,7 @@ fn render_chunk<P: StoredProgram>(
         if record_numbers {
             // The CLI's banner, here so that the consumer writes the chunk at once.
             data.extend_from_slice(b"Record ");
-            let _ = values.write_u64(&mut data, event_record_id);
+            let _ = write_uint(&mut data, event_record_id);
             if raw.recovered {
                 data.extend_from_slice(b" (recovered)");
             }
