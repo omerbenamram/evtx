@@ -110,6 +110,11 @@ impl StringCache {
         };
 
         for &offset in offsets.iter().filter(|&&offset| offset > 0) {
+            // A bucket that starts at a name of another bucket's chain is read already. Reading
+            // it again would add its text to the buffer once more.
+            if cache.names.contains_key(&offset) {
+                continue;
+            }
             // The cache only saves decoding a name again: a name that isn't in it is read
             // from the chunk when a record uses it. So a damaged bucket ends its own chain
             // and nothing else, and the records that don't use its names are unaffected.
@@ -134,6 +139,13 @@ impl StringCache {
         let mut cursor = ByteCursor::with_pos(data, offset as usize)?;
 
         loop {
+            // Names that don't overlap decode to at most 3 bytes for each 2 bytes of the chunk.
+            // A table with more text than that is crafted, with names that share their bytes:
+            // the first of each bucket can, which is megabytes for 64 buckets. The rest of its
+            // names stay out of the cache.
+            if self.text.len() > data.len() / 2 * 3 {
+                return Ok(());
+            }
             let string_position = cursor.pos() as ChunkOffset;
             let next_string = read_name_link(&mut cursor)?;
             let start = self.text.len();
@@ -208,6 +220,37 @@ mod tests {
         for (offset, name) in [(16, "A"), (48, "B"), (80, "C")] {
             assert_eq!(cache.get_cached_string(offset).unwrap().value, name);
         }
+    }
+
+    #[test]
+    fn buckets_that_share_a_name_read_it_once() {
+        let mut data = vec![0; 128];
+        write_entry(&mut data, 16, 48, "First");
+        write_entry(&mut data, 48, 0, "Second");
+
+        let cache = StringCache::populate(&data, &[16; 64]);
+        assert_eq!(cache.text, "FirstSecond");
+        let cache = StringCache::populate(&data, &[48, 16, 48, 16]);
+        assert_eq!(cache.text, "SecondFirst");
+        assert_eq!(cache.get_cached_string(16).unwrap().value, "First");
+    }
+
+    /// Names that share their bytes. A name ends at its first NUL, and a link to another entry
+    /// has one, so each of these 64 entries is the only one of its bucket: it lies in a run of
+    /// `0x41` bytes, which read as a link that leads nowhere and a name of 16,705 letters.
+    /// Together they are 3.2 MB of text.
+    #[test]
+    fn a_table_of_names_that_overlap_caches_no_more_text_than_a_chunk_can_hold() {
+        let mut data = vec![0u8; 65536];
+        data[1000..40000].fill(0x41);
+        let offsets: Vec<ChunkOffset> = (0..64).map(|i| 1000 + 2 * i).collect();
+
+        let cache = StringCache::populate(&data, &offsets);
+        let limit = data.len() / 2 * 3;
+        assert!(cache.text.len() > limit && cache.text.len() < 2 * limit);
+        let name = cache.get_cached_string(1000).unwrap().value;
+        assert_eq!(name.chars().count(), 0x4141);
+        assert_eq!(cache.names.len(), 2);
     }
 
     #[test]
