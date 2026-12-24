@@ -3043,23 +3043,23 @@ fn exec_or_rollback<'a, P: TemplateProgram, V: ValueSource<'a>>(
 }
 
 /// Runtime slot class for `Body`/`ChildSlot` branching.
-enum SlotClass {
+enum SlotClass<'v, T> {
     /// NULL, for an element that depends on its value: the element is left out.
     LeftOut,
     Skip,
-    TextLike,
-    Element,
+    TextLike(&'v T),
+    Element(&'v T),
 }
 
 /// What an element does with the value of its slot. `exec` asks for every element, so this must
 /// not become a call: it did as a closure.
 #[inline(always)]
-fn classify<'a, V: ValueSource<'a>>(
+fn classify<'a, 'v, V: ValueSource<'a>>(
     pf: &V,
-    value: Option<&V::Value>,
+    value: Option<&'v V::Value>,
     optional: bool,
     dependent: bool,
-) -> SlotClass {
+) -> SlotClass<'v, V::Value> {
     match value {
         None => SlotClass::Skip,
         Some(s) if pf.empty(s) => {
@@ -3068,11 +3068,11 @@ fn classify<'a, V: ValueSource<'a>>(
             } else if optional {
                 SlotClass::Skip
             } else {
-                SlotClass::TextLike
+                SlotClass::TextLike(s)
             }
         }
-        Some(s) if pf.element(s) => SlotClass::Element,
-        Some(_) => SlotClass::TextLike,
+        Some(s) if pf.element(s) => SlotClass::Element(s),
+        Some(s) => SlotClass::TextLike(s),
     }
 }
 
@@ -3183,17 +3183,14 @@ fn exec<'a, V: ValueSource<'a>>(
                             prefix.write(lits, out);
                             tail_text.write(lits, out);
                         }
-                        SlotClass::TextLike => {
+                        SlotClass::TextLike(s) => {
                             prefix.write(lits, out);
-                            if let Some(s) = slot_at(*slot) {
-                                write_val!(s, false);
-                            }
+                            write_val!(s, false);
                             tail_text.write(lits, out);
                         }
-                        SlotClass::Element => {
+                        SlotClass::Element(s) => {
                             pf.reached_payload(prog.ops.len() - ops.len() - 1, out);
                             prefix.write(lits, out);
-                            let s = slot_at(*slot).expect("element class implies present");
                             if prog.indent_on {
                                 out.push(b'\n');
                             }
@@ -3220,18 +3217,15 @@ fn exec<'a, V: ValueSource<'a>>(
                 ind,
             } => match classify(pf, slot_at(*slot), *optional, false) {
                 SlotClass::LeftOut | SlotClass::Skip => {}
-                SlotClass::TextLike => {
+                SlotClass::TextLike(s) => {
                     ind.write(lits, out);
-                    if let Some(s) = slot_at(*slot) {
-                        write_val!(s, false);
-                    }
+                    write_val!(s, false);
                     if prog.indent_on {
                         out.push(b'\n');
                     }
                 }
-                SlotClass::Element => {
+                SlotClass::Element(s) => {
                     pf.reached_payload(prog.ops.len() - ops.len() - 1, out);
-                    let s = slot_at(*slot).expect("element class implies present");
                     render_element_slot(
                         s,
                         progs,
