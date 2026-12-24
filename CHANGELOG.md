@@ -17,7 +17,8 @@ and this project adheres to
 - `evtx_dump -t N` dumps a log on at most N threads, and on no more than there are cores. N
   used to limit only the chunks queued for a pool with a thread for each core, to 2N, so
   `-t 2` could keep four cores busy. The default is still a thread for each core. The dump
-  no longer uses that pool, so `RAYON_NUM_THREADS` does not affect it. With `--carve`, the
+  no longer uses that pool, so `RAYON_NUM_THREADS` does not affect it. A log with fewer
+  chunks than that gets one thread for each chunk, so a log of one chunk starts none. With `--carve`, the
   search of the input still has one thread of its own, as before. `evtx_dump rebuild -t N`
   and the record iterators of `EvtxParser` work as before.
 - `EvtxParser::try_for_each_rendered_chunk` and the same function of `CarvedEvtx` replace

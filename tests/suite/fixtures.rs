@@ -21,6 +21,7 @@ pub fn ensure_env_logger_initialized() {
 }
 
 /// Every chunk of a log as `evtx_dump` renders it, with or without its `Record N` lines.
+/// Both methods render all the chunks before they return the first one.
 pub trait RenderedChunks {
     fn chunks_xml_bytes(&mut self, record_numbers: bool) -> std::vec::IntoIter<RenderedChunk>;
     fn chunks_json_bytes(&mut self, record_numbers: bool) -> std::vec::IntoIter<RenderedChunk>;
