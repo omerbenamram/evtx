@@ -155,3 +155,8 @@ fill-copy_with = record {
       × now.from ≤ length now.tree.old.pieces;
   loop-at-2 = λ now. Grows now.args.tree.old now.tree.old × now.first ≤ length now.tree.old.attrs;
 }
+
+-- ---- Writing
+
+abbrev pub xml-put_element-size {𝓁} : given.xml-put_element-size-type {𝓁}
+xml-put_element-size tree id depth out room = id

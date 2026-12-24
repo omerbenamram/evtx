@@ -28,6 +28,17 @@ pub enum Piece<'a> {
     Hole { id: u16, optional: bool },
 }
 
+impl Piece<'_> {
+    /// Whether it is text, and isn't empty.
+    pub fn is_text(&self) -> bool {
+        match self {
+            Piece::Value(value) | Piece::CData(value) => !value.is_empty(),
+            Piece::Entity(_) | Piece::CharRef(_) => true,
+            Piece::Hole { .. } | Piece::PiTarget(_) | Piece::PiData(_) => false,
+        }
+    }
+}
+
 /// What an element holds. An attribute's value holds pieces alone.
 #[derive(Clone, Drop)]
 pub enum Node<'a> {

@@ -11,7 +11,7 @@ pub enum Mode {
     Text,
     /// A quoted XML attribute.
     Attribute,
-    /// Text that is not escaped, such as a CDATA section's.
+    /// XML text where nothing can be escaped, such as a CDATA section's.
     Raw,
 }
 
@@ -80,6 +80,16 @@ fn put_attribute(out: &mut String, c: char)
     }
 }
 
+fn put_raw(out: &mut String, c: char)
+    ensures { out.new ≡ out.old ++ specs.in_raw c }
+{
+    match c {
+        '\t' | '\n' | '\r' => out.push(c),
+        '\0'..='\x1f' | '\u{fffe}' | '\u{ffff}' => out.push('_'),
+        _ => out.push(c),
+    }
+}
+
 /// Writes one character.
 pub fn put(out: &mut String, c: char, mode: Mode)
     ensures { out.new ≡ out.old ++ specs.written mode c }
@@ -89,7 +99,7 @@ pub fn put(out: &mut String, c: char, mode: Mode)
         Mode::JsonLower => put_json(out, c, false),
         Mode::Text => put_xml(out, c),
         Mode::Attribute => put_attribute(out, c),
-        Mode::Raw => out.push(c),
+        Mode::Raw => put_raw(out, c),
     }
 }
 

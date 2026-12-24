@@ -49,12 +49,15 @@ in_attribute c =
     cond (eqb c 34) [ 38, 113, 117, 111, 116, 59 ] (
       cond (eqb c 39) [ 38, 97, 112, 111, 115, 59 ] (in_xml c))
 
+abbrev pub in_raw : ℕ → List ℕ
+in_raw c = cond (is_forbidden c) [ 95 ] (encode c)
+
 abbrev pub written : text-Mode → ℕ → List ℕ
 written text-Mode.Json = in_json upper_digit
 written text-Mode.JsonLower = in_json lower_digit
 written text-Mode.Text = in_xml
 written text-Mode.Attribute = in_attribute
-written text-Mode.Raw = encode
+written text-Mode.Raw = in_raw
 
 -- ---- A whole text
 

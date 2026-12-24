@@ -1,0 +1,50 @@
+//! How much a record may still take while it is written.
+
+use crate::build::Budget;
+use crate::bytes::{Res, model};
+use crate::tree::Tree;
+
+/// The most bytes that one record may be written as.
+pub const MAX_OUTPUT: usize = 16 << 20;
+
+#[derive(Drop)]
+pub struct Room {
+    /// Nodes that are looked at more than once. The others were counted when they were built.
+    pub budget: Budget,
+    /// The most bytes that the output may have.
+    limit: usize,
+}
+
+impl Room {
+    /// Room for a record after what `out` has.
+    pub fn new(budget: Budget, out: &String) -> Room {
+        Room { budget, limit: out.len().saturating_add(MAX_OUTPUT) }
+    }
+
+    pub fn check(&self, out: &String) -> Res<()> {
+        if out.len() > self.limit {
+            return model("the record is too long");
+        }
+        Ok(())
+    }
+
+    /// Called for each element, which counts here if it can be there twice.
+    pub fn visit(&mut self, tree: &Tree, id: usize, out: &String) -> Res<()>
+        requires { id < length tree.now.elements }
+    {
+        if tree.shared {
+            let element = &tree.elements[id];
+            let attrs = element.attrs.end - element.attrs.start;
+            let kids = element.kids.end - element.kids.start;
+            self.budget.spend(attrs.saturating_add(kids).saturating_add(1))?;
+        }
+        self.check(out)
+    }
+
+    /// Counts nodes that are looked at more than once, which can't fail.
+    pub fn charge(&mut self, tree: &Tree, nodes: usize) {
+        if tree.shared {
+            self.budget.nodes = self.budget.nodes.saturating_sub(nodes);
+        }
+    }
+}

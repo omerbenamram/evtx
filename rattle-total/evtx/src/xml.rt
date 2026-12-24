@@ -1,0 +1,216 @@
+//! Writing a tree as XML.
+
+use crate::build::MAX_DEPTH;
+use crate::bytes::{Res, model};
+use crate::name::Name;
+use crate::room::Room;
+use crate::text::{self, Mode};
+use crate::tree::{Node, Piece, Tree};
+use crate::value::Value;
+
+/// Writes the record whose root element is `root`.
+pub fn write(tree: &Tree, root: usize, out: &mut String, room: &mut Room) -> Res<()>
+    requires { root < length tree.now.elements }
+{
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    put_element(tree, root, 0, out, room)?;
+    room.check(out)
+}
+
+/// Writes an element on lines of its own, below `depth` others.
+fn put_element(tree: &Tree, id: usize, depth: usize, out: &mut String, room: &mut Room) -> Res<()>
+    requires { id < length tree.now.elements }
+{
+    room.visit(tree, id, out)?;
+    let element = &tree.elements[id];
+    put_indent(out, depth);
+    out.push('<');
+    out.push_str(element.name.as_str());
+    for at in element.attrs.start..element.attrs.end {
+        room.check(out)?;
+        put_attr(tree, at, out, room)?;
+    }
+    if element.kids.start == element.kids.end {
+        if element.self_closing {
+            out.push_str("/>\n");
+        } else {
+            out.push('>');
+            put_end_tag(&element.name, out);
+        }
+        return Ok(());
+    }
+    out.push('>');
+    if !element.has_element {
+        put_inline(tree, id, out, room)?;
+        put_end_tag(&element.name, out);
+        return Ok(());
+    }
+    if depth >= MAX_DEPTH {
+        return model("elements nested too deeply");
+    }
+    out.push('\n');
+    for kid in element.kids.start..element.kids.end {
+        match &tree.nodes[kid] {
+            Node::Element(child) => put_element(tree, *child, depth + 1, out, room)?,
+            Node::Piece(piece) => {
+                room.check(out)?;
+                put_indent(out, depth + 1);
+                put_piece(piece, false, out)?;
+                out.push('\n');
+            }
+        }
+    }
+    put_indent(out, depth);
+    put_end_tag(&element.name, out);
+    room.check(out)
+}
+
+fn put_indent(out: &mut String, depth: usize) {
+    for _ in 0..depth {
+        out.push_str("  ");
+    }
+}
+
+fn put_end_tag(name: &Name, out: &mut String) {
+    out.push_str("</");
+    out.push_str(name.as_str());
+    out.push_str(">\n");
+}
+
+/// Writes the content of an element that has no element in it.
+fn put_inline(tree: &Tree, id: usize, out: &mut String, room: &mut Room) -> Res<()>
+    requires { id < length tree.now.elements }
+{
+    let kids = tree.elements[id].kids;
+    let mut target: Option<&Name> = None;
+    for kid in kids.start..kids.end {
+        room.check(out)?;
+        let Node::Piece(piece) = &tree.nodes[kid] else {
+            return model("an element in text");
+        };
+        // The text of a processing instruction is right after its target.
+        if let Piece::PiData(value) = piece {
+            let Some(_) = target.take() else {
+                return model("the text of no processing instruction");
+            };
+            out.push(' ');
+            put_split(&raw(value), '?', 1, " ", out);
+            out.push_str("?>");
+            continue;
+        }
+        if target.take().is_some() {
+            out.push_str("?>");
+        }
+        if let Piece::PiTarget(name) = piece {
+            if name.as_str().eq_ignore_ascii_case("xml") {
+                return model("a processing instruction named `xml`");
+            }
+            out.push_str("<?");
+            out.push_str(name.as_str());
+            target = Some(name);
+            continue;
+        }
+        put_piece(piece, false, out)?;
+    }
+    if target.is_some() {
+        out.push_str("?>");
+    }
+    Ok(())
+}
+
+/// The text of a CDATA section or a processing instruction, which can't be escaped.
+fn raw(value: &Value) -> String {
+    let mut text = String::new();
+    value.write(&mut text, Mode::Raw);
+    text
+}
+
+/// Writes `text` with `between` in front of each `>` after `count` of `mark`, so that it doesn't
+/// have what would end it.
+fn put_split(text: &String, mark: char, count: u8, between: &str, out: &mut String) {
+    let mut marks = 0u8;
+    for c in text.as_str().chars() {
+        if c == '>' && marks >= count {
+            out.push_str(between);
+        }
+        marks = if c == mark { marks.saturating_add(1) } else { 0 };
+        out.push(c);
+    }
+}
+
+/// The character that an entity of XML's own stands for.
+pub fn predefined_entity(name: &str) -> Option<char> {
+    Some(match name {
+        "quot" => '"',
+        "apos" => '\'',
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        _ => return None,
+    })
+}
+
+fn put_piece(piece: &Piece, in_attr: bool, out: &mut String) -> Res<()> {
+    let mode = if in_attr { Mode::Attribute } else { Mode::Text };
+    match piece {
+        Piece::Value(value) => value.write(out, mode),
+        Piece::CData(value) => {
+            if in_attr {
+                value.write(out, mode);
+            } else {
+                out.push_str("<![CDATA[");
+                put_split(&raw(value), ']', 2, "]]><![CDATA[", out);
+                out.push_str("]]>");
+            }
+        }
+        Piece::Entity(name) => {
+            let name = name.as_str();
+            out.push_str(if predefined_entity(name).is_some() { "&" } else { "&amp;" });
+            out.push_str(name);
+            out.push(';');
+        }
+        Piece::CharRef(code) => match *code {
+            0x09 | 0x0a | 0x0d | 0x20..=0xd7ff | 0xe000..=0xfffd => {
+                out.push_str("&#");
+                text::decimal(out, *code as u64);
+                out.push(';');
+            }
+            _ => out.push('_'),
+        },
+        Piece::PiTarget(_) | Piece::PiData(_) => {}
+        Piece::Hole { .. } => return model("a substitution outside a template"),
+    }
+    Ok(())
+}
+
+/// Writes an attribute, unless it has no text.
+fn put_attr(tree: &Tree, id: usize, out: &mut String, room: &mut Room) -> Res<()>
+    requires { id < length tree.now.attrs }
+{
+    let attr = &tree.attrs[id];
+    room.charge(tree, attr.value.end - attr.value.start);
+    let mut has_text = false;
+    for at in attr.value.start..attr.value.end {
+        let piece = &tree.pieces[at];
+        match piece {
+            Piece::Hole { .. } => return model("a substitution outside a template"),
+            Piece::PiTarget(_) | Piece::PiData(_) => {
+                return model("a processing instruction in an attribute");
+            }
+            Piece::CData(_) => has_text = true,
+            _ => has_text = has_text || piece.is_text(),
+        }
+    }
+    if !has_text {
+        return Ok(());
+    }
+    out.push(' ');
+    out.push_str(attr.name.as_str());
+    out.push_str("=\"");
+    for at in attr.value.start..attr.value.end {
+        room.check(out)?;
+        put_piece(&tree.pieces[at], true, out)?;
+    }
+    out.push('"');
+    Ok(())
+}
