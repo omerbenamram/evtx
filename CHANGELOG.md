@@ -17,12 +17,12 @@ and this project adheres to
 - On Linux with glibc, an `evtx_dump` built without `fast-alloc` is faster on
   several threads, most of all on small logs. This is the build that
   `cargo install evtx` gives. On four cores, a dump of the 6,419 events of
-  `samples/Application.evtx` to XML took 10.4 ms and takes 8.5 ms. Large logs
+  `samples/Application.evtx` to XML took 12.4 ms and takes 10.7 ms. Large logs
   gain 1 to 4%. `evtx_dump` now sets three parameters of glibc's allocator:
   `M_TOP_PAD`, `M_MMAP_THRESHOLD` and `M_TRIM_THRESHOLD`. Each thread's heap
-  starts with almost 2 MiB of room, where it grew a page at a time, and large
-  buffers stay in the heap. The three win over the same settings in
-  `GLIBC_TUNABLES`. Memory use grew by up to 4 MB on the samples: a dump of
+  starts with almost 2 MiB of room, where it grew a page at a time, and a
+  buffer under 4 MiB stays in the heap. The three win over the same settings
+  in `GLIBC_TUNABLES`. Memory use grew by up to 5 MB on the samples: a dump of
   `samples/Application.evtx` with `--separate-json-attributes` went from 12 to
   16 MB. No released binary changes, because the ones for glibc are built with
   `fast-alloc`.
