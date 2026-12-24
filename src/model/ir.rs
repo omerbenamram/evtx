@@ -182,33 +182,6 @@ impl<'a> Element<'a> {
 /// Bump-allocated vector type used inside IR nodes.
 pub(crate) type IrVec<'a, T> = BumpVec<'a, T>;
 
-/// What code that fills either a `Vec` or an [`IrVec`] needs of it.
-pub(crate) trait List<T>: std::ops::DerefMut<Target = [T]> {
-    fn push(&mut self, item: T);
-    fn reserve_exact(&mut self, additional: usize);
-    fn truncate(&mut self, len: usize);
-}
-
-macro_rules! impl_list {
-    ($($list:ty),*) => {$(
-        impl<T> List<T> for $list {
-            #[inline(always)]
-            fn push(&mut self, item: T) {
-                <$list>::push(self, item);
-            }
-            #[inline(always)]
-            fn reserve_exact(&mut self, additional: usize) {
-                <$list>::reserve_exact(self, additional);
-            }
-            #[inline(always)]
-            fn truncate(&mut self, len: usize) {
-                <$list>::truncate(self, len);
-            }
-        }
-    )*};
-}
-impl_list!(Vec<T>, IrVec<'_, T>);
-
 /// Identifier for an element stored in an IR arena.
 pub type ElementId = usize;
 
@@ -260,7 +233,10 @@ impl<'a> IrArena<'a> {
         id
     }
 
-    /// The bump allocator that holds the arena.
+    /// The bump allocator that holds the arena, which keeps what it takes until its chunk is
+    /// done. A working list may go there only when no input can make it large against the tree
+    /// that the arena holds anyway. One that a crafted record can make large belongs on the
+    /// heap, which frees it with the record.
     pub(crate) fn bump(&self) -> &'a Bump {
         self.elements.bump()
     }

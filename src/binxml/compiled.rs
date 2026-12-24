@@ -38,9 +38,7 @@ use crate::binxml::value_render::{SHORT_ASCII_BYTES, StringEscapeMode, ValueRend
 use crate::binxml::value_variant::{BinXmlValue, BinXmlValueType, decode_ansi_value, value_ty};
 use crate::err::{EvtxError, Result};
 use crate::evtx_chunk::{EvtxChunk, RawRecord};
-use crate::model::ir::{
-    Attr, Element, ElementId, IrArena, IrTree, IrVec, List, Node, Placeholder, Text,
-};
+use crate::model::ir::{Attr, Element, ElementId, IrArena, IrTree, IrVec, Node, Placeholder, Text};
 use crate::mta::{self, RenderingInfo, SystemFields};
 use crate::utils::{ByteCursor, Utf16LeSlice, heap_size};
 use prefix::{Plan, Start};
@@ -278,6 +276,33 @@ fn skip<T>(ops: &mut std::slice::Iter<'_, T>, len: u32) {
 /// A `Preflight::slots` index range (one instance's slots).
 type SlotRange = (u32, u32);
 
+/// What `NameCounts` needs of its list, a `Vec` or an [`IrVec`].
+trait List<T>: std::ops::DerefMut<Target = [T]> {
+    fn push(&mut self, item: T);
+    fn reserve_exact(&mut self, additional: usize);
+    fn truncate(&mut self, len: usize);
+}
+
+macro_rules! impl_list {
+    ($($list:ty),*) => {$(
+        impl<T> List<T> for $list {
+            #[inline(always)]
+            fn push(&mut self, item: T) {
+                <$list>::push(self, item);
+            }
+            #[inline(always)]
+            fn reserve_exact(&mut self, additional: usize) {
+                <$list>::reserve_exact(self, additional);
+            }
+            #[inline(always)]
+            fn truncate(&mut self, len: usize) {
+                <$list>::truncate(self, len);
+            }
+        }
+    )*};
+}
+impl_list!(Vec<T>, IrVec<'_, T>);
+
 /// Duplicate-key `_N` suffix counter. Shared by the JSON compiler (compile
 /// time) and the materialized layer (per record) so the rule cannot drift.
 /// The first names go in a list, as many as real elements have, the rest in a
@@ -286,6 +311,10 @@ type SlotRange = (u32, u32);
 /// It counts the names of one object at a time. `open` begins one inside it, and
 /// `close` goes back to it. The list is a stack that all the open objects share: the innermost
 /// has the end of it, from `start`.
+///
+/// The walker's list is in the chunk's arena, because it runs for each record. The counts that
+/// run once for a template (the compiler's, and [`data_names_may_repeat`]) use a `Vec`: in the
+/// arena each would stay until the chunk is done.
 #[derive(Default)]
 struct NameCounts<K, L = Vec<(K, u32)>> {
     list: L,
@@ -388,8 +417,8 @@ impl<K: Copy + Eq + std::hash::Hash, L: List<(K, u32)>> NameCounts<K, L> {
 ///
 /// These are the keys of one object at a time, the innermost that is open, as for `NameCounts`.
 /// The names are in the chunk's arena, so that an object costs no call to the allocator.
-struct Keys<'k, 'a> {
-    names: NameCounts<&'k [u8], IrVec<'a, (&'k [u8], u32)>>,
+struct Keys<'k> {
+    names: NameCounts<&'k [u8], IrVec<'k, (&'k [u8], u32)>>,
     /// Whether a member counted in `names` has an attributes key.
     attributes: bool,
     kept: Option<Box<KeptKeys>>,
@@ -402,8 +431,8 @@ struct OuterKeys<'k> {
     kept: Option<Box<KeptKeys>>,
 }
 
-impl<'k, 'a> Keys<'k, 'a> {
-    fn new_in(bump: &'a Bump) -> Self {
+impl<'k> Keys<'k> {
+    fn new_in(bump: &'k Bump) -> Self {
         Keys {
             names: NameCounts::new(IrVec::new_in(bump)),
             attributes: false,
@@ -427,6 +456,15 @@ impl<'k, 'a> Keys<'k, 'a> {
         self.names.close(outer.names);
         self.attributes = outer.attributes;
         self.kept = outer.kept;
+    }
+
+    /// Whether every object that `open` began was ended with `close`, and the outermost one
+    /// has no keys: so after a walk that opened one object for each one it wrote.
+    fn all_closed(&self) -> bool {
+        self.names.start == 0
+            && self.names.list.is_empty()
+            && self.names.map.is_none()
+            && self.kept.is_none()
     }
 
     /// The number to write after the element name `name`, so that `name_N` isn't a key of the
@@ -1165,6 +1203,7 @@ impl StoredProgram for JsonProgram {
             fragment.arena().bump(),
         );
         let rendered = c.render_member_plain();
+        debug_assert!(rendered.is_err() || c.keys.all_closed());
         *out = c.core.lits;
         out.extend_from_slice(b"}}");
         rendered.is_ok()
@@ -3551,6 +3590,7 @@ impl TemplateProgram for JsonProgram {
         );
         let res = c.render_root_plain();
         debug_assert!(c.core.ops.is_empty(), "materialized walk produced ops");
+        debug_assert!(res.is_err() || c.keys.all_closed());
         budget.nodes.set(c.core.budget.nodes.get());
         *out = c.core.lits;
         res
@@ -3578,7 +3618,7 @@ struct JsonCompiler<'t, 'a> {
     /// Elements open in the materialized walk (see [`MAX_RENDER_DEPTH`]).
     depth: u16,
     /// The keys of the innermost open object.
-    keys: Keys<'t, 'a>,
+    keys: Keys<'t>,
 }
 
 impl<'t, 'a> JsonCompiler<'t, 'a> {
@@ -3588,7 +3628,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         lits: Vec<u8>,
         separate: bool,
         budget: Budget,
-        bump: &'a Bump,
+        bump: &'t Bump,
     ) -> Self {
         let shared = tree.is_some_and(|tree| tree.arena().shared());
         JsonCompiler {
@@ -3654,6 +3694,7 @@ fn compile_json_template(
         }
         Ok(())
     })();
+    debug_assert!(compiled.is_err() || c.keys.all_closed());
     let written = c.core.lits.len() + std::mem::size_of_val(c.core.ops.as_slice());
     let program = match compiled {
         Ok(()) if c.core.check_size().is_ok() && each_slot_once(JOp::slots(&c.core.ops)) => {
@@ -4057,7 +4098,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
                                 return Err(Bail);
                             }
                             self.member_comma(&mut members, false);
-                            let suffix = self.data_key_plain(name, true).map_err(|_| Bail)?;
+                            let suffix = self.data_key_plain(name).map_err(|_| Bail)?;
                             if suffix != data_names.next_suffix(DataName::new(name)) {
                                 return Err(Bail);
                             }
@@ -5002,15 +5043,16 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
     }
 
     /// A named `Data` member's key: its escaped name, numbered as `key_with_suffix_plain` numbers
-    /// elements when it is `numbered`, and that number. Otherwise the name is known to be the
-    /// only member of that name (see [`data_names_may_repeat`]).
-    fn data_key_plain(&mut self, name: &[Node<'a>], numbered: bool) -> Result<u32> {
+    /// elements when `data_names` is set, and that number. Otherwise the name is known to be
+    /// the only member of that name (see [`data_names_may_repeat`]).
+    fn data_key_plain(&mut self, name: &[Node<'a>]) -> Result<u32> {
         self.core.lits.push(b'"');
         let start = self.core.lits.len();
         self.text_content_plain(name, false)?;
-        let suffix = match numbered {
-            true => self.keys.suffix_of_any(&self.core.lits[start..], false),
-            false => 0,
+        let suffix = if self.data_names {
+            self.keys.suffix_of_any(&self.core.lits[start..], false)
+        } else {
+            0
         };
         finish_json_key(&mut self.core.lits, suffix);
         Ok(suffix)
@@ -5582,7 +5624,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
                         1
                     };
                     body.skip = run - 1;
-                    self.data_key_plain(name, self.data_names)?;
+                    self.data_key_plain(name)?;
                     return Ok(MemberPlain::Data { run });
                 }
                 // A member as any other element is.
@@ -5697,7 +5739,6 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
 mod tests {
     use super::*;
     use crate::model::ir::Name;
-    use bumpalo::Bump;
 
     /// The open objects share one list of names, and each numbers only its own, also past the
     /// names the list holds for one.

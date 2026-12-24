@@ -45,8 +45,8 @@ and this project adheres to
   does this for some records, mostly with `--separate-json-attributes`, and
   `EvtxParser::records`, `records_json` and the other record iterators do part of it for
   every record. With `--separate-json-attributes` on one thread, a dump of `Application.evtx`
-  makes 24,731 allocations where it made 45,915, and runs 1.9% fewer instructions. A log of
-  CAPI2 events makes 54% fewer allocations and runs 1.7% fewer instructions. The output is
+  makes 24,733 allocations where it made 45,915, and runs 1.6% fewer instructions. A log of
+  CAPI2 events makes 54% fewer allocations and runs 1.6% fewer instructions. The output is
   the same.
 
 ### Fixed

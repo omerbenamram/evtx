@@ -1199,58 +1199,75 @@ fn clone_and_resolve<'a>(
     // The elements being cloned, from the root down to the one whose children are being
     // resolved. This walks the template with its own stack rather than recursing, since a
     // template can nest elements `MAX_ELEMENT_DEPTH` deep and a debug build's frames are large.
-    // Event templates are rarely more than a few elements deep. The stack is in the chunk's
-    // arena, like the tree it builds, so that an instance costs no call to the allocator.
-    let mut stack = IrVec::with_capacity_in(4, bump);
-    CloneFrame::push(&mut stack, template_arena, element_id, values, bump, budget)?;
-    loop {
-        let frame = stack
-            .last_mut()
-            .expect("the root is on the stack until it returns");
-        if let Some(node) = frame.source.children.get(frame.next_child) {
-            frame.next_child += 1;
-            match node {
-                Node::Element(child) => {
-                    if !is_left_out(template_arena, *child, values) {
-                        CloneFrame::push(&mut stack, template_arena, *child, values, bump, budget)?;
+    // Event templates are rarely more than a few elements deep.
+    CLONE_STACK.with(|scratch| {
+        let mut stack = IrVec::with_capacity_in(4, scratch);
+        CloneFrame::push(&mut stack, template_arena, element_id, values, bump, budget)?;
+        loop {
+            let frame = stack
+                .last_mut()
+                .expect("the root is on the stack until it returns");
+            if let Some(node) = frame.source.children.get(frame.next_child) {
+                frame.next_child += 1;
+                match node {
+                    Node::Element(child) => {
+                        if !is_left_out(template_arena, *child, values) {
+                            CloneFrame::push(
+                                &mut stack,
+                                template_arena,
+                                *child,
+                                values,
+                                bump,
+                                budget,
+                            )?;
+                        }
+                    }
+                    _ => {
+                        let before = frame.resolved.children.len();
+                        resolve_node_into(node, values, budget, &mut frame.resolved.children)?;
+                        frame.note_children(before);
                     }
                 }
-                _ => {
-                    let before = frame.resolved.children.len();
-                    resolve_node_into(node, values, budget, &mut frame.resolved.children)?;
-                    frame.note_children(before);
-                }
+                continue;
             }
-            continue;
-        }
 
-        let CloneFrame {
-            resolved,
-            needs_array_expansion,
-            ..
-        } = stack
-            .pop()
-            .expect("the root is on the stack until it returns");
-        let cloned = arena.new_node(resolved);
-        let Some(parent) = stack.last_mut() else {
-            return Ok((cloned, needs_array_expansion));
-        };
-        // An array substitution repeats its containing element (MS-EVEN6 §3.1.4.7.5). After
-        // placeholder resolution, array substitutions appear as `Node::Value(<ArrayType>)` inside
-        // an element's content or attributes; expanding them here gives renderers the
-        // repeated-element structure (as libevtx does).
-        let before = parent.resolved.children.len();
-        let children = &mut parent.resolved.children;
-        if needs_array_expansion
-            && let Some(expanded) =
-                expand_array_substitutions_in_element(arena, bump, cloned, budget)?
-        {
-            children.extend(expanded.into_iter().map(Node::Element));
-        } else {
-            children.push(Node::Element(cloned));
+            let CloneFrame {
+                resolved,
+                needs_array_expansion,
+                ..
+            } = stack
+                .pop()
+                .expect("the root is on the stack until it returns");
+            let cloned = arena.new_node(resolved);
+            let Some(parent) = stack.last_mut() else {
+                return Ok((cloned, needs_array_expansion));
+            };
+            // An array substitution repeats its containing element (MS-EVEN6 §3.1.4.7.5). After
+            // placeholder resolution, array substitutions appear as `Node::Value(<ArrayType>)` inside
+            // an element's content or attributes; expanding them here gives renderers the
+            // repeated-element structure (as libevtx does).
+            let before = parent.resolved.children.len();
+            let children = &mut parent.resolved.children;
+            if needs_array_expansion
+                && let Some(expanded) =
+                    expand_array_substitutions_in_element(arena, bump, cloned, budget)?
+            {
+                children.extend(expanded.into_iter().map(Node::Element));
+            } else {
+                children.push(Node::Element(cloned));
+            }
+            parent.note_children(before);
         }
-        parent.note_children(before);
-    }
+    })
+}
+
+thread_local! {
+    /// Holds the stack of [`clone_and_resolve`] and nothing else, so that the stack is always
+    /// its newest allocation: a bump allocator grows that one in place and takes it back when
+    /// it is dropped. The stack then costs no call to the system's allocator and leaves nothing
+    /// behind. In the chunk's arena it would stay until the chunk is done, with each block that
+    /// it outgrew, because the lists of the tree it builds are allocated after it.
+    static CLONE_STACK: Bump = Bump::new();
 }
 
 /// One element of [`clone_and_resolve`]'s walk: the template element, its clone so far, and

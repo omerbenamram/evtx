@@ -49,7 +49,7 @@ pub(crate) fn expand_array_substitutions_in_element<'a>(
     let mut out = IrVec::with_capacity_in(expanded_once.len(), bump);
     for id in expanded_once {
         if let Some(expanded) = expand_array_substitutions_in_element(arena, bump, id, budget)? {
-            out.extend(expanded);
+            out.extend_from_slice_copy(&expanded);
         } else {
             out.push(id);
         }
