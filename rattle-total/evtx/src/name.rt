@@ -1,0 +1,131 @@
+//! The names of elements and attributes.
+
+use std::rc::Rc;
+
+use crate::bytes::{Res, fail, u16_at};
+use crate::text::{pair_char, split_unit, unit_char};
+
+/// Names that JSON writes in a way of their own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Data,
+    EventData,
+    UserData,
+    /// `Name`, which is the attribute that a `Data` has its key in.
+    Name,
+    Other,
+}
+
+/// A `Name` of XML 1.0 (fifth edition), productions 4, 4a and 5. It is a name because nothing else
+/// can be put into one of these, so what is written with it can't end a tag or a string early.
+#[derive(Clone, Drop)]
+pub struct Name {
+    text: Rc<String>,
+    role: Role,
+    ghost is_name: { specs.IsName text },
+}
+
+/// Where a name's length is, after a link and a hash.
+const LINK: usize = 6;
+
+impl Name {
+    /// The name of a record that has no element.
+    pub fn event() -> Name {
+        Name { text: Rc::new(String::from("Event")), role: Role::Other }
+    }
+
+    pub fn as_str(&self) -> &str
+        ensures { specs.IsName result.now }
+    {
+        self.text.as_str()
+    }
+
+    pub fn role(&self) -> Role {
+        self.role
+    }
+
+    pub fn same(&self, other: &Name) -> bool {
+        self.as_str() == other.as_str()
+    }
+
+    /// The name at `offset` of a chunk.
+    pub fn at(chunk: &[u8], offset: usize) -> Res<Name> {
+        let at = offset.saturating_add(LINK);
+        let Some(count) = u16_at(chunk, at) else {
+            return fail("a truncated name", at);
+        };
+        let start = at.saturating_add(2);
+        let end = start.saturating_add(count as usize * 2);
+        if u16_at(chunk, end).is_none() {
+            return fail("a truncated name", at);
+        }
+        let Some(raw) = chunk.get(start..end) else {
+            return fail("a truncated name", at);
+        };
+        match Name::read(raw) {
+            Some(name) => Ok(name),
+            None => fail("a name that isn't an XML name in UTF-16", at),
+        }
+    }
+
+    /// The name in `raw`, which ends at its first NUL.
+    fn read(raw: &[u8]) -> Option<Name> {
+        let mut text = String::new();
+        let mut rest = raw;
+        while let Some((unit, after)) = split_unit(rest) {
+            if unit == 0 {
+                break;
+            }
+            rest = after;
+            let mut c = '\0';
+            if unit < 0xd800 || unit > 0xdfff {
+                c = unit_char(unit);
+            } else {
+                let (low, after) = split_unit(rest)?;
+                if unit > 0xdbff || low < 0xdc00 || low > 0xdfff {
+                    return None;
+                }
+                c = pair_char(unit, low);
+                rest = after;
+            }
+            if !(starts_name(c) || (!text.is_empty() && continues_name(c))) {
+                return None;
+            }
+            text.push(c);
+        }
+        if text.is_empty() {
+            return None;
+        }
+        let role = role_of(text.as_str());
+        Some(Name { text: Rc::new(text), role })
+    }
+}
+
+fn role_of(name: &str) -> Role {
+    match name {
+        "Data" => Role::Data,
+        "EventData" => Role::EventData,
+        "UserData" => Role::UserData,
+        "Name" => Role::Name,
+        _ => Role::Other,
+    }
+}
+
+fn starts_name(c: char) -> bool
+    ensures { result ≡ specs.starts_name c }
+{
+    matches!(c,
+        ':' | 'A'..='Z' | '_' | 'a'..='z'
+        | '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{2ff}'
+        | '\u{370}'..='\u{37d}' | '\u{37f}'..='\u{1fff}' | '\u{200c}'..='\u{200d}'
+        | '\u{2070}'..='\u{218f}' | '\u{2c00}'..='\u{2fef}' | '\u{3001}'..='\u{d7ff}'
+        | '\u{f900}'..='\u{fdcf}' | '\u{fdf0}'..='\u{fffd}' | '\u{10000}'..='\u{effff}')
+}
+
+/// Whether a character that can't start a name can go on with one.
+fn continues_name(c: char) -> bool
+    ensures { result ≡ specs.continues_name c }
+{
+    matches!(c,
+        '-' | '.' | '0'..='9' | '\u{b7}' | '\u{300}'..='\u{36f}' | '\u{203f}'..='\u{2040}')
+}

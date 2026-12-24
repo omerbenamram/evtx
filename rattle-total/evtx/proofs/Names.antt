@@ -1,0 +1,31 @@
+-- A name goes on being one as it is read.
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Text.Utf8 use encode
+from Rattle.evtx.specs.Name use IsName, IsNameSoFar, continues_name, go_on, is_name, spelled, starts_name
+from native.Bool use eqb
+from native.List use length
+from std.Bool use false, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+spelled_more : (front : List ℕ) (c : ℕ) → spelled (front ++ [ c ]) ≡ spelled front ++ encode c
+spelled_more [] c = append-nil (encode c)
+spelled_more (first ∷ rest) c =
+    ap (λ it. encode first ++ it) (spelled_more rest c) ∙ sym (append_assoc (encode first) (spelled rest) (encode c))
+
+goes_on : (front : List ℕ) (c : ℕ) → go_on front ≡ true → (starts_name c || continues_name c) ≡ true
+    → go_on (front ++ [ c ]) ≡ true
+goes_on [] c _ last = grind only (last)
+goes_on (first ∷ rest) c all last = grind only (goes_on rest c, all, last)
+
+pub one_more : (text : List ℕ) (c : ℕ) → IsNameSoFar text
+    → (starts_name c ≡ true) ⊎ (eqb (length text) 0 ≡ false × continues_name c ≡ true)
+    → IsNameSoFar (text ++ encode c)
+one_more text c (inl ([], is, _)) _ = grind only (is)
+one_more text c (inl (first ∷ rest, is, same)) next =
+    inl (first ∷ rest ++ [ c ], grind only (goes_on rest c, is, next), ap (λ it. it ++ encode c) same ∙ sym (spelled_more (first ∷ rest) c))
+one_more text c (inr none) (inl starts) =
+    inl ([ c ], grind only (starts), ap (λ it. it ++ encode c) none ∙ sym (append-nil (encode c)))
+one_more text c (inr none) (inr (some, _)) = grind only (none, some)

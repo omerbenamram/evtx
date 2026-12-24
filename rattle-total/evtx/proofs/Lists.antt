@@ -1,0 +1,36 @@
+-- Facts about looking up in a list that grew or shrank.
+
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from native.List use get_elem?, length, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+mod _ {A : Type 0} where
+  pub is_below : (list : List A) (at : ℕ) (x : A) → get_elem? list at ≡ some x → at < length list
+  is_below [] _ _ is = grind only (is)
+  is_below (_ ∷ _) zero _ _ = omega
+  is_below (_ ∷ rest) (suc at) x is = omega only (is_below rest at x is)
+
+  -- What is at a place after a push was there before, or is what was pushed.
+  pub at_after_push : (list : List A) (last : A) (at : ℕ) (x : A)
+      → get_elem? (list ++ [ last ]) at ≡ some x
+      → (at < length list × get_elem? list at ≡ some x) ⊎ (at ≡ length list × last ≡ x)
+  at_after_push [] last zero x is = inr (refl, grind only (is))
+  at_after_push [] last (suc at) x is = grind only (is)
+  at_after_push (first ∷ rest) last zero x is = inl (omega, is)
+  at_after_push (first ∷ rest) last (suc at) x is = grind only (at_after_push rest last at x is)
+
+  pub at_front : (front back : List A) (at : ℕ) → at < length front → get_elem? (front ++ back) at ≡ get_elem? front at
+  at_front [] _ _ below = grind only (below)
+  at_front (_ ∷ _) _ zero _ = refl
+  at_front (_ ∷ rest) back (suc at) below = at_front rest back at (omega only below)
+
+  pub at_taken : (list : List A) (count at : ℕ) (x : A) → get_elem? (take count list) at ≡ some x → get_elem? list at ≡ some x
+  at_taken [] zero _ _ is = is
+  at_taken [] (suc _) _ _ is = is
+  at_taken (_ ∷ _) zero _ _ is = grind only (is)
+  at_taken (_ ∷ _) (suc _) zero _ is = is
+  at_taken (_ ∷ rest) (suc count) (suc at) x is = at_taken rest count at x is

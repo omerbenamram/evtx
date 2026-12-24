@@ -6,5 +6,8 @@
 
 pub mod bytes;
 pub mod float;
+pub mod name;
 pub mod text;
 pub mod time;
+pub mod tree;
+pub mod value;

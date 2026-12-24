@@ -106,7 +106,7 @@ fn put_lone(out: &mut String, mode: Mode)
 
 /// Splits the first 16-bit unit from the text in `bytes`.
 #[inline(always)]
-fn split_unit(bytes: &[u8]) -> Option<(u16, &[u8])>
+pub fn split_unit(bytes: &[u8]) -> Option<(u16, &[u8])>
     ensures {
         elim result [
         | Some it ↦ (specs.units bytes.now ≡ it.0 ∷ specs.units it.1.now) × (length it.1.now < length bytes.now)
@@ -149,7 +149,7 @@ pub fn utf16(out: &mut String, bytes: &[u8], mode: Mode)
 
 /// The character that is one unit.
 #[inline(always)]
-fn unit_char(unit: u16) -> char
+pub fn unit_char(unit: u16) -> char
     requires { unit < 0xd800 ⊎ 0xe000 ≤ unit }
     ensures { result ≡ unit }
 {
@@ -159,7 +159,7 @@ fn unit_char(unit: u16) -> char
 
 /// The character that is two surrogates.
 #[inline(always)]
-fn pair_char(high: u16, low: u16) -> char
+pub fn pair_char(high: u16, low: u16) -> char
     requires { (0xd800 ≤ high × high < 0xdc00) × (0xdc00 ≤ low × low < 0xe000) }
     ensures { result ≡ 0x1_0000 + (high - 0xd800) * 0x400 + (low - 0xdc00) }
 {

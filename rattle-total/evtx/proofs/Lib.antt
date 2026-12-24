@@ -3,9 +3,24 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+mod Lists
+mod Names
+from Lists use at_after_push, at_front, at_taken, is_below
+from Names use one_more
+from Rattle.evtx.crate.needs use name-impl-Name-read-loop-rest-preserved-goal
+from Rattle.evtx.specs use IsNameSoFar
 from native.List use get_elem?-eq-get_or
 from std.List use append-nil, append_assoc
+from std.Path use subst, sym
 
 -- For code that writes in several steps.
 pub ruleset text-default_tactic = (default_tactic, append_assoc, append-nil, get_elem?-eq-get_or)
 pub ruleset time-default_tactic = text-default_tactic
+pub ruleset value-default_tactic = text-default_tactic
+pub ruleset tree-default_tactic = (default_tactic, at_after_push, at_front, at_taken, is_below)
+
+
+pub name-impl-Name-read-loop-rest-preserved {𝓁} : name-impl-Name-read-loop-rest-preserved-goal {𝓁}
+name-impl-Name-read-loop-rest-preserved known =
+    subst IsNameSoFar (sym known.push.ensures.value)
+      (one_more known.loop-rest.text known.after-if-unit-lt55296.c known.loop-rest.invariant grind_qf)

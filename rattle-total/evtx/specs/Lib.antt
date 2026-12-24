@@ -1,9 +1,15 @@
 -- What the crate's contracts are stated with.
 
+pub mod Name
 pub mod Text
 pub mod Time
+pub mod Tree
+pub mod Value
 
+pub from Name use *
 pub from Text use *
 pub from Time use *
+pub from Tree use *
+pub from Value use *
 pub use Rattle.core.specs.Numbers.Decimal as decimal
 pub use Rattle.core.specs.Text.Utf8 as utf8

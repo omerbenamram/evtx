@@ -2,7 +2,7 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.evtx.types use time-Time
-from native.Bool use eqb, ltb
+from native.Bool use eqb, leb, ltb
 from native.List use get_or
 from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -50,6 +50,13 @@ IsTime filetime time =
     IsDate (epoch + filetime / 864_000_000_000) time.year time.month time.day
     × IsClock (filetime % 864_000_000_000) time
 
+abbrev pub no_time : time-Time
+no_time = record { year = 0; month = 0; day = 0; hour = 0; minute = 0; second = 0; ticks = 0 }
+
+-- One that is negative as a signed number has no time, and Windows writes zeros for it.
+abbrev pub IsFileTime : (filetime : ℕ) → time-Time → Type 0
+IsFileTime filetime time = cond (ltb filetime 0x8000_0000_0000_0000) (IsTime filetime time) (time ≡ no_time)
+
 -- ---- As text
 
 -- The `count` lowest decimal digits, the highest first.
@@ -62,3 +69,23 @@ iso time =
     padded 4 time.year ++ 45 ∷ padded 2 time.month ++ 45 ∷ padded 2 time.day
       ++ 84 ∷ padded 2 time.hour ++ 58 ∷ padded 2 time.minute ++ 58 ∷ padded 2 time.second
       ++ 46 ∷ padded 7 time.ticks ++ [ 90 ]
+
+-- ---- SYSTEMTIME
+
+-- The 16-bit number at place `i`, of the eight.
+abbrev pub half : List ℕ → (i : ℕ) → ℕ
+half bytes i = get_or bytes (2 * i) 0 + 256 * get_or bytes (2 * i + 1) 0
+
+abbrev pub is_valid : List ℕ → Bool
+is_valid bytes =
+    leb 1601 (half bytes 0) && leb (half bytes 0) 30827 && leb 1 (half bytes 1) && leb (half bytes 1) 12
+      && leb 1 (half bytes 3) && leb (half bytes 3) (days_in_month (half bytes 0) (half bytes 1))
+      && ltb (half bytes 4) 24 && ltb (half bytes 5) 60 && ltb (half bytes 6) 60 && ltb (half bytes 7) 1000
+
+-- Windows writes the first day that a FILETIME can have for a time that isn't valid.
+abbrev pub system_time : List ℕ → time-Time
+system_time bytes =
+    cond (is_valid bytes)
+      (record { year = half bytes 0; month = half bytes 1; day = half bytes 3; hour = half bytes 4;
+                minute = half bytes 5; second = half bytes 6; ticks = half bytes 7 * 10_000 })
+      (record { year = 1601; month = 1; day = 1; hour = 0; minute = 0; second = 0; ticks = 0 })

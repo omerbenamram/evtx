@@ -1,0 +1,40 @@
+-- How a tree's lists refer to each other.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from Rattle.evtx.types use tree-Attr, tree-Element, tree-Node, tree-Tree
+from native.List use get_elem?, length
+from std.List use List
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- Every element among the nodes stands before `limit`.
+abbrev pub KidsBelow : (limit : ℕ) → List tree-Node → Type 0
+KidsBelow limit nodes =
+    (at child : ℕ) → get_elem? nodes at ≡ some (tree-Node.Element child) → child < limit
+
+-- Every attribute's value is in the list of pieces, which has `count`.
+abbrev pub AttrsFit : List tree-Attr → (count : ℕ) → Type 0
+AttrsFit attrs count =
+    (at : ℕ) (attr : tree-Attr) → get_elem? attrs at ≡ some attr
+      → attr.value.start ≤ attr.value.end × attr.value.end ≤ count
+
+-- Every element's attributes and children are in their lists, and the children that are elements stand before it.
+abbrev pub ElementsFit : List tree-Element → (attrs : ℕ) → List tree-Node → Type 0
+ElementsFit elements attrs nodes =
+    (at : ℕ) (element : tree-Element) → get_elem? elements at ≡ some element
+      → (element.attrs.start ≤ element.attrs.end × element.attrs.end ≤ attrs)
+        × (element.kids.start ≤ element.kids.end × element.kids.end ≤ length nodes)
+        × ((kid child : ℕ) → element.kids.start ≤ kid → kid < element.kids.end
+            → get_elem? nodes kid ≡ some (tree-Node.Element child) → child < at)
+
+-- No list of what is finished gets shorter.
+abbrev pub Grows : (old new : tree-Tree) → Type 0
+Grows old new =
+    (length old.elements ≤ length new.elements) × (length old.attrs ≤ length new.attrs)
+    × (length old.pieces ≤ length new.pieces)
+
+-- How far `close` got: it has put some nodes after the `old` ones, whose elements stand before `limit`.
+abbrev pub Extends : (limit : ℕ) (old new : List tree-Node) → Type 0
+Extends limit old new =
+    (length old ≤ length new) × ((at : ℕ) → at < length old → get_elem? new at ≡ get_elem? old at)
+    × ((at child : ℕ) → length old ≤ at → get_elem? new at ≡ some (tree-Node.Element child) → child < limit)

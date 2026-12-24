@@ -1,0 +1,510 @@
+//! Typed values: checking that one is whole, and writing it.
+
+use crate::bytes::{Cursor, Res, fail};
+use crate::text::{self, Mode};
+use crate::time::Time;
+use crate::float;
+
+/// A type whose values all have the same size.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Int8,
+    UInt8,
+    Int16,
+    UInt16,
+    Int32,
+    UInt32,
+    Int64,
+    UInt64,
+    Real32,
+    Real64,
+    Bool,
+    Guid,
+    FileTime,
+    SystemTime,
+    Hex32,
+    Hex64,
+}
+
+impl Kind {
+    pub fn width(self) -> usize
+        ensures { result ≡ specs.width self }
+    {
+        match self {
+            Kind::Int8 | Kind::UInt8 => 1,
+            Kind::Int16 | Kind::UInt16 => 2,
+            Kind::Int32 | Kind::UInt32 | Kind::Real32 | Kind::Bool | Kind::Hex32 => 4,
+            Kind::Int64 | Kind::UInt64 | Kind::Real64 | Kind::FileTime | Kind::Hex64 => 8,
+            Kind::Guid | Kind::SystemTime => 16,
+        }
+    }
+
+    /// Whether JSON writes the values without quotes.
+    fn is_bare(self) -> bool {
+        match self {
+            Kind::Int8 | Kind::UInt8 | Kind::Int16 | Kind::UInt16 | Kind::Int32 | Kind::UInt32
+            | Kind::Int64 | Kind::UInt64 | Kind::Bool => true,
+            _ => false,
+        }
+    }
+}
+
+/// A value whose bytes are as many as its type says.
+#[derive(Clone, Copy)]
+pub struct Fixed<'a> {
+    kind: Kind,
+    bytes: &'a [u8],
+    ghost sized: { length bytes.now ≡ specs.width kind },
+}
+
+/// What a value's type says that it is, by its number in the file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Type {
+    Null,
+    Text,
+    Ansi,
+    Fixed(Kind),
+    Binary,
+    /// A `size_t`, which is as long as its size says.
+    Word,
+    Sid,
+    Document,
+    /// An event log's handle or an embedded event, which nothing is known to write.
+    Unsupported,
+    TextArray,
+    AnsiArray,
+    FixedArray(Kind),
+    SidArray,
+    UnsupportedArray,
+}
+
+impl Type {
+    /// The type of a number in the file, if it is one.
+    pub fn of(number: u8) -> Option<Type> {
+        Some(match number {
+            0x00 => Type::Null,
+            0x01 => Type::Text,
+            0x02 => Type::Ansi,
+            0x0e => Type::Binary,
+            0x10 => Type::Word,
+            0x13 => Type::Sid,
+            0x21 => Type::Document,
+            0x20 | 0x23 => Type::Unsupported,
+            0x81 => Type::TextArray,
+            0x82 => Type::AnsiArray,
+            0x93 => Type::SidArray,
+            0x8e | 0x90 => Type::UnsupportedArray,
+            0x83..=0x95 => Type::FixedArray(kind_of(number - 0x80)?),
+            _ => Type::Fixed(kind_of(number)?),
+        })
+    }
+}
+
+fn kind_of(number: u8) -> Option<Kind> {
+    Some(match number {
+        0x03 => Kind::Int8,
+        0x04 => Kind::UInt8,
+        0x05 => Kind::Int16,
+        0x06 => Kind::UInt16,
+        0x07 => Kind::Int32,
+        0x08 => Kind::UInt32,
+        0x09 => Kind::Int64,
+        0x0a => Kind::UInt64,
+        0x0b => Kind::Real32,
+        0x0c => Kind::Real64,
+        0x0d => Kind::Bool,
+        0x0f => Kind::Guid,
+        0x11 => Kind::FileTime,
+        0x12 => Kind::SystemTime,
+        0x14 => Kind::Hex32,
+        0x15 => Kind::Hex64,
+        _ => return None,
+    })
+}
+
+/// A SID, whose first eight bytes are its version, the number of its parts, and its authority.
+#[derive(Clone, Copy)]
+pub struct Sid<'a> {
+    bytes: &'a [u8],
+    ghost whole: { 8 ≤ length bytes.now },
+}
+
+/// A value that an array can hold. A string runs to its first NUL.
+#[derive(Clone, Copy)]
+pub enum Item<'a> {
+    Text(&'a [u8]),
+    Ansi(&'a [u8]),
+    Fixed(Fixed<'a>),
+    Sid(Sid<'a>),
+}
+
+#[derive(Clone, Copy)]
+pub enum Value<'a> {
+    Null,
+    Item(Item<'a>),
+    Binary(&'a [u8]),
+    /// Tokens, which are read where they are because they refer to places in the chunk.
+    Document { start: usize, len: usize },
+    Array(Array<'a>),
+}
+
+/// The items of an array, one after another. Each of a string's ends with a NUL.
+#[derive(Clone, Copy)]
+pub enum Array<'a> {
+    Text(&'a [u8]),
+    Ansi(&'a [u8]),
+    Fixed(Kind, &'a [u8]),
+    Sid(&'a [u8]),
+}
+
+fn byte(bytes: &[u8]) -> u8
+    requires { length bytes.now ≡ 1 }
+    ensures { result ≡ specs.little bytes.now }
+{
+    let [byte] = bytes else { unreachable!() };
+    *byte
+}
+
+fn half(bytes: &[u8]) -> u16
+    requires { length bytes.now ≡ 2 }
+    ensures { result ≡ specs.little bytes.now }
+{
+    bytes[0] as u16 + bytes[1] as u16 * 256
+}
+
+fn word(bytes: &[u8]) -> u32
+    requires { length bytes.now ≡ 4 }
+    ensures { result ≡ specs.little bytes.now }
+{
+    half(&bytes[..2]) as u32 + half(&bytes[2..]) as u32 * 0x1_0000
+}
+
+fn long(bytes: &[u8]) -> u64
+    requires { length bytes.now ≡ 8 }
+    ensures { result ≡ specs.little bytes.now }
+{
+    word(&bytes[..4]) as u64 + word(&bytes[4..]) as u64 * 0x1_0000_0000
+}
+
+impl<'a> Fixed<'a> {
+    /// The value of a type at the start of `bytes`, and the bytes after it.
+    fn split(kind: Kind, bytes: &'a [u8]) -> Option<(Fixed<'a>, &'a [u8])>
+        ensures {
+            (it : _) → result ≡ Some it
+              → (it.0.kind ≡ kind) × (length it.1.now + specs.width kind ≡ length bytes.now)
+        }
+    {
+        let width = kind.width();
+        if bytes.len() < width {
+            return None;
+        }
+        Some((Fixed { kind, bytes: &bytes[..width] }, &bytes[width..]))
+    }
+
+    /// Windows writes bit masks into some booleans, and any number but 0 and 1 is itself.
+    fn is_mask(&self) -> bool
+        ensures { result ≡ true → self.now.kind ≡ types.value-Kind.Bool }
+    {
+        match self.kind {
+            Kind::Bool => word(self.bytes) > 1,
+            _ => false,
+        }
+    }
+
+    pub fn write(&self, out: &mut String)
+        ensures { specs.Writes self.now.kind self.now.bytes.now out.old out.new }
+    {
+        let bytes = self.bytes;
+        match self.kind {
+            Kind::Int8 => text::signed(out, byte(bytes).cast_signed() as i64),
+            Kind::UInt8 => text::decimal(out, byte(bytes) as u64),
+            Kind::Int16 => text::signed(out, half(bytes).cast_signed() as i64),
+            Kind::UInt16 => text::decimal(out, half(bytes) as u64),
+            Kind::Int32 => text::signed(out, word(bytes).cast_signed() as i64),
+            Kind::UInt32 => text::decimal(out, word(bytes) as u64),
+            Kind::Int64 => text::signed(out, long(bytes).cast_signed()),
+            Kind::UInt64 => text::decimal(out, long(bytes)),
+            Kind::Real32 => float::float32(out, f32::from_bits(word(bytes))),
+            Kind::Real64 => float::float64(out, f64::from_bits(long(bytes))),
+            Kind::Bool => out.push_str(if word(bytes) == 0 { "false" } else { "true" }),
+            Kind::Guid => text::guid(out, sixteen(bytes)),
+            Kind::FileTime => write_filetime(out, long(bytes)),
+            Kind::SystemTime => Time::of_systemtime(sixteen(bytes)).write(out),
+            Kind::Hex32 => text::hexadecimal(out, word(bytes) as u64),
+            Kind::Hex64 => text::hexadecimal(out, long(bytes)),
+        }
+    }
+}
+
+fn write_filetime(out: &mut String, filetime: u64)
+    ensures { (time : types.time-Time) × specs.IsFileTime filetime time × (out.new ≡ out.old ++ specs.iso time) }
+{
+    let time = Time::of_filetime(filetime);
+    time.write(out);
+}
+
+fn sixteen(bytes: &[u8]) -> &[u8; 16]
+    requires { length bytes.now ≡ 16 }
+    ensures { result.now ≡ bytes.now }
+{
+    let Some(bytes) = bytes.first_chunk::<16>() else { unreachable!() };
+    bytes
+}
+
+fn write_sid(out: &mut String, sid: &Sid)
+    ensures { out.new ≡ out.old ++ specs.sid sid.now.bytes.now }
+{
+    let [version, _, a, b, c, d, e, f, parts @ ..] = sid.bytes else { unreachable!() };
+    out.push_str("S-");
+    text::decimal(out, *version as u64);
+    out.push('-');
+    let high = *a as u64 * 256 + *b as u64;
+    let low = ((*c as u64 * 256 + *d as u64) * 256 + *e as u64) * 256 + *f as u64;
+    text::decimal(out, high * 0x1_0000_0000 + low);
+    let mut rest = parts;
+    while let [a, b, c, d, after @ ..] = rest {
+        out.push('-');
+        text::decimal(out, word(&[*a, *b, *c, *d]) as u64);
+        rest = after;
+    }
+}
+
+/// Takes a SID, whose second byte is the number of its parts.
+fn take_sid<'a>(cursor: &mut Cursor<'a>) -> Res<Sid<'a>>
+    ensures same { cursor.new.data ≡ cursor.old.data × cursor.old.at ≤ cursor.new.at }
+    ensures forward { (sid : _) → result ≡ Ok sid → cursor.old.at < cursor.new.at }
+{
+    let mut ahead = *cursor;
+    let head = ahead.take(8)?;
+    let bytes = cursor.take(8 + head[1] as usize * 4)?;
+    Ok(Sid { bytes })
+}
+
+impl<'a> Value<'a> {
+    /// Reads a value at `cursor`, of `size` bytes where that is known.
+    pub fn read(cursor: &mut Cursor<'a>, ty: Type, size: Option<u16>) -> Res<Value<'a>>
+        ensures { cursor.new.data ≡ cursor.old.data × cursor.old.at ≤ cursor.new.at }
+    {
+        let start = cursor.at();
+        match (ty, size) {
+            (Type::Null, _) => Ok(Value::Null),
+            (Type::Fixed(kind), _) => {
+                let bytes = cursor.take(kind.width())?;
+                let value = Fixed { kind, bytes };
+                if value.is_mask() {
+                    return Ok(Value::Item(Item::Fixed(Fixed { kind: Kind::Int32, bytes })));
+                }
+                Ok(Value::Item(Item::Fixed(value)))
+            }
+            (Type::Text, Some(size)) => {
+                if size % 2 != 0 {
+                    return fail("a UTF-16 string of an odd size", start);
+                }
+                Ok(Value::Item(Item::Text(cursor.take(size as usize)?)))
+            }
+            (Type::Text, None) => {
+                let count = cursor.u16()? as usize;
+                Ok(Value::Item(Item::Text(cursor.take(count * 2)?)))
+            }
+            (Type::Ansi, Some(size)) => Ok(Value::Item(Item::Ansi(cursor.take(size as usize)?))),
+            (Type::Binary, Some(size)) => Ok(Value::Binary(cursor.take(size as usize)?)),
+            (Type::Document, size) => {
+                let len = match size {
+                    Some(size) => size,
+                    None => cursor.u16()?,
+                } as usize;
+                let start = cursor.at();
+                let _ = cursor.take(len)?;
+                Ok(Value::Document { start, len })
+            }
+            (Type::Sid, _) => Ok(Value::Item(Item::Sid(take_sid(cursor)?))),
+            (Type::Word, Some(4)) => {
+                let bytes = cursor.take(4)?;
+                Ok(Value::Item(Item::Fixed(Fixed { kind: Kind::Hex32, bytes })))
+            }
+            (Type::Word, Some(8)) => {
+                let bytes = cursor.take(8)?;
+                Ok(Value::Item(Item::Fixed(Fixed { kind: Kind::Hex64, bytes })))
+            }
+            (Type::TextArray, Some(size)) => {
+                Ok(Value::Array(Array::Text(cursor.take(size as usize)?)))
+            }
+            (Type::AnsiArray, Some(size)) => {
+                Ok(Value::Array(Array::Ansi(cursor.take(size as usize)?)))
+            }
+            (Type::FixedArray(kind), Some(size)) => {
+                let size = size as usize;
+                if size % kind.width() != 0 {
+                    return fail("an array of a size that isn't its items'", start);
+                }
+                let bytes = cursor.take(size)?;
+                let kind = if has_mask(kind, bytes) { Kind::Int32 } else { kind };
+                Ok(Value::Array(Array::Fixed(kind, bytes)))
+            }
+            (Type::SidArray, Some(size)) => {
+                let end = start + size as usize;
+                let mut ahead = *cursor;
+                while ahead.at() < end {
+                    let _ = take_sid(&mut ahead)?;
+                }
+                Ok(Value::Array(Array::Sid(cursor.take(ahead.at() - start)?)))
+            }
+            (Type::TextArray | Type::AnsiArray | Type::FixedArray(_) | Type::SidArray
+                | Type::UnsupportedArray, None) => fail("an array with no size", start),
+            (Type::UnsupportedArray, _) => fail("an array of an unsupported type", start),
+            _ => fail("a value of an unsupported type", start),
+        }
+    }
+
+    /// Whether an optional substitution leaves the value out.
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Value::Null => true,
+            Value::Item(item) => item.is_empty(),
+            Value::Binary(bytes) => bytes.is_empty(),
+            Value::Document { len, .. } => *len == 0,
+            Value::Array(array) => array.is_empty(),
+        }
+    }
+
+    /// Whether JSON writes the value without quotes.
+    pub fn is_bare(&self) -> bool {
+        match self {
+            Value::Item(Item::Fixed(value)) => value.kind.is_bare(),
+            _ => false,
+        }
+    }
+
+    /// Writes the value's text. An array's items have commas between them.
+    pub fn write(&self, out: &mut String, mode: Mode) {
+        match self {
+            Value::Null | Value::Document { .. } => {}
+            Value::Item(item) => item.write(out, mode),
+            Value::Binary(bytes) => text::binary(out, bytes),
+            Value::Array(array) => {
+                let mut rest = *array;
+                let mut is_first = true;
+                while let Some((item, after)) = rest.split() {
+                    if !is_first {
+                        out.push(',');
+                    }
+                    is_first = false;
+                    item.write(out, mode);
+                    rest = after;
+                }
+            }
+        }
+    }
+}
+
+impl Item<'_> {
+    fn is_empty(&self) -> bool {
+        match self {
+            Item::Text([low, high, ..]) => *low == 0 && *high == 0,
+            Item::Text(_) => true,
+            // Its NULs aren't part of it.
+            Item::Ansi(bytes) => bytes.iter().all(|byte| *byte == 0),
+            Item::Fixed(_) | Item::Sid(_) => false,
+        }
+    }
+
+    /// Whether it is a string with no bytes at all, which an array's element has no node for.
+    pub fn is_blank(&self) -> bool {
+        match self {
+            Item::Text(bytes) | Item::Ansi(bytes) => bytes.is_empty(),
+            Item::Fixed(_) | Item::Sid(_) => false,
+        }
+    }
+
+    fn write(&self, out: &mut String, mode: Mode) {
+        match self {
+            Item::Text(bytes) => text::utf16(out, bytes, mode),
+            Item::Ansi(bytes) => text::ansi(out, bytes, mode),
+            Item::Fixed(value) => value.write(out),
+            Item::Sid(sid) => write_sid(out, sid),
+        }
+    }
+}
+
+impl<'a> Array<'a> {
+    pub fn is_empty(&self) -> bool {
+        match self {
+            // An odd last byte is no unit.
+            Array::Text(bytes) => bytes.len() < 2,
+            Array::Ansi(bytes) | Array::Fixed(_, bytes) | Array::Sid(bytes) => bytes.is_empty(),
+        }
+    }
+
+    /// The first item, and the array of those after it. A last string may have no NUL.
+    fn split(self) -> Option<(Item<'a>, Array<'a>)>
+        ensures { (it : _) → result ≡ Some it → specs.array_size it.1 < specs.array_size self }
+    {
+        match self {
+            Array::Text(bytes) => {
+                if bytes.len() < 2 {
+                    return None;
+                }
+                let end = first_nul_unit(bytes);
+                let rest: &[u8] = if end + 2 <= bytes.len() { &bytes[end + 2..] } else { &[] };
+                Some((Item::Text(&bytes[..end]), Array::Text(rest)))
+            }
+            Array::Ansi(bytes) => {
+                if bytes.is_empty() {
+                    return None;
+                }
+                match bytes.iter().position(|byte| *byte == 0) {
+                    Some(end) => Some((Item::Ansi(&bytes[..end]), Array::Ansi(&bytes[end + 1..]))),
+                    None => Some((Item::Ansi(bytes), Array::Ansi(&[]))),
+                }
+            }
+            Array::Fixed(kind, bytes) => {
+                let (item, rest) = Fixed::split(kind, bytes)?;
+                Some((Item::Fixed(item), Array::Fixed(kind, rest)))
+            }
+            Array::Sid(bytes) => {
+                let head = bytes.first_chunk::<8>()?;
+                let size = 8 + head[1] as usize * 4;
+                if bytes.len() < size {
+                    return None;
+                }
+                Some((Item::Sid(Sid { bytes: &bytes[..size] }), Array::Sid(&bytes[size..])))
+            }
+        }
+    }
+
+    pub fn items(self) -> Vec<Item<'a>> {
+        let mut items = Vec::new();
+        let mut rest = self;
+        while let Some((item, after)) = rest.split() {
+            items.push(item);
+            rest = after;
+        }
+        items
+    }
+}
+
+/// Where a UTF-16 string's first NUL is, or its end if it has none.
+fn first_nul_unit(bytes: &[u8]) -> usize
+    ensures { result ≤ length bytes.now }
+{
+    let mut at = 0;
+    while at + 2 <= bytes.len() {
+        if bytes[at] == 0 && bytes[at + 1] == 0 {
+            return at;
+        }
+        at += 2;
+    }
+    at
+}
+
+/// Whether an array of booleans has an item that is a bit mask.
+fn has_mask(kind: Kind, bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    while let Some((item, after)) = Fixed::split(kind, rest) {
+        if item.is_mask() {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}

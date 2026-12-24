@@ -2,8 +2,9 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 use Rattle.evtx.crate.given as given
-from Rattle.evtx.crate.given use text-ansi-given, text-put_bytes-given, text-utf16-given
-from Rattle.evtx.specs use ansi, lower_digit, pairs, text, upper_digit
+from Rattle.evtx.crate.given use text-ansi-given, text-put_bytes-given, text-utf16-given, value-write_sid-given
+from Rattle.evtx.specs use Extends, IsNameSoFar, ansi, array_size, lower_digit, pairs, sid, sid_parts, text, upper_digit
+from Prim.Native.Nat use ◌-◌, ◌≤◌
 from native.List use length
 from std.Bool use cond
 from std.List use ◌++◌
@@ -29,4 +30,51 @@ time-put_padded-size out count value = count
 abbrev pub text-ansi {𝓁} : text-ansi-given {𝓁, _}
 text-ansi = record {
   loop-byte = λ now. now.out.old ++ ansi now.mode now.byte-iterator ≡ now.args.out.old ++ ansi now.mode now.bytes.now;
+}
+
+abbrev pub value-write_sid {𝓁} : value-write_sid-given {𝓁, _}
+value-write_sid = record {
+  loop-rest = λ now. now.out.old ++ sid_parts now.rest.now ≡ now.args.out.old ++ sid now.sid.now.bytes.now;
+  loop-rest-measure = λ now. length now.rest;
+}
+
+abbrev pub value-has_mask {𝓁} : given.value-has_mask-given {𝓁, _}
+value-has_mask = record {
+  loop-kind = λ now. Unit {0};
+  loop-kind-measure = λ now. length now.rest;
+}
+
+abbrev pub value-impl-Array-a-items {𝓁} : given.value-impl-Array-a-items-given {𝓁, _}
+value-impl-Array-a-items = record {
+  loop-rest = λ now. Unit {0};
+  loop-rest-measure = λ now. array_size now.rest;
+}
+
+abbrev pub value-first_nul_unit {𝓁} : given.value-first_nul_unit-given {𝓁, _}
+value-first_nul_unit = record {
+  loop-at = λ now. now.at ≤ length now.bytes.now;
+  loop-at-measure = λ now. length now.bytes - now.at;
+}
+
+abbrev pub value-impl-Value-a-write {𝓁} : given.value-impl-Value-a-write-given {𝓁, _}
+value-impl-Value-a-write = record {
+  loop-rest = λ now. Unit {0};
+  loop-rest-measure = λ now. array_size now.rest;
+}
+
+abbrev pub value-impl-Value-a-read {𝓁} : given.value-impl-Value-a-read-given {𝓁, _}
+value-impl-Value-a-read = record {
+  loop-ahead = λ now. (now.ahead.data ≡ now.args.cursor.old.data) × (now.start ≤ now.ahead.at);
+  loop-ahead-measure = λ now. length now.ahead.data.now - now.ahead.at;
+}
+
+abbrev pub tree-impl-Tree-a-close {𝓁} : given.tree-impl-Tree-a-close-given {𝓁, _}
+tree-impl-Tree-a-close = record {
+  loop-at = λ now. Extends (length now.args.self.old.elements) now.args.self.old.nodes now.self.old.nodes;
+}
+
+abbrev pub name-impl-Name-read {𝓁} : given.name-impl-Name-read-given {𝓁, _}
+name-impl-Name-read = record {
+  loop-rest = λ now. IsNameSoFar now.text;
+  loop-rest-measure = λ now. length now.rest;
 }

@@ -46,7 +46,7 @@ pub fn u64_at(data: &[u8], at: usize) -> Option<u64> {
 }
 
 /// A position in some bytes, which is never past their end.
-#[derive(Drop)]
+#[derive(Clone, Copy)]
 pub struct Cursor<'a> {
     data: &'a [u8],
     at: usize,
@@ -89,6 +89,7 @@ impl<'a> Cursor<'a> {
     pub fn take(&mut self, len: usize) -> Res<&'a [u8]>
         ensures bytes { (bytes : _) → result ≡ Ok bytes → length bytes.now ≡ len }
         ensures forward { self.new.data ≡ self.old.data × self.old.at ≤ self.new.at }
+        ensures moved { (bytes : _) → result ≡ Ok bytes → self.new.at ≡ self.old.at + len }
     {
         let start = self.at;
         if self.data.len() - start < len {

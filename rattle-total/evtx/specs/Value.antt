@@ -1,0 +1,78 @@
+-- What a value's bytes stand for.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌
+from Rattle.core.specs.Numbers.Decimal use of_integer, of_natural
+from Rattle.core.specs.Numbers.Int use signed
+from Rattle.evtx.specs.Text use guid, hexadecimal
+from Rattle.evtx.specs.Time use IsFileTime, iso, system_time
+from Rattle.evtx.types use time-Time, value-Array, value-Kind
+from native.Bool use eqb
+from native.List use length
+from std.Bool use cond
+
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub width : value-Kind → ℕ
+width value-Kind.Int8 = 1
+width value-Kind.UInt8 = 1
+width value-Kind.Int16 = 2
+width value-Kind.UInt16 = 2
+width value-Kind.Int32 = 4
+width value-Kind.UInt32 = 4
+width value-Kind.Int64 = 8
+width value-Kind.UInt64 = 8
+width value-Kind.Real32 = 4
+width value-Kind.Real64 = 8
+width value-Kind.Bool = 4
+width value-Kind.Guid = 16
+width value-Kind.FileTime = 8
+width value-Kind.SystemTime = 16
+width value-Kind.Hex32 = 4
+width value-Kind.Hex64 = 8
+
+-- A number whose lowest byte is first
+abbrev pub little : List ℕ → ℕ
+little [] = 0
+little (first ∷ rest) = first + 256 * little rest
+
+-- What writing a value's bytes makes of the text before, `old`. Nothing is said of floats yet.
+abbrev pub Writes : value-Kind → (bytes old new : List ℕ) → Type 0
+Writes value-Kind.Int8 bytes old new = new ≡ old ++ of_integer (signed 8 (little bytes))
+Writes value-Kind.UInt8 bytes old new = new ≡ old ++ of_natural (little bytes)
+Writes value-Kind.Int16 bytes old new = new ≡ old ++ of_integer (signed 16 (little bytes))
+Writes value-Kind.UInt16 bytes old new = new ≡ old ++ of_natural (little bytes)
+Writes value-Kind.Int32 bytes old new = new ≡ old ++ of_integer (signed 32 (little bytes))
+Writes value-Kind.UInt32 bytes old new = new ≡ old ++ of_natural (little bytes)
+Writes value-Kind.Int64 bytes old new = new ≡ old ++ of_integer (signed 64 (little bytes))
+Writes value-Kind.UInt64 bytes old new = new ≡ old ++ of_natural (little bytes)
+Writes value-Kind.Real32 bytes old new = Unit {0}
+Writes value-Kind.Real64 bytes old new = Unit {0}
+Writes value-Kind.Bool bytes old new =
+    new ≡ old ++ cond (eqb (little bytes) 0) [ 102, 97, 108, 115, 101 ] [ 116, 114, 117, 101 ]
+Writes value-Kind.Guid bytes old new = new ≡ old ++ guid bytes
+Writes value-Kind.FileTime bytes old new =
+    (time : time-Time) × IsFileTime (little bytes) time × (new ≡ old ++ iso time)
+Writes value-Kind.SystemTime bytes old new = new ≡ old ++ iso (system_time bytes)
+Writes value-Kind.Hex32 bytes old new = new ≡ old ++ hexadecimal (little bytes)
+Writes value-Kind.Hex64 bytes old new = new ≡ old ++ hexadecimal (little bytes)
+
+-- ---- SIDs
+
+-- A SID's parts, of four bytes each. Fewer at its end are no part.
+abbrev pub sid_parts : List ℕ → List ℕ
+sid_parts (a ∷ b ∷ c ∷ d ∷ rest) = 45 ∷ of_natural (little [ a, b, c, d ]) ++ sid_parts rest
+sid_parts _ = []
+
+-- The authority has its highest byte first, and the parts their lowest.
+abbrev pub sid : List ℕ → List ℕ
+sid (version ∷ _ ∷ a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ parts) =
+    83 ∷ 45 ∷ of_natural version ++ 45 ∷ of_natural (little [ f, e, d, c, b, a ]) ++ sid_parts parts
+sid _ = []
+
+-- How many bytes an array has left.
+abbrev pub array_size : value-Array → ℕ
+array_size (value-Array.Text bytes) = length bytes.now
+array_size (value-Array.Ansi bytes) = length bytes.now
+array_size (value-Array.Fixed _ bytes) = length bytes.now
+array_size (value-Array.Sid bytes) = length bytes.now

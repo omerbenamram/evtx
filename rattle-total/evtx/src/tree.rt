@@ -1,0 +1,146 @@
+//! Records and template definitions as trees.
+//!
+//! A tree is a few lists. An element refers to its children by their places in them, and each
+//! child was finished before the element was, so it stands earlier in the list of elements. The
+//! tree keeps that as an invariant, and the walks over it end because of it.
+
+use crate::name::Name;
+use crate::value::Value;
+
+/// A range of places in one of a tree's lists.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Text, or what stands for it.
+#[derive(Clone, Drop)]
+pub enum Piece<'a> {
+    Value(Value<'a>),
+    /// The text of a CDATA section.
+    CData(Value<'a>),
+    PiTarget(Name),
+    PiData(Value<'a>),
+    CharRef(u16),
+    Entity(Name),
+    /// Where a template puts one of its instance's values.
+    Hole { id: u16, optional: bool },
+}
+
+/// What an element holds. An attribute's value holds pieces alone.
+#[derive(Clone, Drop)]
+pub enum Node<'a> {
+    Element(usize),
+    Piece(Piece<'a>),
+}
+
+#[derive(Clone, Drop)]
+pub struct Attr {
+    pub name: Name,
+    /// In the tree's `pieces`.
+    pub value: Span,
+}
+
+#[derive(Clone, Drop)]
+pub struct Element {
+    pub name: Name,
+    /// The value that must not be NULL for the element to be there.
+    pub dependency: Option<u16>,
+    /// In the tree's `attrs`.
+    pub attrs: Span,
+    /// In the tree's `nodes`.
+    pub kids: Span,
+    pub has_element: bool,
+    pub self_closing: bool,
+}
+
+#[derive(Drop)]
+pub struct Tree<'a> {
+    elements: Vec<Element>,
+    attrs: Vec<Attr>,
+    nodes: Vec<Node<'a>>,
+    pieces: Vec<Piece<'a>>,
+    /// The children so far of the elements that have no end yet, the innermost one's last.
+    waiting: Vec<Node<'a>>,
+    /// Whether an element may be the child of two others.
+    pub shared: bool,
+    ghost attrs_fit: { specs.AttrsFit attrs (length pieces) },
+    ghost elements_fit: { specs.ElementsFit elements (length attrs) nodes },
+    ghost waiting_fit: { specs.KidsBelow (length elements) waiting },
+}
+
+impl<'a> Tree<'a> {
+    pub fn new() -> Tree<'a> {
+        Tree {
+            elements: Vec::new(),
+            attrs: Vec::new(),
+            nodes: Vec::new(),
+            pieces: Vec::new(),
+            waiting: Vec::new(),
+            shared: false,
+        }
+    }
+
+    pub fn clear(&mut self)
+        ensures { length self.new.elements ≡ 0 }
+    {
+        self.elements.clear();
+        self.attrs.clear();
+        self.nodes.clear();
+        self.pieces.clear();
+        self.waiting.clear();
+        self.shared = false;
+    }
+
+    /// Adds a piece to the last attribute's value.
+    pub fn add_piece(&mut self, piece: Piece<'a>)
+        ensures { specs.Grows self.old self.new × length self.new.pieces ≡ length self.old.pieces + 1 }
+    {
+        self.pieces.push(piece);
+    }
+
+    /// Ends an attribute whose value is the pieces from `from` on. One with none isn't there.
+    pub fn end_attr(&mut self, name: &Name, from: usize)
+        requires { from ≤ length self.old.pieces }
+        ensures { specs.Grows self.old self.new }
+    {
+        let end = self.pieces.len();
+        if from < end {
+            self.attrs.push(Attr { name: name.clone(), value: Span { start: from, end } });
+        }
+    }
+
+    /// Makes a piece the next child of the element that is open.
+    pub fn wait_piece(&mut self, piece: Piece<'a>)
+        ensures { specs.Grows self.old self.new }
+    {
+        self.waiting.push(Node::Piece(piece));
+    }
+
+    /// Makes an element the next child of the one that is open.
+    pub fn wait_element(&mut self, id: usize)
+        requires { id < length self.old.elements }
+        ensures { specs.Grows self.old self.new }
+    {
+        self.waiting.push(Node::Element(id));
+    }
+
+    /// Ends an element whose children are the nodes that wait from `from` on, and gives its place.
+    pub fn close(&mut self, mut element: Element, from: usize) -> usize
+        requires { element.attrs.start ≤ element.attrs.end × element.attrs.end ≤ length self.old.attrs }
+        ensures { specs.Grows self.old self.new × result < length self.new.elements }
+    {
+        let start = self.nodes.len();
+        element.has_element = false;
+        for at in from..self.waiting.len() {
+            let node = self.waiting[at].clone();
+            element.has_element = element.has_element || matches!(node, Node::Element(_));
+            self.nodes.push(node);
+        }
+        self.waiting.truncate(from);
+        element.kids = Span { start, end: self.nodes.len() };
+        self.elements.push(element);
+        self.elements.len() - 1
+    }
+}

@@ -1,0 +1,47 @@
+-- The names that XML 1.0 (fifth edition) allows: its productions 4, 4a and 5.
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Text.Utf8 use encode
+from native.Bool use eqb, leb
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub within : (low high c : ℕ) → Bool
+within low high c = leb low c && leb c high
+
+-- NameStartChar
+abbrev pub starts_name : ℕ → Bool
+starts_name c =
+    eqb c 0x3a || within 0x41 0x5a c || eqb c 0x5f || within 0x61 0x7a c || within 0xc0 0xd6 c
+      || within 0xd8 0xf6 c || within 0xf8 0x2ff c || within 0x370 0x37d c || within 0x37f 0x1fff c
+      || within 0x200c 0x200d c || within 0x2070 0x218f c || within 0x2c00 0x2fef c
+      || within 0x3001 0xd7ff c || within 0xf900 0xfdcf c || within 0xfdf0 0xfffd c
+      || within 0x10000 0xeffff c
+
+-- What NameChar has besides those
+abbrev pub continues_name : ℕ → Bool
+continues_name c =
+    eqb c 0x2d || eqb c 0x2e || within 0x30 0x39 c || eqb c 0xb7 || within 0x300 0x36f c
+      || within 0x203f 0x2040 c
+
+abbrev pub go_on : List ℕ → Bool
+go_on [] = true
+go_on (c ∷ rest) = (starts_name c || continues_name c) && go_on rest
+
+abbrev pub is_name : (characters : List ℕ) → Bool
+is_name [] = false
+is_name (c ∷ rest) = starts_name c && go_on rest
+
+abbrev pub spelled : (characters : List ℕ) → List ℕ
+spelled [] = []
+spelled (c ∷ rest) = encode c ++ spelled rest
+
+-- Whether some bytes are a name in UTF-8.
+abbrev pub IsName : List ℕ → Type 0
+IsName bytes = (characters : List ℕ) × (is_name characters ≡ true) × (bytes ≡ spelled characters)
+
+-- The same of the start of a name, which may have no character yet.
+abbrev pub IsNameSoFar : List ℕ → Type 0
+IsNameSoFar bytes = IsName bytes ⊎ (bytes ≡ [])

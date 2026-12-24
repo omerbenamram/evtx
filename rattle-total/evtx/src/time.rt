@@ -77,12 +77,31 @@ fn month_of(year: u32, day: u32) -> (u32, u32)
     (month, day - first + 1)
 }
 
+fn half(low: u8, high: u8) -> u32
+    ensures { result ≡ low + 256 * high × result < 65536 }
+{
+    low as u32 + 256 * high as u32
+}
+
+fn days_in_month(year: u32, month: u32) -> u32
+    requires { 1 ≤ month × month ≤ 12 }
+    ensures { result ≡ specs.days_in_month year month }
+{
+    match month {
+        2 => 28 + is_leap(year) as u32,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
 impl Time {
-    /// A FILETIME's time.
+    /// A FILETIME's time. One past `i64::MAX` has none, and Windows writes zeros for it.
     pub fn of_filetime(filetime: u64) -> Time
-        requires { filetime < 2 ^ 63 }
-        ensures { specs.IsTime filetime result }
+        ensures { specs.IsFileTime filetime result }
     {
+        if filetime > i64::MAX as u64 {
+            return Time { year: 0, month: 0, day: 0, hour: 0, minute: 0, second: 0, ticks: 0 };
+        }
         let (year, day) = year_of(584_388 + (filetime / TICKS_PER_DAY) as u32);
         let (month, day) = month_of(year, day);
         let ticks = filetime % TICKS_PER_DAY;
@@ -95,6 +114,31 @@ impl Time {
             minute: seconds / 60 % 60,
             second: seconds % 60,
             ticks: (ticks % TICKS_PER_SECOND) as u32,
+        }
+    }
+
+    /// A SYSTEMTIME's time. One that is no valid time is 1601-01-01, as Windows has it.
+    pub fn of_systemtime(bytes: &[u8; 16]) -> Time
+        ensures { result ≡ specs.system_time bytes.now }
+    {
+        let [a0, a1, b0, b1, _, _, c0, c1, d0, d1, e0, e1, f0, f1, g0, g1] = *bytes;
+        let (year, month, day) = (half(a0, a1), half(b0, b1), half(c0, c1));
+        let (hour, minute, second) = (half(d0, d1), half(e0, e1), half(f0, f1));
+        let milliseconds = half(g0, g1);
+        let is_valid = year >= 1601
+            && year <= 30_827
+            && month >= 1
+            && month <= 12
+            && day >= 1
+            && day <= days_in_month(year, month)
+            && hour < 24
+            && minute < 60
+            && second < 60
+            && milliseconds < 1_000;
+        if is_valid {
+            Time { year, month, day, hour, minute, second, ticks: milliseconds * 10_000 }
+        } else {
+            Time { year: 1601, month: 1, day: 1, hour: 0, minute: 0, second: 0, ticks: 0 }
         }
     }
 
