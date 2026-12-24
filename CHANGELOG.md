@@ -53,6 +53,16 @@ and this project adheres to
   `security_big_sample.evtx` takes 26% less time as XML and 34% less as JSONL, and
   `Application.evtx` 15% less. Into a file the JSONL takes 13% less, and into a pipe 4% to
   12% less.
+- On Linux with glibc, an `evtx_dump` built without `fast-alloc` dumps a log faster on several
+  threads. This is the build that `cargo install evtx` gives. On four cores, with the output
+  to `/dev/null`, `Application.evtx` takes 13% less time as XML and `security_big_sample.evtx`
+  8% less. glibc grew each thread's heap a page at a time, and each step held up the other
+  threads. `evtx_dump` now sets three parameters of glibc's allocator, `M_TOP_PAD`,
+  `M_MMAP_THRESHOLD` and `M_TRIM_THRESHOLD`: each thread's heap starts with almost 2 MiB of
+  room, and a buffer under 4 MiB stays in the heap. The three win over the same settings in
+  `GLIBC_TUNABLES`. A dump uses up to 3 MB more memory on the samples: `Application.evtx`
+  with `--separate-json-attributes` went from 10 to 13 MB. No released binary changes,
+  because the ones for glibc are built with `fast-alloc`.
 - Rendering a record from its tree asks the system for memory about half as often. The dump
   does this for some records, mostly with `--separate-json-attributes`, and
   `EvtxParser::records`, `records_json` and the other record iterators do part of it for
