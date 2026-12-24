@@ -7,7 +7,6 @@ use crate::ChunkOffset;
 use crate::binxml::name::read_name_ref;
 use crate::binxml::value_variant::{BinXmlValue, BinXmlValueType};
 use crate::evtx_chunk::EvtxChunk;
-use crate::model::ir::List;
 use crate::utils::{ByteCursor, Utf16LeSlice};
 
 use log::{trace, warn};
@@ -50,15 +49,7 @@ impl<'a> Stream<'a> {
 
 /// Receives the tokens [`walk_tokens`] parses. Every token defaults to being ignored.
 pub(crate) trait TokenSink<'a> {
-    /// A template instance, whose body starts at `cursor`. The sink reads it, with
-    /// [`read_template_values_cursor`], into a list of its own kind.
-    fn template_instance(
-        &mut self,
-        src: Stream<'a>,
-        cursor: &mut ByteCursor<'a>,
-    ) -> EvtxResult<()> {
-        let mut ignored: Vec<BinXmlValue<'a>> = Vec::new();
-        read_template_values_cursor(cursor, src.ansi_codec, src.bump, &mut ignored)?;
+    fn template_instance(&mut self, _template: BinXmlTemplateValues<'a>) -> EvtxResult<()> {
         Ok(())
     }
     /// An element start; `dependency` is its DependencyId in a template definition, `None` for
@@ -120,7 +111,11 @@ pub(crate) fn walk_tokens<'a>(
         let token = cursor.u8()?;
         match token {
             token::EOF => break,
-            token::TEMPLATE_INSTANCE => sink.template_instance(src, &mut cursor)?,
+            token::TEMPLATE_INSTANCE => sink.template_instance(read_template_values_cursor(
+                &mut cursor,
+                src.ansi_codec,
+                src.bump,
+            )?)?,
             token::OPEN_START_ELEMENT | token::OPEN_START_ELEMENT_WITH_ATTRIBUTES => {
                 let (name, dependency) = read_open_start_element_cursor(
                     &mut cursor,
@@ -189,7 +184,7 @@ pub(crate) fn read_template_header(cursor: &mut ByteCursor<'_>) -> Result<Templa
 /// Template instance payload parsed into substitution values.
 ///
 /// This avoids allocating legacy token wrappers for every substitution. The values are parsed
-/// directly. `EvtxRecord::template_instances` returns these.
+/// directly and consumed by the IR builder.
 #[derive(Debug, PartialOrd, PartialEq, Clone)]
 pub struct BinXmlTemplateValues<'a> {
     pub template_id: u32,
@@ -283,7 +278,6 @@ pub(crate) fn ends_stream(stream: &[u8], consumed: usize) -> Option<bool> {
 /// Parsed header of a `TemplateInstance` token body (after the `0x0c` token),
 /// with any inline template definition skipped so the cursor rests at the
 /// substitution descriptor table.
-#[derive(Debug)]
 pub(crate) struct TemplateInstanceHeader {
     pub(crate) template_id: u32,
     pub(crate) def_offset: u32,
@@ -319,14 +313,14 @@ pub(crate) fn read_template_instance_header(
     })
 }
 
-/// Read a `TemplateInstance` and parse its substitution values directly into `values`, an empty
-/// list. An instance has at most one value for each 4 bytes after its header.
-pub(crate) fn read_template_values_cursor<'a, V: From<BinXmlValue<'a>>>(
+/// Read a `TemplateInstance` and parse its substitution values directly.
+///
+/// This is used by the direct IR builder path.
+pub(crate) fn read_template_values_cursor<'a>(
     cursor: &mut ByteCursor<'a>,
     ansi_codec: AnsiCodec,
     arena: &'a Bump,
-    values: &mut impl List<V>,
-) -> Result<TemplateInstanceHeader> {
+) -> Result<BinXmlTemplateValues<'a>> {
     trace!("TemplateInstance at {}", cursor.position());
 
     let header = read_template_instance_header(cursor)?;
@@ -346,7 +340,7 @@ pub(crate) fn read_template_values_cursor<'a, V: From<BinXmlValue<'a>>>(
         BinXmlValueType::from_cursor(cursor)?;
         let _ = cursor.u8()?;
     }
-    values.reserve_exact(available.len());
+    let mut values = Vec::with_capacity(available.len());
     for &[lo, hi, ty, _] in available {
         let descriptor = TemplateValueDescriptor {
             size: u16::from_le_bytes([lo, hi]),
@@ -364,7 +358,7 @@ pub(crate) fn read_template_values_cursor<'a, V: From<BinXmlValue<'a>>>(
         if descriptor.value_type == BinXmlValueType::NullType {
             trace!("\t Skipping `NullType` descriptor");
             cursor.set_pos_u64(expected_position, "NullType Descriptor")?;
-            values.push(BinXmlValue::NullType.into());
+            values.push(BinXmlValue::NullType);
             continue;
         }
         let mut value = BinXmlValue::deserialize_value_type_cursor_in(
@@ -408,10 +402,15 @@ pub(crate) fn read_template_values_cursor<'a, V: From<BinXmlValue<'a>>>(
                 cursor.set_pos_u64(expected_position, "Broken record")?;
             }
         }
-        values.push(value.into());
+        values.push(value);
     }
 
-    Ok(header)
+    Ok(BinXmlTemplateValues {
+        template_id: header.template_id,
+        template_def_offset: header.def_offset,
+        template_guid: header.inline_guid,
+        values,
+    })
 }
 
 pub(crate) fn read_processing_instruction_data_cursor<'a>(
@@ -557,9 +556,7 @@ mod tests {
             }
             let bump = Bump::new();
             let mut cursor = ByteCursor::with_pos(&bytes, 0).unwrap();
-            let mut values: Vec<BinXmlValue> = Vec::new();
-            let error = read_template_values_cursor(&mut cursor, WINDOWS_1252, &bump, &mut values)
-                .unwrap_err();
+            let error = read_template_values_cursor(&mut cursor, WINDOWS_1252, &bump).unwrap_err();
             assert_eq!(cursor.pos(), 20);
             if ty == 0xff {
                 assert!(matches!(
@@ -591,18 +588,15 @@ mod tests {
         bytes.extend_from_slice(&[0xaa, 0xbb, 42]);
         let bump = Bump::new();
         let mut cursor = ByteCursor::with_pos(&bytes, 0).unwrap();
-        let mut values: Vec<BinXmlValue> = Vec::new();
-        read_template_values_cursor(&mut cursor, WINDOWS_1252, &bump, &mut values).unwrap();
+        let instance = read_template_values_cursor(&mut cursor, WINDOWS_1252, &bump).unwrap();
         assert!(matches!(
-            values.as_slice(),
+            instance.values.as_slice(),
             [BinXmlValue::NullType, BinXmlValue::UInt8Type(42)]
         ));
         assert_eq!(cursor.pos(), bytes.len());
 
         let mut short = ByteCursor::with_pos(&bytes[..22], 0).unwrap();
-        values.clear();
-        let error =
-            read_template_values_cursor(&mut short, WINDOWS_1252, &bump, &mut values).unwrap_err();
+        let error = read_template_values_cursor(&mut short, WINDOWS_1252, &bump).unwrap_err();
         assert!(matches!(
             error,
             DeserializationError::OutOfBounds {

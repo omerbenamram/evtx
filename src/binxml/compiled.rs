@@ -4500,7 +4500,7 @@ impl<'a> ValueSource<'a> for DecodedValues<'_, 'a> {
     type Value = ValidatedValue<'a>;
     #[inline(always)]
     fn slots(&self, scope: usize) -> &[ValidatedValue<'a>] {
-        self.content.instance(scope).values
+        &self.content.instance(scope).values
     }
     #[inline(always)]
     fn empty(&self, s: &Self::Value) -> bool {
