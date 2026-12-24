@@ -29,7 +29,7 @@ mod info;
 #[path = "evtx_dump/rebuild.rs"]
 mod rebuild;
 
-// `Cargo.toml` provides each allocator under the same condition as here.
+// Keep each condition the same as in `Cargo.toml`, which provides the allocator.
 #[cfg(all(not(windows), feature = "fast-alloc"))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;

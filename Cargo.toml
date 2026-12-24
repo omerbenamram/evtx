@@ -53,8 +53,8 @@ same-file = "1"
 tempfile = "3.18"
 
 # The allocators of `fast-alloc`, which are much faster than the system's: jemalloc, or rpmalloc
-# with MSVC. Windows with GNU has neither, since neither is tested there. `src/bin/evtx_dump.rs`
-# uses each under the same condition as here.
+# with MSVC. Windows with GNU has neither, since neither is tested there. Keep each condition the
+# same as in `src/bin/evtx_dump.rs`, which uses the allocator.
 [target.'cfg(not(windows))'.dependencies]
 tikv-jemallocator = { version = "0.6.0", optional = true }
 

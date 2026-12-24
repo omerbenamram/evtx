@@ -50,8 +50,10 @@ jobs:
       # on Windows, whose link failed only there (0.15.0).
       - name: Build evtx_dump with fast-alloc
         run: cargo build --bin evtx_dump --features fast-alloc
-      # No job builds for Windows with GNU, where `fast-alloc` once used an allocator that
-      # `Cargo.toml` did not provide. A check needs no C compiler for that target.
+      # The allocators depend on two conditions: Windows, and MSVC. The step above covers the
+      # targets without Windows and the one with MSVC. This covers Windows without MSVC, where
+      # `evtx_dump` must not name an allocator that `Cargo.toml` does not provide. No job builds
+      # for that target, and a check needs no C compiler for it.
       - name: Check evtx_dump with fast-alloc for Windows with GNU
         if: matrix.os == 'ubuntu-latest'
         run: |
