@@ -1,3 +1,5 @@
+# Temporary: times the default allocator against `fast-alloc` on each release platform. No pull
+# request opens for this branch. Delete the branch when the measurements are in.
 name: probe-allocator
 on:
   push:
@@ -9,20 +11,36 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, macos-15-intel, ubuntu-24.04-arm, ubuntu-22.04]
+        os: [macos-latest, macos-15-intel, ubuntu-24.04-arm, ubuntu-22.04, windows-latest]
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build both
+      - name: Build the system and the fast-alloc programs
         run: |
           mkdir bin
+          EXT=""; if [ "$RUNNER_OS" = "Windows" ]; then EXT=".exe"; fi
           time cargo build --release --bin evtx_dump
-          cp target/release/evtx_dump bin/system
+          cp target/release/evtx_dump$EXT bin/system$EXT
           time cargo build --release --bin evtx_dump --features fast-alloc
-          cp target/release/evtx_dump bin/jemalloc
+          cp target/release/evtx_dump$EXT bin/fast$EXT
+      - name: Build master without the glibc settings
+        if: runner.os == 'Linux'
+        run: |
+          git worktree add ../base origin/master
+          cd ../base
+          cargo build --release --bin evtx_dump --target-dir ../base-target
+          cp ../base-target/release/evtx_dump "$GITHUB_WORKSPACE/bin/before"
       - name: Compare
         run: |
-          sysctl -n hw.ncpu machdep.cpu.brand_string || lscpu | head -20
-          python3 probe/cmp.py bin/jemalloc,bin/system 40
-          python3 probe/cmp.py bin/jemalloc,bin/system 40
+          sysctl -n hw.ncpu machdep.cpu.brand_string 2>/dev/null || lscpu 2>/dev/null | head -20 || echo "$NUMBER_OF_PROCESSORS processors, $PROCESSOR_IDENTIFIER"
+          PY=python3; command -v python3 >/dev/null || PY=python
+          EXT=""; if [ "$RUNNER_OS" = "Windows" ]; then EXT=".exe"; fi
+          BINS="bin/fast$EXT,bin/system$EXT"; if [ -f bin/before ]; then BINS="$BINS,bin/before"; fi
+          $PY probe/cmp.py "$BINS" 40
+          $PY probe/cmp.py "$BINS" 40
