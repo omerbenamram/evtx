@@ -199,20 +199,21 @@ impl<'a> ByteCursor<'a> {
         Ok(s)
     }
 
-    /// Read a length-prefixed UTF-16LE string and decode it into UTF-8.
+    /// Read a length-prefixed UTF-16LE string and decode it onto the end of `out`, which an
+    /// error leaves as it was.
     ///
-    /// Use this for owned strings, such as the names in a chunk’s string table.
+    /// Use this for strings that share a buffer, such as the names in a chunk’s string table.
     #[inline(always)]
-    pub(crate) fn len_prefixed_utf16_string_utf8(
+    pub(crate) fn push_len_prefixed_utf16_string(
         &mut self,
         is_null_terminated: bool,
         what: &'static str,
-    ) -> DeserializationResult<Option<String>> {
+        out: &mut String,
+    ) -> DeserializationResult<()> {
         let start = self.pos;
         let slice = self.len_prefixed_utf16_string(is_null_terminated, what)?;
         slice
-            .map(|v| v.to_string())
-            .transpose()
+            .map_or(Ok(()), |v| v.push_to(out))
             .map_err(|_| invalid_data(what, start as u64))
     }
 

@@ -30,6 +30,18 @@ and this project adheres to
 
 ### Performance
 
+- Compiling an event template to an XML program calls the allocator about 5 times, where it
+  took about 24. A JSON program takes about 9, because each JSON object still makes two short
+  lists of names. The names of a chunk's string table share one allocation. On one thread,
+  `evtx_dump -o xml Application.evtx`, a log of 632 templates, allocates 4,800 blocks where
+  it took 15,300, and runs 4.5% fewer instructions with glibc's allocator. The same log runs
+  4.8% fewer for JSONL, and 2.8% fewer with `--separate-json-attributes`. A log of few
+  templates, such as `security_big_sample.evtx`, runs 0.2% fewer for XML and 1.9% fewer for
+  JSONL. The output is the same.
+- A name that several buckets of a damaged string table reach is read once, and `evtx_dump -v`
+  warns once about the damage after it. A crafted table whose names share their bytes is
+  cached up to about 1.5 times the chunk's size, with one warning. The records that use the
+  other names read them from the chunk.
 - `evtx_dump` writes to a pipe faster on Linux. It now asks the system for a pipe of 256 KiB
   instead of 64 KiB, so that a whole rendered chunk fits and the program does not wait for
   the reader several times for each one. `evtx_dump -o jsonl security_big_sample.evtx | cat`
