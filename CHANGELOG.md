@@ -80,10 +80,12 @@ and this project adheres to
   was, `security_big_sample.evtx` runs 14.5% fewer instructions as XML and 6.6% fewer as
   JSONL, and takes 8 to 13% less time. `Application.evtx` runs 16.5% fewer as XML. The
   binaries for Windows, Linux ARM64 and musl are built without a profile, as before.
-- Numbers, dates and short strings are written faster. On one thread, a build without a
-  profile takes 2% less time for `security_big_sample.evtx`, as XML and as JSON. That is the
-  build that `cargo install evtx` and a program that uses the library get. The released
-  binaries are built with a profile: they take 2% less time as JSON and the same as XML.
+- Numbers, dates and short strings are written faster in a build without a profile. There a
+  dump of `security_big_sample.evtx` on one thread takes 6% less time as XML and 3% less as
+  JSON. That is the build of `cargo install evtx`, of a program that uses the library, and of
+  the released binaries for Windows, Linux ARM64 and musl. The released binaries for Linux
+  x86-64 and macOS are built with a profile: the one for Linux takes the same time as before,
+  and the ones for macOS were not measured.
 
 ### Fixed
 
