@@ -121,7 +121,8 @@ and this project adheres to
   the size. With the largest size, 65,535, a log shorter than that could not be opened, with
   the error "stream size is less than evtx header block size". A longer log lost the error
   for a damaged last chunk, and `--recover-records` recovered nothing from that chunk. Windows
-  writes 4096 there, so a log with an intact header is read as before.
+  writes 4096 there, so a log with an intact header is read as before. For any other size the
+  parser now logs a warning, which `evtx_dump -v` shows.
 
 ## [0.17.0 - 2026-12-12]
 

@@ -1226,7 +1226,7 @@ impl EvtxParser<Cursor<Vec<u8>>> {
 /// them. The file header also gives a size for itself, which Windows sets to the same 4096. It
 /// is not used: a header that is damaged or crafted can give any size, and the chunks are where
 /// they are.
-fn whole_chunks(file_size: u64) -> u64 {
+pub(crate) fn whole_chunks(file_size: u64) -> u64 {
     file_size.saturating_sub(EVTX_FILE_HEADER_SIZE as u64) / EVTX_CHUNK_SIZE as u64
 }
 
@@ -1282,9 +1282,6 @@ impl<T: ReadSeek> EvtxParser<T> {
     ) -> Result<Self> {
         let evtx_header = EvtxFileHeader::from_stream(&mut read_seek)?;
 
-        // The chunks are counted from the size of the file, not read from the header: its field
-        // has 16 bits, and a log can hold more chunks than that, past 4,294,901,760 bytes of
-        // them.
         let stream_size = ReadSeek::stream_len(&mut read_seek)?;
 
         debug!("EVTX Header: {:#?}", evtx_header);
@@ -1292,6 +1289,12 @@ impl<T: ReadSeek> EvtxParser<T> {
             warn!(
                 "EVTX file header CRC32 invalid (stored {:#010x}, computed {:#010x}); reading the file anyway",
                 evtx_header.checksum, evtx_header.computed_checksum
+            );
+        }
+        if usize::from(evtx_header.header_block_size) != EVTX_FILE_HEADER_SIZE {
+            warn!(
+                "EVTX file header gives {} bytes for its own size, where Windows writes {}; reading the chunks from offset {} anyway",
+                evtx_header.header_block_size, EVTX_FILE_HEADER_SIZE, EVTX_FILE_HEADER_SIZE
             );
         }
         Ok(EvtxParser {
@@ -2406,22 +2409,18 @@ mod tests {
                         .num_threads(1)
                         .recover_records(recover);
                     let mut parser = EvtxParser::from_buffer(log)
-                        .map_err(|err| err.to_string())?
+                        .unwrap()
                         .with_configuration(settings);
-                    Ok::<_, String>(
-                        parser
-                            .records()
-                            .map(|record| match record {
-                                Ok(record) => Ok(record.event_record_id),
-                                Err(err) => Err(err.to_string()),
-                            })
-                            .collect::<Vec<_>>(),
-                    )
+                    parser
+                        .records()
+                        .map(|record| match record {
+                            Ok(record) => Ok(record.event_record_id),
+                            Err(err) => Err(err.to_string()),
+                        })
+                        .collect::<Vec<_>>()
                 };
                 let expected = read(EVTX_FILE_HEADER_SIZE as u16);
-                assert!(
-                    matches!(&expected, Ok(records) if records.iter().any(|record| record.is_ok()))
-                );
+                assert!(expected.iter().any(|record| record.is_ok()), "{name}");
                 for header_block_size in [0, 128, u16::MAX] {
                     assert_eq!(
                         read(header_block_size),

@@ -125,8 +125,8 @@ use crate::carve::{
 use crate::err::{ChunkError, EvtxError, Result as EvtxResult};
 use crate::evtx_chunk::{CHUNK_MAGIC, ChunkMode, EvtxChunkData, RawRecord};
 use crate::evtx_parser::{
-    ChunkInput, EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE, ReadSeek, find_next_chunk,
-    next_chunk_batch, read_chunk_bytes,
+    ChunkInput, EVTX_FILE_HEADER_SIZE, ReadSeek, find_next_chunk, next_chunk_batch,
+    read_chunk_bytes, whole_chunks,
 };
 use crate::evtx_record::{EVTX_RECORD_HEADER_SIZE, EVTX_RECORD_MAGIC, EvtxRecord, record_header};
 use crate::model::ir::{Element, IrTree, Node};
@@ -1764,11 +1764,10 @@ fn start_evtx(input: &mut EvtxInput<'_>, number: usize) -> EvtxResult<EvtxReadin
             true
         }
     };
-    let chunk_data = stream_len.saturating_sub(EVTX_FILE_HEADER_SIZE as u64);
     Ok(EvtxReading {
         input: number,
         next: 0,
-        whole_chunks: chunk_data / EVTX_CHUNK_SIZE as u64,
+        whole_chunks: whole_chunks(stream_len),
         damaged,
         recognized,
     })
@@ -3184,6 +3183,7 @@ pub(crate) fn is_safe_file_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::EVTX_CHUNK_SIZE;
     use crate::rewrite::Template;
     use std::rc::Rc;
 
