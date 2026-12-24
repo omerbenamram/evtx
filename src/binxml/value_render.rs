@@ -10,7 +10,6 @@ use crate::err::{EvtxError, Result};
 use crate::utils::Utf16LeSlice;
 use crate::utils::bytes::le;
 use crate::utils::windows::{DateTimeFields, FileTime, SysTime};
-use sonic_rs::format::{CompactFormatter, Formatter};
 use zmij::Buffer as ZmijBuffer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,12 +127,8 @@ impl ValueRenderer {
         string_mode: StringEscapeMode,
     ) -> Option<Result<()>> {
         match value {
-            BinXmlValue::StringType(s) => {
-                return Some(self.write_utf16_escaped(writer, *s, string_mode));
-            }
-            BinXmlValue::AnsiStringType(s) => {
-                return Some(self.write_str_escaped(writer, s, string_mode));
-            }
+            BinXmlValue::StringType(s) => self.write_utf16_escaped(writer, *s, string_mode),
+            BinXmlValue::AnsiStringType(s) => self.write_str_escaped(writer, s, string_mode),
             BinXmlValue::Int8Type(v) => write_int(writer, i64::from(*v)),
             BinXmlValue::UInt8Type(v) => write_uint(writer, u64::from(*v)),
             BinXmlValue::Int16Type(v) => write_int(writer, i64::from(*v)),
@@ -188,12 +183,10 @@ impl ValueRenderer {
             // ASCII check here to avoid reading short values twice.
             value_ty::UTF16_STRING => match short_unescaped_ascii(bytes) {
                 Some((text, len)) => put_short(writer, &text, len),
-                None => {
-                    return self.write_utf16_escaped(writer, Utf16LeSlice::until_nul(bytes), mode);
-                }
+                None => self.write_utf16_escaped(writer, Utf16LeSlice::until_nul(bytes), mode),
             },
             value_ty::ANSI_STRING => {
-                return self.write_str_escaped(writer, decoded_ansi.unwrap_or(""), mode);
+                self.write_str_escaped(writer, decoded_ansi.unwrap_or(""), mode)
             }
             value_ty::INT8 => write_int(writer, i64::from(bytes[0] as i8)),
             value_ty::UINT8 => write_uint(writer, u64::from(bytes[0])),
@@ -249,23 +242,18 @@ impl ValueRenderer {
         writer: &mut Vec<u8>,
         value: Utf16LeSlice<'_>,
         mode: StringEscapeMode,
-    ) -> Result<()> {
+    ) {
         let bytes = value.as_bytes();
         let units = bytes.len() / 2;
         if units == 0 {
-            return Ok(());
+            return;
         }
         match mode {
-            StringEscapeMode::Json => {
-                utf16_simd::write_json_utf16le(writer, bytes, units, false).map_err(EvtxError::from)
-            }
+            StringEscapeMode::Json => utf16_simd::append_json_utf16le(writer, bytes, units, false),
             StringEscapeMode::Xml { in_attribute } => {
-                utf16_simd::write_xml_utf16le(writer, bytes, units, in_attribute)
-                    .map_err(EvtxError::from)
+                utf16_simd::append_xml_utf16le(writer, bytes, units, in_attribute)
             }
-            StringEscapeMode::Plain => {
-                utf16_simd::write_utf16le_raw(writer, bytes, units).map_err(EvtxError::from)
-            }
+            StringEscapeMode::Plain => utf16_simd::append_utf16le_raw(writer, bytes, units),
         }
     }
 
@@ -274,19 +262,61 @@ impl ValueRenderer {
         writer: &mut Vec<u8>,
         value: &str,
         mode: StringEscapeMode,
-    ) -> Result<()> {
+    ) {
         match mode {
-            StringEscapeMode::Json => {
-                return CompactFormatter
-                    .write_string_fast(writer, value, false)
-                    .map_err(EvtxError::from);
-            }
+            StringEscapeMode::Json => self.write_json_escaped_str(writer, value),
             StringEscapeMode::Xml { in_attribute } => {
                 self.write_xml_escaped_str(writer, value, in_attribute)
             }
             StringEscapeMode::Plain => writer.extend_from_slice(value.as_bytes()),
         }
-        Ok(())
+    }
+
+    fn write_json_escaped_str(&mut self, writer: &mut Vec<u8>, text: &str) {
+        // The escaped characters are ASCII, so they are never part of a longer UTF-8 sequence.
+        let is_escaped = |byte: u8| byte < 0x20 || byte == b'"' || byte == b'\\';
+        let bytes = text.as_bytes();
+        let (blocks, rest) = bytes.as_chunks::<32>();
+        let mut last = [b' '; 32];
+        last[..rest.len()].copy_from_slice(rest);
+        // The text up to `run` is written.
+        let mut run = 0;
+        for (block_index, block) in blocks.iter().chain([&last]).enumerate() {
+            // 1 for each escaped byte. This compiles to vector instructions, and most blocks
+            // have none.
+            let escaped = block.map(|byte| u8::from(is_escaped(byte)));
+            if escaped == [0; 32] {
+                continue;
+            }
+            for (half_index, half) in escaped.as_chunks::<16>().0.iter().enumerate() {
+                let mut escaped = u128::from_le_bytes(*half);
+                while escaped != 0 {
+                    let in_half = escaped.trailing_zeros() as usize / 8;
+                    escaped &= escaped - 1;
+                    let at = block_index * 32 + half_index * 16 + in_half;
+                    writer.extend_from_slice(&bytes[run..at]);
+                    writer.push(b'\\');
+                    run = at + 1;
+                    match bytes[at] {
+                        // The character itself follows the backslash: it starts the next run.
+                        b'"' | b'\\' => run = at,
+                        b'\n' => writer.push(b'n'),
+                        b'\r' => writer.push(b'r'),
+                        b'\t' => writer.push(b't'),
+                        0x08 => writer.push(b'b'),
+                        0x0C => writer.push(b'f'),
+                        control => writer.extend_from_slice(&[
+                            b'u',
+                            b'0',
+                            b'0',
+                            to_hex_digit_lower(control >> 4),
+                            to_hex_digit_lower(control & 0x0F),
+                        ]),
+                    }
+                }
+            }
+        }
+        writer.extend_from_slice(&bytes[run..]);
     }
 
     fn write_xml_escaped_str(&mut self, writer: &mut Vec<u8>, text: &str, in_attribute: bool) {
@@ -601,12 +631,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn json_escapes_utf8_text() {
+        let assert_escaped = |text: &str| {
+            let mut out = b"before".to_vec();
+            ValueRenderer::new().write_str_escaped(&mut out, text, StringEscapeMode::Json);
+            let quoted = serde_json::to_string(text).unwrap();
+            let expected = format!("before{}", &quoted[1..quoted.len() - 1]);
+            assert_eq!(String::from_utf8(out).unwrap(), expected, "{text:?}");
+        };
+        assert_escaped("");
+        // Every ASCII character, and some longer ones, at each place around the ends of a block of 32.
+        for ch in ('\0'..='\x7f').chain("é日😀\u{2028}\u{ffff}".chars()) {
+            for before in (0..36).chain(60..68) {
+                let before = "a".repeat(before);
+                assert_escaped(&format!("{before}{ch}"));
+                assert_escaped(&format!("{before}{ch}{ch}b"));
+                assert_escaped(&format!("{before}{ch}{before}{ch}"));
+            }
+        }
+    }
+
+    #[test]
     fn xml_escapes_utf8_text() {
         let escape = |text: &str, in_attribute: bool| {
             let mut out = Vec::new();
-            ValueRenderer::new()
-                .write_str_escaped(&mut out, text, StringEscapeMode::Xml { in_attribute })
-                .unwrap();
+            ValueRenderer::new().write_str_escaped(
+                &mut out,
+                text,
+                StringEscapeMode::Xml { in_attribute },
+            );
             String::from_utf8(out).unwrap()
         };
         let text = "<a & \"b\"> 'c' ünï 日本 😀";
@@ -637,9 +690,7 @@ mod tests {
                 .write_raw_value_text(&mut raw, value_ty::UTF16_STRING, &bytes, None, mode)
                 .unwrap();
             let slice = Utf16LeSlice::new(&bytes, nul);
-            renderer
-                .write_utf16_escaped(&mut escaped, slice, mode)
-                .unwrap();
+            renderer.write_utf16_escaped(&mut escaped, slice, mode);
             assert_eq!(raw, escaped, "{units:x?} in {mode:?}");
         }
     }

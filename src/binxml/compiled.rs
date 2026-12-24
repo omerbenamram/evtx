@@ -2384,7 +2384,10 @@ impl<'t, 'a> XmlCompiler<'t, 'a> {
     /// `XmlEmitter::render_single_node`.
     fn compile_literal_content_node(&mut self, node: &Node<'a>, in_attribute: bool) -> Result<()> {
         match node {
-            Node::Text(text) => self.compile_literal_text(text, in_attribute),
+            Node::Text(text) => {
+                self.compile_literal_text(text, in_attribute);
+                Ok(())
+            }
             Node::Value(value) => {
                 let mut sink = std::mem::take(&mut self.core.lits);
                 let res = self
@@ -2421,7 +2424,7 @@ impl<'t, 'a> XmlCompiler<'t, 'a> {
             }
             Node::CData(text) => {
                 if in_attribute {
-                    self.compile_literal_text(text, true)
+                    self.compile_literal_text(text, true);
                 } else {
                     let start = self.core.lits.len();
                     self.compile_raw_text(text);
@@ -2436,8 +2439,8 @@ impl<'t, 'a> XmlCompiler<'t, 'a> {
                     }
                     self.core.lits.extend_from_slice(rest);
                     self.core.lits.extend_from_slice(b"]]>");
-                    Ok(())
                 }
+                Ok(())
             }
             // PIs contribute nothing in content position (`render_single_node`).
             Node::PITarget(_) | Node::PIData(_) => Ok(()),
@@ -2446,18 +2449,12 @@ impl<'t, 'a> XmlCompiler<'t, 'a> {
         }
     }
 
-    fn compile_literal_text(&mut self, text: &Text<'a>, in_attribute: bool) -> Result<()> {
+    fn compile_literal_text(&mut self, text: &Text<'a>, in_attribute: bool) {
         let mode = StringEscapeMode::Xml { in_attribute };
+        let CompilerCore { vr, lits, .. } = &mut self.core;
         match text {
-            Text::Utf16(value) => {
-                self.core
-                    .vr
-                    .write_utf16_escaped(&mut self.core.lits, *value, mode)
-            }
-            Text::Utf8(value) => self
-                .core
-                .vr
-                .write_str_escaped(&mut self.core.lits, value, mode),
+            Text::Utf16(value) => vr.write_utf16_escaped(lits, *value, mode),
+            Text::Utf8(value) => vr.write_str_escaped(lits, value, mode),
         }
     }
 
@@ -2502,12 +2499,7 @@ impl<'t, 'a> XmlCompiler<'t, 'a> {
         match text {
             Text::Utf16(value) => {
                 let bytes = value.as_bytes();
-                let units = bytes.len() / 2;
-                if units > 0 {
-                    let mut sink = std::mem::take(&mut self.core.lits);
-                    let _ = utf16_simd::write_utf16le_raw(&mut sink, bytes, units);
-                    self.core.lits = sink;
-                }
+                utf16_simd::append_utf16le_raw(&mut self.core.lits, bytes, bytes.len() / 2);
             }
             Text::Utf8(value) => self.core.lits.extend_from_slice(value.as_bytes()),
         }
@@ -4678,7 +4670,7 @@ impl<'a> ValueSource<'a> for RawValues<'_, 'a> {
         let from = out.len();
         // Leave short strings to the formatter's ASCII path.
         if s.ty == value_ty::UTF16_STRING && usize::from(s.len) > SHORT_ASCII_BYTES {
-            self.pf.text.write(s.bytes(self.data), vr, out, mode)?;
+            self.pf.text.write(s.bytes(self.data), vr, out, mode);
         } else {
             vr.write_raw_value_text(
                 out,
@@ -5313,16 +5305,13 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         1 + same
     }
 
-    fn json_escaped_str_plain(&mut self, s: &str) -> Result<()> {
+    fn json_escaped_str_plain(&mut self, s: &str) {
         self.core
             .vr
-            .write_str_escaped(&mut self.core.lits, s, StringEscapeMode::Json)
+            .write_str_escaped(&mut self.core.lits, s, StringEscapeMode::Json);
     }
 
-    fn json_text_plain(&mut self, text: &Text<'_>) -> Result<()> {
-        if text.is_empty() {
-            return Ok(());
-        }
+    fn json_text_plain(&mut self, text: &Text<'_>) {
         match text {
             Text::Utf16(value) => self.core.vr.write_utf16_escaped(
                 &mut self.core.lits,
@@ -5406,7 +5395,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         for node in nodes {
             self.core.check_size()?;
             match node {
-                Node::Text(text) | Node::CData(text) => self.json_text_plain(text)?,
+                Node::Text(text) | Node::CData(text) => self.json_text_plain(text),
                 Node::Value(value) => {
                     let mut sink = std::mem::take(&mut self.core.lits);
                     let res = self.core.vr.write_json_value_text(&mut sink, value);
@@ -5419,10 +5408,10 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
                     let ch = char::from_u32(u32::from(*ch)).unwrap_or(char::REPLACEMENT_CHARACTER);
                     let mut buf = [0_u8; 4];
                     let s = ch.encode_utf8(&mut buf);
-                    self.json_escaped_str_plain(s)?;
+                    self.json_escaped_str_plain(s);
                 }
                 Node::EntityRef(name) => match predefined_entity(name.as_str()) {
-                    Some(s) => self.json_escaped_str_plain(s)?,
+                    Some(s) => self.json_escaped_str_plain(s),
                     None => {
                         self.core.lits.push(b'&');
                         self.core.lits.extend_from_slice(name.as_str().as_bytes());
@@ -5616,7 +5605,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
                     self.core.lits.extend_from_slice(empty);
                 } else {
                     self.core.lits.push(b'"');
-                    self.json_text_plain(text)?;
+                    self.json_text_plain(text);
                     self.core.lits.push(b'"');
                 }
                 Ok(true)

@@ -1,5 +1,4 @@
 use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
-use sonic_rs::format::{CompactFormatter, Formatter};
 use std::mem::MaybeUninit;
 
 use utf16_simd::{
@@ -10,7 +9,6 @@ use utf16_simd::{
 struct Case {
     name: &'static str,
     utf16le: Vec<u8>,
-    units: Vec<u16>,
 }
 
 fn utf16le_from_str(s: &str) -> Vec<u8> {
@@ -21,42 +19,30 @@ fn utf16le_from_str(s: &str) -> Vec<u8> {
     out
 }
 
-fn units_from_utf16le(bytes: &[u8]) -> Vec<u16> {
-    let mut units = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.chunks_exact(2) {
-        units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
-    }
-    units
-}
-
 fn build_cases() -> Vec<Case> {
     let mut cases = Vec::new();
 
     let ascii = utf16le_from_str("Hello &<>\"' World");
     cases.push(Case {
         name: "ascii",
-        units: units_from_utf16le(&ascii),
         utf16le: ascii,
     });
 
     let long_ascii = utf16le_from_str("aaaaaaa&bbbbbbb&ccccccc<dddddd>eeeeee\"fffffff'gggggg");
     cases.push(Case {
         name: "long_ascii",
-        units: units_from_utf16le(&long_ascii),
         utf16le: long_ascii,
     });
 
     let mixed = utf16le_from_str("Hello \u{20AC} \u{00E9} \u{1F600} World");
     cases.push(Case {
         name: "mixed",
-        units: units_from_utf16le(&mixed),
         utf16le: mixed,
     });
 
     let win_path = utf16le_from_str(r#"C:\Windows\System32\drivers\etc\hosts"#);
     cases.push(Case {
         name: "win_path",
-        units: units_from_utf16le(&win_path),
         utf16le: win_path,
     });
 
@@ -69,7 +55,6 @@ fn build_cases() -> Vec<Case> {
     ];
     cases.push(Case {
         name: "controls",
-        units: units_from_utf16le(&controls),
         utf16le: controls,
     });
 
@@ -80,7 +65,6 @@ fn build_cases() -> Vec<Case> {
     let dirty_block = utf16le_from_str(&dirty_block_str);
     cases.push(Case {
         name: "dirty_block_repetitive",
-        units: units_from_utf16le(&dirty_block),
         utf16le: dirty_block,
     });
 
@@ -92,7 +76,7 @@ fn bench_utf16_json(c: &mut Criterion) {
     let mut group = c.benchmark_group("utf16_json");
 
     for case in cases {
-        let num_units = case.units.len();
+        let num_units = case.utf16le.len() / 2;
         let max_len = max_escaped_len(num_units, true);
         group.throughput(Throughput::Bytes(case.utf16le.len() as u64));
 
@@ -143,21 +127,6 @@ fn bench_utf16_json(c: &mut Criterion) {
                     scratch
                         .write_json_utf16le_to(&mut out, &case.utf16le, num_units, true)
                         .unwrap();
-                    black_box(out.len());
-                });
-            },
-        );
-
-        group.bench_with_input(
-            BenchmarkId::new("utf8_sonic", case.name),
-            &case,
-            |b, case| {
-                let mut fmt = CompactFormatter;
-                let mut out = Vec::with_capacity(max_len);
-                b.iter(|| {
-                    let s = String::from_utf16_lossy(&case.units);
-                    out.clear();
-                    fmt.write_string_fast(&mut out, &s, true).unwrap();
                     black_box(out.len());
                 });
             },

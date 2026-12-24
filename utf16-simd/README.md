@@ -115,6 +115,7 @@ assert_eq!(out, b"\"A\\nB\"");
 | `&mut [MaybeUninit<u8>]` | `escape_*` | **None** (caller-provided buffer) |
 | borrowed `&[u8]` | `Scratch::{escape_*}` | amortized (scratch grows, then reuses) |
 | `Vec<u8>` | `escape_*_into` | amortized (reuses vector allocation) |
+| end of a `Vec<u8>` | `append_*_utf16le`, `append_utf16le_raw` | amortized (grows the vector, writes in place) |
 | `io::Write` | `Scratch::{write_*_to}` | amortized (reuses scratch) |
 
 ### SIMD / platforms
@@ -125,11 +126,7 @@ assert_eq!(out, b"\"A\\nB\"");
 | `aarch64` | NEON | always available (baseline) |
 | other | none | scalar fallback |
 
-### Features
-
-| Feature | Default | What it does |
-|--------:|:-------:|--------------|
-| `sonic-writeext` | off | (optional) exposes `write_*_utf16le()` functions that write directly into `sonic-rs::writer::WriteExt` spare capacity |
+The crate has no features and no dependencies.
 
 ---
 
