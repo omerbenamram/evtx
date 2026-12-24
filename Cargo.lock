@@ -470,6 +470,7 @@ dependencies = [
  "indoc",
  "insta",
  "jiff",
+ "libc",
  "log",
  "memchr",
  "rayon",

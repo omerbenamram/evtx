@@ -14,6 +14,14 @@ and this project adheres to
   brings its ELF, Mach-O and archive code, and `evtx_dump` writes its log lines
   itself, without `simplelog`. Log lines from `-v` are the same. The lines that
   `-vv` adds name the thread as `ThreadId(1)`, where they had `(1)`.
+- On Linux with glibc, an `evtx_dump` built without `fast-alloc` is faster on
+  several threads, most of all on small logs. This is the build that
+  `cargo install evtx` gives. On four cores, a dump of the 6,419 events of
+  `samples/Application.evtx` to XML took 9.6 ms and takes 8.4 ms, and the
+  62,031-event Security sample went from 26.5 to 25.6 ms. `evtx_dump` now tells
+  glibc's allocator to give each thread's heap 4 MiB at the start, where it grew
+  the heap a page at a time. The process uses no more memory. The released Linux
+  binaries use jemalloc and do not change.
 
 ### Fixed
 
