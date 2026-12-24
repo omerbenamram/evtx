@@ -1,7 +1,7 @@
 # `.MTA` samples
 
 Exported logs, their `LocaleMetaData\*.MTA` archives, and what Windows renders from each
-archive, for `tests/test_mta.rs`. `docs/mta.md` describes the format.
+archive, for `tests/suite/test_mta.rs`. `docs/mta.md` describes the format.
 
 Everything except `setup-export` comes from run
 [40586836404](https://github.com/omerbenamram/evtx/actions/runs/40586836404) of
