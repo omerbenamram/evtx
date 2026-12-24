@@ -116,6 +116,10 @@ and this project adheres to
   the released binaries for Windows, Linux ARM64 and musl. The released binaries for Linux
   x86-64 and macOS are built with a profile: the one for Linux takes the same time as before,
   and the ones for macOS were not measured.
+- In a build without a profile, `evtx_dump -o xml` takes another 3% less time on one thread
+  for the same log. The renderer no longer makes a function call for each element to decide
+  what to do with its value. The released binary for Linux x86-64, which is built with a
+  profile, takes the same time as before.
 
 ### Fixed
 
