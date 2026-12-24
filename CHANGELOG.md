@@ -8,6 +8,13 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- A clean build of `evtx_dump` compiles 10 fewer crates. The PE parser no longer
+  brings its ELF, Mach-O and archive code, and `evtx_dump` writes its log lines
+  itself, without `simplelog`. Log lines from `-v` are the same. The lines that
+  `-vv` adds name the thread as `ThreadId(1)`, where they had `(1)`.
+
 ### Performance
 
 - Decimal numbers, hexadecimal numbers and short strings are written faster. On one thread,
