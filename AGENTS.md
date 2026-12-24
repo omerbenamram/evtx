@@ -84,6 +84,7 @@ Use plain words and full sentences: short ones, one idea each, in the active voi
 - When you change Rust code, tests, samples or dependencies: `cargo test`. Run one test with `cargo test <name>`, and add `RUST_LOG=debug` for logs.
 - When you change `utf16-simd/`: `cargo test --manifest-path utf16-simd/Cargo.toml --all-features`
 - When you change dependencies or `src/bin/`: `cargo build --bin evtx_dump --features fast-alloc`. The release builds `evtx_dump` with a different allocator on each platform. The Windows link once failed only there, and only CI can show that.
+- When you change which allocator a target gets, in `Cargo.toml` or in `src/bin/evtx_dump.rs`: `rustup target add x86_64-pc-windows-gnu`, then `cargo check --bin evtx_dump --features fast-alloc --target x86_64-pc-windows-gnu`. The two files must give each allocator the same condition. CI builds for targets that are not Windows and for MSVC, and this checks the case that is left, where a difference between the files fails the build.
 - When you change `build_pgo.sh`, the samples, or the exit status of `evtx_dump`: `rustup component add llvm-tools`, then `./build_pgo.sh`. The release builds the Linux and macOS binaries with this script.
 - When you change `include` in `Cargo.toml`, or make the build read a file outside `src/`: `cargo package --allow-dirty --config "patch.crates-io.utf16-simd.path=\"$PWD/utf16-simd\""`. Only the paths in `include` go to crates.io, and this builds the crate from them alone.
 - When you change `CHANGELOG.md` or `version` in `Cargo.toml`: `scripts/release-notes.sh <version in Cargo.toml>`. CI fails a pull request when the current version has no notes in `CHANGELOG.md`.
@@ -99,12 +100,13 @@ Other commands: `cargo bench` runs the benchmarks. The default features are `mul
 
 ### Code rules
 
-- The input is evidence, and it is often damaged or crafted. No file may make the parser panic, hang, overflow the stack or allocate without bound. Each fix of that kind adds a crafted-input test (see `tests/test_crafted_records.rs`).
+- The input is evidence, and it is often damaged or crafted. No file may make the parser panic, hang, overflow the stack or allocate without bound. Each fix of that kind adds a crafted-input test (see `tests/suite/test_crafted_records.rs`).
 - The library has `#![forbid(unsafe_code)]`. Keep it.
 - Errors use `thiserror` and say where in the file the problem is.
-- The XML and JSON output is an API: users' pipelines compare it, and so do the `insta` snapshots in `tests/snapshots`. Review a changed snapshot with `cargo insta review`, accept only the changes that you intended, and list them in `CHANGELOG.md`.
+- The XML and JSON output is an API: users' pipelines compare it, and so do the `insta` snapshots in `tests/suite/snapshots`. Review a changed snapshot with `cargo insta review`, accept only the changes that you intended, and list them in `CHANGELOG.md`.
 - Timestamps use `jiff`. Do not add `chrono`: Omer prefers `jiff`, and `chrono` is out of the dependency tree since #364.
 - Speed is a feature. When you change the parse or render path, compare before and after on `samples/security_big_sample.evtx` with a release build with `--features fast-alloc`. Use `hyperfine` for time, or `valgrind --tool=cachegrind` for instruction counts; `scripts/perf_pass.sh <tag> pre` before the change and `scripts/perf_pass.sh <tag> post --cachegrind` after it do both. Omer's bar so far is that a fix costs at most about 0.5% there. A change on the path that builds or walks the record tree must also be measured with `--separate-json-attributes`, and on a CAPI2 sample (`samples/*CAPI2*`): the default run of the big sample renders from compiled templates and uses little of that path, which hid the cost of #374 until after the merge.
+- A new test file goes in `tests/suite/`, with a `mod` line in its `main.rs`, so that it adds no program to link: Cargo links all of `evtx` into each file directly under `tests/`. The exception is a test that needs a process of its own, as the files directly under `tests/` do: each says why at its top.
 - Public API items have doc comments, with an example where one helps.
 - Order imports as the standard library, then external crates, then this crate's modules. `lib.rs` exports the public API.
 - A pull request that changes behaviour adds an entry under `## [Unreleased]` in `CHANGELOG.md`, and puts a breaking change under `### Breaking changes`. Open pull requests therefore conflict in that file: merge `master` and keep both entries.

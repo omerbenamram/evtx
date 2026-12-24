@@ -1,3 +1,7 @@
+//! These tests have a program of their own. `a_reader_moved_onto_a_worker_finishes_in_order` waits,
+//! with a time limit, for chunks that it queued on the global pool, and no other test should fill
+//! that pool meanwhile.
+
 #![cfg(feature = "multithreading")]
 
 use std::convert::Infallible;
@@ -55,12 +59,10 @@ fn carved_reader_makes_progress_inside_rayon() {
             record_numbers: false,
         };
         let mut records = 0;
-        let Ok(()) = carved
-            .try_for_each_rendered_chunk(settings, options, |chunk| {
-                records += chunk.records().count();
-                Ok::<_, Infallible>(())
-            })
-            .unwrap();
+        let Ok(()) = carved.try_for_each_rendered_chunk(settings, options, |chunk| {
+            records += chunk.records().count();
+            Ok::<_, Infallible>(())
+        });
         records
     });
 }

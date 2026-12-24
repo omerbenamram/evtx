@@ -8,30 +8,58 @@ and this project adheres to
 
 ## [Unreleased]
 
-### Performance
-
-- `evtx_dump` writes to a pipe faster on Linux. It now makes the pipe hold 256 KiB instead
-  of 64 KiB, so that a whole rendered chunk fits and the program does not wait for the
-  reader several times for each one. `evtx_dump -o jsonl security_big_sample.evtx | cat`
-  takes 25% less time on one thread and 8% less on four.
-- `evtx_dump` dumps a log faster on several threads. Each thread now reads a chunk, renders
-  it and writes it when its turn comes, where one thread used to write what the others had
-  rendered. On four cores, with the output to `/dev/null`, `security_big_sample.evtx` takes
-  25% less time as XML and 27% less as JSON, `Application.evtx` 15% less, and a `--carve`
-  of the first 12% less. Into a pipe the time is the same, and the CPU time a little lower.
-
 ### Changed
 
+- A clean build of `evtx_dump` compiles 10 fewer crates. The PE parser no longer
+  brings its ELF, Mach-O and archive code, and `evtx_dump` writes its log lines
+  itself, without `simplelog`. Log lines from `-v` are the same. The lines that
+  `-vv` adds name the thread as `ThreadId(1)`, where they had `(1)`.
 - `evtx_dump -t N` dumps a log on at most N threads, and on no more than there are cores. N
   used to limit only the chunks queued for a pool with a thread for each core, to 2N, so
   `-t 2` could keep four cores busy. The default is still a thread for each core. The dump
-  no longer uses that pool, so `RAYON_NUM_THREADS` does not affect it. `evtx_dump rebuild
-  -t N` and the record iterators of `EvtxParser` work as before.
+  no longer uses that pool, so `RAYON_NUM_THREADS` does not affect it. A log with fewer
+  chunks than that gets one thread for each chunk, so a log of one chunk starts none. With
+  `--carve`, the search of the input still has one thread of its own, as before.
+  `evtx_dump rebuild -t N` and the record iterators of `EvtxParser` work as before.
+- `EvtxParser::try_for_each_rendered_chunk` and the same function of `CarvedEvtx` replace
+  `EvtxParser::rendered_chunks`, `chunks_xml_bytes`, `chunks_json_bytes` and
+  `CarvedEvtx::rendered_chunks`. All of these are hidden from the documentation and are
+  not part of the supported API: `evtx_dump` uses them. The new functions call a closure
+  with each rendered chunk, need a reader that is `Send`, and pass over a chunk without a
+  record or an error.
+
+### Performance
+
+- `evtx_dump` writes to a pipe faster on Linux. It now asks the system for a pipe of 256 KiB
+  instead of 64 KiB, so that a whole rendered chunk fits and the program does not wait for
+  the reader several times for each one. `evtx_dump -o jsonl security_big_sample.evtx | cat`
+  takes 25% less time on one thread and 8% less on four. Where the system refuses, the pipe
+  stays as it is and the output is the same.
+- `evtx_dump` dumps a log faster on several threads. The threads that read and render the
+  chunks now write them too, in the order of the chunks, where one more thread used to
+  collect and write what they had rendered. On four cores, with the output to `/dev/null`,
+  `security_big_sample.evtx` takes 26% less time as XML and 34% less as JSONL, and
+  `Application.evtx` 15% less. Into a file the JSONL takes 13% less, and into a pipe 4% to
+  12% less.
+- On Linux with glibc, an `evtx_dump` built without `fast-alloc` dumps a log faster on several
+  threads. This is the build that `cargo install evtx` gives. On four cores, with the output
+  to `/dev/null`, `Application.evtx` takes 13% less time as XML and `security_big_sample.evtx`
+  8% less. glibc grew each thread's heap a page at a time, and each step held up the other
+  threads. `evtx_dump` now sets three parameters of glibc's allocator, `M_TOP_PAD`,
+  `M_MMAP_THRESHOLD` and `M_TRIM_THRESHOLD`: each thread's heap starts with almost 2 MiB of
+  room, and a buffer under 4 MiB stays in the heap. The three win over the same settings in
+  `GLIBC_TUNABLES`. A dump uses up to 3 MB more memory on the samples: `Application.evtx`
+  with `--separate-json-attributes` went from 10 to 13 MB. No released binary changes,
+  because the ones for glibc are built with `fast-alloc`.
 
 ### Fixed
 
 - `evtx_dump` no longer panics when the system refuses to start a thread to dump a log. It goes
   on with the threads that it has. The scan of `--carve` still needs its own.
+- `--features fast-alloc` builds for Windows with the GNU toolchain
+  (`x86_64-pc-windows-gnu`). The build failed there with "unresolved import
+  `tikv_jemallocator`". The feature has no effect on that target, which keeps
+  the system allocator.
 
 ## [0.17.0 - 2026-12-12]
 

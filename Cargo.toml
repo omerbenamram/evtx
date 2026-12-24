@@ -22,8 +22,9 @@ thiserror = "2"
 log = { version = "0.4.17", features = ["release_max_level_debug"] }
 ahash = "0.8"
 memchr = "2"
-# Optional: PE parsing for `evtx_dump extract-wevt-templates` resource extraction.
-goblin = { version = "0.10", optional = true }
+# Optional: PE parsing for `evtx_dump extract-wevt-templates` resource extraction. Its default
+# features also parse ELF, Mach-O and archives, which triples its compile time.
+goblin = { version = "0.10", optional = true, default-features = false, features = ["std", "pe32", "pe64"] }
 # Optional: used by `evtx_dump extract-wevt-templates` for cross-platform glob expansion.
 glob = { version = "0.3", optional = true }
 # Optional for multithreading.
@@ -31,9 +32,8 @@ rayon = { version = "1.7", optional = true }
 
 # `evtx_dump` dependencies
 anyhow = { version = "1", optional = true }
-simplelog = { version = "0.12.0", optional = true }
 clap = { version = "4", optional = true }
-dialoguer = { version = "0.12", optional = true }
+dialoguer = { version = "0.12", optional = true, default-features = false }
 indoc = { version = "2", optional = true }
 serde = { version = "1", features = ["derive"] }
 
@@ -55,21 +55,27 @@ tempfile = "3.18"
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", optional = true, features = ["pipe"] }
 
+# The allocators of `fast-alloc`, which are much faster than the system's: jemalloc, or rpmalloc
+# with MSVC. Windows with GNU has neither, since neither is tested there. Keep each condition the
+# same as in `src/bin/evtx_dump.rs`, which uses the allocator.
 [target.'cfg(not(windows))'.dependencies]
-# jemalloc is significantly more peformant than the system allocator.
 tikv-jemallocator = { version = "0.6.0", optional = true }
 
-[target.'cfg(windows)'.dependencies]
-# jemalloc is significantly more peformant than the system allocator.
+[target.'cfg(target_env = "msvc")'.dependencies]
 rpmalloc = { version = "0.2.2", optional = true }
+
+# `evtx_dump` calls `mallopt` to set up glibc's allocator.
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = { version = "0.2", optional = true }
 
 
 [features]
 default = ["multithreading", "evtx_dump"]
 fast-alloc = ["tikv-jemallocator", "rpmalloc"]
-evtx_dump = ["simplelog", "clap", "dialoguer", "indoc", "anyhow", "glob", "rustix", "wevt_templates"]
-# Preserve the names of the formerly optional disk dependencies.
+evtx_dump = ["clap", "dialoguer", "indoc", "anyhow", "glob", "dep:rustix", "wevt_templates", "dep:libc"]
+# Preserve the names of the formerly optional dependencies.
 same-file = []
+simplelog = []
 tempfile = []
 multithreading = ["rayon"]
 # Extract templates and message tables from PE files. Existing caches need no feature.
@@ -83,6 +89,13 @@ criterion = "0.8.1"
 assert_cmd = "2.1.1"
 env_logger = "0.11.0"
 roxmltree = "0.21"
+
+# No debug info in debug builds. It takes a quarter of a clean build of the tests, half of a
+# rebuild after an edit, and half of the disk. A panic names its file and line without it, and a
+# backtrace names each function. `CARGO_PROFILE_DEV_DEBUG=line-tables-only` adds the file and line
+# of each frame, and `CARGO_PROFILE_DEV_DEBUG=full` is what a debugger needs.
+[profile.dev]
+debug = false
 
 [profile.release]
 opt-level = 3

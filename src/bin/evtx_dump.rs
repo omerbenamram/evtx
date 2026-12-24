@@ -7,7 +7,7 @@ use evtx::carve::{CarveOptions, CarvedEvtx, ChunkOrigin};
 use evtx::err::EvtxError;
 use evtx::{
     AnsiCodec, EvtxParser, ParserSettings, RenderFormat, RenderOptions, RenderedChunk,
-    RenderedChunkItem,
+    RenderedChunkItem, Timestamp,
 };
 use log::Level;
 use std::fs::{self, File};
@@ -15,6 +15,7 @@ use std::io::{self, BufWriter, Read, Seek, Write};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::thread;
 use tempfile::tempfile;
 
 #[path = "evtx_dump/apply_wevt_cache.rs"]
@@ -28,12 +29,10 @@ mod info;
 #[path = "evtx_dump/rebuild.rs"]
 mod rebuild;
 
-#[cfg(all(not(target_env = "msvc"), feature = "fast-alloc"))]
-use tikv_jemallocator::Jemalloc;
-
-#[cfg(all(not(target_env = "msvc"), feature = "fast-alloc"))]
+// Keep each condition the same as in `Cargo.toml`, which provides the allocator.
+#[cfg(all(not(windows), feature = "fast-alloc"))]
 #[global_allocator]
-static GLOBAL: Jemalloc = Jemalloc;
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 #[cfg(all(target_env = "msvc", feature = "fast-alloc"))]
 #[global_allocator]
@@ -220,14 +219,7 @@ impl EvtxDump {
             }
             self.open_output()?;
             let (settings, render) = (self.parser_settings.clone(), self.render);
-            carved
-                .try_for_each_rendered_chunk(settings, render, |chunk| self.dump_chunk(chunk))
-                .with_context(|| {
-                    format!(
-                        "Failed to read the chunks carved from {}",
-                        self.input.display()
-                    )
-                })??;
+            carved.try_for_each_rendered_chunk(settings, render, |chunk| self.dump_chunk(chunk))?;
             self.flush_output()?;
             // describe_carve already reported records that were too large.
             let losses = carved.lone_record_losses();
@@ -280,7 +272,8 @@ impl EvtxDump {
 
     /// Create the `-f` output file. This comes after the input, the template cache and the
     /// `.MTA` file have been opened, so that a run that can't start leaves an existing file as
-    /// it was: creating it empties it.
+    /// it was: creating it empties it. Without `-f` the records go to standard output, and a
+    /// pipe there is enlarged on Linux.
     fn open_output(&mut self) -> Result<()> {
         let Some(path) = self.output_file.take() else {
             #[cfg(target_os = "linux")]
@@ -465,15 +458,40 @@ fn init_logging(level: Option<Level>) {
     let Some(level) = level else {
         return;
     };
-    if let Err(err) = simplelog::WriteLogger::init(
-        level.to_level_filter(),
-        simplelog::Config::default(),
-        io::stderr(),
-    )
-    .context("Failed to initialize logging")
-    {
-        eprintln!("{err:?}");
+    match log::set_logger(&StderrLogger) {
+        Ok(()) => log::set_max_level(level.to_level_filter()),
+        Err(err) => eprintln!("Failed to initialize logging: {err}"),
     }
+}
+
+/// Writes each log line to stderr: the time and the level, then the thread and the target for
+/// debug and trace lines, and the source line for trace lines.
+struct StderrLogger;
+
+impl log::Log for StderrLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::max_level()
+    }
+
+    fn log(&self, record: &log::Record) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let time = Timestamp::now().strftime("%H:%M:%S");
+        let mut line = format!("{time} [{}] ", record.level());
+        if record.level() >= Level::Debug {
+            line += &format!("{:?} {}: ", thread::current().id(), record.target());
+        }
+        if let (Level::Trace, Some(file), Some(at)) = (record.level(), record.file(), record.line())
+        {
+            line += &format!("[{file}:{at}] ");
+        }
+        line += &format!("{}\n", record.args());
+        // One write for each line, so that the lines of several threads don't mix.
+        let _ = io::stderr().write_all(line.as_bytes());
+    }
+
+    fn flush(&self) {}
 }
 
 fn is_stdin_input(path: &Path) -> bool {
@@ -754,7 +772,44 @@ fn test_parse_ansi_codec() {
     assert!(parse_ansi_codec("no-such-encoding").is_err());
 }
 
+/// Sets up glibc's allocator for the way `evtx_dump` uses it: several threads, each with blocks
+/// that live as long as the program, and large output buffers.
+///
+/// - `M_TOP_PAD` gives each thread's heap almost 2 MiB of room at the start, and grows the main
+///   heap by as much at a time. On its own, glibc grows a heap by what the next allocation needs,
+///   often one page, and each step is a system call that holds up the page faults of the other
+///   threads. The room stays under 2 MiB so that a kernel that uses huge pages wherever it can
+///   does not spend one on a thread that fills a tenth of it.
+/// - `M_MMAP_THRESHOLD` and `M_TRIM_THRESHOLD` keep a block under 4 MiB in a heap, and up to
+///   8 MiB of freed memory with it. glibc learns both values from the blocks that a program
+///   frees, but it stops when the program sets any parameter. With the values it starts from, it
+///   maps and unmaps each block of 128 KiB or more that finds no room in a heap, and those calls
+///   hold up the other threads too. A block of 4 MiB or more is still mapped, so a vector that
+///   grows to hundreds of megabytes leaves no holes.
+///
+/// A heap that outgrows its first room grows in small steps again. A build with `fast-alloc`
+/// allocates with jemalloc, so it is left alone. So is 32-bit glibc, where a heap is at most
+/// 1 MiB and nothing was measured.
+fn tune_glibc_allocator() {
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        target_pointer_width = "64",
+        not(feature = "fast-alloc")
+    ))]
+    // SAFETY: `mallopt` only sets a parameter of the allocator. It is safe to call at any time.
+    unsafe {
+        // The threshold goes first, and the rest only follows it: glibc must not stop learning
+        // the threshold without getting one. glibc before 2.35 refuses one above 32 MiB.
+        if libc::mallopt(libc::M_MMAP_THRESHOLD, 4 << 20) == 1 {
+            libc::mallopt(libc::M_TRIM_THRESHOLD, 8 << 20);
+            libc::mallopt(libc::M_TOP_PAD, (2 << 20) - (64 << 10));
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    tune_glibc_allocator();
     match run_cli() {
         // A reader that stops early, such as `head`, closes the pipe: that ends the output, as
         // it does for other command-line tools, rather than being an error.

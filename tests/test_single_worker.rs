@@ -24,8 +24,8 @@ fn serial_readers_and_dumps_do_not_initialize_rayon() {
         .write_to_memory()
         .unwrap();
     assert_eq!(rebuilt.report.files().next().unwrap().records, 4);
-    // A dump starts threads of its own.
-    let mut reader = EvtxParser::from_path(log)
+    // A dump of more than one chunk starts threads of its own.
+    let mut reader = EvtxParser::from_path("samples/security.evtx")
         .unwrap()
         .with_configuration(ParserSettings::new().num_threads(0));
     let options = RenderOptions {
@@ -37,7 +37,7 @@ fn serial_readers_and_dumps_do_not_initialize_rayon() {
         records += chunk.records().count();
         Ok::<_, Infallible>(())
     });
-    assert_eq!(records, 4);
+    assert_eq!(records, 2261);
     // This would fail if any of the reads above had initialized the global pool.
     rayon::ThreadPoolBuilder::new()
         .num_threads(1)
