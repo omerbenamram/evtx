@@ -98,6 +98,12 @@ and this project adheres to
   JSONL, and takes 8 to 13% less time. `Application.evtx` runs 16.5% fewer as XML. On macOS
   on Apple silicon, `security_big_sample.evtx` takes 15 to 18% less time on one thread. The
   binaries for Windows, Linux ARM64 and musl are built without a profile, as before.
+- Numbers, dates and short strings are written faster in a build without a profile. There a
+  dump of `security_big_sample.evtx` on one thread takes 6% less time as XML and 3% less as
+  JSON. That is the build of `cargo install evtx`, of a program that uses the library, and of
+  the released binaries for Windows, Linux ARM64 and musl. The released binaries for Linux
+  x86-64 and macOS are built with a profile: the one for Linux takes the same time as before,
+  and the ones for macOS were not measured.
 
 ### Fixed
 

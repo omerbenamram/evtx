@@ -57,9 +57,7 @@ impl fmt::Display for SidRef<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // "S-R-AUTH" plus "-N" (at most 11 bytes) per 4-byte sub-authority.
         let mut buf = Vec::with_capacity(32 + 11 * (self.bytes.len().saturating_sub(8) / 4));
-        crate::binxml::value_render::ValueRenderer::default()
-            .write_sid(&mut buf, self)
-            .map_err(|_| fmt::Error)?;
+        crate::binxml::value_render::ValueRenderer::default().write_sid(&mut buf, self);
         f.write_str(std::str::from_utf8(&buf).map_err(|_| fmt::Error)?)
     }
 }

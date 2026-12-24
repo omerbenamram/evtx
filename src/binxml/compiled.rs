@@ -35,7 +35,7 @@ use crate::binxml::tokens::{
     Stream, TokenSink, ends_stream, read_template_instance_header, single_instance_offset,
     starts_with_element, walk_tokens,
 };
-use crate::binxml::value_render::{SHORT_ASCII_BYTES, StringEscapeMode, ValueRenderer};
+use crate::binxml::value_render::{SHORT_ASCII_BYTES, StringEscapeMode, ValueRenderer, put_short};
 use crate::binxml::value_variant::{BinXmlValue, BinXmlValueType, decode_ansi_value, value_ty};
 use crate::err::{EvtxError, Result};
 use crate::evtx_chunk::{EvtxChunk, RawRecord};
@@ -242,20 +242,16 @@ fn visit_cost(element: &Element<'_>) -> usize {
 struct LitRange(u32, u32);
 
 impl LitRange {
-    /// A fixed-size copy avoids a call to memcpy for most short literals.
-    /// Only copy ahead within the literal pool and already reserved output
-    /// space. Truncate immediately so only the requested bytes are visible.
+    /// A fixed-size copy avoids a call to memcpy for most short literals (see [`put_short`]).
+    /// Only copy ahead within the literal pool.
     #[inline(always)]
     fn write(self, lits: &[u8], out: &mut Vec<u8>) {
         const SHORT: usize = 32;
         let len = self.1 as usize - self.0 as usize;
         if len <= SHORT
-            && out.capacity() - out.len() >= SHORT
             && let Some(chunk) = lits[self.0 as usize..].first_chunk::<SHORT>()
         {
-            let end = out.len() + len;
-            out.extend_from_slice(chunk);
-            out.truncate(end);
+            put_short(out, chunk, len);
         } else {
             out.extend_from_slice(self.of(lits));
         }
