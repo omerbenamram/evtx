@@ -1500,7 +1500,7 @@ thread_local! {
 struct CompilerCore<Op> {
     lits: Vec<u8>,
     ops: Vec<Op>,
-    /// The attributes of `JOp::Elem` ops, and the names of `JOp::SlotChild` ones.
+    /// The attributes of `JOp::Elem` ops.
     parts: Vec<JAttrPart>,
     slots: SlotLists,
     /// Start of the not-yet-flushed literal run (`lits[run_start..]`).
@@ -3496,8 +3496,7 @@ fn render_element_slot<'a, V: ValueSource<'a>>(
 // JSON programs
 // ---------------------------------------------------------------------------
 
-/// One attribute member inside a `JOp::Elem` `#attributes` object, or a member's name that a
-/// `JOp::SlotChild` compares (always `Literal`).
+/// One attribute member inside a `JOp::Elem` `#attributes` object.
 #[derive(Debug, Clone, Copy)]
 enum JAttrPart {
     /// Pre-rendered `"name":value` member; always emitted.
@@ -3553,8 +3552,9 @@ enum JOp {
     /// nothing when empty. Pre-flight guarantees elem-or-empty.
     SlotChild {
         slot: u16,
-        /// The names of the preceding static members, a range of the program's `parts`. Each
-        /// is there once, so a nested root that has one of them is numbered `_1`.
+        /// The names of the preceding static members in `lits`, each after its length
+        /// in four bytes. Each is there once, so a nested root that has one of them is numbered
+        /// `_1`.
         static_names: LitRange,
         /// Whether any object member unconditionally precedes this op.
         lead_comma: bool,
@@ -3621,7 +3621,7 @@ pub(crate) struct JsonProgram {
     clone_cost: usize,
     lits: Vec<u8>,
     ops: Vec<JOp>,
-    /// The attributes of `JOp::Elem` ops, and the names of `JOp::SlotChild` ones.
+    /// The attributes of `JOp::Elem` ops.
     parts: Vec<JAttrPart>,
     /// It expands the slots whose `LeafVal` sits at a positional-`Data` aggregation site
     /// (string arrays allowed: they render as a JSON array `#text`).
@@ -4277,16 +4277,17 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
                     }
                     // Dynamic member: nested-instance value (or absent).
                     self.core.flush_lit_run();
-                    let names_start = self.core.parts.len() as u32;
-                    for (name, _) in static_names.iter() {
-                        let name = self.core.side_range(|lits| lits.extend_from_slice(name));
-                        self.core.parts.push(JAttrPart::Literal(name));
-                    }
+                    let static_names = self.core.side_range(|lits| {
+                        for (name, _) in static_names.iter() {
+                            lits.extend((name.len() as u32).to_le_bytes());
+                            lits.extend_from_slice(name);
+                        }
+                    });
                     self.constrain(SlotConstraint::ElemOrEmpty(ph.id));
                     self.core.slots.elems.push((ph.id, 0));
                     self.core.ops.push(JOp::SlotChild {
                         slot: ph.id,
-                        static_names: LitRange(names_start, self.core.parts.len() as u32),
+                        static_names,
                         lead_comma: members.certain,
                     });
                     seen_slot_child = true;
@@ -5035,10 +5036,15 @@ fn exec_json<'a, V: ValueSource<'a>>(
                 };
                 let name = progs.programs[inst.prog].root_name();
                 // `_N` suffix: static members first, then prior dynamics.
-                let named = static_names
-                    .of(&prog.parts)
-                    .iter()
-                    .any(|part| matches!(part, JAttrPart::Literal(r) if r.of(lits) == name));
+                let mut names = static_names.of(lits);
+                let mut named = false;
+                while let Some((len, rest)) = names.split_first_chunk::<4>()
+                    && let Some((n, rest)) =
+                        rest.split_at_checked(u32::from_le_bytes(*len) as usize)
+                {
+                    named |= n == name;
+                    names = rest;
+                }
                 // Prior dynamic same-name members would need scratch state; the
                 // compiler admits at most one SlotChild per object.
                 if *lead_comma {
