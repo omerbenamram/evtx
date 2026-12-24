@@ -70,13 +70,13 @@ pub(crate) struct CachedName<'t> {
 
 /// Where a name is in the table's `text`.
 struct NameSpan {
-    start: usize,
+    /// The text is capped far below 4 GiB (see [`max_text`]).
+    start: u32,
     len: u32,
     is_xml_name: bool,
 }
 
 /// The names of a chunk's string table by their offsets, in one buffer for all of them.
-#[derive(Default)]
 pub(crate) struct StringCache {
     text: String,
     names: AHashMap<ChunkOffset, NameSpan>,
@@ -89,6 +89,14 @@ impl fmt::Debug for StringCache {
             .entries(names.map(|(offset, span)| (offset, self.name(span).value)))
             .finish()
     }
+}
+
+/// The most text a string table takes into the cache, but for the name that passes it. Names
+/// that don't overlap decode to at most 3 bytes for each 2 bytes of the chunk. A table with more
+/// text than that is crafted, with names that share their bytes: the first of each bucket can,
+/// which is megabytes for 64 buckets. The rest of its names stay out of the cache.
+fn max_text(data: &[u8]) -> usize {
+    data.len() / 2 * 3
 }
 
 impl StringCache {
@@ -110,11 +118,6 @@ impl StringCache {
         };
 
         for &offset in offsets.iter().filter(|&&offset| offset > 0) {
-            // A bucket that starts at a name of another bucket's chain is read already. Reading
-            // it again would add its text to the buffer once more.
-            if cache.names.contains_key(&offset) {
-                continue;
-            }
             // The cache only saves decoding a name again: a name that isn't in it is read
             // from the chunk when a record uses it. So a damaged bucket ends its own chain
             // and nothing else, and the records that don't use its names are unaffected.
@@ -122,6 +125,15 @@ impl StringCache {
                 && log
             {
                 warn!("String table chain at offset {offset} is damaged: {err}");
+            }
+            if cache.text.len() > max_text(data) {
+                if log {
+                    warn!(
+                        "The string table holds more text than its chunk can: \
+                         the rest of its names are not cached"
+                    );
+                }
+                break;
             }
         }
 
@@ -139,20 +151,19 @@ impl StringCache {
         let mut cursor = ByteCursor::with_pos(data, offset as usize)?;
 
         loop {
-            // Names that don't overlap decode to at most 3 bytes for each 2 bytes of the chunk.
-            // A table with more text than that is crafted, with names that share their bytes:
-            // the first of each bucket can, which is megabytes for 64 buckets. The rest of its
-            // names stay out of the cache.
-            if self.text.len() > data.len() / 2 * 3 {
+            let string_position = cursor.pos() as ChunkOffset;
+            // A name read already ends the chain: the names after it were read with it. Reading
+            // it again would add its text to the buffer once more, and a damaged chain that
+            // links back to it would go round forever.
+            if self.names.contains_key(&string_position) || self.text.len() > max_text(data) {
                 return Ok(());
             }
-            let string_position = cursor.pos() as ChunkOffset;
             let next_string = read_name_link(&mut cursor)?;
             let start = self.text.len();
             cursor.push_len_prefixed_utf16_string(true, "name", &mut self.text)?;
             let name = &self.text[start..];
             let span = NameSpan {
-                start,
+                start: start as u32,
                 len: name.len() as u32,
                 is_xml_name: is_xml_name(name),
             };
@@ -162,14 +173,10 @@ impl StringCache {
                 trace!("\tNext string will be at {:?}", next_string);
             }
 
-            match next_string {
-                // A string read already ends the chain: the strings after it were read with
-                // it, and a damaged chain that links back to it would go round forever.
-                Some(offset) if !self.names.contains_key(&offset) => {
-                    cursor.set_pos(offset as usize, "next xml string")?;
-                }
-                _ => return Ok(()),
-            }
+            let Some(offset) = next_string else {
+                return Ok(());
+            };
+            cursor.set_pos(offset as usize, "next xml string")?;
         }
     }
 
@@ -179,7 +186,7 @@ impl StringCache {
 
     fn name(&self, span: &NameSpan) -> CachedName<'_> {
         CachedName {
-            value: &self.text[span.start..][..span.len as usize],
+            value: &self.text[span.start as usize..][..span.len as usize],
             is_xml_name: span.is_xml_name,
         }
     }
@@ -246,7 +253,7 @@ mod tests {
         let offsets: Vec<ChunkOffset> = (0..64).map(|i| 1000 + 2 * i).collect();
 
         let cache = StringCache::populate(&data, &offsets);
-        let limit = data.len() / 2 * 3;
+        let limit = max_text(&data);
         assert!(cache.text.len() > limit && cache.text.len() < 2 * limit);
         let name = cache.get_cached_string(1000).unwrap().value;
         assert_eq!(name.chars().count(), 0x4141);
