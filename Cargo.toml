@@ -85,6 +85,13 @@ assert_cmd = "2.1.1"
 env_logger = "0.11.0"
 roxmltree = "0.21"
 
+# No debug info in debug builds. It takes a quarter of a clean build of the tests, half of a
+# rebuild after an edit, and half of the disk. A panic names its file and line without it, and a
+# backtrace names each function. `CARGO_PROFILE_DEV_DEBUG=line-tables-only` adds the file and line
+# of each frame, and `CARGO_PROFILE_DEV_DEBUG=full` is what a debugger needs.
+[profile.dev]
+debug = false
+
 [profile.release]
 opt-level = 3
 codegen-units = 1
