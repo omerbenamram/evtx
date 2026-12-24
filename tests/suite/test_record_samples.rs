@@ -6,8 +6,7 @@ use serde_json::Value;
 #[test]
 fn test_event_xml_sample() {
     ensure_env_logger_initialized();
-    let evtx_file = include_bytes!("../../samples/security.evtx");
-    let mut parser = EvtxParser::from_buffer(evtx_file.to_vec())
+    let mut parser = EvtxParser::from_buffer(sample("security.evtx"))
         .unwrap()
         .with_configuration(ParserSettings::new().num_threads(1));
 
@@ -23,8 +22,7 @@ fn test_event_xml_sample() {
 #[test]
 fn test_event_json_sample() {
     ensure_env_logger_initialized();
-    let evtx_file = include_bytes!("../../samples/security.evtx");
-    let mut parser = EvtxParser::from_buffer(evtx_file.to_vec())
+    let mut parser = EvtxParser::from_buffer(sample("security.evtx"))
         .unwrap()
         .with_configuration(ParserSettings::new().num_threads(1));
 
@@ -41,8 +39,7 @@ fn test_event_json_sample() {
 #[test]
 fn test_event_json_sample_with_event_data() {
     ensure_env_logger_initialized();
-    let evtx_file = include_bytes!("../../samples/2-system-Security-dirty.evtx");
-    let mut parser = EvtxParser::from_buffer(evtx_file.to_vec())
+    let mut parser = EvtxParser::from_buffer(sample("2-system-Security-dirty.evtx"))
         .unwrap()
         .with_configuration(ParserSettings::new().num_threads(1));
 
@@ -59,8 +56,7 @@ fn test_event_json_sample_with_event_data() {
 #[test]
 fn test_event_xml_sample_with_event_data() {
     ensure_env_logger_initialized();
-    let evtx_file = include_bytes!("../../samples/2-system-Security-dirty.evtx");
-    let mut parser = EvtxParser::from_buffer(evtx_file.to_vec())
+    let mut parser = EvtxParser::from_buffer(sample("2-system-Security-dirty.evtx"))
         .unwrap()
         .with_configuration(ParserSettings::new().num_threads(1));
 
@@ -76,8 +72,7 @@ fn test_event_xml_sample_with_event_data() {
 #[test]
 fn test_event_json_sample_with_event_data_with_attributes_and_text() {
     ensure_env_logger_initialized();
-    let evtx_file = include_bytes!("../../samples/system.evtx");
-    let mut parser = EvtxParser::from_buffer(evtx_file.to_vec())
+    let mut parser = EvtxParser::from_buffer(sample("system.evtx"))
         .unwrap()
         .with_configuration(ParserSettings::new().num_threads(1));
 
@@ -94,8 +89,7 @@ fn test_event_json_sample_with_event_data_with_attributes_and_text() {
 #[test]
 fn test_event_xml_sample_with_event_data_with_attributes_and_text() {
     ensure_env_logger_initialized();
-    let evtx_file = include_bytes!("../../samples/system.evtx");
-    let mut parser = EvtxParser::from_buffer(evtx_file.to_vec())
+    let mut parser = EvtxParser::from_buffer(sample("system.evtx"))
         .unwrap()
         .with_configuration(ParserSettings::new().num_threads(1));
 
@@ -111,12 +105,11 @@ fn test_event_xml_sample_with_event_data_with_attributes_and_text() {
 #[test]
 fn test_event_xml_sample_with_user_data() {
     ensure_env_logger_initialized();
-    let evtx_file = include_bytes!(
-        "../../samples/E_Windows_system32_winevt_logs_Microsoft-Windows-CAPI2%4Operational.evtx"
-    );
-    let mut parser = EvtxParser::from_buffer(evtx_file.to_vec())
-        .unwrap()
-        .with_configuration(ParserSettings::new().num_threads(1));
+    let mut parser = EvtxParser::from_buffer(sample(
+        "E_Windows_system32_winevt_logs_Microsoft-Windows-CAPI2%4Operational.evtx",
+    ))
+    .unwrap()
+    .with_configuration(ParserSettings::new().num_threads(1));
 
     let first_record = parser
         .records()
@@ -130,12 +123,11 @@ fn test_event_xml_sample_with_user_data() {
 #[test]
 fn test_event_xml_sample_with_entity_ref() {
     ensure_env_logger_initialized();
-    let evtx_file = include_bytes!(
-        "../../samples/E_Windows_system32_winevt_logs_Microsoft-Windows-CAPI2%4Operational.evtx"
-    );
-    let mut parser = EvtxParser::from_buffer(evtx_file.to_vec())
-        .unwrap()
-        .with_configuration(ParserSettings::new().num_threads(1));
+    let mut parser = EvtxParser::from_buffer(sample(
+        "E_Windows_system32_winevt_logs_Microsoft-Windows-CAPI2%4Operational.evtx",
+    ))
+    .unwrap()
+    .with_configuration(ParserSettings::new().num_threads(1));
 
     let record = parser
         .records()
@@ -149,12 +141,11 @@ fn test_event_xml_sample_with_entity_ref() {
 #[test]
 fn test_event_xml_sample_with_entity_ref_2() {
     ensure_env_logger_initialized();
-    let evtx_file = include_bytes!(
-        "../../samples/E_Windows_system32_winevt_logs_Microsoft-Windows-CAPI2%4Operational.evtx"
-    );
-    let mut parser = EvtxParser::from_buffer(evtx_file.to_vec())
-        .unwrap()
-        .with_configuration(ParserSettings::new().num_threads(1));
+    let mut parser = EvtxParser::from_buffer(sample(
+        "E_Windows_system32_winevt_logs_Microsoft-Windows-CAPI2%4Operational.evtx",
+    ))
+    .unwrap()
+    .with_configuration(ParserSettings::new().num_threads(1));
 
     let record = parser
         .records()
@@ -168,8 +159,7 @@ fn test_event_xml_sample_with_entity_ref_2() {
 #[test]
 fn test_event_xml_sample_with_string_with_trailing_spaces() {
     ensure_env_logger_initialized();
-    let evtx_file = include_bytes!("../../samples/security.evtx");
-    let mut parser = EvtxParser::from_buffer(evtx_file.to_vec())
+    let mut parser = EvtxParser::from_buffer(sample("security.evtx"))
         .unwrap()
         .with_configuration(ParserSettings::new().num_threads(1));
 
@@ -185,8 +175,7 @@ fn test_event_xml_sample_with_string_with_trailing_spaces() {
 #[test]
 fn test_event_json_with_size_t() {
     ensure_env_logger_initialized();
-    let evtx_file = include_bytes!("../../samples/Security_with_size_t.evtx");
-    let mut parser = EvtxParser::from_buffer(evtx_file.to_vec())
+    let mut parser = EvtxParser::from_buffer(sample("Security_with_size_t.evtx"))
         .unwrap()
         .with_configuration(ParserSettings::new().num_threads(1));
 
@@ -203,12 +192,11 @@ fn test_event_json_with_size_t() {
 #[test]
 fn test_event_json_with_multiple_nodes_same_name() {
     ensure_env_logger_initialized();
-    let evtx_file = include_bytes!(
-        "../../samples/E_Windows_system32_winevt_logs_Microsoft-Windows-CAPI2%4Operational.evtx"
-    );
-    let mut parser = EvtxParser::from_buffer(evtx_file.to_vec())
-        .unwrap()
-        .with_configuration(ParserSettings::new().num_threads(1));
+    let mut parser = EvtxParser::from_buffer(sample(
+        "E_Windows_system32_winevt_logs_Microsoft-Windows-CAPI2%4Operational.evtx",
+    ))
+    .unwrap()
+    .with_configuration(ParserSettings::new().num_threads(1));
 
     let record = parser
         .records_json()
@@ -223,8 +211,7 @@ fn test_event_json_with_multiple_nodes_same_name() {
 #[test]
 fn test_event_json_sample_with_separate_json_attributes() {
     ensure_env_logger_initialized();
-    let evtx_file = include_bytes!("../../samples/Application.evtx");
-    let mut parser = EvtxParser::from_buffer(evtx_file.to_vec())
+    let mut parser = EvtxParser::from_buffer(sample("Application.evtx"))
         .unwrap()
         .with_configuration(
             ParserSettings::new()
@@ -245,8 +232,7 @@ fn test_event_json_sample_with_separate_json_attributes() {
 #[test]
 fn test_event_json_with_multiple_data_elements() {
     ensure_env_logger_initialized();
-    let evtx_file = include_bytes!("../../samples/MSExchange_Management_wec.evtx");
-    let mut parser = EvtxParser::from_buffer(evtx_file.to_vec())
+    let mut parser = EvtxParser::from_buffer(sample("MSExchange_Management_wec.evtx"))
         .unwrap()
         .with_configuration(ParserSettings::new().num_threads(1));
 
@@ -271,16 +257,15 @@ fn test_event_json_with_multiple_data_elements() {
 #[test]
 fn test_event_json_with_multiple_nodes_same_name_separate() {
     ensure_env_logger_initialized();
-    let evtx_file = include_bytes!(
-        "../../samples/E_Windows_system32_winevt_logs_Microsoft-Windows-CAPI2%4Operational.evtx"
+    let mut parser = EvtxParser::from_buffer(sample(
+        "E_Windows_system32_winevt_logs_Microsoft-Windows-CAPI2%4Operational.evtx",
+    ))
+    .unwrap()
+    .with_configuration(
+        ParserSettings::new()
+            .num_threads(1)
+            .separate_json_attributes(true),
     );
-    let mut parser = EvtxParser::from_buffer(evtx_file.to_vec())
-        .unwrap()
-        .with_configuration(
-            ParserSettings::new()
-                .num_threads(1)
-                .separate_json_attributes(true),
-        );
 
     let record = parser
         .records_json()
@@ -295,8 +280,7 @@ fn test_event_json_with_multiple_nodes_same_name_separate() {
 #[test]
 fn test_event_json_multiple_empty_data_nodes_not_ignored() {
     ensure_env_logger_initialized();
-    let evtx_file = include_bytes!("../../samples/issue_201.evtx");
-    let mut parser = EvtxParser::from_buffer(evtx_file.to_vec())
+    let mut parser = EvtxParser::from_buffer(sample("issue_201.evtx"))
         .unwrap()
         .with_configuration(
             ParserSettings::new()
@@ -317,8 +301,7 @@ fn test_event_json_multiple_empty_data_nodes_not_ignored() {
 #[test]
 fn test_event_json_missing_string_cache_entry() {
     ensure_env_logger_initialized();
-    let evtx_file = include_bytes!("../../samples/security_bad_string_cache.evtx");
-    let mut parser = EvtxParser::from_buffer(evtx_file.to_vec())
+    let mut parser = EvtxParser::from_buffer(sample("security_bad_string_cache.evtx"))
         .unwrap()
         .with_configuration(
             ParserSettings::new()

@@ -146,7 +146,6 @@ fn info_shows_what_is_damaged() {
 
 #[test]
 fn it_respects_directory_output() {
-    let _guard = CLI_TEST_LOCK.lock().unwrap();
     let d = tempdir().unwrap();
     let f = d.as_ref().join("test.out");
 
@@ -171,7 +170,6 @@ fn it_respects_directory_output() {
 
 #[test]
 fn test_it_refuses_to_overwrite_directory() {
-    let _guard = CLI_TEST_LOCK.lock().unwrap();
     let d = tempdir().unwrap();
 
     let sample = regular_sample();
@@ -183,7 +181,6 @@ fn test_it_refuses_to_overwrite_directory() {
 
 #[test]
 fn dump_overwrites_with_either_spelling() {
-    let _guard = CLI_TEST_LOCK.lock().unwrap();
     let d = tempdir().unwrap();
     let output = d.path().join("test.out");
     let sample = samples_dir().join("new-user-security.evtx");
@@ -201,7 +198,6 @@ fn dump_overwrites_with_either_spelling() {
 
 #[test]
 fn it_supports_stdin_input_with_dash() {
-    let _guard = CLI_TEST_LOCK.lock().unwrap();
     let sample = regular_sample();
 
     // Pick a single record id to keep CLI output small/deterministic.
@@ -419,6 +415,39 @@ fn it_carves_records_whose_chunk_header_is_gone() {
 }
 
 #[test]
+fn log_lines_start_with_the_time_and_the_level_and_name_the_thread_from_debug_on() {
+    let stderr_of = |verbosity: &str| {
+        let output = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+            .args([verbosity, "-t", "1"])
+            .arg(regular_sample())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    // `12:34:56 [INFO] Initializing string cache`
+    let info = stderr_of("-v");
+    for line in info.lines() {
+        let (time, message) = line.split_once(' ').unwrap();
+        let is_time = time.len() == 8
+            && time.bytes().enumerate().all(|(i, byte)| match i {
+                2 | 5 => byte == b':',
+                _ => byte.is_ascii_digit(),
+            });
+        assert!(is_time && message.starts_with("[INFO] "), "{line}");
+    }
+    assert!(
+        info.contains(" [INFO] Initializing string cache\n"),
+        "{info}"
+    );
+    // `12:34:56 [DEBUG] ThreadId(1) evtx::evtx_parser: EVTX Header: EvtxFileHeader {`
+    let debug = stderr_of("-vv");
+    let line = debug.lines().find(|line| line.contains("[DEBUG]")).unwrap();
+    let (_, after_level) = line.split_once(" [DEBUG] ThreadId(").unwrap();
+    assert!(after_level.contains(") evtx::evtx_parser: "), "{line}");
+}
+
+#[test]
 fn a_lone_record_too_large_to_write_is_counted_as_missing() {
     // A record outside any chunk whose template is lost, with so many values that its made-up
     // template doesn't fit in a chunk with it.
@@ -564,7 +593,6 @@ fn failing_dump_to(output: &std::path::Path, args: &[&str]) -> String {
 
 #[test]
 fn a_run_that_cannot_start_leaves_the_output_file_as_it_was() {
-    let _guard = CLI_TEST_LOCK.lock().unwrap();
     let d = tempdir().unwrap();
     let output = d.as_ref().join("kept.xml");
     let missing = d.as_ref().join("missing");
@@ -589,7 +617,6 @@ fn a_run_that_cannot_start_leaves_the_output_file_as_it_was() {
 
 #[test]
 fn a_file_the_run_reads_is_refused_as_the_output_file() {
-    let _guard = CLI_TEST_LOCK.lock().unwrap();
     let d = tempdir().unwrap();
     let log = d.as_ref().join("log.evtx");
     std::fs::copy(regular_sample(), &log).unwrap();
@@ -618,7 +645,6 @@ fn a_file_the_run_reads_is_refused_as_the_output_file() {
 
 #[test]
 fn a_bad_output_path_fails_before_the_input_is_read() {
-    let _guard = CLI_TEST_LOCK.lock().unwrap();
     let d = tempdir().unwrap();
     // The input doesn't exist, and the complaint is about the output.
     let missing = d.as_ref().join("missing.evtx");

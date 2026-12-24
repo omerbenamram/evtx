@@ -3,7 +3,6 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 
 use crate::fixtures::*;
@@ -372,9 +371,11 @@ fn rendered_xml_and_json() {
     insta::assert_json_snapshot!("mta_json", json);
 }
 
+#[cfg(feature = "evtx_dump")]
 #[test]
 fn cli_mta_flag() {
-    let _lock = CLI_TEST_LOCK.lock().unwrap();
+    use std::process::Command;
+
     let output = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
         .args(["-o", "jsonl", "--mta"])
         .arg(mta_path("classic", 1033))

@@ -81,7 +81,7 @@ Use plain words and full sentences: short ones, one idea each, in the active voi
 `.github/workflows/test.yml` runs all of these on every pull request. It does not run on `master`, so the last run of a pull request is the check of what merges.
 
 - `git lfs pull`, once in each checkout. Without it the WEVT template tests fail on LFS pointer files. In a cloud session `.claude/hooks/cloud-setup.sh` does this at startup.
-- When you change Rust code, tests, samples or dependencies: `cargo test`. Run one test with `cargo test <name>`, and add `RUST_LOG=debug` for logs. A new test file goes in `tests/suite/`, with a `mod` line in its `main.rs`, so that it adds no program to link.
+- When you change Rust code, tests, samples or dependencies: `cargo test`. Run one test with `cargo test <name>`, and add `RUST_LOG=debug` for logs.
 - When you change `utf16-simd/`: `cargo test --manifest-path utf16-simd/Cargo.toml --all-features`
 - When you change dependencies or `src/bin/`: `cargo build --bin evtx_dump --features fast-alloc`. The release builds `evtx_dump` with a different allocator on each platform. The Windows link once failed only there, and only CI can show that.
 - When you change `build_pgo.sh`, the samples, or the exit status of `evtx_dump`: `rustup component add llvm-tools`, then `./build_pgo.sh`. The release builds the Linux and macOS binaries with this script.
@@ -105,6 +105,7 @@ Other commands: `cargo bench` runs the benchmarks. The default features are `mul
 - The XML and JSON output is an API: users' pipelines compare it, and so do the `insta` snapshots in `tests/suite/snapshots`. Review a changed snapshot with `cargo insta review`, accept only the changes that you intended, and list them in `CHANGELOG.md`.
 - Timestamps use `jiff`. Do not add `chrono`: Omer prefers `jiff`, and `chrono` is out of the dependency tree since #364.
 - Speed is a feature. When you change the parse or render path, compare before and after on `samples/security_big_sample.evtx` with a release build with `--features fast-alloc`. Use `hyperfine` for time, or `valgrind --tool=cachegrind` for instruction counts; `scripts/perf_pass.sh <tag> pre` before the change and `scripts/perf_pass.sh <tag> post --cachegrind` after it do both. Omer's bar so far is that a fix costs at most about 0.5% there. A change on the path that builds or walks the record tree must also be measured with `--separate-json-attributes`, and on a CAPI2 sample (`samples/*CAPI2*`): the default run of the big sample renders from compiled templates and uses little of that path, which hid the cost of #374 until after the merge.
+- A new test file goes in `tests/suite/`, with a `mod` line in its `main.rs`, so that it adds no program to link: Cargo links all of `evtx` into each file directly under `tests/`. The exception is a test that needs a process of its own, as the files directly under `tests/` do: each says why at its top.
 - Public API items have doc comments, with an example where one helps.
 - Order imports as the standard library, then external crates, then this crate's modules. `lib.rs` exports the public API.
 - A pull request that changes behaviour adds an entry under `## [Unreleased]` in `CHANGELOG.md`, and puts a breaking change under `### Breaking changes`. Open pull requests therefore conflict in that file: merge `master` and keep both entries.

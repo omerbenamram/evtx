@@ -72,9 +72,7 @@ fn test_full_sample(path: impl AsRef<Path>, ok_count: usize, err_count: usize) {
 // https://github.com/omerbenamram/evtx/issues/10
 fn test_dirty_sample_single_threaded() {
     ensure_env_logger_initialized();
-    let evtx_file = include_bytes!("../../samples/2-system-Security-dirty.evtx");
-
-    let mut parser = EvtxParser::from_buffer(evtx_file.to_vec()).unwrap();
+    let mut parser = EvtxParser::from_buffer(sample("2-system-Security-dirty.evtx")).unwrap();
 
     let mut count = 0;
     for r in parser.records() {
@@ -87,9 +85,7 @@ fn test_dirty_sample_single_threaded() {
 #[test]
 fn test_dirty_sample_parallel() {
     ensure_env_logger_initialized();
-    let evtx_file = include_bytes!("../../samples/2-system-Security-dirty.evtx");
-
-    let mut parser = EvtxParser::from_buffer(evtx_file.to_vec())
+    let mut parser = EvtxParser::from_buffer(sample("2-system-Security-dirty.evtx"))
         .unwrap()
         .with_configuration(ParserSettings::new().num_threads(8));
 
@@ -223,9 +219,8 @@ fn test_sample_with_invalid_flags_in_header() {
 #[test]
 fn test_sample_with_zero_data_size_event() {
     ensure_env_logger_initialized();
-    let evtx_file = include_bytes!("../../samples/sample-with-zero-data-size-event.evtx");
-
-    let mut parser = EvtxParser::from_buffer(evtx_file.to_vec()).unwrap();
+    let mut parser =
+        EvtxParser::from_buffer(sample("sample-with-zero-data-size-event.evtx")).unwrap();
 
     let mut count = 0;
     for r in parser.records() {
@@ -250,7 +245,7 @@ fn test_sample_with_zero_data_size_event() {
 /// leak into the other chunk, whichever chunk is rendered first.
 #[test]
 fn test_shared_template_names_do_not_leak_across_chunks() {
-    let clean = include_bytes!("../../samples/2-vss_7-System.evtx").to_vec();
+    let clean = sample("2-vss_7-System.evtx");
     let parser = |bytes: &[u8]| {
         EvtxParser::from_buffer(bytes.to_vec())
             .unwrap()

@@ -11,7 +11,7 @@ use evtx::rebuild::{
 use evtx::{EvtxParser, ParserSettings};
 
 use crate::fixtures::{
-    BinXml, CLUSTER, Counted, EVTX_CHUNK_HEADER_SIZE, EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE,
+    self, BinXml, CLUSTER, Counted, EVTX_CHUNK_HEADER_SIZE, EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE,
     EVTX_RECORD_MAGIC, FailsAfter, crafted_instance, crafted_record, json_by_id, noise, records_in,
     sample, samples_dir, synthetic_evtx, synthetic_evtx_records, value,
 };
@@ -437,7 +437,7 @@ fn printed(log: &[u8], settings: &ParserSettings) -> (Vec<(u64, String)>, u64) {
 
 #[test]
 fn a_damaged_chunk_header_is_one_chunk_error_even_when_its_records_are_rebuilt() {
-    let log = crate::fixtures::log_with_damaged_chunk_header();
+    let log = fixtures::log_with_damaged_chunk_header();
     for (recover, validate, expected) in [(false, false, 0), (true, true, 0), (true, false, 86)] {
         let rebuilt = rebuild_evtx(log.clone())
             .recover_records(recover)
@@ -934,10 +934,7 @@ fn many_copies_of_one_record_id_are_bounded() {
 }
 
 /// A one-record log whose `System` element `system` writes in the template, with `values`.
-fn log_with_system(
-    system: impl FnOnce(&mut BinXml),
-    values: Vec<crate::fixtures::Value<'_>>,
-) -> Vec<u8> {
+fn log_with_system(system: impl FnOnce(&mut BinXml), values: Vec<fixtures::Value<'_>>) -> Vec<u8> {
     let mut system = Some(system);
     let mut values = Some(values);
     synthetic_evtx(|binxml| {
@@ -965,7 +962,7 @@ fn rebuild_one(log: Vec<u8>, ansi: evtx::AnsiCodec) -> (RebuildReport, Vec<(u64,
         let errors: Vec<String> = parser
             .records_json()
             .filter_map(|r| r.err())
-            .map(|err| crate::fixtures::causes(&err))
+            .map(|err| fixtures::causes(&err))
             .collect();
         panic!("{errors:?}");
     }

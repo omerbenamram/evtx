@@ -10,10 +10,10 @@ and this project adheres to
 
 ### Changed
 
-- A clean build of `evtx_dump` compiles 8 fewer crates. The PE parser no longer
-  brings its ELF, Mach-O and archive code, and `env_logger` replaces `simplelog`.
-  Log lines from `-v` are the same. The lines that `-vv` adds name the thread as
-  `ThreadId(1)`, where they had `(1)`.
+- A clean build of `evtx_dump` compiles 10 fewer crates. The PE parser no longer
+  brings its ELF, Mach-O and archive code, and `evtx_dump` writes its log lines
+  itself, without `simplelog`. Log lines from `-v` are the same. The lines that
+  `-vv` adds name the thread as `ThreadId(1)`, where they had `(1)`.
 - `fast-alloc` no longer builds jemalloc on Linux with glibc, whose own allocator is as
   fast for `evtx_dump` now. A clean build there takes about 20 s less, of 70 s.
 

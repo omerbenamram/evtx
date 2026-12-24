@@ -176,9 +176,9 @@ mod wevt_cache_fallback {
 
     #[test]
     fn wevt_cache_fallback_recovers_corrupt_chunk_template_for_xml_and_json() {
-        let sample = include_bytes!("../../samples/security.evtx");
+        let sample = crate::fixtures::sample("security.evtx");
         let (chunk_index, record_id, template_def_offset, guid) =
-            find_first_template_instance_guid_and_offset(sample);
+            find_first_template_instance_guid_and_offset(&sample);
 
         // Build a minimal in-memory WEVT cache that can serve this GUID.
         let cache = cache_with_template(&guid.to_string());

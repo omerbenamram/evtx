@@ -139,16 +139,11 @@ mod wevt_templates {
 
         use tempfile::tempdir;
 
-        use crate::fixtures::CLI_TEST_LOCK;
-
-        let _guard = CLI_TEST_LOCK.lock().unwrap();
         let d = tempdir().unwrap();
         let out_file = d.path().join("cache.wevtcache");
 
         let pe_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests")
-            .join("suite/fixtures")
-            .join("wevt_template_minimal_pe.bin");
+            .join("tests/suite/fixtures/wevt_template_minimal_pe.bin");
 
         let mut cmd = Command::new(assert_cmd::cargo_bin!("evtx_dump"));
         cmd.args([
