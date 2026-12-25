@@ -859,8 +859,9 @@ pub(crate) struct Chain {
     /// The size of the record there, when its magic is there and its size fits before the
     /// free space.
     pub(crate) cut_size: Option<usize>,
-    /// Whether a record's magic is there, before the free space, with another record ID: a
-    /// record of another chunk, as where the pieces of two chunks of a log meet.
+    /// Whether a record's magic is there, before the free space, with another record ID: as a
+    /// record of another chunk has, where the pieces of two chunks of a log meet, and as the
+    /// chunk's own record can have when it is cut before its record ID.
     pub(crate) other_record: bool,
 }
 
@@ -935,11 +936,11 @@ pub(crate) fn verdict_after_crc(
         .get(at..)
         .filter(|rest| at < live_end && rest.starts_with(EVTX_RECORD_MAGIC));
     let cut_size = record_there
-        .and_then(|_| bytes::read_u32_le(chunk, at + 4))
+        .and_then(|record| bytes::read_u32_le(record, 4))
         .map(|size| size as usize)
         .filter(|&size| size >= EVTX_RECORD_HEADER_SIZE + 4 && size <= live_end.saturating_sub(at));
     let other_record = record_there
-        .and_then(|_| bytes::read_u64_le(chunk, at + 8))
+        .and_then(|record| bytes::read_u64_le(record, 8))
         .is_some_and(|there| there != id);
     let chain = Chain {
         last,

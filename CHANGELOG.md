@@ -181,9 +181,9 @@ and this project adheres to
   complete the record at the break, and the record came out with text from both. The records
   after it were then those of the other chunk. The carve now looks for the rest of the chunk from
   the start of the last record before the break. When that record starts in the first
-  compressed piece of the chunk, its end no longer settles where the pieces after that one are:
-  the carve also looks with every cluster size, and does that first when a record with another
-  record ID follows.
+  compressed piece of the chunk and a record with another record ID follows it, its end no
+  longer settles where the pieces after that one are: the carve then looks with every cluster
+  size.
 - `evtx_dump` and the library no longer panic when the system refuses to start a thread, as it
   does at a limit on the threads of a user or of a container. A dump goes on with the threads
   that it has. The scan of `--carve`, of `rebuild --from-raw` and of `CarvedEvtx` searches for
