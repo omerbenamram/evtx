@@ -69,7 +69,7 @@ The third line is not in the log as Windows would read it. Without `--recover-re
 
 A recovered record has `"recovered": true` as its first key. Live records omit that key. A recovered record can repeat a live one. Compare the log, record ID, time and contents before counting it twice. The flag alone cannot tell you why a record disappeared from the live log.
 
-From version 0.17, `--recover-records` also searches complete chunks with a damaged signature at known positions in an EVTX file. The parser reports the bad header and returns records it can still decode. In a test with the second chunk header of `security.evtx` erased, this recovered IDs 92 through 177. `--validate-checksums` skips the damaged chunk even when recovery is enabled.
+From version 0.17, `--recover-records` also reads chunks whose header is damaged. The parser reports the bad header and returns the records it can still decode. With the second chunk header of `security.evtx` erased, it recovered IDs 92 through 177. `--validate-checksums` skips the damaged chunk even when recovery is enabled.
 
 In Python it is `PyEvtxParser("RCM.evtx", recover_records=True, skip_errors=True)`, and every record has a `recovered` key that is `True` or `False`.
 
@@ -89,7 +89,7 @@ Carved 27 chunks from disk.raw
 
 The 2,138,112-byte test image contains `samples/security.evtx` without its file header or its third chunk, followed by the NTFS-compressed `post-Security.evtx`. Random bytes precede and separate the two logs.
 
-`--carve` reads the file from start to end. A chunk carries its own templates and strings. When chunks have the same header and live records, the carver usually keeps the fuller one. It keeps distinct slack from complete copies and from shorter copies that still contain a whole deleted record. Use [`rebuild`](#rebuild-event-logs) to remove duplicate events.
+`--carve` reads the file from start to end. A chunk carries its own templates and strings. An image can hold several copies of a chunk. The carver drops a copy that adds nothing, but an event can still come out more than once. Use [`rebuild`](#rebuild-event-logs) to remove duplicate events.
 
 Count the events by channel.
 
@@ -110,7 +110,7 @@ Things to know:
 
 ### Records without their chunk
 
-Often only part of a chunk survives: the cluster that held its header was reused, and the records after it were not. `--carve` also looks for records outside every chunk it carved, and parses them too. `damaged.raw` contains Security and Application logs in random data. The first 512 bytes of one Security chunk and the first 4 KiB of one Application chunk were overwritten.
+Often only part of a chunk survives: the cluster that held its header was reused, and the records after it were not. `--carve` finds those records too. `damaged.raw` contains Security and Application logs in random data. The first 512 bytes of one Security chunk and the first 4 KiB of one Application chunk were overwritten.
 
 ```bash
 evtx_dump --carve -o jsonl damaged.raw > carved.jsonl
@@ -122,15 +122,9 @@ Found 176 records outside the carved chunks
 Missing templates left 24 isolated records with unnamed values
 ```
 
-A record is only its values. Their names and the shape of the event are in a template, which Windows writes once in each chunk, in the first record that uses it. `--carve` looks for a record's template in this order:
+A record holds only values. The field names are in a template, which Windows writes once in each chunk. `--carve` looks for the template in what is left of the chunk, then in the other chunks and records it found, then in the cache you give with [`--wevt-cache`](/docs/guides/event-messages), then in any provider DLL or EXE that the input itself holds.
 
-1. In the record itself, when the record is the first in its chunk to use it.
-2. Elsewhere in the lost chunk: a record that defines a template also gives away where its chunk started, so the templates and names that other records refer to are read from the image, each checked against its hash.
-3. In a carved chunk or in another record outside the chunks, with the same template.
-4. In the cache of `--wevt-cache`, built from the provider binaries of the machine (see [Event messages](/docs/guides/event-messages)).
-5. In the provider binaries that the input itself holds (see below).
-
-All the records in the damaged Security chunk still have field names. The Application chunk lost three records and some template definitions. Of the 24 records with unnamed values, 20 use a synthetic template for the whole event and 4 need one only for a nested value. This count by channel checks only the outer event.
+When it finds no template, the record comes out with numbered values under `UnknownTemplate`.
 
 ```bash
 jq -r 'if .Event.UnknownTemplate then "UnknownTemplate" else .Event.System.Channel end' carved.jsonl | sort | uniq -c
@@ -153,9 +147,9 @@ jq -c 'select(.Event.UnknownTemplate) | .Event.UnknownTemplate
 ["0xa71a9f1d","2010-11-10T17:18:58.0000000Z",290,null]
 ```
 
-Each value of such a record is an element `Value0`, `Value1` and so on, with its type, in the order of the record. The record's ID and time are right, but which value means what is a guess that you make: in these, which have the values of the System element first, `Value6` is the time and `Value10` the record ID.
+The values are right and in the order of the record, but their meaning is your guess. In these records `Value6` is the time and `Value10` the record ID. The other 4 of the 24 records lack only the names of a nested value.
 
-Windows keeps every provider's templates in its DLL or EXE, in a `WEVT_TEMPLATE` resource that starts with `CRIM`. A disk image with event logs on it usually has those files too, so `--carve` also looks for these template manifests while it scans, and takes the templates of records outside the chunks from them, with nothing to give on the command line. `system32.raw` here is a third test image (8 MB): one chunk of `samples/2-system-Security-dirty.evtx` without its first 4 KiB, then the five files of `samples/dlls` (`adtschema.dll` is the Security auditing provider), in random data:
+A disk image with event logs usually also holds the DLLs that name their events. `system32.raw` is one Security chunk without its first 4 KiB, followed by five Windows DLLs and EXEs:
 
 ```bash
 evtx_dump --carve -o jsonl system32.raw > carved.jsonl
@@ -168,7 +162,7 @@ Found 72 records outside the carved chunks
 Missing templates left 72 isolated records with unnamed values
 ```
 
-The outer template of each record, which holds the System element, is written by the event log service and is in no manifest: it was in the lost 4 KiB, so it is synthetic. The event data is a value of its own with its own template, which the manifest of `adtschema.dll` has. So 69 of the 72 records come out with their event data (`EventData` or `UserData`) named, as in the intact log:
+The `System` part of these records stays unnamed, because no DLL holds its template. The event data is named in 69 of the 72, with templates from `adtschema.dll`:
 
 ```bash
 jq -c '.Event.UnknownTemplate | to_entries[] | select(.value."#attributes".Type == "BinXml")
@@ -181,23 +175,18 @@ jq -c '.Event.UnknownTemplate | to_entries[] | select(.value."#attributes".Type 
 {"TargetUserName":"SYSTEM","LogonType":5,"IpAddress":"-"}
 ```
 
-Without the manifests, each of these values is `Value0`, `Value1` and so on. `-v` lists each manifest with its offset, and says for each record which manifest its template came from. A manifest is found only where its file is not fragmented and not compressed (by NTFS, or by Windows' WOF compression of system files); one cut short gives the templates it still holds whole.
-
 Things to know:
 
-- `-v` prints a line for each of these records with its offset and where its template came from: `lone record 92: offset 1118720 (0x111200), chunk 77, template defined in the record; nested template defined in the record`.
-- They come out after the records of the last carved chunk. When the chunk with the lowest record ID, where the output starts, is not the first one found, the chunks before it come out after these records.
-- A chunk with a bad sector in it is carved up to it, and its records after it, up to its free space, are found as these records are, with the chunk's templates. Its slack after the bad sector is not searched, and a record with a bad sector in it is not taken.
-- They are read from the input again when their output is written, and are not held in memory. A record that can't be read again then, or that changed, is left out with an error, and `evtx_dump` exits with status 3.
-- A record that is also inside a carved chunk, or that is found twice, comes out once. One exception: with `--recover-records`, a copy of an old record in a carved chunk's slack, whose ID is outside the range that chunk's header names, can come out twice.
-- A record that the overwrite cut in two is lost. So is a template whose names were in the overwritten part, unless another chunk, `--wevt-cache` or a provider binary in the input has it.
-- `--carve --recover-records` still decides on the old records in the slack of a carved chunk. Records outside every chunk are always looked for; the Rust API can turn that off with `CarveOptions::new().scan(Scan::ChunksOnly)`, and the search for template manifests with `Scan::LoneRecords`. Choosing `ChunksOnly` also gives up most raw fragment joins, since they need a lone record past the break.
+- `-v` prints the offset of each of these records and where its template came from.
+- A record that was cut in two by the overwrite is lost.
+- A record that is also in a carved chunk, or that is found twice, comes out once. With `--recover-records`, a copy in a chunk's slack can come out a second time.
+- A provider file that is fragmented or compressed on the disk gives only the templates that are whole.
 
-In Python, use `PyEvtxParser("disk.raw", carve=True)` (0.17 and later). Version 0.18 adds isolated records, NTFS compression, fragment recovery and [`carve_report()`](/docs/python/evtx#carve-events-from-raw-bytes). Only physical chunks have entries in `parser.carved_chunk_offsets`.
+In Python, use `PyEvtxParser("disk.raw", carve=True)`, from version 0.17 of the Python package. Its version 0.18 adds isolated records, NTFS compression, fragment recovery and [`carve_report()`](/docs/python/evtx#carve-events-from-raw-bytes). Only physical chunks have entries in `parser.carved_chunk_offsets`. In Rust, `CarveOptions` can turn the search for these records off.
 
 ### Logs that NTFS compressed
 
-Windows often keeps `winevt\Logs` compressed. On disk such a log is NTFS compression (LZNT1), not chunks, and `--carve` decodes it where it finds it. Nothing changes in the command:
+A log in a folder with NTFS compression is not readable as it is on the disk. `--carve` recognizes such a log and decompresses it, with the same command. `ntfs.raw` is a 16 MB NTFS volume whose compressed `winevt\Logs` folder holds a Security and a System log:
 
 ```bash
 evtx_dump --carve -o jsonl ntfs.raw > carved.jsonl
@@ -206,8 +195,6 @@ evtx_dump --carve -o jsonl ntfs.raw > carved.jsonl
 ```text
 Carved 41 chunks from ntfs.raw
 ```
-
-`ntfs.raw` here is a 16 MB NTFS volume with 4 KiB clusters, made with `mkntfs` and `ntfs-3g`, whose `Windows\System32\winevt\Logs` folder is compressed and holds `samples/security.evtx` and `samples/system.evtx`. They take 872 KiB of the volume, compressed from 3.3 MB, and all 4,142 records come back. Before this, `--carve` found no chunks in it.
 
 ```bash
 jq -r '.Event.System.Channel' carved.jsonl | sort | uniq -c
@@ -218,16 +205,19 @@ jq -r '.Event.System.Channel' carved.jsonl | sort | uniq -c
    1881 System
 ```
 
-- `-v` says which chunks were compressed, and how: `chunk 0: offset 2527599 (0x26916f), NTFS-compressed: 25163 bytes of LZNT1 data, 4096-byte clusters`. The offset is where the chunk's compressed data starts.
-- Any cluster size that NTFS compresses with works: 512 bytes to 4 KiB. A chunk is checked with its CRC32, so a decoded chunk is the log's chunk.
-- NTFS stores a growing file in pieces, and a chunk can be cut by the end of a piece. `--carve` looks for the rest of such a chunk: see [Chunks in pieces](#chunks-in-pieces). On a 256 MB test volume with 512-byte clusters, holding six copies of all the sample logs, 72 of the 168 logs were in pieces. Before that search, 1,663 of 100,025 distinct records were lost or wrong; with it, 35 chunks are put together and 1 record is missing, which was missing before too. With 4 KiB clusters, 14 logs were in pieces: 5 records were lost before, 1 now.
-- A cut chunk whose rest is not found, and a damaged one, fails its CRC32, and its records are then checked one by one: each must be whole and have a record ID in the chunk's range. Before the search for the rest of cut chunks, 29 records on the same test volume passed that check with some values from another copy of the same log stored after the piece. Records of a chunk whose CRC32 matches are the log's.
-- Of the slack after a chunk's records, only the part in the same 16-cluster compression unit comes back, so `--recover-records` finds fewer old records in a compressed log than in the same log uncompressed. A shorter compressed copy can still contribute deleted records that are missing from the uncompressed copy.
-- A chunk whose records all end in the first compression unit of more than one cluster size keeps only what those cluster sizes decode the same, since nothing shows which is right for the rest: its first 4 KiB when its records end there, and its first 12 or 28 KiB when they end within those. `-v` then says `cluster size unknown, only what decodes the same with each`.
+All 4,142 records of the two logs are there.
+
+<Callout title="Not in a release yet" type="warn">
+`evtx_dump` 0.17.0 misses most of a compressed log when Windows wrote it on a volume with clusters smaller than 4 KiB. On a test volume with 512-byte clusters it found 565 of 12,268 records. The next version finds all of them. Most volumes have 4 KiB clusters, the Windows default: there, 0.17.0 found 12,241.
+</Callout>
+
+- `-v` shows which chunks were compressed: `chunk 0: offset 2527599 (0x26916f), NTFS-compressed: 25163 bytes of LZNT1 data, 4096-byte clusters`. The offset is where the compressed data starts.
+- When a chunk is damaged or its rest is missing, `--carve` keeps the records that are whole. In a compressed chunk like that, a few records can hold values from another copy of the log. Records of a chunk whose CRC32 matches can't.
+- `--recover-records` finds fewer old records in a compressed log than in the same log uncompressed.
 
 ### Chunks in pieces
 
-A log file on a volume is often in pieces, and a chunk can start at the end of one piece and go on in another, anywhere on the disk. `--carve` finds the rest of such a chunk, compressed or not, and prints how many chunks it put together:
+A log file on a volume is often in pieces, and a chunk can start in one and go on in another, anywhere on the disk. `--carve` puts such a chunk together. Here, `split.raw` is a Security log with 1 MiB of zeros in the middle of its second chunk:
 
 ```bash
 L=samples/security.evtx
@@ -240,8 +230,6 @@ Carved 26 chunks from split.raw
 Reassembled 1 chunk from fragments. Use -v for the offsets.
 ```
 
-`split.raw` is `samples/security.evtx` with 1 MiB of zeros put in 20 KiB into its second chunk, as if the file went on elsewhere there. All 2,261 records come out, the same as `evtx_dump -o jsonl samples/security.evtx` prints. Before this, the chunk stopped at the break, the records after it came out as [records outside every chunk](#records-without-their-chunk), and 5 lines of the output differed from the log's: 4 records whose template was in the lost part came out with their values without names.
-
 ```bash
 jq -r '.Event.System.Channel' carved.jsonl | sort | uniq -c
 ```
@@ -250,11 +238,11 @@ jq -r '.Event.System.Channel' carved.jsonl | sort | uniq -c
    2261 Security
 ```
 
-- `-v` says where the pieces are: `chunk 1: put together from 2 pieces of the input: 69632..90112 (0x11000..0x16000), 1138688..1183600 (0x116000..0x120f70)`. In Rust, `CarvedEvtx::chunk_origins()` says the same: the `extents` of each `ChunkOrigin::Carved` chunk are one range for a chunk in one place, and one for each piece of a chunk put together.
-- The rest of a chunk is found by its next record: the record after the break, which has the next record ID and starts where the record that the break cut ends. In a chunk stored as it is, that record is one found outside every chunk, so this needs those records (they are on unless `Scan::ChunksOnly` turns them off). In a compressed chunk, it is in a compression unit that starts at a 512-byte sector; the break can be between units or inside one. When the break cuts the chunk's last record, the next chunk of the log, whose first record ID follows the chunk's last, shows where the file goes on: that needs no records found outside every chunk.
-- A chunk is put together only when that is proven: the CRC32 of its records matches, or, for a chunk whose header says it has no CRC32, its records follow each other to its free space with record IDs one apart. A chunk whose CRC32 does not match for another reason, as in a log that was not closed, is not put together, since a piece that fits its records could be another chunk's. When nothing proves a join, the chunk is carved up to the break as before.
-- A chunk put together comes out up to its free space, without its slack, so `--recover-records` finds no old records after its records. Its records come out once: its cut copies, wherever they are, and the records found outside every chunk that are in its pieces are dropped.
-- The search has a budget that grows with the input, so a carve of a crafted input still takes time in proportion to its size. On a 2 GiB test image without compressed logs, `--carve` took 0.62 s before and after, with the same output; on a 256 MB one, it ran 2% more instructions.
+All 2,261 records come out, the same as from the intact log.
+
+- `-v` shows where the pieces are: `chunk 1: put together from 2 pieces of the input: 69632..90112 (0x11000..0x16000), 1138688..1183600 (0x116000..0x120f70)`.
+- Two pieces are joined only when the chunk's CRC32 matches or, in a chunk without one, when every record ID follows the one before. Otherwise the chunk ends at the break, and records after it come out as [records without their chunk](#records-without-their-chunk).
+- The slack of a chunk put together this way is not searched, so `--recover-records` finds no old records there.
 
 ## Rebuild event logs
 
@@ -417,17 +405,18 @@ memory.dmp	4	0
 
 ### Interpret the results
 
-- Each file has fresh file and chunk headers, string and template tables and checksums. The rebuild preserves the event IDs, timestamps and rendered contents. It cannot preserve original byte positions or Windows log settings. Keep the source and report. We checked the example files with `evtx_dump info`. We have not tested them in Event Viewer.
-- `sources` counts records from regular chunks, compressed chunks, recovered areas (`slack`) and isolated records (`lone_record`). To inspect physical offsets and extents, run with `-v`.
-- Records without a readable computer and channel go to `unknown-log.evtx`. A missing template can leave a record with unnamed values under `UnknownTemplate`. A matching ID and time alone are insufficient to discard it. When the isolated record is an exact copy in an intact chunk and the definitions agree, the rebuild counts a duplicate. It keeps ambiguous matches.
-- The rebuild distinguishes 4,096 named logs by default. Larger batches allow one name per input up to 16,384. `past_log_limit` counts records grouped under the unknown log beyond that limit. Check `losses.over_file_limit` for records that could not fit in any generation.
-- The same inputs and options give the same files across runs and worker counts. Use stable inputs. The rebuild reads them twice and keeps a 48-byte index entry per record and up to 32 MiB of source chunks.
+- Each file has new headers, tables and checksums. Event IDs, timestamps and contents are those of the original records. Their positions in the file and the settings of the Windows log are not. Keep the source and the report.
+- Windows can open the files. We rebuilt the logs in `samples/` from raw bytes, and the event log API of Windows Server 2025 gave the same XML for each of the 94,387 records that it can read in the originals.
+- `sources` in the report counts records from regular chunks, compressed chunks, recovered areas (`slack`) and isolated records (`lone_record`). For the offset of each, run with `-v`.
+- Records whose computer or channel can't be read go to `unknown-log.evtx`. A record without a template keeps its values, under `UnknownTemplate`.
+- The rebuild tells up to 4,096 logs apart, or one for each input up to 16,384. `past_log_limit` counts the records of further logs, which go to the unknown log.
+- The rebuild reads its inputs twice, so they must not change while it runs. The same inputs and options give the same files.
 
 ### Run without prompts
 
-Use `--from-log -` or `--from-raw -` once to read from stdin. `--wevt-cache` supplies extra templates and requires a `--from-raw` input. `--validate-checksums` skips input chunks with bad checksums.
+Use `--from-log -` or `--from-raw -` once to read from stdin. `--wevt-cache` supplies extra templates and needs a `--from-raw` input. `--validate-checksums` skips input chunks with bad checksums.
 
-A conflict with the report or a log stops the run unless you use `--overwrite`. The command never prompts. It protects input files, hard links to them and the cache. Unrelated files remain in place, so use the report to identify this run's output. Only completed files get their final names. Use a directory you control because another writer could replace an existing file between the final check and rename.
+The command never asks anything, and never changes an input. When the output directory already has the report or one of the logs, the run stops, unless you use `--overwrite`. It leaves other files there alone, so go by the report to see which files are from this run.
 
 | Exit | What to check |
 | --- | --- |
@@ -436,9 +425,9 @@ A conflict with the report or a log stops the run unless you use `--overwrite`. 
 | 2 | Check the arguments. Put options and paths after `rebuild`. |
 | 3 | The run finished with losses. Check input errors, unreadable chunks and bytes, and `losses`. |
 
-Both partial and failed runs set `incomplete`. A fatal error also sets `error`. Use `--json` for a copy of this run's report on stdout, including when the command cannot save it. Diagnostics go to stderr.
+Both partial and failed runs set `incomplete`. A fatal error also sets `error`. Use `--json` for a copy of the report on stdout, even when it can't be saved. Diagnostics go to stderr.
 
-In Rust, combine `EvtxInput::from_path` and `CarveInput::from_path` on a `Rebuild`. Call `write_to(&OutputDir::new("logs"))` or `write_to_memory()`. Use `EvtxInput::open_with` to reopen large batches of files on demand. For a custom carve, pass `CarveInput::from_fn` and protect any paths the closure opens with `OutputDir::protect`.
+The same rebuild is in the [Rust library](/docs/rust/evtx#carve-chunks-from-raw-data).
 
 ## Inspect file and chunk headers
 
