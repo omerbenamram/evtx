@@ -1630,33 +1630,27 @@ fn message_inserts_are_hex_only_by_their_own_item() {
     assert!(!message.contains("0xFF"), "{message}");
 }
 
-/// The records of `log` with `settings`, which must all parse: each `EvtxRecord` rendered as XML,
-/// which must be what `records()` gives, and as JSON, then the records of `records_json()` and
-/// `records_json_value()`.
+/// The records of `log` with `settings`, which must all parse, in each form that the parser gives
+/// them in: every `EvtxRecord` as XML and as JSON, then the records of `records()`,
+/// `records_json()` and `records_json_value()`.
 fn every_form(
     log: &[u8],
     settings: &ParserSettings,
 ) -> (
-    [Vec<SerializedEvtxRecord<String>>; 3],
+    [Vec<SerializedEvtxRecord<String>>; 4],
     Vec<SerializedEvtxRecord<serde_json::Value>>,
 ) {
     let mut parser = EvtxParser::from_buffer(log.to_vec())
         .unwrap()
         .with_configuration(settings.clone());
-    let (mut xml, mut json) = (vec![], vec![]);
-    for chunk in parser.chunks() {
-        let mut chunk = chunk.unwrap();
-        for record in chunk.parse(Arc::new(settings.clone())).unwrap().iter() {
-            let record = record.unwrap();
-            xml.push(record.clone().into_xml().unwrap());
-            json.push(record.into_json().unwrap());
-        }
-    }
-    let records: Vec<_> = parser.records().map(Result::unwrap).collect();
-    assert_eq!(records, xml);
+    let xml = parser.serialized_records(|record| record?.into_xml());
+    let xml = xml.map(Result::unwrap).collect();
+    let json = parser.serialized_records(|record| record?.into_json());
+    let json = json.map(Result::unwrap).collect();
+    let records = parser.records().map(Result::unwrap).collect();
     let records_json = parser.records_json().map(Result::unwrap).collect();
     let values = parser.records_json_value().map(Result::unwrap).collect();
-    ([xml, json, records_json], values)
+    ([xml, json, records, records_json], values)
 }
 
 #[test]

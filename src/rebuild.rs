@@ -72,8 +72,8 @@
 //!
 //! [`RebuiltFile::missing`] lists the record IDs that a file does not contain. Each range of
 //! missing IDs comes with the records on either side of it. Their timestamps are what the
-//! surviving records contain. They do not bound when the missing events were written, because
-//! a clock can be set back.
+//! surviving records contain (see [`RecordPoint::timestamp`] for a time past the year 9999).
+//! They do not bound when the missing events were written, because a clock can be set back.
 //!
 //! # Writing to a directory
 //!
@@ -264,7 +264,8 @@ impl FoundIn {
 pub struct RecordPoint {
     /// The record's event record ID.
     pub event_record_id: u64,
-    /// The record's timestamp. It serializes in RFC 3339.
+    /// The record's timestamp. It serializes in RFC 3339. A time past 9999-12-30T22:00 UTC,
+    /// the last that `Timestamp` holds, is given as [`Timestamp::MAX`].
     pub timestamp: Timestamp,
 }
 

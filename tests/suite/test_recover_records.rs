@@ -250,27 +250,24 @@ fn record_errors_say_where_the_record_is() {
 
 #[test]
 fn a_record_with_any_header_time_is_found_past_damage() {
-    let log = sample("new-user-security.evtx");
-    let expected: Vec<u64> = json_by_id(EvtxParser::from_buffer(log.clone()).unwrap())
-        .into_keys()
-        .collect();
-    let second = EVTX_FILE_HEADER_SIZE + records_in(chunk_of(&log, 0))[1].start;
-    for filetime in [i64::MAX as u64, u64::MAX] {
-        // The second record can't be read, and the third is the next one after it.
-        let mut evtx = with_header_time(&log, 2, filetime);
-        evtx[second..second + 4].fill(0xff);
-        let records: Vec<_> = EvtxParser::from_buffer(evtx)
+    // The second record can't be read, and the third is the next one after it.
+    let (damaged, _) = with_a_damaged_second_record(|header| header[..4].fill(0xff));
+    let ids = |log: Vec<u8>| -> Vec<Option<u64>> {
+        EvtxParser::from_buffer(log)
             .unwrap()
             .records_json()
             .map(|record| record.ok().map(|record| record.event_record_id))
-            .collect();
-        let expected = [
-            Some(expected[0]),
-            None,
-            Some(expected[2]),
-            Some(expected[3]),
-        ];
-        assert_eq!(records, expected, "FILETIME {filetime:#x}");
+            .collect()
+    };
+    let expected = ids(damaged.clone());
+    assert!(
+        matches!(expected[..3], [Some(_), None, Some(_)]),
+        "{:?}",
+        &expected[..3]
+    );
+    for filetime in [i64::MAX as u64, u64::MAX] {
+        let found = ids(with_header_time(&damaged, 2, filetime));
+        assert_eq!(found, expected, "FILETIME {filetime:#x}");
     }
 }
 
