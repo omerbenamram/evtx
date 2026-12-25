@@ -21,7 +21,8 @@ and this project adheres to
   also exported from the crate root, and `FileTime::saturating_timestamp()` is new.
 - `timestamp` in the same three types is `Timestamp::MAX` when the header's time is later than
   `Timestamp` can hold, which is 9999-12-30T22:00 UTC. The parser returned an error for such a
-  record. `DeserializationError::InvalidRecordTimestamp`, that error, is gone.
+  record. `DeserializationError::InvalidRecordTimestamp`, that error, is gone, and so is
+  `DeserializationError::InvalidDateTimeError`, which nothing returns any more.
 
 ### Changed
 
