@@ -823,11 +823,11 @@ fn put_together<R: Read + Seek>(
     joined.input.resize(len, 0);
     search.read(offset, &mut joined.input);
     chunk.resize(EVTX_CHUNK_SIZE, 0);
-    // The scan takes the cluster size that decodes the most bytes of whole records. When the
-    // records that follow each other end in the first unit, a unit from elsewhere can decode
-    // whole records with another cluster size, at other places in the chunk: then the cluster
-    // size is not known. Nor is it when only the end of the last of them is past the first
-    // unit and the chunk's next record does not start there: that end can be another chunk's
+    // The scan takes a cluster size when the records lead past the first unit, or the chunk's
+    // last record is in its place there (see `compressed::Score::of`). The search asks for
+    // more: the records that follow each other from the header must end past the first unit.
+    // And when only the end of the last of them is past it and the chunk's next record does
+    // not start there, the cluster size is not known either: that end can be another chunk's
     // (see the module docs).
     let units = layout.and_then(|layout| layout.units).filter(|units| {
         let first_unit = first_unit_len(units.clusters.size);

@@ -291,8 +291,9 @@ pub struct NtfsCompression {
     /// chunk does not show it. Then only the part that decodes the same with every possible
     /// cluster size is read (its first 4, 12 or 28 KiB), and the rest of the chunk reads as
     /// zeros. That happens when the chunk's records end early in its first compression unit,
-    /// when none of its records past its first 4 KiB is whole with any cluster size, or when the
-    /// carve's decoding budget ran out before this chunk.
+    /// when none of its records past its first 4 KiB is whole with any cluster size, when its
+    /// events CRC32 does not match and nothing shows that the records after its first unit are
+    /// its own, or when the carve's decoding budget ran out before this chunk.
     pub cluster_size: Option<u32>,
 }
 
@@ -1082,22 +1083,21 @@ impl Reading {
         &chunk[..held.min(chunk.len())]
     }
 
-    /// How well the reading, whose bytes are `chunk`, holds up as a chunk.
-    fn score(&self, chunk: &[u8]) -> compressed::Score {
-        compressed::Score::of(self.held(chunk), &self.header)
-    }
-
-    /// Where the records that hold up end in `chunk`, the reading's bytes: all of them when
-    /// the events CRC32 matches, else the last whole one.
-    fn verified_to(&self, chunk: &[u8]) -> usize {
+    /// How well the reading, whose bytes are `chunk`, holds up as a chunk, and where the
+    /// records that show it end. It weighs the two readings of one magic, which share the
+    /// chunk's first 4 KiB, a sub-block stored as it is. After them a raw chunk has its next
+    /// records and a compressed one has LZNT1 data, with any file after its first unit. So a
+    /// whole record further on in the raw reading can be another log's, and it counts only
+    /// when the chunk shows it to be its own, as the records after a decoded chunk's first
+    /// unit do. Of a decoded reading only what [`compressed::decode_chunk`] found to hold up
+    /// is kept.
+    fn score(&self, chunk: &[u8]) -> (compressed::Score, usize) {
         let chunk = self.held(chunk);
-        if self.verdict.crc32_matches {
-            self.header.free_space_offset as usize
-        } else {
-            compressed::whole_records(chunk, &self.header)
-                .last()
-                .map_or(0, |record| record.end)
-        }
+        let first_unit = match self.kind {
+            Kind::Raw { .. } => SUB_BLOCK_SIZE,
+            Kind::Lznt1 { .. } => chunk.len(),
+        };
+        compressed::Score::of(chunk, &self.header, first_unit)
     }
 }
 
@@ -1282,12 +1282,15 @@ fn find_chunks<R: Read + Seek>(
             // the same both ways, a sub-block stored as it is: the raw reading wins only when
             // it shows records past them, else what follows them is LZNT1 data.
             let mut reading = match (raw, lznt1) {
-                (Some(raw), Some(lznt1)) => match lznt1.score(&decoded).cmp(&raw.score(&chunk)) {
-                    Ordering::Greater => lznt1,
-                    Ordering::Less => raw,
-                    Ordering::Equal if raw.verified_to(&chunk) > SUB_BLOCK_SIZE => raw,
-                    Ordering::Equal => lznt1,
-                },
+                (Some(raw), Some(lznt1)) => {
+                    let (raw_score, raw_end) = raw.score(&chunk);
+                    match lznt1.score(&decoded).0.cmp(&raw_score) {
+                        Ordering::Greater => lznt1,
+                        Ordering::Less => raw,
+                        Ordering::Equal if raw_end > SUB_BLOCK_SIZE => raw,
+                        Ordering::Equal => lznt1,
+                    }
+                }
                 (None, Some(lznt1)) => lznt1,
                 (Some(raw), None) => raw,
                 (None, None) => continue,

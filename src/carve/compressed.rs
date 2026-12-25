@@ -29,12 +29,18 @@
 //! - A chunk whose records end in the first compression unit of more than one cluster size,
 //!   which decode them the same (in its first 4 KiB with any), keeps only what they all decode,
 //!   and its cluster size is not known (see `NtfsCompression::cluster_size`).
+//! - When the events CRC32 does not match, the records after the first unit count only when
+//!   they are shown to be the chunk's (see [`Score::of`]): what is where a way puts the second
+//!   unit can be another file's, and a record of another log there can have an ID that this
+//!   chunk's header expects. Else the chunk is kept as one whose records end in its first unit.
 //! - The bytes before a raw chunk can look like the start of a sub-block by chance. Of the chunk
 //!   decoded and the chunk as it is, the one whose events CRC32 matches is kept, then the one
 //!   with more bytes of whole records (a record is whole with its magic, its size at both ends
-//!   and an ID in the chunk's range). When neither is ahead, the raw
-//!   one is kept if it has records that hold up past its first 4 KiB, and else the decoded one:
-//!   those 4 KiB are a sub-block stored as it is, and LZNT1 data follows them.
+//!   and an ID in the chunk's range). The first 4 KiB are the same both ways, a sub-block
+//!   stored as it is, and the raw chunk's records after them count only when they are shown to
+//!   be the chunk's, as above: after a compressed chunk whose first sub-block is stored, they
+//!   are another log's. When neither is ahead, the raw one is kept if it has such records, and
+//!   else the decoded one: LZNT1 data follows those 4 KiB.
 //! - Once a chunk's events CRC32 matches, the chunk magics in the data it was decoded from are
 //!   not looked at: they are its data.
 //! - The source bytes that a compressed chunk decodes from are not searched for lone records:
@@ -53,7 +59,7 @@
 //!   the `fragments` module).
 //! - A chunk whose events CRC32 does not match with any cluster size (it is damaged, or was
 //!   being written) keeps the part up to the last of its records that is whole (its magic, its
-//!   size at both ends, an ID in the chunk's range), without its slack.
+//!   size at both ends, an ID in the chunk's range) and shown to be its own, without its slack.
 //! - A log whose 4 KiB file header is not where an EVTX file has it, so that its chunks do not
 //!   start 4 KiB into a compression unit.
 //! - A chunk whose first 4 KiB were stored as they are, because they did not compress, and its
@@ -63,7 +69,7 @@
 //!   records of a compressed chunk that could not be decoded, or of the part of one past what
 //!   was kept, are not found.
 
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 use super::lznt1::{self, Clusters, MAX_SUB_BLOCK_LEN, Prefix, SUB_BLOCK_SIZE, Spacing, Units};
 use super::{CHUNK_HEAD_SIZE, SECTOR, looks_like_a_chunk};
@@ -251,16 +257,41 @@ pub(super) enum Score {
 }
 
 impl Score {
-    pub(super) fn of(chunk: &[u8], header: &EvtxChunkHeader) -> Score {
+    /// How well `chunk` holds up as the chunk of `header`, and where the records that show it
+    /// end: all of them when the events CRC32 matches. Else the whole records count.
+    ///
+    /// `first_unit` is how much of the chunk its first compression unit holds, with the
+    /// clusters that it was decoded with. The sub-blocks of that unit follow each other in the
+    /// source, so its records count as they are. The next unit was read from where those
+    /// clusters put it, and what is there can be another file's: a unit stored as it is has no
+    /// header to tell by, and a record of another log is whole there too when its ID is one
+    /// that this chunk's header expects. So the records after the first unit count only when
+    /// the chunk itself shows that its units are there:
+    ///
+    /// - its last record is where its header says, after the first unit (see
+    ///   [`last_record_is_past`]), or
+    /// - its records lead into the second unit (see [`records_lead_past`]). A log that was
+    ///   damaged before it was compressed can have no whole record at the end of its first
+    ///   unit, and then the last record still tells.
+    ///
+    /// For the chunk as it is in the source, `first_unit` is how much of it needs no showing
+    /// (see `Reading::score` in the parent module).
+    pub(super) fn of(chunk: &[u8], header: &EvtxChunkHeader, first_unit: usize) -> (Score, usize) {
         if events_crc_matches(chunk, header) {
-            Score::Crc32
-        } else {
-            Score::Records(
-                whole_records(chunk, header)
-                    .map(|record| record.len())
-                    .sum(),
-            )
+            return (Score::Crc32, header.free_space_offset as usize);
         }
+        let live_end = (header.free_space_offset as usize).min(chunk.len());
+        let past = live_end > first_unit
+            && (last_record_is_past(chunk, header, first_unit)
+                || records_lead_past(chunk, header, first_unit));
+        // Unless the records lead on, those that count start in the first unit.
+        let starts_end = if past { live_end } else { first_unit };
+        let ids = header.first_event_record_id..=header.last_event_record_id;
+        let (bytes, end) = records_with(chunk, starts_end, live_end, ids)
+            .fold((0, EVTX_CHUNK_HEADER_SIZE), |(bytes, _), record| {
+                (bytes + record.len(), record.end)
+            });
+        (Score::Records(bytes), end)
     }
 }
 
@@ -273,9 +304,10 @@ pub(super) struct DecodedChunk {
     pub(super) layout: Layout,
     /// Whether its events CRC32 matches.
     pub(super) crc32_matches: bool,
-    /// How many bytes of the source its compression units take, as far as the decode that
-    /// verified its records shows: when the cluster size is not known, more than `layout`
-    /// decodes. A magic in them is the chunk's own data, but for those in `gaps`.
+    /// How many bytes of the source are the chunk's data: its compression units, as the way
+    /// that its records show reads them. When they show no way, its first unit, as the way that
+    /// holds up best reads it, which can be more than `layout` decodes. A magic in them is the
+    /// chunk's own data, but for those in `gaps`.
     pub(super) data_len: usize,
     /// Which of the bytes of the source from the chunk's offset are between its compression
     /// units, when they are 16 clusters apart: they are not the chunk's.
@@ -295,7 +327,7 @@ pub(super) struct Preferred {
 #[derive(Clone, Copy)]
 struct Candidate {
     score: Score,
-    /// Where the last whole record ends, or the records when the events CRC32 matches.
+    /// Where the records that show this way end (see [`Score::of`]).
     verified_to: usize,
     units: Units,
     decoded: lznt1::Decoded,
@@ -400,15 +432,8 @@ pub(super) fn decode_chunk(
             *budget = budget.saturating_sub(decoded.work as u64);
             last = Some((layout, decoded.len));
             let records = &chunk[..decoded.len];
-            let (score, verified_to) = if events_crc_matches(records, &header) {
-                (Score::Crc32, records_end)
-            } else {
-                let (bytes, end) = whole_records(records, &header)
-                    .fold((0, EVTX_CHUNK_HEADER_SIZE), |(bytes, _), record| {
-                        (bytes + record.len(), record.end)
-                    });
-                (Score::Records(bytes), end)
-            };
+            let first_unit = first_unit_len(units.clusters.size);
+            let (score, verified_to) = Score::of(records, &header, first_unit);
             if best.is_none_or(|best| score > best.score) {
                 best = Some(Candidate {
                     score,
@@ -425,8 +450,8 @@ pub(super) fn decode_chunk(
     // Records past the first compression unit show which clusters are right. Records within
     // it decode the same with every cluster size whose first unit holds them: a larger unit
     // ends at the smaller one's end marker, with zeros after it. Then only what all of them
-    // decode is kept.
-    let layout = match best {
+    // decode is kept, and of the source only that unit is shown to be the chunk's.
+    let (layout, data_len, gaps) = match best {
         Some(best) if best.verified_to > first_unit_len(best.units.clusters.size) => {
             log::debug!(
                 "carving: chunk in NTFS-compressed data at offset {start}: {:?}, records \
@@ -440,10 +465,16 @@ pub(super) fn decode_chunk(
                     spread: best.units.is_spread(),
                 });
             }
-            Layout::new(
+            let layout = Layout::new(
                 Some(best.units),
                 unit_end(best.units.clusters, best.verified_to),
-            )
+            );
+            let gaps = if best.units.is_spread() {
+                best.decoded.gaps().collect()
+            } else {
+                Vec::new()
+            };
+            (layout, best.decoded.input_len, gaps)
         }
         best => {
             let verified_to = best.map_or(0, |best| best.verified_to);
@@ -453,7 +484,10 @@ pub(super) fn decode_chunk(
                 .filter(|&len| len >= verified_to)
                 .min()
                 .unwrap_or(SUB_BLOCK_SIZE);
-            Layout::new(None, shortest)
+            // The first unit as the way that holds up best reads it: of ways that hold up
+            // alike, the one tried first, which is the most likely.
+            let data_len = best.map_or(0, |best| best.decoded.first_unit_input_len);
+            (Layout::new(None, shortest), data_len, Vec::new())
         }
     };
     let (layout, len) = match last {
@@ -486,13 +520,46 @@ pub(super) fn decode_chunk(
         held,
         layout,
         crc32_matches,
-        data_len: best
-            .map_or(0, |best| best.decoded.input_len)
-            .max(layout.input_len),
-        gaps: best
-            .filter(|best| best.units.is_spread())
-            .map_or_else(Vec::new, |best| best.decoded.gaps().collect()),
+        data_len: data_len.max(layout.input_len),
+        gaps,
     })
+}
+
+/// Whether the chunk's last record is where its header says, after the first compression
+/// unit, which holds `first_unit` bytes of the chunk: whole, with the last ID of the header.
+/// Another log's record is not at that very place with that very ID.
+fn last_record_is_past(chunk: &[u8], header: &EvtxChunkHeader, first_unit: usize) -> bool {
+    let live_end = header.free_space_offset as usize;
+    let at = header.last_event_record_data_offset as usize;
+    let id = header.last_event_record_id;
+    at >= first_unit && whole_record_end(chunk, at, live_end, &(id..=id)).is_some()
+}
+
+/// Whether the records of `chunk` lead from its first compression unit, which holds
+/// `first_unit` bytes of it, into the next one: a record lies across the end of the unit, with
+/// its size at both of its ends, or one ends there and the record with the next ID starts
+/// there. The ID of a record can be any here: a chunk that was being written over holds
+/// records that its header does not expect.
+///
+/// A record across the end can also be one that a unit of another chunk of the same log ends,
+/// with records of the same size at the same places. The search for the rest of a cut chunk
+/// does not take it as proof for that reason (see the `fragments` module), and looks with
+/// every cluster size. Here it counts: the scan keeps the way that it shows, unless that search
+/// finds the chunk's units elsewhere.
+fn records_lead_past(chunk: &[u8], header: &EvtxChunkHeader, first_unit: usize) -> bool {
+    let live_end = (header.free_space_offset as usize).min(chunk.len());
+    // The first record that reaches the end of the unit.
+    let Some(record) = records_with(chunk, first_unit, live_end, 0..=u64::MAX)
+        .find(|record| record.end >= first_unit)
+    else {
+        return false;
+    };
+    if record.end > first_unit {
+        return true;
+    }
+    bytes::read_u64_le(chunk, record.start + 8)
+        .and_then(|id| id.checked_add(1))
+        .is_some_and(|next| whole_record_end(chunk, first_unit, live_end, &(next..=next)).is_some())
 }
 
 /// How much of `chunk` to keep so that no record that starts after `from` is cut short at its
@@ -522,20 +589,35 @@ pub(super) fn unit_end(clusters: Clusters, offset: usize) -> usize {
     (in_file.div_ceil(unit) * unit - CHUNK_IN_UNIT).min(EVTX_CHUNK_SIZE)
 }
 
-/// The whole records of `chunk` (see [`whole_record_end`]), in order, found by their magic
-/// from the end of its header to its free space: past one that is not whole, the search goes
-/// on after its magic.
+/// The whole records of `chunk`, with an ID in the range of its header, up to its free space
+/// (see [`records_with`]).
 pub(super) fn whole_records<'a>(
     chunk: &'a [u8],
     header: &EvtxChunkHeader,
 ) -> impl Iterator<Item = Range<usize>> + 'a {
     let live_end = (header.free_space_offset as usize).min(chunk.len());
     let ids = header.first_event_record_id..=header.last_event_record_id;
+    records_with(chunk, live_end, live_end, ids)
+}
+
+/// The records of `chunk` that are whole with an ID in `ids` (see [`whole_record_end`]), in
+/// order, found by their magic from the end of the chunk's header: past one that is not whole,
+/// the search goes on after its magic. They start before `starts_end` and end by `live_end`.
+fn records_with(
+    chunk: &[u8],
+    starts_end: usize,
+    live_end: usize,
+    ids: RangeInclusive<u64>,
+) -> impl Iterator<Item = Range<usize>> + '_ {
     let finder = memchr::memmem::Finder::new(EVTX_RECORD_MAGIC);
+    // Where the magic of the last record that can start ends.
+    let search_end = starts_end
+        .saturating_add(EVTX_RECORD_MAGIC.len() - 1)
+        .min(live_end);
     let mut at = EVTX_CHUNK_HEADER_SIZE;
     std::iter::from_fn(move || {
-        while at < live_end {
-            let found = at + finder.find(&chunk[at..live_end])?;
+        while at < search_end {
+            let found = at + finder.find(&chunk[at..search_end])?;
             match whole_record_end(chunk, found, live_end, &ids) {
                 Some(end) => {
                     at = end;
@@ -557,6 +639,7 @@ mod tests {
     use super::super::{CHUNK_MAGIC, CarvedEvtx};
     use super::*;
     use crate::carve::ChunkOrigin;
+    use crate::evtx_chunk::tests::set_record_id;
     use crate::evtx_parser::EVTX_FILE_HEADER_SIZE;
     use crate::{EvtxParser, ParserSettings};
 
@@ -1179,6 +1262,18 @@ mod tests {
         marker_on_boundary: bool,
     }
 
+    impl Volume {
+        /// A volume with clusters of `cluster` bytes and every unit compressed, as ntfs-3g
+        /// writes them.
+        fn new(cluster: usize) -> Volume {
+            Volume {
+                cluster,
+                raw_units: vec![],
+                marker_on_boundary: true,
+            }
+        }
+    }
+
     /// `file` as NTFS would store it compressed on a volume that starts at offset 0, without
     /// fragments.
     fn ntfs_compress(file: &[u8], volume: &Volume) -> Vec<u8> {
@@ -1262,6 +1357,80 @@ mod tests {
         assert_eq!(read[..512], chunk[..512]);
     }
 
+    /// The records of the log's first chunk that end within its first `len` bytes.
+    fn log_chunk_records_within(len: usize) -> BTreeMap<u64, String> {
+        let chunk = log_chunk(0);
+        let header = EvtxChunkHeader::from_bytes(chunk).unwrap();
+        let whole = whole_records(chunk, &header)
+            .take_while(|record| record.end <= len)
+            .count();
+        log_chunk_records(0).into_iter().take(whole).collect()
+    }
+
+    #[test]
+    fn another_logs_records_after_a_cut_compressed_chunk_do_not_make_it_a_raw_chunk() {
+        // The first compression unit of the log's first chunk, which holds 4 KiB of the chunk
+        // with 512-byte clusters and 12 KiB with 1 KiB clusters. Its first sub-block is stored
+        // as it is, so the chunk's header and first 4 KiB read as a raw chunk's too. The file
+        // is cut after the unit. Further on lie records of another log, with IDs that the
+        // chunk's header expects, and they hold more bytes than the chunk's own records after
+        // its first 4 KiB.
+        let chunk = log_chunk(0);
+        for (cluster, in_unit) in [(512, 2), (1024, 16)] {
+            let first_unit = first_unit_len(cluster);
+            let mut image = encode_sub_block(&LOG[..SUB_BLOCK_SIZE]);
+            let start = image.len();
+            image.extend_from_slice(&lznt1::STORED_HEADER.to_le_bytes());
+            image.extend_from_slice(&chunk[..SUB_BLOCK_SIZE]);
+            for sub_block in chunk[SUB_BLOCK_SIZE..first_unit].chunks(SUB_BLOCK_SIZE) {
+                image.extend_from_slice(&encode_sub_block(sub_block));
+            }
+            image.extend_from_slice(&[0, 0]);
+            image.resize(20 * 1024 + 100, 0);
+            for id in 30..54 {
+                image.extend_from_slice(&bare_record(id, 500));
+            }
+            image.resize(128 * 1024, 0);
+            let carved = carve(image);
+            assert_eq!(carved.chunk_offsets(), [start as u64], "{cluster}");
+            assert_eq!(
+                compressed_chunk(&carved, 0).unwrap().cluster_size,
+                None,
+                "{cluster}"
+            );
+
+            // It keeps the records of its first unit, and none of the other log's.
+            let expected = log_chunk_records_within(first_unit);
+            assert_eq!(expected.len(), in_unit, "{cluster}");
+            assert_eq!(
+                records_of(EvtxParser::from_read_seek(carved).unwrap()),
+                expected,
+                "{cluster}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cut_raw_chunk_after_bytes_that_look_like_a_sub_block_header_is_carved_raw() {
+        // The chunk's events CRC32 does not match, as it is cut after 20 KiB. A record lies
+        // across the end of its first 4 KiB, so what follows them is the chunk's as it is.
+        let chunk = log_chunk(0);
+        let cut = 20 * 1024;
+        let mut image = vec![0u8; 1024 - 2];
+        image.extend_from_slice(&lznt1::STORED_HEADER.to_le_bytes());
+        image.extend_from_slice(&chunk[..cut]);
+        image.extend_from_slice(&noise(2 * EVTX_CHUNK_SIZE));
+        let carved = carve(image);
+        assert_eq!(carved.chunk_offsets(), [1024]);
+        assert_eq!(compressed_chunk(&carved, 0), None);
+        let expected = log_chunk_records_within(cut);
+        assert!(expected.len() > 16);
+        assert_eq!(
+            records_of(EvtxParser::from_read_seek(carved).unwrap()),
+            expected
+        );
+    }
+
     #[test]
     fn magics_after_sub_block_headers_cost_no_more_reads() {
         // Every magic in it has a compressed sub-block's header before it, and none is a chunk.
@@ -1334,11 +1503,7 @@ mod tests {
             .free_space_offset as usize;
         assert_eq!(records_end, 25080);
         for (cluster, expected) in [(1024, Some(1024)), (2048, None), (4096, None)] {
-            let volume = Volume {
-                cluster,
-                raw_units: vec![],
-                marker_on_boundary: true,
-            };
+            let volume = Volume::new(cluster);
             let image = ntfs_compress(&log_file(&LOG[..EVTX_FILE_HEADER_SIZE], &[chunk]), &volume);
             let mut carved = carve(image);
             assert_eq!(carved.chunk_offsets().len(), 1, "{cluster}");
@@ -1362,6 +1527,223 @@ mod tests {
                 "{cluster}"
             );
         }
+    }
+
+    /// `samples/Microsoft-Windows-HelloForBusiness%4Operational.evtx`. The header of its one
+    /// chunk has 20 records, which end 10072 bytes into the chunk. The sample holds the first
+    /// five, which end 3984 bytes into it, and zeros after the first 4 KiB.
+    const CUT_LOG: &[u8] =
+        include_bytes!("../../samples/Microsoft-Windows-HelloForBusiness%4Operational.evtx");
+
+    /// The first compression unit of [`CUT_LOG`] with 4 KiB clusters, which takes one cluster,
+    /// and 16 clusters of 512 bytes after its start the first chunk of
+    /// `samples/post-Security.evtx` as it is. With 512-byte clusters and the units 16 clusters
+    /// apart, that is where the second unit of the cut chunk would be, stored as it is. The
+    /// first records of the other chunk have IDs that the cut chunk's header expects.
+    fn cut_log_before_another_logs_chunk() -> Vec<u8> {
+        let volume = Volume::new(4096);
+        let unit = volume.cluster * lznt1::CLUSTERS_PER_UNIT;
+        let mut image = ntfs_compress(&CUT_LOG[..unit], &volume);
+        assert_eq!(image.len(), volume.cluster);
+        image.resize(512 * lznt1::CLUSTERS_PER_UNIT, 0);
+        image.extend_from_slice(log_chunk(0));
+        image
+    }
+
+    #[test]
+    fn a_record_of_another_log_where_a_second_unit_could_be_does_not_tell_the_cluster_size() {
+        let image = cut_log_before_another_logs_chunk();
+        let start = sub_block_len(&image);
+        let other = 512 * lznt1::CLUSTERS_PER_UNIT;
+        let mut carved = carve(image);
+        assert_eq!(carved.chunk_offsets(), [start as u64, other as u64]);
+        assert_eq!(compressed_chunk(&carved, 0).unwrap().cluster_size, None);
+        assert_eq!(compressed_chunk(&carved, 1), None);
+
+        // The cut chunk keeps its five records, and nothing of the other chunk.
+        let chunk = &CUT_LOG[EVTX_FILE_HEADER_SIZE..];
+        let mut read = vec![0u8; EVTX_CHUNK_SIZE];
+        carved
+            .seek(SeekFrom::Start(EVTX_FILE_HEADER_SIZE as u64))
+            .unwrap();
+        carved.read_exact(&mut read).unwrap();
+        assert_eq!(read[..3984], chunk[..3984]);
+        assert!(read[SUB_BLOCK_SIZE..].iter().all(|&b| b == 0));
+        carved.seek(SeekFrom::Start(0)).unwrap();
+        let mut parser = EvtxParser::from_read_seek(carved).unwrap();
+        let records: Vec<u64> = parser
+            .records_json()
+            .map(|record| record.unwrap().event_record_id)
+            .collect();
+        assert_eq!(records, (1..=5).chain(1..=102).collect::<Vec<u64>>());
+    }
+
+    #[test]
+    fn of_a_way_that_the_records_do_not_show_only_the_first_unit_is_the_chunks() {
+        // No way to decode it shows records past its first unit, so the source after that unit
+        // is not the chunk's: neither the other log's chunk nor what is between them.
+        let image = cut_log_before_another_logs_chunk();
+        let start = sub_block_len(&image);
+        let (before, input) = image.split_at(start);
+        let first_sub_block = sub_block_len(input);
+        let mut unit = 0;
+        while input[unit..unit + 2] != [0, 0] {
+            unit += sub_block_len(&input[unit..]);
+        }
+        // The way tried first is the one that holds up best, as the others hold up no better:
+        // with 4 KiB clusters, or with the clusters of the chunk before, here 512 bytes and
+        // the units 16 clusters apart.
+        let spread_512 = spread_ways(before, start as u64)
+            .into_iter()
+            .find(|units| units.clusters.size == 512)
+            .map(|units| Preferred {
+                clusters: units.clusters,
+                spread: true,
+            });
+        assert!(spread_512.is_some());
+        // The same when the source ends before a second unit could start.
+        for input in [input, &input[..unit + 2]] {
+            for (mut preferred, data_len) in [(None, unit), (spread_512, first_sub_block)] {
+                let mut chunk = vec![0u8; EVTX_CHUNK_SIZE];
+                let mut budget = u64::MAX;
+                let start = start as u64;
+                let decoded = decode_chunk(
+                    before,
+                    input,
+                    start,
+                    &mut preferred,
+                    &mut budget,
+                    &mut chunk,
+                );
+                let decoded = decoded.unwrap();
+                assert_eq!(decoded.layout.units, None);
+                assert_eq!(decoded.held, 3984);
+                assert_eq!(decoded.data_len, data_len);
+                assert!(decoded.gaps.is_empty());
+            }
+        }
+    }
+
+    /// Carves `chunk`, a damaged copy of the log's first chunk, from a log that holds it alone,
+    /// compressed with 1 KiB clusters: its first compression unit holds its first 12 KiB. The
+    /// carve must tell the cluster size, and give the records that the damaged chunk gives
+    /// when it is read as a log, some of them from after its first unit.
+    fn carves_past_the_first_unit(chunk: &[u8]) {
+        let log = log_file(&LOG[..EVTX_FILE_HEADER_SIZE], &[chunk]);
+        let carved = carve(ntfs_compress(&log, &Volume::new(1024)));
+        assert_eq!(carved.chunk_offsets().len(), 1);
+        assert_eq!(
+            compressed_chunk(&carved, 0).unwrap().cluster_size,
+            Some(1024)
+        );
+        let expected = records_of(EvtxParser::from_buffer(log).unwrap());
+        assert_eq!(
+            records_of(EvtxParser::from_read_seek(carved).unwrap()),
+            expected
+        );
+        let header = EvtxChunkHeader::from_bytes(chunk).unwrap();
+        let past_first_unit = whole_records(chunk, &header)
+            .filter(|record| record.start > first_unit_len(1024))
+            .filter_map(|record| bytes::read_u64_le(chunk, record.start + 8))
+            .any(|id| expected.contains_key(&id));
+        assert!(past_first_unit);
+    }
+
+    #[test]
+    fn the_last_record_in_its_place_tells_the_cluster_size_past_damage_at_the_first_units_end() {
+        // The log was damaged before it was compressed: zeros where the records around the
+        // end of the first unit were, so none of them leads into the second unit. The chunk's
+        // last record is where its header has it, eight units on.
+        let mut chunk = log_chunk(0).to_vec();
+        let header = EvtxChunkHeader::from_bytes(&chunk).unwrap();
+        let damaged: Vec<Range<usize>> = whole_records(&chunk, &header)
+            .filter(|record| record.start < 14_000 && record.end > 11_000)
+            .collect();
+        assert!(damaged[0].start < first_unit_len(1024));
+        chunk[damaged[0].start..damaged[damaged.len() - 1].end].fill(0);
+        carves_past_the_first_unit(&chunk);
+    }
+
+    #[test]
+    fn a_record_that_the_header_does_not_expect_leads_into_the_second_unit() {
+        // A chunk that was being written over when the log was copied holds records with IDs
+        // outside the range of its header. Here the record across the end of the first unit is
+        // one, and the chunk's last record another.
+        let mut chunk = log_chunk(0).to_vec();
+        let header = EvtxChunkHeader::from_bytes(&chunk).unwrap();
+        let first_unit = first_unit_len(1024);
+        let across = whole_records(&chunk, &header)
+            .find(|record| record.start < first_unit && record.end > first_unit)
+            .unwrap();
+        let last = header.last_event_record_data_offset as usize;
+        for at in [across.start, last] {
+            set_record_id(
+                &mut chunk,
+                at,
+                header.last_event_record_id + 1000 + at as u64,
+            );
+        }
+        carves_past_the_first_unit(&chunk);
+    }
+
+    /// A record of `size` bytes with the ID `id`: its header, zeros, and its size again.
+    fn bare_record(id: u64, size: usize) -> Vec<u8> {
+        let mut record = vec![0u8; size];
+        record[..4].copy_from_slice(EVTX_RECORD_MAGIC);
+        record[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+        record[8..16].copy_from_slice(&id.to_le_bytes());
+        record[size - 4..].copy_from_slice(&(size as u32).to_le_bytes());
+        record
+    }
+
+    #[test]
+    fn records_lead_into_the_second_unit_across_its_start_or_with_the_next_id_there() {
+        let first_unit = first_unit_len(512);
+        let mut header = EvtxChunkHeader::from_bytes(log_chunk(0)).unwrap();
+        header.free_space_offset = 2 * first_unit as u32;
+        // Each record: where it starts, its ID and its size.
+        let leads = |records: &[(usize, u64, usize)]| {
+            let mut chunk = vec![0u8; 2 * first_unit];
+            for &(at, id, size) in records {
+                chunk[at..at + size].copy_from_slice(&bare_record(id, size));
+            }
+            records_lead_past(&chunk, &header, first_unit)
+        };
+        // One lies across the end of the first unit, whatever its ID.
+        assert!(leads(&[(first_unit - 100, 7_000_000, 200)]));
+        assert!(leads(&[(first_unit - 1, 7, 200)]));
+        // One ends there, and the next one starts there.
+        assert!(leads(&[(first_unit - 200, 7, 200), (first_unit, 8, 200)]));
+        // Not the next one: it is a record of another log, at the start of a unit.
+        assert!(!leads(&[(first_unit - 200, 7, 200), (first_unit, 9, 200)]));
+        assert!(!leads(&[(first_unit, 8, 200)]));
+        // A record somewhere in the second unit.
+        assert!(!leads(&[
+            (first_unit - 200, 7, 200),
+            (first_unit + 8, 8, 200)
+        ]));
+        assert!(!leads(&[(first_unit - 300, 7, 200), (first_unit, 8, 200)]));
+        assert!(!leads(&[(first_unit - 200, 7, 200)]));
+    }
+
+    #[test]
+    fn the_last_record_shows_a_later_unit_only_in_its_place_with_its_id() {
+        let first_unit = first_unit_len(512);
+        let mut header = EvtxChunkHeader::from_bytes(log_chunk(0)).unwrap();
+        header.free_space_offset = 2 * first_unit as u32;
+        header.last_event_record_id = 8;
+        let mut is_past = |last: usize, at: usize, id: u64| {
+            header.last_event_record_data_offset = last as u32;
+            let mut chunk = vec![0u8; 2 * first_unit];
+            chunk[at..at + 200].copy_from_slice(&bare_record(id, 200));
+            last_record_is_past(&chunk, &header, first_unit)
+        };
+        assert!(is_past(first_unit + 8, first_unit + 8, 8));
+        assert!(is_past(first_unit, first_unit, 8));
+        // Another record there, the record elsewhere, and the record in the first unit.
+        assert!(!is_past(first_unit + 8, first_unit + 8, 7));
+        assert!(!is_past(first_unit + 8, first_unit + 16, 8));
+        assert!(!is_past(first_unit - 8, first_unit - 8, 8));
     }
 
     #[test]
@@ -1428,12 +1810,7 @@ mod tests {
         chunk[slack..slack + SUB_BLOCK_SIZE].copy_from_slice(&noise(SUB_BLOCK_SIZE));
         chunk[slack + 100..slack + 100 + other_first]
             .copy_from_slice(&other[364..364 + other_first]);
-        let volume = Volume {
-            cluster: 4096,
-            raw_units: vec![],
-            marker_on_boundary: true,
-        };
-        let image = ntfs_compress(&log_file(&[], &[&chunk]), &volume);
+        let image = ntfs_compress(&log_file(&[], &[&chunk]), &Volume::new(4096));
         let embedded = &other[364..364 + other_first];
         assert!(image.windows(embedded.len()).any(|bytes| bytes == embedded));
         let carved = carve(image);

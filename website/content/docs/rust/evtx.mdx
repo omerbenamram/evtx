@@ -119,7 +119,7 @@ Use `carved.chunk_origins()` to distinguish chunks found in the source from chun
 
 The default scan includes isolated records and template manifests. `carved.lone_records()` gives their locations and template sources. `carved.template_manifests()` lists the manifests. `CarveOptions::new().scan(Scan::ChunksOnly)` restricts the search to chunks. `Scan::LoneRecords` also searches for isolated records but skips manifests.
 
-To rebuild logs, use `Rebuild::new().evtx(EvtxInput::from_path("Security.evtx")).carve(CarveInput::from_path("disk.raw"))`. Each path is protected against replacement. Pass `&OutputDir::new("logs")` to `write_to` to get the files and a report, or use `write_to_memory()` for bytes. A failed run returns its partial report in `RebuildError::report`.
+To rebuild logs, use `Rebuild::new().evtx(EvtxInput::from_path("Security.evtx")).carve(CarveInput::from_path("disk.raw"))`. Each path is protected against replacement. Pass `&OutputDir::new("logs")` to `write_to` to get the files and a report, or use `write_to_memory()` for bytes. A failed run returns its partial report in `RebuildError::report`. Use `EvtxInput::open_with` to reopen large batches of files on demand. For a custom carve, pass `CarveInput::from_fn` and protect any paths the closure opens with `OutputDir::protect`.
 
 A `WevtCache` works without default features. Enable `wevt_templates` for PE extraction and provider messages.
 
