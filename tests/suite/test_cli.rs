@@ -888,7 +888,7 @@ fn the_output_file_can_be_the_null_device() {
 fn the_output_file_can_be_a_named_pipe() {
     let d = tempdir().unwrap();
     let pipe = d.as_ref().join("pipe");
-    let mkfifo = std::process::Command::new("mkfifo").arg(&pipe).status();
+    let mkfifo = Command::new("mkfifo").arg(&pipe).status();
     assert!(mkfifo.unwrap().success());
     let reader = std::thread::spawn({
         let pipe = pipe.clone();

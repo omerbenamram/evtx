@@ -321,8 +321,8 @@ impl EvtxDump {
             bail!("Output file cannot be root.");
         }
         if !p.exists() {
-            // `exists` follows a symbolic link. Through one that leads to no file, the run would
-            // create a file at a place that isn't compared with the files it reads.
+            // `exists` follows a symbolic link. One that leads to no file is refused when the
+            // output is created, which can be after long work. So say it now.
             if p.symlink_metadata().is_ok() {
                 bail!(
                     "The output file {} is a symbolic link to a file that can't be found: \
@@ -365,9 +365,8 @@ impl EvtxDump {
         // can be here now: `new/../input` is the input once this run has created `new`.
         File::create_new(p).map_err(|e| match e.kind() {
             io::ErrorKind::AlreadyExists => anyhow::anyhow!(
-                "{} was no file when the options were checked, and one is there now: refusing \
-                 to overwrite it",
-                p.display()
+                "no file was there when the options were checked, and one is there now: \
+                 refusing to overwrite it"
             ),
             _ => e.into(),
         })
@@ -847,7 +846,7 @@ fn is_same_file(a: &Path, b: &Path) -> bool {
     {
         use std::os::unix::fs::MetadataExt as _;
         let identity = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
-        identity(a).is_some_and(|a| identity(b) == Some(a))
+        identity(a).is_some_and(|id| identity(b) == Some(id))
     }
     #[cfg(not(unix))]
     {
