@@ -304,7 +304,7 @@ impl EvtxDump {
     fn check_output_file<'a>(
         p: &Path,
         prompt: bool,
-        input: &'a Path,
+        input: &Path,
         side_files: impl Iterator<Item = &'a Path>,
     ) -> Result<bool> {
         if p.is_dir() {
@@ -328,16 +328,16 @@ impl EvtxDump {
             }
             return Ok(false);
         }
-        let stdin_input = is_stdin_input(input);
-        if stdin_input && is_stdin_file(p) {
+        if !is_stdin_input(input) {
+            refuse_input_as_output(p, [input])?;
+        } else if stdin_identity().is_some_and(|stdin| path_identity(p) == Some(stdin)) {
             bail!(
                 "The output file {} is the file that this run reads from standard input: \
                  refusing to overwrite it",
                 p.display()
             );
         }
-        let named_input = (!stdin_input).then_some(input);
-        refuse_input_as_output(p, named_input.into_iter().chain(side_files))?;
+        refuse_input_as_output(p, side_files)?;
         if prompt {
             confirm(format!(
                 "Are you sure you want to override output file at {}",
@@ -839,8 +839,12 @@ fn refuse_input_as_output<'a>(
     output: &Path,
     inputs: impl IntoIterator<Item = &'a Path>,
 ) -> Result<()> {
+    // Where no file can be examined, no input is there to overwrite.
+    let Some(output_id) = path_identity(output) else {
+        return Ok(());
+    };
     for input in inputs {
-        if is_same_file(input, output) {
+        if path_identity(input).as_ref() == Some(&output_id) {
             bail!(
                 "The output file {} is {}, which this run reads: refusing to overwrite it",
                 output.display(),
@@ -851,47 +855,40 @@ fn refuse_input_as_output<'a>(
     Ok(())
 }
 
-/// Whether `a` and `b` are one file, under any of its names (a link, another spelling). A file
-/// that can't be examined can't be read either: the run then stops at that file, before it
-/// creates the output.
-fn is_same_file(a: &Path, b: &Path) -> bool {
+/// What tells a file from every other one, under any of its names: the device and inode numbers
+/// on Unix, and an open handle elsewhere, because a Windows file ID holds only while the file
+/// is open.
+#[cfg(unix)]
+type FileId = (u64, u64);
+#[cfg(not(unix))]
+type FileId = same_file::Handle;
+
+/// The identity of the file at `path`, or `None` when it can't be examined. Such a file can't
+/// be read either: the run then stops at that file, before it creates the output.
+fn path_identity(path: &Path) -> Option<FileId> {
     // Unix gives a file's identity without opening it. Opening would wait on a named pipe.
     #[cfg(unix)]
     {
-        let identity = |p: &Path| fs::metadata(p).ok().map(|m| file_identity(&m));
-        identity(a).is_some_and(|id| identity(b) == Some(id))
+        use std::os::unix::fs::MetadataExt as _;
+        fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
     }
     #[cfg(not(unix))]
     {
-        same_file::is_same_file(a, b).unwrap_or(false)
+        same_file::Handle::from_path(path).ok()
     }
 }
 
-/// Whether standard input is the file at `path`, as it is after `< path`.
-fn is_stdin_file(path: &Path) -> bool {
-    // As in `is_same_file`, `path` is not opened on Unix.
+/// The identity of the file on standard input, which is a file after `< path`.
+fn stdin_identity() -> Option<FileId> {
+    let stdin = same_file::Handle::stdin().ok()?;
     #[cfg(unix)]
     {
-        use std::os::fd::AsFd as _;
-        let stdin = io::stdin().as_fd().try_clone_to_owned();
-        let stdin = stdin.and_then(|fd| File::from(fd).metadata());
-        stdin.is_ok_and(|stdin| {
-            fs::metadata(path).is_ok_and(|m| file_identity(&m) == file_identity(&stdin))
-        })
+        Some((stdin.dev(), stdin.ino()))
     }
     #[cfg(not(unix))]
     {
-        use same_file::Handle;
-        Handle::stdin()
-            .is_ok_and(|stdin| Handle::from_path(path).is_ok_and(|handle| handle == stdin))
+        Some(stdin)
     }
-}
-
-/// The device and inode numbers, which two files never share.
-#[cfg(unix)]
-fn file_identity(metadata: &fs::Metadata) -> (u64, u64) {
-    use std::os::unix::fs::MetadataExt as _;
-    (metadata.dev(), metadata.ino())
 }
 
 /// The exit status of a run that wrote everything it could read, but could not read it all.
