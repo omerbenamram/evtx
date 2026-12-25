@@ -62,7 +62,7 @@ jobs:
           scripts/release-notes.sh "${VERSION#v}" > /dev/null
 
   build-release:
-    name: build-release
+    name: build-release (${{ matrix.build }})
     needs: preflight
     runs-on: ${{ matrix.os }}
     env:
