@@ -872,6 +872,62 @@ fn a_break_in_the_unit_where_a_record_that_another_chunk_ends_starts_is_found() 
 }
 
 #[test]
+fn a_chunk_in_three_pieces_that_each_start_with_a_unit_is_put_together() {
+    // A log that grew on a Windows volume with 512-byte clusters: the chunk's first compression
+    // unit, its last one and those between them are in three places. The units between them go
+    // on with the first one nearly up to the end of the chunk, but do not prove it: many ways of
+    // going on after a break inside the first unit are left then, more than the search tries.
+    let cluster = 512;
+    let size = 16 * cluster;
+    let image = copied_log(cluster);
+    let free = vec![0; 64 * cluster];
+    // The first 4 KiB of the ninth unit end the chunk.
+    let last = 8 * size;
+    let laid_out = [
+        &image[..size],
+        &free,
+        &image[last..],
+        &free,
+        &image[size..last],
+        &free,
+    ]
+    .concat();
+    let last_at = (size + free.len()) as u64;
+    let between_at = last_at + (image.len() - last + free.len()) as u64;
+    let pieces = pieces_of_first_chunk(laid_out);
+    assert_eq!(pieces.len(), 3, "{pieces:?}");
+    assert_eq!(pieces[0].end, size as u64);
+    assert_eq!(pieces[1], between_at..between_at + (last - size) as u64);
+    assert_eq!(pieces[2].start, last_at);
+}
+
+#[test]
+fn a_chunk_is_put_together_from_up_to_eight_pieces() {
+    // The nine compression units that hold the first chunk, the last with the rest of the log,
+    // each in a place of its own, the last one first. With the first two in one piece the chunk
+    // is in eight pieces.
+    let cluster = 512;
+    let size = 16 * cluster;
+    let image = copied_log(cluster);
+    for (units_in_first, whole) in [(2, true), (1, false)] {
+        let mut pieces = vec![&image[..units_in_first * size]];
+        pieces.extend((units_in_first..8).map(|unit| &image[unit * size..][..size]));
+        pieces.push(&image[8 * size..]);
+        let mut laid_out = Vec::new();
+        for piece in pieces.iter().rev() {
+            laid_out.extend_from_slice(piece);
+            laid_out.resize(laid_out.len() + 64 * cluster, 0);
+        }
+        let carved = carve(laid_out);
+        let n = carved.chunk_offsets().len() - 1;
+        assert_eq!(reassembled(&carved, n), whole, "{} pieces", pieces.len());
+        if whole {
+            assert_eq!(extents(&carved, n).len(), 8);
+        }
+    }
+}
+
+#[test]
 fn the_rest_of_a_cut_chunk_is_found_between_the_units_of_another_log() {
     // The log of `a_log_that_grew_on_windows_is_put_together`, with the cluster that goes on
     // with its chunk among the clusters that Windows left free between two compression units of

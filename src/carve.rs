@@ -2455,6 +2455,25 @@ mod tests {
     }
 
     #[test]
+    fn the_reads_before_the_units_that_come_after_a_break_cost_budget() {
+        let log = include_bytes!("../samples/ntfs_compressed/post-Security_c512.bin");
+        // The first compressed chunk, cut in its third unit.
+        let mut chunk = log[..11264].to_vec();
+        chunk.resize(2 * EVTX_CHUNK_SIZE, 0);
+        let Searched { next_ids, .. } = search_in(chunk.clone(), None);
+        // 16 units that hold a record further on in the chunk. The rest of the unit that the
+        // break is in can be before each of them, so 64 KiB before each are read.
+        let later = next_ids.iter().map(|id| id + 9);
+        let image = [&chunk[..], &stored_units_holding(later, 16)].concat();
+        let whole = search_in(image.clone(), None);
+        assert_eq!((whole.joined, whole.limited), (0, 0));
+        // Enough for all but that 1 MiB.
+        let short = search_in(image, Some(4 << 20));
+        assert_eq!((short.joined, short.limited), (0, 1));
+        assert!(short.read < whole.read);
+    }
+
+    #[test]
     fn a_cut_compressed_chunk_is_marked_when_the_list_of_records_to_go_on_with_is_full() {
         let raw = include_bytes!("../samples/security.evtx");
         let log = include_bytes!("../samples/ntfs_compressed/post-Security_c512.bin");

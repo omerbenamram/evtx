@@ -205,6 +205,13 @@ and this project adheres to
   2 KiB and 12,241 with 4 KiB. The carve now recovers all 12,268 with each. It searches the
   free clusters between the pieces for other logs, and `NtfsCompression::compressed_len` counts
   them.
+- `--carve` and `evtx_dump rebuild --from-raw` recover more chunks of a compressed log that are
+  in three or more places on the volume. The carve looks for the rest of such a chunk with at
+  most 64 tries. It could find the second piece early, and then spend all its tries on other
+  ways of going on from the first piece before it looked for the third. It now goes on from the
+  second piece first, and tries the other ways when that does not lead to the whole chunk. A
+  test volume that Windows wrote with 512-byte clusters came back with 12,126 of its 12,268
+  records, and now comes back whole.
 - `--carve` no longer mixes two chunks of a compressed log that is fragmented on the volume.
   When the end of another chunk of the same log came right after the break, its bytes could
   complete the record at the break, and the record came out with text from both. The records
