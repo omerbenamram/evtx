@@ -22,7 +22,8 @@ pub enum OnExisting {
     /// Fail, and leave the file as it was.
     #[default]
     Fail,
-    /// Replace a regular file, unless it is one that [`OutputDir::protect`] names.
+    /// Replace a regular file, unless it is one that [`OutputDir::protect`] names, or the file
+    /// on standard input after [`OutputDir::protect_stdin`].
     /// Symbolic links and special files are never replaced. The target must be readable
     /// so the writer can confirm its identity. A protected path whose identity cannot
     /// be checked also prevents replacement, unless that path is missing.
@@ -44,6 +45,7 @@ pub struct OutputDir {
     path: PathBuf,
     on_existing: OnExisting,
     protected: Vec<PathBuf>,
+    protect_stdin: bool,
 }
 
 impl OutputDir {
@@ -55,6 +57,7 @@ impl OutputDir {
             path: path.into(),
             on_existing: OnExisting::Fail,
             protected: Vec::new(),
+            protect_stdin: false,
         }
     }
 
@@ -70,6 +73,14 @@ impl OutputDir {
     /// [`CarveInput::from_path`](super::CarveInput::from_path) are protected automatically.
     pub fn protect<P: Into<PathBuf>>(mut self, paths: impl IntoIterator<Item = P>) -> Self {
         self.protected.extend(paths.into_iter().map(Into::into));
+        self
+    }
+
+    /// Never replaces the file on standard input either, when standard input is a file, as it is
+    /// after `< log.evtx`. Use it when an input reads standard input: such an input has no path
+    /// for [`OutputDir::protect`].
+    pub fn protect_stdin(mut self) -> Self {
+        self.protect_stdin = true;
         self
     }
 
@@ -289,6 +300,16 @@ impl<'d> Publisher<'d> {
             Ok(_) => {}
         }
         let file = Handle::from_path(target)?;
+        // A pipe or a terminal on standard input is never the target, which is a regular file.
+        if self.dir.protect_stdin && Handle::stdin().is_ok_and(|stdin| stdin == file) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "{} is the file on standard input, which may not be replaced",
+                    target.display()
+                ),
+            ));
+        }
         #[cfg(unix)]
         let id = &(file.dev(), file.ino());
         #[cfg(not(unix))]

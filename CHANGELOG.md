@@ -8,6 +8,10 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- `evtx_dump rebuild --overwrite` no longer replaces the log that it reads from standard input. With `--from-log -` or `--from-raw -`, a log in the output directory that had the name of a rebuilt one was replaced, even when it was the input: `evtx_dump rebuild --overwrite --from-log - -o logs < logs/Security_PC1.evtx`. The run now stops, as it does for an input that is given by its path. A program that uses `evtx::rebuild` gets the same from the new `OutputDir::protect_stdin`.
+
 ## [0.18.0 - 2026-12-25]
 
 `evtx_dump` is faster. On Linux x86-64, against the released binary of 0.17.0, a dump of `security_big_sample.evtx` or `Application.evtx` takes 32 to 41% less time on four threads and 14 to 22% less on one. The output of the 37 sample logs is the same, as XML and as JSONL. The released binaries for Windows, Linux ARM64 and Linux with musl are now built with profile-guided optimization too, as those for Linux x86-64 and macOS were.
