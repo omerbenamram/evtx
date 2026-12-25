@@ -30,8 +30,11 @@ jobs:
           for d in vols/r*; do
             for c in 512 1024 2048; do
               [ -f "$d/Probe$c-export.evtx" ] || continue
-              n=$(./target/release/evtx_dump --carve -o jsonl "$d/v$c.vhd" | wc -l)
-              echo "$d $c $n" | tee -a out/counts.txt
+              status=0
+              ./target/release/evtx_dump --carve -o jsonl "$d/v$c.vhd" > carved.jsonl 2> carved.err || status=$?
+              n=$(wc -l < carved.jsonl)
+              line=$(grep -c '^The search for the rest of' carved.err || true)
+              echo "$d $c $n status=$status line=$line" | tee -a out/counts.txt
               if [ "$n" != 12268 ] && [ "$kept" -lt 4 ]; then
                 r=$(basename "$d")
                 gzip -9 -c "$d/v$c.vhd" > "out/$r-v$c.vhd.gz"
@@ -43,8 +46,8 @@ jobs:
           cp gen.log out/ || true
           ls -la out
           git config user.name probe && git config user.email probe@users.noreply.github.com
-          git checkout -q --orphan claude/project-thread-8b0uek-winprobe-out8
+          git checkout -q --orphan claude/project-thread-8b0uek-winprobe-out9
           git rm -rq --cached .
           git add -f out
           git commit -q -m "Windows volumes that the carve does not read whole"
-          git push -q origin claude/project-thread-8b0uek-winprobe-out8
+          git push -q origin claude/project-thread-8b0uek-winprobe-out9
