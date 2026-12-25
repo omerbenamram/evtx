@@ -224,6 +224,7 @@ impl EvtxDump {
             }
             self.missing.records += losses.total();
             self.missing.unread_bytes = carved.unreadable_bytes();
+            self.missing.searches_stopped = carved.searches_stopped();
             return self.finish();
         }
         let parser = if is_stdin_input(&self.input) {
@@ -243,10 +244,18 @@ impl EvtxDump {
                 records,
                 chunks,
                 unread_bytes,
+                searches_stopped,
             } = self.missing;
+            let stopped = match searches_stopped {
+                0 => String::new(),
+                n => format!(
+                    ", and the search for the rest of {n} cut {} stopped at its limit",
+                    plural(n, "chunk", "chunks")
+                ),
+            };
             return Err(Incomplete(format!(
-                "could not read {records} {}, {chunks} {} and {unread_bytes} {} of the input. \
-                 See the errors above for what is missing from the output.",
+                "could not read {records} {}, {chunks} {} and {unread_bytes} {} of the \
+                 input{stopped}. See the errors above for what is missing from the output.",
                 plural(records, "record", "records"),
                 plural(chunks, "chunk", "chunks"),
                 plural(unread_bytes, "byte", "bytes"),
@@ -574,6 +583,15 @@ fn describe_carve<R: Read + Seek>(input: &Path, carved: &CarvedEvtx<R>) -> bool 
             plural(reassembled, "chunk", "chunks")
         );
     }
+    let stopped = carved.searches_stopped();
+    if stopped > 0 {
+        eprintln!(
+            "The search for the rest of {stopped} cut {} stopped at its limit: records of {} may \
+             be missing from the output. Use -v for the offsets.",
+            plural(stopped, "chunk", "chunks"),
+            plural(stopped, "that chunk", "those chunks")
+        );
+    }
     let manifests = carved.template_manifests();
     if !manifests.is_empty() {
         let count = manifests.len() as u64;
@@ -642,14 +660,19 @@ fn describe_carve<R: Read + Seek>(input: &Path, carved: &CarvedEvtx<R>) -> bool 
     };
     for (number, chunk) in carved_chunks() {
         let offset = chunk.offset;
+        let search = if chunk.search_stopped {
+            "; cut short, and the search for its rest stopped at its limit"
+        } else {
+            ""
+        };
         match chunk.compression {
             None => log::info!(
-                "chunk {number}: offset {offset} ({offset:#x}){}",
+                "chunk {number}: offset {offset} ({offset:#x}){}{search}",
                 pieces(chunk.extents)
             ),
             Some(compression) => log::info!(
                 "chunk {number}: offset {offset} ({offset:#x}), NTFS-compressed: \
-                 {} bytes of LZNT1 data, {}{}",
+                 {} bytes of LZNT1 data, {}{}{search}",
                 compression.compressed_len,
                 compression.cluster_size.map_or_else(
                     || "cluster size unknown, only what decodes the same with each".to_string(),
@@ -907,6 +930,9 @@ struct Missing {
     chunks: u64,
     /// Bytes of a carved source that could not be read.
     unread_bytes: u64,
+    /// Cut chunks of a carved source whose rest the search stopped looking for at its limit:
+    /// what the source holds of them past the break may be missing.
+    searches_stopped: u64,
 }
 
 fn is_broken_pipe(error: &anyhow::Error) -> bool {

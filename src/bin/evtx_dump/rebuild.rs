@@ -223,6 +223,7 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
         let records = report.records_lost();
         let chunks = report.unreadable_chunks();
         let bytes = report.unreadable_bytes();
+        let stopped = report.searches_stopped();
         let missing = counts([
             (inputs, plural(inputs, "input skipped", "inputs skipped")),
             (records, plural(records, "record lost", "records lost")),
@@ -231,6 +232,14 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
                 plural(chunks, "unreadable chunk", "unreadable chunks"),
             ),
             (bytes, plural(bytes, "unreadable byte", "unreadable bytes")),
+            (
+                stopped,
+                plural(
+                    stopped,
+                    "search for the rest of a cut chunk stopped at its limit",
+                    "searches for the rest of a cut chunk stopped at their limit",
+                ),
+            ),
         ]);
         return Err(Incomplete(format!("Incomplete rebuild: {missing}")).into());
     }

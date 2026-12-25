@@ -1868,6 +1868,11 @@ fn a_rebuild_says_which_kinds_of_input_contained_each_record() {
         "{json}"
     );
     assert_eq!(json["inputs"][1]["unreadable_bytes"], 0, "{json}");
+    assert_eq!(json["inputs"][1]["searches_stopped"], 0, "{json}");
+    assert!(
+        json["inputs"][0].get("searches_stopped").is_none(),
+        "{json}"
+    );
     assert_eq!(json["inputs"][1]["duplicates"], found.both, "{json}");
     assert!(json["logs"][0]["files"][0]["found_in"]["evtx_only"].is_u64());
 }

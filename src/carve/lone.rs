@@ -900,7 +900,7 @@ enum Window {
 /// The 64 KiB of carved chunk `chunk`, as the virtual file holds them: zeros after its bytes,
 /// and all zeros if they can't be read.
 fn read_carved<R: Read + Seek>(source: &mut R, chunk: &KnownChunk) -> Vec<u8> {
-    let Carved { held, stored } = &chunk.carved;
+    let Carved { held, stored, .. } = &chunk.carved;
     let mut window = vec![0u8; EVTX_CHUNK_SIZE];
     if let Err(error) =
         stored.materialize(source, *held, EVTX_CHUNK_SIZE, &mut Vec::new(), &mut window)

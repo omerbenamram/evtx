@@ -245,9 +245,14 @@ pub(super) fn reassemble<R: Read + Seek>(
             Some(from) => unit_starts_before(&mut search, found, from),
             None => Vec::new(),
         };
+        // The scan notes no place past that many either.
+        search.limited |= after.unit_starts.len() >= MAX_UNIT_STARTS;
         starts.extend(after.unit_starts);
         search.units = index_units(&mut search, &starts, &compressed_ids);
     }
+    // Whether a limit left units out of that list: the search of a cut compressed chunk looks
+    // among those listed, so it has then not looked everywhere, even when no limit stops it.
+    let units_cut_short = std::mem::take(&mut search.limited);
 
     // Only the first MAX_PLACES proven chunks per header are ever compared.
     // Bound insertion as well as reads when many headers share one CRC32.
@@ -273,6 +278,9 @@ pub(super) fn reassemble<R: Read + Seek>(
             outcome.copies += 1;
             continue;
         }
+        // A comparison that a limit stopped leaves a copy in place, and none of its records
+        // out: only the search for the rest of the chunk is what `search_stopped` is about.
+        let comparison_stopped = std::mem::take(&mut search.limited);
         let entry = &found.entries[index];
         let header = entry.header.clone();
         if let Some(stored) = put_together(
@@ -293,7 +301,12 @@ pub(super) fn reassemble<R: Read + Seek>(
                 twins.push(kept);
             }
         } else {
-            cut.limited = search.limited;
+            // What `CarvedChunk::search_stopped` says: a limit stopped this search, or left
+            // units out of those that the search of a compressed chunk looks among.
+            let carved = &mut found.entries[index].carved;
+            carved.search_stopped =
+                search.limited || (carved.stored.layout().is_some() && units_cut_short);
+            cut.limited = comparison_stopped || carved.search_stopped;
         }
     }
     // A later join may prove an earlier copy. Count each unresolved cut once,
@@ -327,6 +340,8 @@ struct Cut {
     index: usize,
     /// One bit per successful read. Joins only append to the candidate list.
     compared: u16,
+    /// A limit stopped the search for the rest of the chunk, or a comparison with a proven
+    /// copy of it.
     limited: bool,
 }
 
@@ -448,7 +463,9 @@ struct Search<'s, R> {
     budget: u64,
     /// How many joins are left for the chunk being put together.
     tries: usize,
-    /// Whether a limit prevented a comparison or join on the current chunk.
+    /// Whether a limit has refused work since this was last reset: first the listing of the
+    /// units that may go on with the cut compressed chunks, then a comparison or join on the
+    /// current chunk.
     limited: bool,
     /// The records of the cut compressed chunks in units that may go on with them, in the first
     /// sub-block of each unit that holds a record's magic: where the unit starts in the source,
@@ -570,6 +587,8 @@ fn unit_starts_before<R: Read + Seek>(
             &none,
         );
     }
+    // No place is noted past that many.
+    search.limited |= starts.len() >= MAX_UNIT_STARTS;
     let proven = found.covers(|entry| entry.verdict.proven);
     starts.retain(|&at| !proven(at));
     starts
@@ -641,6 +660,8 @@ fn index_units<R: Read + Seek>(
             }
         }
     }
+    // No record is kept past that many.
+    search.limited |= index.len() >= MAX_INDEXED;
     Index::new(index)
 }
 
