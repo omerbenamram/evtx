@@ -92,7 +92,8 @@
 //! starts of compression units for a compressed one, and at the next chunk of the log. A chunk
 //! reassembled this way is kept only when its events CRC32 matches the reassembled bytes, or,
 //! for a chunk whose flags say that it has no CRC32, when its record IDs count up by one from
-//! record to record. Otherwise the carve keeps what it can read of the cut chunk.
+//! record to record. Otherwise the carve keeps what it can read of the cut chunk. What follows
+//! the part that it keeps can be another file's, and is searched for lone records.
 //! If the byte or per-chunk attempt limit stops the search for a chunk's rest, or the listing of
 //! the places where a compressed chunk can go on, the rest can be in the source without being
 //! found: [`CarvedChunk::search_stopped`] is `true` for that chunk. The carve logs how many
@@ -1113,12 +1114,11 @@ enum Kind {
     /// found starts.
     Raw { limit: u64 },
     /// Decoded, of which `held` bytes are kept, from `data_len` bytes of the source without
-    /// those in `gaps` (see [`compressed::DecodedChunk`]).
+    /// those in [`Layout::gaps`] (see [`compressed::DecodedChunk`]).
     Lznt1 {
         held: usize,
         layout: Layout,
         data_len: usize,
-        gaps: Vec<Range<u64>>,
     },
 }
 
@@ -1130,6 +1130,18 @@ impl Reading {
             Kind::Lznt1 { held, .. } => held,
         };
         &chunk[..held.min(chunk.len())]
+    }
+
+    /// Which bytes of the source are between the compression units that it was decoded from (see
+    /// [`Layout::gaps`]).
+    fn gaps(&self) -> Vec<Range<u64>> {
+        let Kind::Lznt1 { layout, .. } = &self.kind else {
+            return Vec::new();
+        };
+        let start = self.offset;
+        let gaps = layout.gaps();
+        gaps.map(|gap| start + gap.start as u64..start + gap.end as u64)
+            .collect()
     }
 
     /// How well the reading, whose bytes are `chunk`, holds up as a chunk, and where the
@@ -1318,11 +1330,6 @@ fn find_chunks<R: Read + Seek>(
                         held: chunk.held,
                         layout: chunk.layout,
                         data_len: chunk.data_len,
-                        gaps: chunk
-                            .gaps
-                            .into_iter()
-                            .map(|gap| start + gap.start as u64..start + gap.end as u64)
-                            .collect(),
                     },
                 })
             });
@@ -1330,7 +1337,7 @@ fn find_chunks<R: Read + Seek>(
             // reading that holds up better wins. When they hold up as well, the first 4 KiB are
             // the same both ways, a sub-block stored as it is: the raw reading wins only when
             // it shows records past them, else what follows them is LZNT1 data.
-            let mut reading = match (raw, lznt1) {
+            let reading = match (raw, lznt1) {
                 (Some(raw), Some(lznt1)) => {
                     let (raw_score, raw_end) = raw.score(&chunk);
                     match lznt1.score(&decoded).0.cmp(&raw_score) {
@@ -1345,6 +1352,7 @@ fn find_chunks<R: Read + Seek>(
                 (None, None) => continue,
             };
 
+            let gaps = reading.gaps();
             // The bytes it holds are not searched for lone records. Past a byte of a raw chunk
             // that can't be read, the virtual file reads zeros: a record whose bytes are there,
             // up to the chunk's free space, is a lone record. Its slack is not searched, as that
@@ -1373,14 +1381,13 @@ fn find_chunks<R: Read + Seek>(
                             lone.chunk_at(offset..end);
                         }
                     }
+                    // A chunk cut short holds only the units that its records show, as a raw
+                    // one holds only its records.
                     Kind::Lznt1 {
-                        layout,
-                        data_len,
-                        ref gaps,
-                        ..
+                        layout, data_len, ..
                     } => {
                         let mut from = reading.offset;
-                        for gap in gaps {
+                        for gap in &gaps {
                             lone.chunk_at(from..gap.start);
                             from = gap.end;
                         }
@@ -1407,17 +1414,12 @@ fn find_chunks<R: Read + Seek>(
                 units_from = could_start;
             }
             if reading.verdict.proven {
-                intact = match &mut reading.kind {
-                    Kind::Raw { .. } => Intact {
-                        end: offset + u64::from(reading.header.free_space_offset),
-                        gaps: Vec::new(),
-                    },
+                let end = match reading.kind {
+                    Kind::Raw { .. } => offset + u64::from(reading.header.free_space_offset),
                     // The magics in the data that it was decoded from are its own data.
-                    Kind::Lznt1 { data_len, gaps, .. } => Intact {
-                        end: reading.offset + *data_len as u64,
-                        gaps: std::mem::take(gaps),
-                    },
+                    Kind::Lznt1 { data_len, .. } => reading.offset + data_len as u64,
                 };
+                intact = Intact { end, gaps };
             }
             match reading.kind {
                 Kind::Raw { .. } => {
@@ -1487,7 +1489,7 @@ struct Intact {
     /// compressed one.
     end: u64,
     /// The bytes before `end` that are not its own: those between the compression units of a
-    /// chunk whose units are 16 clusters apart (see [`compressed::DecodedChunk`]).
+    /// chunk whose units are 16 clusters apart (see [`Layout::gaps`]).
     gaps: Vec<Range<u64>>,
 }
 

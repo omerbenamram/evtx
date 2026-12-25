@@ -67,7 +67,7 @@
 //!   raw chunk, whose bytes after its first unit are not its own.
 //! - Lone records in compressed data. They are looked for in the source as it is, so the
 //!   records of a compressed chunk that could not be decoded, or of the part of one past what
-//!   was kept, are not found.
+//!   was kept, are not found, unless NTFS stored their compression unit as it is.
 
 use std::ops::{Range, RangeInclusive};
 
@@ -181,6 +181,13 @@ impl Layout {
         self.data = decoded.data();
         self.read_len = decoded.read_len;
         decoded
+    }
+
+    /// Which bytes of the source from the chunk's offset are between its compression units, when
+    /// they are 16 clusters apart: they are not the chunk's.
+    pub(super) fn gaps(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        let spread = self.units.is_some_and(|units| units.is_spread());
+        self.data.gaps().take(if spread { usize::MAX } else { 0 })
     }
 
     /// The layout of the chunk's first 4 KiB: its first sub-block, which decodes alone.
@@ -310,14 +317,12 @@ pub(super) struct DecodedChunk {
     pub(super) layout: Layout,
     /// Whether its events CRC32 matches.
     pub(super) crc32_matches: bool,
-    /// How many bytes of the source are the chunk's data: its compression units, as the way
-    /// that its records show reads them. When they show no way, its first unit, as the way that
-    /// holds up best reads it, which can be more than `layout` decodes. A magic in them is the
-    /// chunk's own data, but for those in `gaps`.
+    /// How many bytes of the source are the chunk's data: the compression units that `layout`
+    /// decodes. What follows them can be another file's: no record shows that it is the
+    /// chunk's. When the records show no way that the units follow each other, its first unit,
+    /// as the way that holds up best reads it, which can be more than `layout` decodes. A magic
+    /// in them is the chunk's own data, but for those in [`Layout::gaps`].
     pub(super) data_len: usize,
-    /// Which of the bytes of the source from the chunk's offset are between its compression
-    /// units, when they are 16 clusters apart: they are not the chunk's.
-    pub(super) gaps: Vec<Range<usize>>,
 }
 
 /// The clusters of the last compressed chunk whose events CRC32 matched, and whether its units
@@ -336,7 +341,8 @@ struct Candidate {
     /// Where the records that show this way end (see [`Score::of`]).
     verified_to: usize,
     units: Units,
-    decoded: lznt1::Decoded,
+    /// How many bytes of the source its first unit takes.
+    first_unit_input_len: usize,
 }
 
 /// The ways that the units of the chunk whose data starts at `start` in the source, after the
@@ -445,7 +451,7 @@ pub(super) fn decode_chunk(
                     score,
                     verified_to,
                     units,
-                    decoded,
+                    first_unit_input_len: decoded.first_unit_input_len,
                 });
             }
             if score == Score::Crc32 {
@@ -457,7 +463,7 @@ pub(super) fn decode_chunk(
     // it decode the same with every cluster size whose first unit holds them: a larger unit
     // ends at the smaller one's end marker, with zeros after it. Then only what all of them
     // decode is kept, and of the source only that unit is shown to be the chunk's.
-    let (layout, data_len, gaps) = match best {
+    let layout = match best {
         Some(best) if best.verified_to > first_unit_len(best.units.clusters.size) => {
             log::debug!(
                 "carving: chunk in NTFS-compressed data at offset {start}: {:?}, records \
@@ -471,16 +477,10 @@ pub(super) fn decode_chunk(
                     spread: best.units.is_spread(),
                 });
             }
-            let layout = Layout::new(
+            Layout::new(
                 Some(best.units),
                 unit_end(best.units.clusters, best.verified_to),
-            );
-            let gaps = if best.units.is_spread() {
-                best.decoded.gaps().collect()
-            } else {
-                Vec::new()
-            };
-            (layout, best.decoded.input_len, gaps)
+            )
         }
         best => {
             let verified_to = best.map_or(0, |best| best.verified_to);
@@ -490,10 +490,7 @@ pub(super) fn decode_chunk(
                 .filter(|&len| len >= verified_to)
                 .min()
                 .unwrap_or(SUB_BLOCK_SIZE);
-            // The first unit as the way that holds up best reads it: of ways that hold up
-            // alike, the one tried first, which is the most likely.
-            let data_len = best.map_or(0, |best| best.decoded.first_unit_input_len);
-            (Layout::new(None, shortest), data_len, Vec::new())
+            Layout::new(None, shortest)
         }
     };
     let (layout, len) = match last {
@@ -521,13 +518,18 @@ pub(super) fn decode_chunk(
             .map_or(EVTX_CHUNK_HEADER_SIZE, |record| record.end);
         before_cut_record(records, verified_to)
     };
+    let data_len = match (layout.units, best) {
+        // The first unit as the way that holds up best reads it: of ways that hold up alike,
+        // the one tried first, which is the most likely.
+        (None, Some(best)) => layout.input_len.max(best.first_unit_input_len),
+        _ => layout.input_len,
+    };
     Some(DecodedChunk {
         header,
         held,
         layout,
         crc32_matches,
-        data_len: data_len.max(layout.input_len),
-        gaps,
+        data_len,
     })
 }
 
@@ -1633,7 +1635,7 @@ mod tests {
                 assert_eq!(decoded.layout.units, None);
                 assert_eq!(decoded.held, 3984);
                 assert_eq!(decoded.data_len, data_len);
-                assert!(decoded.gaps.is_empty());
+                assert_eq!(decoded.layout.gaps().count(), 0);
             }
         }
     }
