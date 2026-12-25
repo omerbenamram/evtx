@@ -1546,7 +1546,10 @@ fn whole_records_len(chunk: &[u8], header: &EvtxChunkHeader, held: usize) -> usi
         return held;
     }
     let mut at = EVTX_CHUNK_HEADER_SIZE;
-    // Walk the live records as the parser does, from one to the next.
+    // Walk the live records by their sizes, from one to the next. The parser does more for a
+    // record that lacks the copy of its size (`IterRawRecords::cut_at_next_record`), which this
+    // walk does not follow: a record with a too large size that passes `held` ends the chunk
+    // here, with the whole records inside its span.
     while at < live_end {
         if at + EVTX_RECORD_HEADER_SIZE > held {
             return at.min(held);
