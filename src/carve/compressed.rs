@@ -1339,42 +1339,50 @@ mod tests {
 
     #[test]
     fn another_logs_records_after_a_cut_compressed_chunk_do_not_make_it_a_raw_chunk() {
-        // The first compression unit of the log's first chunk with 1 KiB clusters, which holds
-        // 12 KiB of the chunk. Its first sub-block is stored as it is, so the chunk's header
-        // and first 4 KiB read as a raw chunk's too. The file is cut after the unit. Further
-        // on lie records of another log, with IDs that the chunk's header expects, and they
-        // hold more bytes than the chunk's own records after its first 4 KiB.
+        // The first compression unit of the log's first chunk, which holds 4 KiB of the chunk
+        // with 512-byte clusters and 12 KiB with 1 KiB clusters. Its first sub-block is stored
+        // as it is, so the chunk's header and first 4 KiB read as a raw chunk's too. The file
+        // is cut after the unit. Further on lie records of another log, with IDs that the
+        // chunk's header expects, and they hold more bytes than the chunk's own records after
+        // its first 4 KiB.
         let chunk = log_chunk(0);
-        let first_unit = first_unit_len(1024);
-        let mut image = encode_sub_block(&LOG[..SUB_BLOCK_SIZE]);
-        let start = image.len();
-        image.extend_from_slice(&lznt1::STORED_HEADER.to_le_bytes());
-        image.extend_from_slice(&chunk[..SUB_BLOCK_SIZE]);
-        for sub_block in chunk[SUB_BLOCK_SIZE..first_unit].chunks(SUB_BLOCK_SIZE) {
-            image.extend_from_slice(&encode_sub_block(sub_block));
-        }
-        image.extend_from_slice(&[0, 0]);
-        image.resize(20 * 1024 + 100, 0);
-        for id in 30..54 {
-            image.extend_from_slice(&bare_record(id, 500));
-        }
-        image.resize(128 * 1024, 0);
-        let carved = carve(image);
-        assert_eq!(carved.chunk_offsets(), [start as u64]);
-        assert_eq!(compressed_chunk(&carved, 0).unwrap().cluster_size, None);
-
-        // It keeps the records of its first unit, and none of the other log's.
         let header = EvtxChunkHeader::from_bytes(chunk).unwrap();
-        let in_unit = whole_records(chunk, &header)
-            .take_while(|record| record.end <= first_unit)
-            .count();
-        assert_eq!(in_unit, 16);
-        let expected: BTreeMap<u64, String> =
-            log_chunk_records(0).into_iter().take(in_unit).collect();
-        assert_eq!(
-            records_of(EvtxParser::from_read_seek(carved).unwrap()),
-            expected
-        );
+        for (cluster, in_unit) in [(512, 2), (1024, 16)] {
+            let first_unit = first_unit_len(cluster);
+            let mut image = encode_sub_block(&LOG[..SUB_BLOCK_SIZE]);
+            let start = image.len();
+            image.extend_from_slice(&lznt1::STORED_HEADER.to_le_bytes());
+            image.extend_from_slice(&chunk[..SUB_BLOCK_SIZE]);
+            for sub_block in chunk[SUB_BLOCK_SIZE..first_unit].chunks(SUB_BLOCK_SIZE) {
+                image.extend_from_slice(&encode_sub_block(sub_block));
+            }
+            image.extend_from_slice(&[0, 0]);
+            image.resize(20 * 1024 + 100, 0);
+            for id in 30..54 {
+                image.extend_from_slice(&bare_record(id, 500));
+            }
+            image.resize(128 * 1024, 0);
+            let carved = carve(image);
+            assert_eq!(carved.chunk_offsets(), [start as u64], "{cluster}");
+            assert_eq!(
+                compressed_chunk(&carved, 0).unwrap().cluster_size,
+                None,
+                "{cluster}"
+            );
+
+            // It keeps the records of its first unit, and none of the other log's.
+            let whole = whole_records(chunk, &header)
+                .take_while(|record| record.end <= first_unit)
+                .count();
+            assert_eq!(whole, in_unit, "{cluster}");
+            let expected: BTreeMap<u64, String> =
+                log_chunk_records(0).into_iter().take(in_unit).collect();
+            assert_eq!(
+                records_of(EvtxParser::from_read_seek(carved).unwrap()),
+                expected,
+                "{cluster}"
+            );
+        }
     }
 
     #[test]
