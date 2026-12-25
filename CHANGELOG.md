@@ -162,6 +162,10 @@ and this project adheres to
   error. `--recover-records` gave the other records, marked as recovered. The parser now also
   checks that the chunk header puts its last record there. The Hayabusa project found this bug
   and fixed it first, in its fork `hayabusa-evtx`.
+- `build_pgo.sh` keeps its profile in `target/<target>/pgo-data`, where it used `/tmp/pgo-data`.
+  Two checkouts that ran the script at the same time on one machine shared that folder, and each
+  binary was built from a mix of both profiles, with no warning. The script now stops at once
+  when the path of the checkout has a `%` in it, which LLVM reads as a pattern.
 - `evtx_dump` and the library no longer panic when the system refuses to start a thread, as it
   does at a limit on the threads of a user or of a container. A dump goes on with the threads
   that it has. The scan of `--carve`, of `rebuild --from-raw` and of `CarvedEvtx` searches for
