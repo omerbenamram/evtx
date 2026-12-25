@@ -32,16 +32,21 @@ binaries attached to a GitHub release.
 
 The merge runs `.github/workflows/auto-tag.yml`. It sees a `Cargo.toml` version with no tag,
 pushes the `vX.Y.Z` tag on the merge commit, and runs `.github/workflows/release.yml` on the
-tag: GitHub release, Linux and Windows binaries, then `cargo publish` last. The macOS binaries
-are built beside these and join the GitHub release when they are ready. If the version has no
+tag: Linux and Windows binaries, GitHub release, then `cargo publish`. The macOS binaries are
+built after the GitHub release exists, and join it when they are ready. If the version has no
 notes in `CHANGELOG.md`, auto-tag fails without tagging it; merging a PR that adds them runs it
 again.
+
+`release.yml` publishes only when it runs on a tag. On a pull request that changes `Cargo.toml`,
+`Cargo.lock`, `build_pgo.sh` or the workflow itself, it builds the Linux and Windows binaries and
+publishes nothing. `gh workflow run release.yml --ref <branch>` does the same and builds the
+macOS ones too.
 
 After the merge, check that the `release.yml` run passed, that the GitHub release `vX.Y.Z`
 exists, and that crates.io shows the new versions.
 
-Pushing a `vX.Y.Z` tag by hand, or running `release.yml` from the Actions tab, still works if
-the version has notes; auto-tag skips a version whose tag exists. If auto-tag pushed the tag but
+Pushing a `vX.Y.Z` tag by hand still works if the version has notes; auto-tag skips a version
+whose tag exists. If auto-tag pushed the tag but
 no release started, run `release.yml` on the tag from the Actions tab. To retry a failed release,
 re-run the failed jobs of its `release.yml` run. If it failed because of the code, leave the tag
 where it is and ship the fix as the next patch release; the crates.io publish runs last, so that
