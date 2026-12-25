@@ -871,6 +871,19 @@ fn a_break_in_the_unit_where_a_record_that_another_chunk_ends_starts_is_found() 
     assert_eq!(pieces[1].start, rest_at);
 }
 
+/// `pieces` one after the other, each padded to a multiple of `align` bytes and with 64 free
+/// clusters of 512 bytes after it. Gives the image and where each piece is.
+fn with_free_clusters_after(pieces: &[&[u8]], align: usize) -> (Vec<u8>, Vec<u64>) {
+    let mut image = Vec::new();
+    let mut at = Vec::new();
+    for piece in pieces {
+        at.push(image.len() as u64);
+        image.extend_from_slice(piece);
+        image.resize(image.len().next_multiple_of(align) + 64 * 512, 0);
+    }
+    (image, at)
+}
+
 #[test]
 fn a_chunk_in_three_pieces_that_each_start_with_a_unit_is_put_together() {
     // A log that grew on a Windows volume with 512-byte clusters: the chunk's first compression
@@ -880,25 +893,15 @@ fn a_chunk_in_three_pieces_that_each_start_with_a_unit_is_put_together() {
     let cluster = 512;
     let size = 16 * cluster;
     let image = copied_log(cluster);
-    let free = vec![0; 64 * cluster];
     // The first 4 KiB of the ninth unit end the chunk.
     let last = 8 * size;
-    let laid_out = [
-        &image[..size],
-        &free,
-        &image[last..],
-        &free,
-        &image[size..last],
-        &free,
-    ]
-    .concat();
-    let last_at = (size + free.len()) as u64;
-    let between_at = last_at + (image.len() - last + free.len()) as u64;
+    let (laid_out, at) =
+        with_free_clusters_after(&[&image[..size], &image[last..], &image[size..last]], 1);
     let pieces = pieces_of_first_chunk(laid_out);
     assert_eq!(pieces.len(), 3, "{pieces:?}");
     assert_eq!(pieces[0].end, size as u64);
-    assert_eq!(pieces[1], between_at..between_at + (last - size) as u64);
-    assert_eq!(pieces[2].start, last_at);
+    assert_eq!(pieces[1], at[2]..at[2] + (last - size) as u64);
+    assert_eq!(pieces[2].start, at[1]);
 }
 
 #[test]
@@ -912,21 +915,22 @@ fn a_chunk_cut_inside_a_unit_and_then_between_units_is_put_together() {
     let size = 16 * cluster;
     let image = copied_log(cluster);
     let at_break = 2 * size + cluster;
-    let bounds = [0, at_break, 4 * size, 8 * size, image.len()];
-    // The first piece, then the others from the last one back, with free clusters after each.
-    let mut laid_out = Vec::new();
-    let mut places = Vec::new();
-    for n in [0, 3, 2, 1] {
-        places.push((n, laid_out.len() as u64));
-        laid_out.extend_from_slice(&image[bounds[n]..bounds[n + 1]]);
-        laid_out.resize(laid_out.len().next_multiple_of(size) + 64 * cluster, 0);
-    }
-    places.sort_unstable();
+    // The first piece, then the others from the last one back, each from a multiple of 16
+    // clusters.
+    let (laid_out, at) = with_free_clusters_after(
+        &[
+            &image[..at_break],
+            &image[8 * size..],
+            &image[4 * size..8 * size],
+            &image[at_break..4 * size],
+        ],
+        size,
+    );
     let pieces = pieces_of_first_chunk(laid_out);
     assert_eq!(pieces.len(), 4, "{pieces:?}");
     assert_eq!(pieces[0].end, at_break as u64);
     let starts: Vec<u64> = pieces[1..].iter().map(|piece| piece.start).collect();
-    assert_eq!(starts, [places[1].1, places[2].1, places[3].1]);
+    assert_eq!(starts, [at[3], at[2], at[1]]);
 }
 
 #[test]
@@ -941,11 +945,8 @@ fn a_chunk_is_put_together_from_up_to_eight_pieces() {
         let mut pieces = vec![&image[..units_in_first * size]];
         pieces.extend((units_in_first..8).map(|unit| &image[unit * size..][..size]));
         pieces.push(&image[8 * size..]);
-        let mut laid_out = Vec::new();
-        for piece in pieces.iter().rev() {
-            laid_out.extend_from_slice(piece);
-            laid_out.resize(laid_out.len() + 64 * cluster, 0);
-        }
+        pieces.reverse();
+        let (laid_out, _) = with_free_clusters_after(&pieces, 1);
         let carved = carve(laid_out);
         let n = carved.chunk_offsets().len() - 1;
         assert_eq!(reassembled(&carved, n), whole, "{} pieces", pieces.len());

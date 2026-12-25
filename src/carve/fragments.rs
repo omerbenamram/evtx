@@ -13,13 +13,6 @@
 //! and the one that proves the chunk is taken; when none does, the one whose records go on the
 //! furthest past the break is, and the search goes on from its own break, up to 8 pieces.
 //!
-//! In a compressed chunk, the ways of going on after a break between units are few, and those
-//! after a break inside a unit are many: more than the tries that a chunk has, when many units
-//! hold its records. So where a break has a lead of the first kind, the leads of that kind
-//! alone are followed first, break after break, and the chunk is taken if they prove it. That
-//! has a few tries of its own. When they do not prove the chunk, the search is back at that
-//! break, and weighs the ways after a break inside a unit there, with the tries that it had.
-//!
 //! - In a chunk stored as it is, the next record is a lone record (see [`super::lone`]), at the
 //!   place where the piece starts plus how far into it the record is. The piece starts at a
 //!   512-byte sector of the chunk, after the record before the break. When the break cuts the
@@ -37,6 +30,13 @@
 //!   where the next chunk of the log starts is taken. The end of the broken unit is then looked
 //!   for in the clusters before that unit: the sub-blocks of the units from the break on must
 //!   end where it starts.
+//!
+//! In a compressed chunk, the ways of going on after a break between units are few, and those
+//! after a break inside a unit are many: more than the tries that a chunk has, when many units
+//! hold its records. So where a break has a lead of the first kind, the leads of that kind
+//! alone are followed first, break after break, and the chunk is taken if they prove it. That
+//! has a few tries of its own. When they do not prove the chunk, the search is back at that
+//! break, and weighs the ways after a break inside a unit there, with the tries that it had.
 //!
 //! A chunk put together this way is kept only when it is proven: its events CRC32 matches the
 //! bytes put together, or, if its flags say that it has no CRC32, its records follow each other
@@ -69,8 +69,9 @@
 //! where it ends does not show where the units of a compressed chunk are.
 //!
 //! The search has a budget: the decoding that a source is allowed (see the
-//! [module docs](super)), and [`MAX_TRIES`] joins for each cut chunk, so its time grows with
-//! the source. Each chunk is in at most 8 pieces.
+//! [module docs](super)), and [`MAX_TRIES`] joins for each cut chunk, with [`FOLLOW_TRIES`]
+//! more for following the leads between units of a compressed one, so its time grows with the
+//! source. Those joins are charged to that decoding. Each chunk is in at most 8 pieces.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -94,8 +95,9 @@ const MAX_FRAGMENTS: usize = 8;
 /// How many ways of putting a cut chunk together are decoded or checked, at most, apart from
 /// the [`FOLLOW_TRIES`].
 const MAX_TRIES: usize = 64;
-/// How many more are, at most, where the leads between units alone are followed before the
-/// other ways at a break are weighed (see [`Break::follow_between_units`]). These tries are
+/// How many more ways are decoded or checked, at most, where the leads between units alone are
+/// followed before the other ways at a break are weighed (see
+/// [`Break::follow_between_units`]). These tries are
 /// that step's own: when it leads nowhere, the other ways have every try that they had before
 /// it. A chunk in [`MAX_FRAGMENTS`] pieces that each start with a unit takes 6 of them.
 const FOLLOW_TRIES: usize = 16;
@@ -800,6 +802,7 @@ struct Before {
     decoded: Vec<(Units, Decoded)>,
     /// The `units` and `decoded` of that lead.
     lead: (Option<Units>, Option<Decoded>),
+    followed: bool,
 }
 
 /// Where a unit that goes on with a cut compressed chunk is in the chunk.
@@ -966,13 +969,13 @@ impl Break<'_> {
     fn go_on(&mut self, lead: Lead) -> Before {
         let decoded = lead.units.zip(lead.decoded).into_iter().collect();
         let units = lead.units.or(self.units);
-        self.followed = lead.followed;
         Before {
             joined: std::mem::replace(&mut self.joined, lead.joined),
             units: std::mem::replace(&mut self.units, units),
             chain: std::mem::replace(&mut self.chain, lead.chain),
             decoded: std::mem::replace(&mut self.decoded, decoded),
             lead: (lead.units, lead.decoded),
+            followed: std::mem::replace(&mut self.followed, lead.followed),
         }
     }
 
@@ -989,6 +992,7 @@ impl Break<'_> {
         });
         self.units = before.units;
         self.decoded = before.decoded;
+        self.followed = before.followed;
     }
 
     /// Goes on from the lead at this break, and then from the lead between units at each break
@@ -1019,10 +1023,7 @@ impl Break<'_> {
             && let Some(lead) = self.lead.take()
         {
             behind.push(self.go_on(lead));
-            weight = match self.between_units(search) {
-                Some(splices) => self.weigh_all(search, splices),
-                None => Weight::Spent,
-            };
+            weight = self.weigh_between_units(search);
         }
         self.follow_tries = std::mem::replace(&mut search.tries, tries);
         if matches!(weight, Weight::Proven(_)) {
@@ -1043,15 +1044,12 @@ impl Break<'_> {
         next_chunk_units: &[u64],
         more: usize,
     ) -> Weight {
-        let splices = if self.compressed {
-            match self.between_units(search) {
-                Some(splices) => splices,
-                None => return Weight::Spent,
-            }
+        let weight = if self.compressed {
+            self.weigh_between_units(search)
         } else {
-            self.raw_splices(search)
+            let splices = self.raw_splices(search);
+            self.weigh_all(search, splices)
         };
-        let weight = self.weigh_all(search, splices);
         if matches!(weight, Weight::Proven(_) | Weight::Spent) || !self.compressed {
             return weight;
         }
@@ -1084,6 +1082,14 @@ impl Break<'_> {
             }
         }
         Weight::Nothing
+    }
+
+    /// Weighs each way of going on with a compressed chunk after a break between units.
+    fn weigh_between_units<R: Read + Seek>(&mut self, search: &mut Search<'_, R>) -> Weight {
+        match self.between_units(search) {
+            Some(splices) => self.weigh_all(search, splices),
+            None => Weight::Spent,
+        }
     }
 
     /// The ways that the units can follow each other, for one that starts at `unit` in the
@@ -1613,6 +1619,7 @@ fn source_before<R: Read + Seek>(search: &mut Search<'_, R>, offset: u64) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::evtx_parser::EVTX_FILE_HEADER_SIZE;
     use std::io::Cursor;
 
     /// A search of `source` that found nothing to go on with, and has nothing left to spend.
@@ -1632,15 +1639,21 @@ mod tests {
         }
     }
 
+    /// The header of the first chunk of a sample log.
+    fn chunk_header() -> EvtxChunkHeader {
+        let log = include_bytes!("../../samples/security.evtx");
+        EvtxChunkHeader::from_bytes(&log[EVTX_FILE_HEADER_SIZE..]).unwrap()
+    }
+
     /// A cut compressed chunk at a break, with `lead` there. Its data is `[1; 64]` from offset
-    /// 512, decoded with the first of the ways that units can be.
+    /// 512, decoded as with the cluster size not known.
     fn at_a_break(header: &EvtxChunkHeader, lead: Lead) -> Break<'_> {
         let mut chunk = vec![0; EVTX_CHUNK_SIZE];
         let joined = Joined {
             pieces: vec![Piece { at: 0, from: 512 }],
             input: vec![1; 64],
         };
-        let way = Units::packed_at(0).next().unwrap();
+        let way = Units::FIRST_UNIT;
         let decoded = decode(&joined.input, 512, way, &mut chunk);
         Break {
             offset: 512,
@@ -1685,19 +1698,15 @@ mod tests {
         chain: Chain,
         decoded: Option<Decoded>,
     ) {
-        let pieces = |joined: &Joined| -> Vec<(usize, u64)> {
-            let places = joined.pieces.iter();
-            places.map(|piece| (piece.at, piece.from)).collect()
-        };
-        assert_eq!(pieces(&at.joined), [(0, 512)]);
+        assert_eq!(at.joined.extents(64), [512..576]);
         assert_eq!(at.joined.input, [1; 64]);
         assert_eq!((at.units, at.chain), (None, AT_THE_BREAK));
         assert!(!at.followed);
-        let way = Units::packed_at(0).next().unwrap();
+        let way = Units::FIRST_UNIT;
         let first = decode(&at.joined.input, 512, way, &mut vec![0; EVTX_CHUNK_SIZE]);
         assert_eq!(at.decoded, [(way, first)]);
         let lead = at.lead.as_ref().unwrap();
-        assert_eq!(pieces(&lead.joined), [(0, 512), (32, 2048)]);
+        assert_eq!(lead.joined.extents(64), [512..544, 2048..2080]);
         assert_eq!(lead.joined.input, [2; 64]);
         assert_eq!((lead.units, lead.chain), (Some(units), chain));
         assert_eq!(lead.decoded, decoded);
@@ -1706,8 +1715,7 @@ mod tests {
 
     #[test]
     fn leads_followed_in_vain_leave_the_chunk_at_its_break_with_its_lead() {
-        let log = include_bytes!("../../samples/security.evtx");
-        let header = EvtxChunkHeader::from_bytes(&log[4096..]).unwrap();
+        let header = chunk_header();
         let mut source = Cursor::new(vec![0; 256]);
         let mut search = spent_search(&mut source);
         // No unit goes on with the lead.
@@ -1770,8 +1778,7 @@ mod tests {
 
     #[test]
     fn following_leads_takes_none_of_the_tries_of_the_other_ways() {
-        let log = include_bytes!("../../samples/security.evtx");
-        let header = EvtxChunkHeader::from_bytes(&log[4096..]).unwrap();
+        let header = chunk_header();
         let mut source = Cursor::new(vec![0; 256]);
         let mut search = search_with_a_unit(&mut source, &header);
         let lead = lead_before_a_record(&header);
@@ -1784,9 +1791,7 @@ mod tests {
             (0, 5, false)
         );
         assert_back_at_the_break(&at, units, chain, None);
-        // With none left, the search goes on with the other ways, and notes the limit. (Only a
-        // lead that was not followed before is followed.)
-        at.lead.as_mut().unwrap().followed = false;
+        // With none left, the search goes on with the other ways, and notes the limit.
         assert_eq!(at.follow_between_units(&mut search, 2), Weight::Nothing);
         assert_eq!(
             (at.follow_tries, search.tries, search.limited),
@@ -1797,8 +1802,7 @@ mod tests {
 
     #[test]
     fn leads_followed_in_vain_are_not_followed_again_from_the_breaks_after() {
-        let log = include_bytes!("../../samples/security.evtx");
-        let header = EvtxChunkHeader::from_bytes(&log[4096..]).unwrap();
+        let header = chunk_header();
         let mut source = Cursor::new(vec![0; 256]);
         let mut search = search_with_a_unit(&mut source, &header);
         let mut at = at_a_break(&header, lead_before_a_record(&header));
