@@ -124,6 +124,10 @@ and this project adheres to
   for the same log. The renderer no longer makes a function call for each element to decide
   what to do with its value. The released binary for Linux x86-64, which is built with a
   profile, takes the same time as before.
+- An ANSI string that ends in a NUL is read without a copy. Each of the 501 ANSI strings in the
+  sample logs ends in one, and the copy went byte by byte. The LiveId log of the samples, which
+  is mostly such strings, runs 35% fewer instructions as XML and 58% fewer as JSONL. Logs
+  without them are as fast as before, and the output is the same.
 
 ### Fixed
 
