@@ -459,6 +459,8 @@ pub(crate) struct Decoded {
     pub(crate) len: usize,
     /// How many bytes of the input the units decoded take.
     pub(crate) input_len: usize,
+    /// How many of them the first unit takes.
+    pub(crate) first_unit_input_len: usize,
     /// How many bytes of the input decoding looked at: `input[..read_len]` decodes the same.
     pub(crate) read_len: usize,
     /// Whether a compression unit's data ended on a cluster boundary with two zeros there:
@@ -492,13 +494,6 @@ impl Decoded {
     /// Each compression unit that was decoded.
     pub(crate) fn units(&self) -> &[DecodedUnit] {
         &self.units[..self.unit_count]
-    }
-
-    /// How many bytes of the input the first unit takes.
-    pub(crate) fn first_unit_input_len(&self) -> usize {
-        self.units()
-            .get(1)
-            .map_or(self.input_len, |second| second.after)
     }
 
     /// The bytes of the input between the units, which hold none of their data.
@@ -609,6 +604,7 @@ pub(crate) fn decode_units(
     let mut decoded = Decoded {
         len: 0,
         input_len: 0,
+        first_unit_input_len: 0,
         read_len: 0,
         ambiguous: false,
         work: 0,
@@ -621,6 +617,7 @@ pub(crate) fn decode_units(
     let count = wanted.div_ceil(SUB_BLOCK_SIZE);
     let n = prefix.fill(input, count, &mut out[..wanted], &mut decoded.work);
     let mut at = n.checked_sub(1).map_or(0, |last| prefix.ends[last]);
+    decoded.first_unit_input_len = at;
     decoded.read_len = at;
     if n < count {
         let (error, looked) = prefix.stop.unwrap_or((Error::Truncated, input.len()));

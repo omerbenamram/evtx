@@ -255,15 +255,15 @@ pub(super) enum Score {
 }
 
 impl Score {
-    pub(super) fn of(chunk: &[u8], header: &EvtxChunkHeader) -> Score {
+    /// How well `chunk` holds up as the chunk of `header`, and where the records that show it
+    /// end. Its first `first_unit` bytes follow each other in the source. The records after
+    /// them count only when the chunk shows them to be its own (see [`led_to`]).
+    pub(super) fn of(chunk: &[u8], header: &EvtxChunkHeader, first_unit: usize) -> (Score, usize) {
         if events_crc_matches(chunk, header) {
-            Score::Crc32
+            (Score::Crc32, header.free_space_offset as usize)
         } else {
-            Score::Records(
-                whole_records(chunk, header)
-                    .map(|record| record.len())
-                    .sum(),
-            )
+            let (bytes, end) = led_to(chunk, header, first_unit);
+            (Score::Records(bytes), end)
         }
     }
 }
@@ -408,13 +408,8 @@ pub(super) fn decode_chunk(
             *budget = budget.saturating_sub(decoded.work as u64);
             last = Some((layout, decoded.len));
             let records = &chunk[..decoded.len];
-            let (score, verified_to) = if events_crc_matches(records, &header) {
-                (Score::Crc32, records_end)
-            } else {
-                let first_unit = first_unit_len(units.clusters.size);
-                let (bytes, end) = led_to(records, &header, first_unit);
-                (Score::Records(bytes), end)
-            };
+            let first_unit = first_unit_len(units.clusters.size);
+            let (score, verified_to) = Score::of(records, &header, first_unit);
             if best.is_none_or(|best| score > best.score) {
                 best = Some(Candidate {
                     score,
@@ -464,7 +459,7 @@ pub(super) fn decode_chunk(
                 .filter(|&len| len >= verified_to)
                 .min()
                 .unwrap_or(SUB_BLOCK_SIZE);
-            let data_len = best.map_or(0, |best| best.decoded.first_unit_input_len());
+            let data_len = best.map_or(0, |best| best.decoded.first_unit_input_len);
             (Layout::new(None, shortest), data_len, Vec::new())
         }
     };
@@ -1343,6 +1338,72 @@ mod tests {
     }
 
     #[test]
+    fn another_logs_records_after_a_cut_compressed_chunk_do_not_make_it_a_raw_chunk() {
+        // The first compression unit of the log's first chunk with 1 KiB clusters, which holds
+        // 12 KiB of the chunk. Its first sub-block is stored as it is, so the chunk's header
+        // and first 4 KiB read as a raw chunk's too. The file is cut after the unit. Further
+        // on lie records of another log, with IDs that the chunk's header expects, and they
+        // hold more bytes than the chunk's own records after its first 4 KiB.
+        let chunk = log_chunk(0);
+        let first_unit = first_unit_len(1024);
+        let mut image = encode_sub_block(&LOG[..SUB_BLOCK_SIZE]);
+        let start = image.len();
+        image.extend_from_slice(&lznt1::STORED_HEADER.to_le_bytes());
+        image.extend_from_slice(&chunk[..SUB_BLOCK_SIZE]);
+        for sub_block in chunk[SUB_BLOCK_SIZE..first_unit].chunks(SUB_BLOCK_SIZE) {
+            image.extend_from_slice(&encode_sub_block(sub_block));
+        }
+        image.extend_from_slice(&[0, 0]);
+        image.resize(20 * 1024 + 100, 0);
+        for id in 30..54 {
+            image.extend_from_slice(&bare_record(id, 500));
+        }
+        image.resize(128 * 1024, 0);
+        let carved = carve(image);
+        assert_eq!(carved.chunk_offsets(), [start as u64]);
+        assert_eq!(compressed_chunk(&carved, 0).unwrap().cluster_size, None);
+
+        // It keeps the records of its first unit, and none of the other log's.
+        let header = EvtxChunkHeader::from_bytes(chunk).unwrap();
+        let in_unit = whole_records(chunk, &header)
+            .take_while(|record| record.end <= first_unit)
+            .count();
+        assert_eq!(in_unit, 16);
+        let expected: BTreeMap<u64, String> =
+            log_chunk_records(0).into_iter().take(in_unit).collect();
+        assert_eq!(
+            records_of(EvtxParser::from_read_seek(carved).unwrap()),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_cut_raw_chunk_after_bytes_that_look_like_a_sub_block_header_is_carved_raw() {
+        // The chunk's events CRC32 does not match, as it is cut after 20 KiB. A record lies
+        // across the end of its first 4 KiB, so what follows them is the chunk's as it is.
+        let chunk = log_chunk(0);
+        let cut = 20 * 1024;
+        let mut image = vec![0u8; 1024 - 2];
+        image.extend_from_slice(&lznt1::STORED_HEADER.to_le_bytes());
+        image.extend_from_slice(&chunk[..cut]);
+        image.extend_from_slice(&noise(2 * EVTX_CHUNK_SIZE));
+        let carved = carve(image);
+        assert_eq!(carved.chunk_offsets(), [1024]);
+        assert_eq!(compressed_chunk(&carved, 0), None);
+        let header = EvtxChunkHeader::from_bytes(chunk).unwrap();
+        let whole = whole_records(chunk, &header)
+            .take_while(|record| record.end <= cut)
+            .count();
+        assert!(whole > 16);
+        let expected: BTreeMap<u64, String> =
+            log_chunk_records(0).into_iter().take(whole).collect();
+        assert_eq!(
+            records_of(EvtxParser::from_read_seek(carved).unwrap()),
+            expected
+        );
+    }
+
+    #[test]
     fn magics_after_sub_block_headers_cost_no_more_reads() {
         // Every magic in it has a compressed sub-block's header before it, and none is a chunk.
         let pattern = [&[0x10, 0xB0, 0x00][..], CHUNK_MAGIC].concat();
@@ -1520,23 +1581,26 @@ mod tests {
                 spread: true,
             });
         assert!(spread_512.is_some());
-        for (mut preferred, data_len) in [(None, unit), (spread_512, first_sub_block)] {
-            let mut chunk = vec![0u8; EVTX_CHUNK_SIZE];
-            let mut budget = u64::MAX;
-            let start = start as u64;
-            let decoded = decode_chunk(
-                before,
-                input,
-                start,
-                &mut preferred,
-                &mut budget,
-                &mut chunk,
-            );
-            let decoded = decoded.unwrap();
-            assert_eq!(decoded.layout.units, None);
-            assert_eq!(decoded.held, 3984);
-            assert_eq!(decoded.data_len, data_len);
-            assert!(decoded.gaps.is_empty());
+        // The same when the source ends before a second unit could start.
+        for input in [input, &input[..unit + 2]] {
+            for (mut preferred, data_len) in [(None, unit), (spread_512, first_sub_block)] {
+                let mut chunk = vec![0u8; EVTX_CHUNK_SIZE];
+                let mut budget = u64::MAX;
+                let start = start as u64;
+                let decoded = decode_chunk(
+                    before,
+                    input,
+                    start,
+                    &mut preferred,
+                    &mut budget,
+                    &mut chunk,
+                );
+                let decoded = decoded.unwrap();
+                assert_eq!(decoded.layout.units, None);
+                assert_eq!(decoded.held, 3984);
+                assert_eq!(decoded.data_len, data_len);
+                assert!(decoded.gaps.is_empty());
+            }
         }
     }
 
