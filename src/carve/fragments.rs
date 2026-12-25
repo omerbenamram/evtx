@@ -787,6 +787,9 @@ struct Lead {
     units: Option<Units>,
     chain: Chain,
     decoded: Option<Decoded>,
+    /// Whether the leads between units were followed from this one, in vain (see
+    /// [`Break::follow_between_units`]).
+    followed: bool,
 }
 
 /// A cut chunk as it was at a break, before the search went on from the lead there.
@@ -828,6 +831,8 @@ struct Break<'h> {
     lead: Option<Lead>,
     /// How many of the [`FOLLOW_TRIES`] are left.
     follow_tries: usize,
+    /// Whether the chunk is at this break by a lead that was followed in vain.
+    followed: bool,
     /// The way being tried, and what it decodes to.
     trial: Joined,
     chunk: Vec<u8>,
@@ -897,6 +902,7 @@ fn put_together<R: Read + Seek>(
         decoded: Vec::new(),
         lead: None,
         follow_tries: FOLLOW_TRIES,
+        followed: false,
         chunk,
         window,
     };
@@ -960,6 +966,7 @@ impl Break<'_> {
     fn go_on(&mut self, lead: Lead) -> Before {
         let decoded = lead.units.zip(lead.decoded).into_iter().collect();
         let units = lead.units.or(self.units);
+        self.followed = lead.followed;
         Before {
             joined: std::mem::replace(&mut self.joined, lead.joined),
             units: std::mem::replace(&mut self.units, units),
@@ -970,7 +977,7 @@ impl Break<'_> {
     }
 
     /// Takes the chunk back to the break where it was `before`, with the lead that it went on
-    /// from as its lead.
+    /// from as its lead: one that was followed in vain.
     fn go_back(&mut self, before: Before) {
         let (units, decoded) = before.lead;
         self.lead = Some(Lead {
@@ -978,6 +985,7 @@ impl Break<'_> {
             units,
             chain: std::mem::replace(&mut self.chain, before.chain),
             decoded,
+            followed: true,
         });
         self.units = before.units;
         self.decoded = before.decoded;
@@ -987,11 +995,21 @@ impl Break<'_> {
     /// after it, for up to `more` breaks: to the way that proves the chunk, when they lead to
     /// one. When they do not, or the [`FOLLOW_TRIES`] of the chunk run out first, the chunk is
     /// at this break as it was, with its lead, and the answer is [`Weight::Nothing`].
+    ///
+    /// The search can then go on from that same lead, when no other way at this break gives a
+    /// better one. The lead between units at the next break is then one of those that were
+    /// followed in vain, and so on: they are not followed again.
     fn follow_between_units<R: Read + Seek>(
         &mut self,
         search: &mut Search<'_, R>,
         more: usize,
     ) -> Weight {
+        if self.followed {
+            if let Some(lead) = &mut self.lead {
+                lead.followed = true;
+            }
+            return Weight::Nothing;
+        }
         // The tries here are this step's own.
         let tries = std::mem::replace(&mut search.tries, self.follow_tries);
         let mut behind = Vec::new();
@@ -1146,6 +1164,7 @@ impl Break<'_> {
             units: splice.units,
             chain: verdict.chain,
             decoded,
+            followed: false,
         };
         if let Some(old) = self.lead.replace(lead) {
             self.trial = old.joined;
@@ -1634,6 +1653,7 @@ mod tests {
             decoded: vec![(way, decoded)],
             lead: Some(lead),
             follow_tries: FOLLOW_TRIES,
+            followed: false,
             trial: Joined::default(),
             chunk,
             window: Vec::new(),
@@ -1658,7 +1678,7 @@ mod tests {
     }
 
     /// That the chunk is as [`at_a_break`] made it, with `chain` and `decoded` for a lead that
-    /// is [`led`] with `units`.
+    /// is [`led`] with `units`, and that was followed in vain.
     fn assert_back_at_the_break(
         at: &Break<'_>,
         units: Units,
@@ -1672,6 +1692,7 @@ mod tests {
         assert_eq!(pieces(&at.joined), [(0, 512)]);
         assert_eq!(at.joined.input, [1; 64]);
         assert_eq!((at.units, at.chain), (None, AT_THE_BREAK));
+        assert!(!at.followed);
         let way = Units::packed_at(0).next().unwrap();
         let first = decode(&at.joined.input, 512, way, &mut vec![0; EVTX_CHUNK_SIZE]);
         assert_eq!(at.decoded, [(way, first)]);
@@ -1680,6 +1701,7 @@ mod tests {
         assert_eq!(lead.joined.input, [2; 64]);
         assert_eq!((lead.units, lead.chain), (Some(units), chain));
         assert_eq!(lead.decoded, decoded);
+        assert!(lead.followed);
     }
 
     #[test]
@@ -1705,10 +1727,45 @@ mod tests {
                 units: Some(units),
                 chain,
                 decoded: Some(decoded),
+                followed: false,
             },
         );
         assert_eq!(at.follow_between_units(&mut search, 1), Weight::Nothing);
         assert_back_at_the_break(&at, units, chain, Some(decoded));
+    }
+
+    /// A lead whose break is 112 bytes into a unit of the chunk, before a record.
+    fn lead_before_a_record(header: &EvtxChunkHeader) -> Lead {
+        let unit_at = 2 * SMALLEST_UNIT - CHUNK_IN_UNIT;
+        Lead {
+            joined: led(),
+            units: Units::packed_at(0).find(|&units| starts_unit(units, unit_at)),
+            chain: Chain {
+                last: unit_at - 300,
+                end: unit_at + 112,
+                next_id: header.first_event_record_id + 9,
+                cut_size: None,
+                own_record: false,
+            },
+            decoded: None,
+            followed: false,
+        }
+    }
+
+    /// A search with tries and budget to spend, where a unit of the source holds the record
+    /// after the break of [`lead_before_a_record`]. To see where that unit starts in the chunk's
+    /// data, going on from the lead takes one try, which decodes the chunk as the lead has it.
+    /// The data has no unit there.
+    fn search_with_a_unit<'s>(
+        source: &'s mut Cursor<Vec<u8>>,
+        header: &EvtxChunkHeader,
+    ) -> Search<'s, Cursor<Vec<u8>>> {
+        let mut search = spent_search(source);
+        search.budget = 8 * EVTX_CHUNK_SIZE as u64;
+        search.tries = 5;
+        let record = lead_before_a_record(header).chain.next_id;
+        search.units = Index::new(vec![((record, 112), 4096)]);
+        search
     }
 
     #[test]
@@ -1716,47 +1773,56 @@ mod tests {
         let log = include_bytes!("../../samples/security.evtx");
         let header = EvtxChunkHeader::from_bytes(&log[4096..]).unwrap();
         let mut source = Cursor::new(vec![0; 256]);
-        let mut search = spent_search(&mut source);
-        search.budget = 2 * EVTX_CHUNK_SIZE as u64;
-        search.tries = 5;
-        // A unit of the source holds the record after the lead's break, 112 bytes into a unit of
-        // the chunk: to see where that unit starts, the chunk is decoded as the lead has it.
-        let unit_at = 2 * SMALLEST_UNIT - CHUNK_IN_UNIT;
-        let units = Units::packed_at(0)
-            .find(|&units| starts_unit(units, unit_at))
-            .unwrap();
-        let chain = Chain {
-            last: unit_at - 300,
-            end: unit_at + 112,
-            next_id: header.first_event_record_id + 9,
-            cut_size: None,
-            own_record: false,
-        };
-        search.units = Index::new(vec![((chain.next_id, 112), 4096)]);
-        let mut at = at_a_break(
-            &header,
-            Lead {
-                joined: led(),
-                units: Some(units),
-                chain,
-                decoded: None,
-            },
-        );
+        let mut search = search_with_a_unit(&mut source, &header);
+        let lead = lead_before_a_record(&header);
+        let (units, chain) = (lead.units.unwrap(), lead.chain);
+        let mut at = at_a_break(&header, lead);
         at.follow_tries = 1;
-        // The decoding is the one try that there is. The data has no unit there.
         assert_eq!(at.follow_between_units(&mut search, 2), Weight::Nothing);
         assert_eq!(
             (at.follow_tries, search.tries, search.limited),
             (0, 5, false)
         );
         assert_back_at_the_break(&at, units, chain, None);
-        // With none left, the search goes on with the other ways, and notes the limit.
+        // With none left, the search goes on with the other ways, and notes the limit. (Only a
+        // lead that was not followed before is followed.)
+        at.lead.as_mut().unwrap().followed = false;
         assert_eq!(at.follow_between_units(&mut search, 2), Weight::Nothing);
         assert_eq!(
             (at.follow_tries, search.tries, search.limited),
             (0, 5, true)
         );
         assert_back_at_the_break(&at, units, chain, None);
+    }
+
+    #[test]
+    fn leads_followed_in_vain_are_not_followed_again_from_the_breaks_after() {
+        let log = include_bytes!("../../samples/security.evtx");
+        let header = EvtxChunkHeader::from_bytes(&log[4096..]).unwrap();
+        let mut source = Cursor::new(vec![0; 256]);
+        let mut search = search_with_a_unit(&mut source, &header);
+        let mut at = at_a_break(&header, lead_before_a_record(&header));
+        assert_eq!(at.follow_between_units(&mut search, 2), Weight::Nothing);
+        assert_eq!(at.follow_tries, FOLLOW_TRIES - 1);
+        // The search goes on from that lead, as `run` does when no other way at the break gave
+        // a better one, and finds the next lead between units: one of those followed before.
+        let lead = at.lead.take().unwrap();
+        at.go_on(lead);
+        at.lead = Some(lead_before_a_record(&header));
+        assert_eq!(at.follow_between_units(&mut search, 1), Weight::Nothing);
+        assert_eq!((at.follow_tries, search.limited), (FOLLOW_TRIES - 1, false));
+        assert_eq!(at.joined.input, [2; 64]);
+        // And so from the break after that one.
+        let lead = at.lead.take().unwrap();
+        at.go_on(lead);
+        at.lead = Some(lead_before_a_record(&header));
+        assert_eq!(at.follow_between_units(&mut search, 1), Weight::Nothing);
+        assert_eq!(at.follow_tries, FOLLOW_TRIES - 1);
+        // A lead that another way gave was not followed: the leads after it are.
+        at.go_on(lead_before_a_record(&header));
+        at.lead = Some(lead_before_a_record(&header));
+        assert_eq!(at.follow_between_units(&mut search, 1), Weight::Nothing);
+        assert_eq!(at.follow_tries, FOLLOW_TRIES - 2);
     }
 
     #[test]

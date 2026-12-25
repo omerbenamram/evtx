@@ -902,6 +902,34 @@ fn a_chunk_in_three_pieces_that_each_start_with_a_unit_is_put_together() {
 }
 
 #[test]
+fn a_chunk_cut_inside_a_unit_and_then_between_units_is_put_together() {
+    // The first chunk of a log on a Windows volume with 512-byte clusters, in four places: it
+    // breaks one cluster into its third compression unit, after its fourth unit and after its
+    // eighth. The piece after the first break starts inside a unit, and the ways of going on
+    // there are of the kind that takes many tries. Each piece after it starts with a unit: the
+    // search follows those first from the second break too, where it came by another way.
+    let cluster = 512;
+    let size = 16 * cluster;
+    let image = copied_log(cluster);
+    let at_break = 2 * size + cluster;
+    let bounds = [0, at_break, 4 * size, 8 * size, image.len()];
+    // The first piece, then the others from the last one back, with free clusters after each.
+    let mut laid_out = Vec::new();
+    let mut places = Vec::new();
+    for n in [0, 3, 2, 1] {
+        places.push((n, laid_out.len() as u64));
+        laid_out.extend_from_slice(&image[bounds[n]..bounds[n + 1]]);
+        laid_out.resize(laid_out.len().next_multiple_of(size) + 64 * cluster, 0);
+    }
+    places.sort_unstable();
+    let pieces = pieces_of_first_chunk(laid_out);
+    assert_eq!(pieces.len(), 4, "{pieces:?}");
+    assert_eq!(pieces[0].end, at_break as u64);
+    let starts: Vec<u64> = pieces[1..].iter().map(|piece| piece.start).collect();
+    assert_eq!(starts, [places[1].1, places[2].1, places[3].1]);
+}
+
+#[test]
 fn a_chunk_is_put_together_from_up_to_eight_pieces() {
     // The nine compression units that hold the first chunk, the last with the rest of the log,
     // each in a place of its own, the last one first. With the first two in one piece the chunk
