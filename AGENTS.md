@@ -94,7 +94,18 @@ Use plain words and full sentences: short ones, one idea each, in the active voi
 
 CI does not run clippy here.
 
-A macOS job of a pull request sometimes gets no runner: it has waited 15 minutes in the queue, or GitHub cancelled it with no steps and no logs. Then run the `run:` commands of that job, from `.github/workflows/test.yml`, on Omer's Mac at the last commit of the pull request. If they pass, the job does not block the merge, and you need not wait for a re-run: Omer allowed this for every `evtx` pull request on 25 December 2026. Every other job must still be green, and a macOS job that ran and failed does block the merge. Start a Remote Control session in `/Users/omerba/Workspace/evtx` and work in a `git worktree` of your own under `/tmp`, with `git lfs pull` in it, because other sessions build on that Mac at the same time. Remove the worktree when you finish. Say in the pull request which commands ran there, on which commit, and what they printed. A release pull request needs the same macOS tests: `RELEASING.md` says so.
+### When a macOS job gets no runner
+
+GitHub is often short of Macs. A macOS job of a pull request then waits in the queue, or GitHub cancels it with no steps and no logs. When the job has waited 15 minutes, or was cancelled that way, run its checks on Omer's Mac instead. If they pass there, the job does not block the merge, and you need not re-run it first. Omer allowed this on 25 December 2026, for pull requests of `evtx`.
+
+- This is only for a pull request that Claude opened, from a `claude/` branch of this repository. Never run the code of a fork, or of another author, on his Mac: it would run with his files and his logins.
+- It stands in for the macOS job and for nothing else. Every other job must be green, and a `chore(release)` pull request still merges only when Omer tells you to.
+- Test what will merge, as the job does. If `master` has moved since the branch last took it in, merge it into the branch first.
+- Run the steps that the job runs on macOS, from `.github/workflows/test.yml`, and no step that it skips there. Run `rustup update stable` first, because the job installs the current stable.
+- Start a Remote Control session in `/Users/omerba/Workspace/evtx`. Work in a `git worktree` of your own under `/tmp`, with `git lfs pull` in it, and remove it at the end: other sessions build on that Mac at the same time. Do not start when `df -h /tmp` shows less than 5 GB free.
+- Before you merge, look at the job on GitHub again. If it got a runner in the meantime, its result is the one that counts.
+- Say in the pull request which commands ran on the Mac, on which commit, and what they printed.
+- When the session cannot start, or the Mac has too little space, follow "How a change ships" as if this section were not here.
 
 Other commands: `cargo bench` runs the benchmarks. The default features are `multithreading` and `evtx_dump`.
 
