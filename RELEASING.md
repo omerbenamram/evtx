@@ -38,9 +38,9 @@ notes in `CHANGELOG.md`, auto-tag fails without tagging it; merging a PR that ad
 again.
 
 `release.yml` publishes only when it runs on a tag. On a pull request that changes `Cargo.toml`,
-`Cargo.lock`, `build_pgo.sh` or the workflow itself, it builds the Linux and Windows binaries and
-publishes nothing. `gh workflow run release.yml --ref <branch>` does the same and builds the
-macOS ones too.
+`Cargo.lock`, `build_pgo.sh` or the workflow itself, it builds the Linux and Windows binaries,
+packages the crates with `cargo publish --dry-run`, and publishes nothing.
+`gh workflow run release.yml --ref <branch>` does the same and builds the macOS binaries too.
 
 After the merge, check that the `release.yml` run passed, that the GitHub release `vX.Y.Z`
 exists, and that crates.io shows the new versions.

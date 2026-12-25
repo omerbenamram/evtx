@@ -173,8 +173,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.preflight.outputs.version }}
         run: |
-          # A re-run of every job finds the release of the first attempt.
+          # A re-run finds the release of the first attempt, which may have stopped before every
+          # binary was attached or before the draft became public.
           if gh release view "$VERSION" > /dev/null 2>&1; then
+            gh release upload "$VERSION" dist/* --clobber
+            gh release edit "$VERSION" --draft=false
             exit 0
           fi
           # The version's CHANGELOG.md notes, then GitHub's list of merged PRs.
@@ -231,10 +234,13 @@ jobs:
   publish-crates:
     name: publish-crates
     # Last: crates.io is irreversible, so only publish once every Linux and Windows binary built and
-    # the release exists.
-    if: startsWith(github.ref, 'refs/tags/')
+    # the release exists. A run that is not on a tag packages the crates and uploads nothing: it
+    # gets `--dry-run` and no token.
     needs: publish-release
     runs-on: ubuntu-latest
+    env:
+      CARGO_REGISTRY_TOKEN: ${{ startsWith(github.ref, 'refs/tags/') && secrets.CRATES_IO_TOKEN || '' }}
+      DRY_RUN: ${{ !startsWith(github.ref, 'refs/tags/') && '--dry-run' || '' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -247,17 +253,21 @@ jobs:
           toolchain: 1.92.0
 
       - name: Publish utf16-simd (if version is new)
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+        id: utf16
         run: |
           V=$(sed -n 's/^version = "\(.*\)"/\1/p' utf16-simd/Cargo.toml | head -n1)
           if curl -sf https://index.crates.io/ut/f1/utf16-simd | grep -q "\"vers\":\"$V\""; then
             echo "utf16-simd $V already on crates.io"
           else
-            cargo publish --manifest-path utf16-simd/Cargo.toml
+            cargo publish --manifest-path utf16-simd/Cargo.toml $DRY_RUN
+            echo "new=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # A dry run did not upload a new utf16-simd, so it packages evtx against the one here.
       - name: Publish evtx
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
-        run: cargo publish
+        run: |
+          if [ -n "$DRY_RUN" ] && [ "${{ steps.utf16.outputs.new }}" = true ]; then
+            cargo publish --dry-run --config "patch.crates-io.utf16-simd.path=\"$PWD/utf16-simd\""
+          else
+            cargo publish $DRY_RUN
+          fi
