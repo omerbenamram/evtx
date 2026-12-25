@@ -131,6 +131,11 @@ and this project adheres to
 
 ### Fixed
 
+- A chunk is read to its last record when an earlier record has the same record ID as that last
+  one. The parser took the earlier record for the last one and ended the chunk there, without an
+  error. `--recover-records` gave the other records, marked as recovered. The parser now also
+  checks that the chunk header puts its last record there. The Hayabusa project found this bug
+  and fixed it first, in its fork `hayabusa-evtx`.
 - `evtx_dump` and the library no longer panic when the system refuses to start a thread, as it
   does at a limit on the threads of a user or of a container. A dump goes on with the threads
   that it has. The scan of `--carve`, of `rebuild --from-raw` and of `CarvedEvtx` searches for

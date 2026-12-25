@@ -414,7 +414,8 @@ pub(crate) struct IterRawRecords<'a> {
     /// The span left to carve for stale records before walking on (`recover_records`).
     carve: std::ops::Range<u64>,
     /// The ID of the chunk's last record, after which the walk ends: the header's last ID,
-    /// unless its range says nothing ([`EvtxChunkHeader::record_id_range`]).
+    /// unless its range says nothing ([`EvtxChunkHeader::record_id_range`]). An earlier record
+    /// can have it too (see [`EvtxChunkHeader::has_no_record_after`]).
     stop_id: Option<u64>,
 }
 
@@ -451,7 +452,12 @@ impl<'a> Iterator for IterRawRecords<'a> {
             }
             match self.record_at(offset, false) {
                 Ok((raw, end)) => {
-                    if self.stop_id == Some(raw.event_record_id) {
+                    if self.stop_id == Some(raw.event_record_id)
+                        && self
+                            .chunk
+                            .header
+                            .has_no_record_after(offset, self.live_end())
+                    {
                         self.skip_to(end, None);
                     } else {
                         self.walk = Some(end);
@@ -637,6 +643,16 @@ impl EvtxChunkHeader {
     pub(crate) fn record_id_range(&self) -> Option<std::ops::RangeInclusive<u64>> {
         (self.first_event_record_id <= self.last_event_record_id)
             .then_some(self.first_event_record_id..=self.last_event_record_id)
+    }
+
+    /// Whether the header puts no record after the one at `offset`: its last record starts there
+    /// or before, or its offset for that record is not before `live_end`, the end of the live
+    /// area, and says nothing. A record with the last record ID ends the chunk's records only
+    /// then: an earlier record can have that ID too.
+    #[cold]
+    pub(crate) fn has_no_record_after(&self, offset: u64, live_end: u64) -> bool {
+        let last = u64::from(self.last_event_record_data_offset);
+        offset >= last || last >= live_end
     }
 
     /// The offsets of the first template definition of each of the template table's 32
@@ -839,7 +855,7 @@ pub(crate) fn chunk_header_crc(chunk: &[u8]) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::ensure_env_logger_initialized;
     use crate::evtx_parser::EVTX_CHUNK_SIZE;
@@ -1068,7 +1084,7 @@ mod tests {
     }
 
     /// Chunk 0 of security.evtx (records 1 to 91), and the offset of each record by ID.
-    fn security_chunk() -> (Vec<u8>, Vec<usize>) {
+    pub(crate) fn security_chunk() -> (Vec<u8>, Vec<usize>) {
         let file = include_bytes!("../samples/security.evtx");
         let data = file[EVTX_FILE_HEADER_SIZE..EVTX_FILE_HEADER_SIZE + EVTX_CHUNK_SIZE].to_vec();
         let mut offsets = vec![0, EVTX_CHUNK_HEADER_SIZE];
@@ -1079,12 +1095,17 @@ mod tests {
         (data, offsets)
     }
 
+    /// Gives the record at `at` in a chunk the record ID `id`.
+    pub(crate) fn set_record_id(data: &mut [u8], at: usize, id: u64) {
+        data[at + 8..at + 16].copy_from_slice(&id.to_le_bytes());
+    }
+
     #[test]
     fn a_verdict_stops_at_a_last_record_id_of_u64_max() {
         let (mut data, offsets) = security_chunk();
         data[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
         data[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
-        data[offsets[1] + 8..offsets[1] + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+        set_record_id(&mut data, offsets[1], u64::MAX);
         let header = EvtxChunkHeader::from_bytes(&data).unwrap();
         let verdict = verdict(&data, &header);
         assert!(!verdict.proven);
@@ -1135,7 +1156,7 @@ mod tests {
         // Record 31 now has an ID from another pass of the log over the chunk.
         let (mut data, at) = security_chunk();
         data[at[30]] = b'X';
-        data[at[31] + 8..at[31] + 16].copy_from_slice(&1000_u64.to_le_bytes());
+        set_record_id(&mut data, at[31], 1000);
         let before = || live(1..=29).chain([None]);
         assert_eq!(
             raw_records(data.clone(), false),
@@ -1170,12 +1191,29 @@ mod tests {
     }
 
     #[test]
+    fn walk_goes_on_past_an_earlier_record_with_the_last_records_id() {
+        let (mut data, at) = security_chunk();
+        set_record_id(&mut data, at[10], 91);
+        let expected: Vec<_> = live(1..=9)
+            .chain(live(91..=91))
+            .chain(live(11..=91))
+            .collect();
+        assert_eq!(raw_records(data.clone(), false), expected);
+        assert_eq!(raw_records(data.clone(), true), expected);
+
+        // An offset of the last record past the live area says nothing: the ID ends the walk.
+        data[44..48].copy_from_slice(&u32::MAX.to_le_bytes());
+        let ten: Vec<_> = live(1..=9).chain(live(91..=91)).collect();
+        assert_eq!(raw_records(data, false), ten);
+    }
+
+    #[test]
     fn walk_follows_record_sizes_whatever_the_ids() {
         // Only the resync checks IDs: record 40, which record 39 leads to, stays live with an
         // ID from another pass of the log over the chunk, as in libevtx.
         let (mut data, at) = security_chunk();
         data[at[30]] = b'X';
-        data[at[40] + 8..at[40] + 16].copy_from_slice(&1000_u64.to_le_bytes());
+        set_record_id(&mut data, at[40], 1000);
         let expected: Vec<_> = live(1..=29)
             .chain([None])
             .chain(live(31..=39))
