@@ -21,6 +21,8 @@
 //! Unlike it, a sub-block whose tokens are damaged keeps what it decoded to before the damage,
 //! and the sub-blocks after it are still decoded: each header says where the next one starts.
 
+use std::ops::Range;
+
 /// How much a sub-block decodes to.
 pub(crate) const SUB_BLOCK_SIZE: usize = 4096;
 /// How many bytes a sub-block takes at most, with its header.
@@ -231,6 +233,17 @@ impl Clusters {
         })
     }
 
+    /// Those of [`Clusters::all`] that have a boundary at `offset` in the source: one of each
+    /// size.
+    pub(crate) fn all_at(offset: u64) -> impl Iterator<Item = Clusters> {
+        Clusters::all().filter(move |clusters| clusters.has_boundary_at(offset))
+    }
+
+    /// Whether a cluster starts at `offset` in the source.
+    pub(crate) fn has_boundary_at(self, offset: u64) -> bool {
+        self.next_boundary(offset) == offset
+    }
+
     /// The size of a compression unit.
     pub(crate) fn unit_size(self) -> usize {
         self.size as usize * CLUSTERS_PER_UNIT
@@ -248,15 +261,28 @@ impl Clusters {
     }
 }
 
-/// How the compression units of a file follow each other on disk, each from the first cluster
-/// after the data of the one before it and the header of zero that ends it. When a unit's data
-/// fills its last cluster, ntfs-3g writes that header in a cluster of its own, and Windows may
-/// write none: `marker_on_boundary` says whether two zeros on the cluster boundary after such a
-/// unit are taken for its end marker or for the start of the next unit.
+/// How the compression units of a file follow each other on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Units {
     pub(crate) clusters: Clusters,
-    pub(crate) marker_on_boundary: bool,
+    pub(crate) spacing: Spacing,
+}
+
+/// Where the next compression unit of a file starts, after one that was compressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Spacing {
+    /// At the first cluster after the data of the unit and the header of zero that ends it, as
+    /// ntfs-3g writes a file, and the Windows Event Log service its logs. When a unit's data
+    /// fills its last cluster, ntfs-3g writes that header in a cluster of its own, and Windows
+    /// may write none: `marker_on_boundary` says whether two zeros on the cluster boundary
+    /// after such a unit are taken for its end marker or for the start of the next unit.
+    Packed { marker_on_boundary: bool },
+    /// 16 clusters after the start of the unit: each unit has the place that it would take
+    /// uncompressed, and the clusters that it does not need are free, or hold other data.
+    /// Windows lays out a file so when it is copied into a compressed folder, and often the
+    /// space that a file gets when it grows. The first unit starts `before` bytes before the
+    /// data decoded.
+    Spread { before: u32 },
 }
 
 impl Units {
@@ -268,42 +294,60 @@ impl Units {
             size: 4096,
             phase: 0,
         },
-        marker_on_boundary: true,
+        spacing: Spacing::Packed {
+            marker_on_boundary: true,
+        },
     };
 
-    /// The ways that units can follow each other when one of them starts at `unit` in the
-    /// source: each cluster size with the clusters at a boundary there, and each way of
-    /// reading an end marker on a boundary.
-    pub(crate) fn all_at(unit: u64) -> impl Iterator<Item = Units> {
-        Clusters::all()
-            .filter(move |clusters| clusters.next_boundary(unit) == unit)
-            .flat_map(|clusters| {
-                [true, false].map(|marker_on_boundary| Units {
-                    clusters,
-                    marker_on_boundary,
-                })
-            })
+    /// The ways that units, each right after the one before, can follow each other when one of
+    /// them starts at `unit` in the source: each cluster size with the clusters at a boundary
+    /// there, and each way of reading an end marker on a boundary.
+    pub(crate) fn packed_at(unit: u64) -> impl Iterator<Item = Units> {
+        Clusters::all_at(unit).flat_map(Units::packed)
+    }
+
+    /// Whether the units are 16 clusters apart.
+    pub(crate) fn is_spread(self) -> bool {
+        matches!(self.spacing, Spacing::Spread { .. })
+    }
+
+    /// Both ways of reading an end marker on a boundary, for units right after each other: the
+    /// one that takes it for the marker first.
+    pub(crate) fn packed(clusters: Clusters) -> [Units; 2] {
+        [true, false].map(|marker_on_boundary| Units {
+            clusters,
+            spacing: Spacing::Packed { marker_on_boundary },
+        })
     }
 
     /// Where the next compression unit starts in data that starts at `start` in the source,
-    /// after a unit whose data ends at `at`: at the next cluster boundary, past the header of
-    /// zero that ends the unit when it was compressed and has one. `header` gives the 2 bytes
-    /// of the data at a place, as a little-endian number. Also gives whether those zeros were
-    /// on a cluster boundary, where they could be the start of the next unit instead.
+    /// after the unit at `unit` (the first one, at 0, can start before the data), whose data
+    /// ends at `at`. When the units are packed, that is at the next cluster boundary, past the
+    /// header of zero that ends the unit when it was compressed and has one. `header` gives the
+    /// 2 bytes of the data at a place, as a little-endian number. Also gives whether those zeros
+    /// were on a cluster boundary, where they could be the start of the next unit instead.
     pub(crate) fn next_unit(
         self,
         start: u64,
+        unit: usize,
         at: usize,
         compressed: bool,
         header: impl Fn(usize) -> Option<u16>,
     ) -> (usize, bool) {
+        let marker_on_boundary = match self.spacing {
+            Spacing::Packed { marker_on_boundary } => marker_on_boundary,
+            Spacing::Spread { before } => {
+                let before = if unit == 0 { before as usize } else { 0 };
+                return (unit + self.clusters.unit_size() - before, false);
+            }
+        };
         let mut at = at;
         let mut ambiguous = false;
         if compressed && header(at) == Some(0) {
             let offset = start + at as u64;
-            let on_boundary = self.clusters.next_boundary(offset) == offset;
+            let on_boundary = self.clusters.has_boundary_at(offset);
             ambiguous = on_boundary;
-            if !on_boundary || self.marker_on_boundary {
+            if !on_boundary || marker_on_boundary {
                 at += 2;
             }
         }
@@ -423,26 +467,45 @@ pub(crate) struct Decoded {
     pub(crate) ambiguous: bool,
     /// How many bytes it decoded or copied: the work it did.
     pub(crate) work: usize,
-    /// Where each compression unit that it started to decode starts, in the input and in the
-    /// output, in order: the first one at 0 in both. Past [`MAX_UNITS`] they are not kept.
-    pub(crate) unit_starts: [(usize, usize); MAX_UNITS],
-    /// How many of `unit_starts` are set.
-    pub(crate) units: usize,
+    /// The compression units that it started to decode, in order. Past [`MAX_UNITS`] they are
+    /// not kept.
+    units: [DecodedUnit; MAX_UNITS],
+    /// How many of `units` are set.
+    unit_count: usize,
+}
+
+/// Where [`decode_units`] found a compression unit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DecodedUnit {
+    /// Where it starts in the input: the first one at 0.
+    pub(crate) start: usize,
+    /// Where the data of the unit before it ends in the input.
+    pub(crate) after: usize,
+    /// Where it starts in the output.
+    pub(crate) out: usize,
 }
 
 /// How many compression units a chunk is in, at most: 9 with 512-byte clusters.
 pub(crate) const MAX_UNITS: usize = 10;
 
 impl Decoded {
-    /// Where each compression unit that was decoded starts, in the input and in the output.
-    pub(crate) fn unit_starts(&self) -> &[(usize, usize)] {
-        &self.unit_starts[..self.units]
+    /// Each compression unit that was decoded.
+    pub(crate) fn units(&self) -> &[DecodedUnit] {
+        &self.units[..self.unit_count]
     }
 
-    fn unit_at(&mut self, input: usize, output: usize) {
-        if let Some(start) = self.unit_starts.get_mut(self.units) {
-            *start = (input, output);
-            self.units += 1;
+    /// The bytes of the input between the units, which hold none of their data.
+    pub(crate) fn gaps(&self) -> impl Iterator<Item = Range<usize>> {
+        self.units()
+            .iter()
+            .skip(1)
+            .map(|unit| unit.after..unit.start)
+    }
+
+    fn add_unit(&mut self, unit: DecodedUnit) {
+        if let Some(slot) = self.units.get_mut(self.unit_count) {
+            *slot = unit;
+            self.unit_count += 1;
         }
     }
 }
@@ -515,8 +578,7 @@ fn looked_at(input: &[u8], at: usize, error: Error) -> usize {
 /// Decodes the data of a file that NTFS compressed, from the start of the sub-block at
 /// `input[0]` (at offset `start` in the source), into `out`, until `out` is full or the input
 /// ends. That sub-block is the one at `out_in_unit` bytes into its compression unit, a multiple
-/// of 4 KiB. The units are taken to follow each other as `units` says, as NTFS writes a file
-/// that is not fragmented.
+/// of 4 KiB. The units are taken to follow each other as `units` says.
 ///
 /// A unit after the first whose sub-block headers do not hold up, or that takes more than 15
 /// clusters, is taken to be stored as it is. Decoding stops where the input ends, and where the
@@ -543,10 +605,10 @@ pub(crate) fn decode_units(
         read_len: 0,
         ambiguous: false,
         work: 0,
-        unit_starts: [(0, 0); MAX_UNITS],
-        units: 0,
+        units: [DecodedUnit::default(); MAX_UNITS],
+        unit_count: 0,
     };
-    decoded.unit_at(0, 0);
+    decoded.add_unit(DecodedUnit::default());
     // The first unit: it started before the input, so it takes as much of it as it needs.
     let wanted = (unit_size - out_in_unit).min(out.len());
     let count = wanted.div_ceil(SUB_BLOCK_SIZE);
@@ -567,18 +629,24 @@ pub(crate) fn decode_units(
     decoded.len = wanted;
     // Whether the unit before was compressed: then it can have an end marker.
     let mut compressed = true;
+    let mut unit_start = 0;
     while decoded.len < out.len() {
         if compressed {
             decoded.read_len = decoded.read_len.max((at + 2).min(input.len()));
         }
-        let (next, ambiguous) = units.next_unit(start, at, compressed, |at| header_at(input, at));
+        let (next, ambiguous) =
+            units.next_unit(start, unit_start, at, compressed, |at| header_at(input, at));
         decoded.ambiguous |= ambiguous;
-        at = next;
+        let after = std::mem::replace(&mut at, next);
         if at >= input.len() {
             break;
         }
-        let unit_start = at;
-        decoded.unit_at(at, decoded.len);
+        unit_start = at;
+        decoded.add_unit(DecodedUnit {
+            start: at,
+            after,
+            out: decoded.len,
+        });
         let wanted = unit_size.min(out.len() - decoded.len);
         let unit_out = &mut out[decoded.len..decoded.len + wanted];
         let mut looked = 0;
@@ -716,7 +784,9 @@ mod tests {
     fn decode_units_once(input: &[u8], clusters: Clusters, out: &mut [u8]) -> Decoded {
         let units = Units {
             clusters,
-            marker_on_boundary: true,
+            spacing: Spacing::Packed {
+                marker_on_boundary: true,
+            },
         };
         decode_units(input, 0, units, 0, &mut Prefix::default(), out)
     }
