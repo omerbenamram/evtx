@@ -10,7 +10,7 @@ and this project adheres to
 
 ## [0.18.0 - 2026-12-25]
 
-`evtx_dump` is faster. On Linux x86-64, against the released binary of 0.17.0, a dump of `security_big_sample.evtx` or `Application.evtx` takes 32 to 40% less time on four threads and 14 to 22% less on one. The output of the 37 sample logs is the same, as XML and as JSONL. The released binaries for Windows, Linux ARM64 and Linux with musl are now built with profile-guided optimization too, as those for Linux x86-64 and macOS were.
+`evtx_dump` is faster. On Linux x86-64, against the released binary of 0.17.0, a dump of `security_big_sample.evtx` or `Application.evtx` takes 32 to 41% less time on four threads and 14 to 22% less on one. The output of the 37 sample logs is the same, as XML and as JSONL. The released binaries for Windows, Linux ARM64 and Linux with musl are now built with profile-guided optimization too, as those for Linux x86-64 and macOS were.
 
 The parser now reads records that it used to lose: those after a record with a damaged size, those after a record with the same record ID as the last record of its chunk, and a record whose header holds a time past the year 9999. The first two kinds were lost without an error. The time is one field, which anyone who can change the log can set.
 
