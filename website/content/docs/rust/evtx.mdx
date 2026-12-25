@@ -115,7 +115,7 @@ found 27 chunks
 
 `CarvedEvtx` scans raw bytes, drops duplicate chunks and presents a virtual EVTX file to the parser. It also decodes NTFS-compressed logs and joins fragments when the chunk checksum proves the join.
 
-Use `carved.chunk_origins()` to distinguish chunks found in the source from chunks built from isolated records. `ChunkOrigin::Carved` gives the source `offset` and one byte range per piece in `extents`. Its `compression` field is `None` for uncompressed data. For NTFS compression it gives the compressed length and the cluster size when known. `ChunkOrigin::LoneRecords` has no physical chunk offset.
+Use `carved.chunk_origins()` to distinguish chunks found in the source from chunks built from isolated records. `ChunkOrigin::Carved` gives the source `offset` and one byte range per piece in `extents`. Its `compression` field is `None` for uncompressed data. For NTFS compression it gives the compressed length and the cluster size when known. From version 0.18, a range of a compressed chunk can include clusters that Windows left free between the compressed pieces. `search_stopped`, also from 0.18, says that the search for the rest of a cut chunk [stopped at its limit](/docs/guides/deleted-events#chunks-in-pieces). `ChunkOrigin::LoneRecords` has no physical chunk offset.
 
 The default scan includes isolated records and template manifests. `carved.lone_records()` gives their locations and template sources. `carved.template_manifests()` lists the manifests. `CarveOptions::new().scan(Scan::ChunksOnly)` restricts the search to chunks. `Scan::LoneRecords` also searches for isolated records but skips manifests.
 
@@ -131,7 +131,7 @@ use evtx::{EvtxParser, ParserSettings};
 use std::sync::Arc;
 
 fn main() -> anyhow::Result<()> {
-    // Reading the DLLs is the slow part. Build the catalog once and share it.
+    // Build the catalog once and share it, so that the DLLs are read once.
     let catalog = Arc::new(MessageCatalog::from_directory("image/Windows/System32", None)?);
     let settings = ParserSettings::new().messages(Some(catalog));
 
@@ -151,6 +151,6 @@ fn main() -> anyhow::Result<()> {
 Windows is starting up.
 ```
 
-With messages on, parsing takes three to five times as long, so turn it on where people read the text. See [Event messages](/docs/guides/event-messages).
+Messages cost time, so turn them on where people read the text: [Event messages](/docs/guides/event-messages#from-the-machines-own-dlls---messages) has the numbers.
 
 The API reference is on [docs.rs/evtx](https://docs.rs/evtx).

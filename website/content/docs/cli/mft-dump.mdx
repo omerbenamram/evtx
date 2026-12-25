@@ -62,7 +62,9 @@ LastWriterPackageFamilyName=Microsoft.ScreenSketch_8wekyb3d8bbwe
 ZoneId=3
 ```
 
-So `Airport Crystals.jpg` was not downloaded by a browser. It was saved by Snip & Sketch: a screenshot of something on an internet page. `-e` also gets back any other file small enough to be resident, up to about 700 bytes, such as scripts, `desktop.ini` files and `.url` shortcuts. This `$MFT` gives 24,492 of them. The files are named `<path>__<random>_<number>_<stream>.dontrun`, so that nothing can be run by a double click.
+So `Airport Crystals.jpg` was not downloaded by a browser. It was saved by Snip & Sketch: a screenshot of something on an internet page. `-e` also gets back any other file small enough to be resident, up to about 700 bytes, such as scripts, `desktop.ini` files and `.url` shortcuts. This `$MFT` gives 24,492 of them.
+
+The files are named `<path>__<entry>-<sequence>_<number>_<stream>.dontrun`: the name says which MFT record a stream came from, and nothing can be run by a double click. Before version 0.12 the names had random digits in place of the record. Use a new folder for each run: `-e` does not write over a file that is already there, and the run then exits with 1.
 
 **What was deleted?** In JSON the deleted records are the ones whose flags lack `ALLOCATED`:
 
@@ -77,9 +79,23 @@ Windows\System32\LogFiles\WMI\RtBackup\EtwRTDefenderAuditLogger.etl
 [Orphaned]\Z.ZZZZ.ZZ.ZZZZ.Z
 ```
 
-Of the 3,985 deleted records in this `$MFT`, 3,956 look like the last three. This is what CCleaner leaves. Its secure delete renames a file to a run of `Z`s and dots before it deletes it, and its free-space wipe fills unused records with files named the same way. The record survives, but the name does not. `[Orphaned]` means the parent folder's record was reused, so the path above the file can't be known. The original names are gone from the `$MFT`. They are still in the change journal: see [NTFS files](/docs/cli/ntfs-files).
+Of the 3,985 deleted records in this `$MFT`, 3,956 look like the last three. This is what CCleaner leaves. Its secure delete renames a file to a run of `Z`s and dots before it deletes it, and its free-space wipe fills unused records with files named the same way. The record survives, but the name does not. `[Orphaned]` means the parent folder's record was reused, so the path above the file can't be known. The change journal still has the original names: see [NTFS files](/docs/cli/ntfs-files). The next question gets some of them from the `$MFT` itself.
 
 In CSV, the same filter is the `IsDeleted` column. Filter CSV in a tool that understands it (Timeline Explorer, `qsv`, Python's `csv`), because a file name may hold a comma.
+
+**Which names did the records hold before?** The space after a record's last attribute keeps what the record held earlier, such as the index entries of a small folder. `--slack-names` (version 0.12 and later) prints the file names found there, and no records:
+
+```bash
+mft_dump -o csv --slack-names '$MFT' | grep 'Documents.Misc' | cut -d, -f9,13,16,17,20
+```
+
+```text
+99814,MEMOTH~1.ODT,2019-01-28T21:10:14.7689068Z,2019-01-29T01:06:02.1151360Z,17352
+117602,routes-1.png,2019-01-29T01:07:20.3758230Z,2019-01-29T01:07:21.1037288Z,234526
+92794,~LOCKM~1.ODT,2019-01-29T01:03:09.9646451Z,2019-01-29T01:06:01.8792326Z,136
+```
+
+The columns are the record number, the name, the creation and modification times and the size. `MEMOTH~1.ODT` is the short name of `Memo Things.odt`, which CCleaner wiped. Its record, 99814, now belongs to a Chrome cache file, but the folder's record still has the entry. `routes-1.png` was never deleted: its entry is an old copy of one that is still in use, [as in an `$I30`](/docs/cli/ntfs-files#i30). Most of the 12,893 names in this `$MFT` are old copies like it, so check whether a name is still in use before you call it deleted.
 
 **Was a timestamp changed by hand?** Compare `StandardInfoCreated` with `FileNameCreated`. A tool that sets timestamps changes the first and usually can't change the second. A `StandardInfoCreated` that is earlier than `FileNameCreated` is not proof, though. Installers and archive tools set the original creation time on the files they unpack, and so does a move from another volume. On this laptop, `openoffice1.cab` on the desktop has a `StandardInfoCreated` of 2018-10-24 and a `FileNameCreated` of 2019-01-28, which is just the day OpenOffice was installed. Check what the change journal says happened at the `$FILE_NAME` time before you call it timestomping.
 
