@@ -3,19 +3,44 @@ on:
   push:
     branches: [claude/project-thread-8b0uek-winprobe]
 permissions:
-  contents: read
+  contents: write
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v6
+      - shell: bash
+        run: cargo build --release
       - shell: powershell
         run: |
-          ./scripts/windows/make-compressed-volume.ps1 -ClusterSize 512 -OutDir vols
-          ./scripts/windows/make-compressed-volume.ps1 -ClusterSize 4096 -OutDir vols
-          Get-ChildItem vols
+          foreach ($r in 1..4) {
+            foreach ($c in 512, 1024, 2048) {
+              ./scripts/windows/make-compressed-volume.ps1 -ClusterSize $c -OutDir "vols/r$r" | Out-File -Append gen.log
+            }
+          }
+      # The volumes that the carve does not read whole go to a branch.
       - shell: bash
         run: |
-          cargo build --release
-          for c in 512 4096; do ./target/release/evtx_dump --carve -o jsonl vols/v$c.vhd | wc -l; done
+          mkdir out
+          kept=0
+          for d in vols/r*; do
+            for c in 512 1024 2048; do
+              n=$(./target/release/evtx_dump --carve -o jsonl "$d/v$c.vhd" | wc -l)
+              echo "$d $c $n" | tee -a out/counts.txt
+              if [ "$n" != 12268 ] && [ "$kept" -lt 4 ]; then
+                r=$(basename "$d")
+                gzip -9 -c "$d/v$c.vhd" > "out/$r-v$c.vhd.gz"
+                gzip -9 -c "$d/Probe$c-export.evtx" > "out/$r-Probe$c-export.evtx.gz"
+                kept=$((kept + 1))
+              fi
+            done
+          done
+          cp gen.log out/
+          ls -la out
+          git config user.name probe && git config user.email probe@users.noreply.github.com
+          git checkout -q --orphan claude/project-thread-8b0uek-winprobe-out2
+          git rm -rq --cached .
+          git add -f out
+          git commit -q -m "Windows volumes that the carve does not read whole"
+          git push -q origin claude/project-thread-8b0uek-winprobe-out2
