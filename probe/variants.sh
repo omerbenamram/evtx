@@ -22,9 +22,8 @@ for k in 1 2; do
   prof sep$k -t 1 -o json --separate-json-attributes
   "$PROFDATA" merge -o $D/base$k.profdata $D/json$k $D/xml$k $D/t8$k
   "$PROFDATA" merge -o $D/thr$k.profdata $D/json$k $D/xml$k $D/t8$k $D/sep$k
-  "$PROFDATA" merge -o $D/det$k.profdata $D/json$k $D/xml$k $D/sep$k
 done
-for v in base1 base2 thr1 thr2 det1 det2; do
+for v in base1 base2 thr1 thr2; do
   b "-Cprofile-use=$D/$v.profdata"; cp $OUT bin/$v$EXT
 done
 ls -l bin

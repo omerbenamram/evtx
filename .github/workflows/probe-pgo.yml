@@ -14,10 +14,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { platform: windows, os: windows-2022, target: x86_64-pc-windows-msvc }
-          - { platform: arm64, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
-          - { platform: musl, os: ubuntu-22.04, target: x86_64-unknown-linux-musl }
-          - { platform: gnu, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { platform: macarm, os: macos-15, target: aarch64-apple-darwin }
+          - { platform: macintel, os: macos-15-intel, target: x86_64-apple-darwin }
     runs-on: ${{ matrix.os }}
     env:
       TARGET: ${{ matrix.target }}
@@ -46,13 +44,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [windows, arm64, musl, gnu]
+        platform: [macarm, macintel]
         machine: [1, 2]
         include:
-          - { platform: windows, os: windows-2022 }
-          - { platform: arm64, os: ubuntu-22.04-arm }
-          - { platform: musl, os: ubuntu-22.04 }
-          - { platform: gnu, os: ubuntu-22.04 }
+          - { platform: macarm, os: macos-15 }
+          - { platform: macintel, os: macos-15-intel }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
@@ -63,11 +59,11 @@ jobs:
       - name: Compare
         run: |
           chmod +x bin/*
-          lscpu 2>/dev/null | head -20 || echo "$NUMBER_OF_PROCESSORS processors, $PROCESSOR_IDENTIFIER"
+          sysctl -n machdep.cpu.brand_string hw.ncpu 2>/dev/null || lscpu 2>/dev/null | head -20 || echo "$NUMBER_OF_PROCESSORS processors, $PROCESSOR_IDENTIFIER"
           PY=python3; command -v python3 >/dev/null || PY=python
           EXT=""; if [ "$RUNNER_OS" = "Windows" ]; then EXT=".exe"; fi
           BINS=""
-          for b in plain base1 base2 thr1 thr2 det1 det2; do BINS="$BINS${BINS:+,}bin/$b$EXT"; done
+          for b in plain base1 base2 thr1 thr2; do BINS="$BINS${BINS:+,}bin/$b$EXT"; done
           $PY probe/cmp.py "$BINS" 0
           $PY probe/cmp.py "$BINS" 25
           $PY probe/cmp.py "$BINS" 25
