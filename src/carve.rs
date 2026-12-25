@@ -291,8 +291,9 @@ pub struct NtfsCompression {
     /// chunk does not show it. Then only the part that decodes the same with every possible
     /// cluster size is read (its first 4, 12 or 28 KiB), and the rest of the chunk reads as
     /// zeros. That happens when the chunk's records end early in its first compression unit,
-    /// when none of its records past its first 4 KiB is whole with any cluster size, or when the
-    /// carve's decoding budget ran out before this chunk.
+    /// when none of its records past its first 4 KiB is whole with any cluster size, when its
+    /// events CRC32 does not match and nothing shows that the records after its first unit are
+    /// its own, or when the carve's decoding budget ran out before this chunk.
     pub cluster_size: Option<u32>,
 }
 
