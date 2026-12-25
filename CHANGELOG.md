@@ -183,6 +183,15 @@ and this project adheres to
   for a damaged last chunk, and `--recover-records` recovered nothing from that chunk. Windows
   writes 4096 there, so a log with an intact header is read as before. For any other size the
   parser now logs a warning, which `evtx_dump -v` shows.
+- `evtx_dump -f` no longer empties a file that it reads when the path leads through a folder that
+  the run creates. `-f new/../log.evtx log.evtx` names no file until `new` exists, so the check
+  of the output had nothing to refuse, and the run then created `new` and emptied the log, with
+  or without `--overwrite`. Where no file was at the `-f` path when the options were checked, the
+  run now only creates a new file, and fails if something is there by then. A symbolic link to a
+  file that does not exist is refused for the same reason, where the run created that file.
+- `evtx_dump -f` can write to a named pipe on Unix. It waited forever, because the check of the
+  output against the files that the run reads opened the pipe. The check now compares device and
+  inode numbers and opens nothing.
 
 ## [0.17.0 - 2026-12-12]
 

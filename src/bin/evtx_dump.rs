@@ -37,6 +37,9 @@ struct EvtxDump {
     output: Box<dyn Write + Send>,
     /// The `-f` file, until it has been created.
     output_file: Option<PathBuf>,
+    /// Whether the `-f` file was there when the options were checked. It is then none of the
+    /// files the run reads, and the user has agreed to lose its content.
+    overwrite_output: bool,
     verbosity_level: Option<Level>,
     stop_after_error: bool,
     /// When set, only the records whose event record IDs are in these ranges are output.
@@ -108,23 +111,26 @@ impl EvtxDump {
         let output_file = matches
             .get_one::<String>("output-target")
             .map(PathBuf::from);
-        if let Some(output_file) = &output_file {
-            let read = (!is_stdin_input(&input)).then_some(input.as_path());
-            Self::check_output_file(
-                output_file,
-                !matches.get_flag("overwrite"),
-                read.into_iter()
-                    .chain(wevt_cache_path)
-                    .chain(mta_path)
-                    .chain(
-                        messages_paths
-                            .clone()
-                            .into_iter()
-                            .flatten()
-                            .map(PathBuf::as_path),
-                    ),
-            )?;
-        }
+        let overwrite_output = match &output_file {
+            Some(output_file) => {
+                let read = (!is_stdin_input(&input)).then_some(input.as_path());
+                Self::check_output_file(
+                    output_file,
+                    !matches.get_flag("overwrite"),
+                    read.into_iter()
+                        .chain(wevt_cache_path)
+                        .chain(mta_path)
+                        .chain(
+                            messages_paths
+                                .clone()
+                                .into_iter()
+                                .flatten()
+                                .map(PathBuf::as_path),
+                        ),
+                )?
+            }
+            None => false,
+        };
 
         let wevt_cache = load_wevt_cache(wevt_cache_path)?;
 
@@ -176,6 +182,7 @@ impl EvtxDump {
             render,
             output: Box::new(BufWriter::new(io::stdout())),
             output_file,
+            overwrite_output,
             verbosity_level,
             stop_after_error,
             ranges: event_ranges,
@@ -264,7 +271,7 @@ impl EvtxDump {
             enlarge_pipe(io::stdout());
             return Ok(());
         };
-        let file = Self::create_output_file(&path).with_context(|| {
+        let file = self.create_output_file(&path).with_context(|| {
             format!(
                 "An error occurred while creating output file at `{}`",
                 path.display()
@@ -297,12 +304,13 @@ impl EvtxDump {
 
     /// Refuse an output file that this run can't or mustn't write, without touching it.
     /// `inputs` are the files the run reads. If `prompt` is passed, will display a
-    /// confirmation prompt before overwriting a file.
+    /// confirmation prompt before overwriting a file. Returns whether a file is there to
+    /// overwrite.
     fn check_output_file<'a>(
         p: &Path,
         prompt: bool,
         inputs: impl Iterator<Item = &'a Path>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if p.is_dir() {
             bail!(
                 "There is a directory at {}, refusing to overwrite",
@@ -313,7 +321,16 @@ impl EvtxDump {
             bail!("Output file cannot be root.");
         }
         if !p.exists() {
-            return Ok(());
+            // `exists` follows a symbolic link. One that leads to no file is refused when the
+            // output is created, which can be after long work. So say it now.
+            if p.symlink_metadata().is_ok() {
+                bail!(
+                    "The output file {} is a symbolic link to a file that can't be found: \
+                     refusing to write through it",
+                    p.display()
+                );
+            }
+            return Ok(false);
         }
         // Creating the output empties it, under any of its names (a link, another spelling).
         for input in inputs {
@@ -331,17 +348,28 @@ impl EvtxDump {
                 p.display()
             ))?;
         }
-        Ok(())
+        Ok(true)
     }
 
-    /// Create (or empty) an output file that `check_output_file` has accepted.
-    fn create_output_file(p: &Path) -> Result<File> {
+    /// Create the output file, or empty the one that `check_output_file` has accepted.
+    fn create_output_file(&self, p: &Path) -> Result<File> {
         if let Some(parent) = p.parent()
             && !parent.exists()
         {
             fs::create_dir_all(parent)?;
         }
-        Ok(File::create(p)?)
+        if self.overwrite_output {
+            return Ok(File::create(p)?);
+        }
+        // The check found no file here, so it compared none with the files the run reads. One
+        // can be here now: `new/../input` is the input once this run has created `new`.
+        File::create_new(p).map_err(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists => anyhow::anyhow!(
+                "no file was there when the options were checked, and one is there now: \
+                 refusing to overwrite it"
+            ),
+            _ => e.into(),
+        })
     }
 
     /// Write one rendered chunk: a single `write_all` on the common path, or a
@@ -809,9 +837,21 @@ fn confirm(prompt: String) -> Result<()> {
     }
 }
 
-/// Whether `a` and `b` are one file, under any of its names (a link, another spelling).
+/// Whether `a` and `b` are one file, under any of its names (a link, another spelling). A file
+/// that can't be examined can't be read either: the run then stops at that file, before it
+/// creates the output.
 fn is_same_file(a: &Path, b: &Path) -> bool {
-    same_file::is_same_file(a, b).unwrap_or(false)
+    // Unix gives a file's identity without opening it. Opening would wait on a named pipe.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let identity = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+        identity(a).is_some_and(|id| identity(b) == Some(id))
+    }
+    #[cfg(not(unix))]
+    {
+        same_file::is_same_file(a, b).unwrap_or(false)
+    }
 }
 
 /// The exit status of a run that wrote everything it could read, but could not read it all.
