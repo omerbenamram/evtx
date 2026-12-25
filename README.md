@@ -203,7 +203,7 @@ Throughput now saturates at around 8 threads on this 30MB sample: single-threade
 
 ### PGO build
 
-The numbers above come from a profile-guided build (`./build_pgo.sh`): it trains an instrumented binary on the sample corpus, then rebuilds with that profile. CI runs this for the Linux (x86_64) and macOS release binaries, so the table reflects the artifact most people download (output is byte-identical to a normal build). On Linux x86-64, a single-threaded dump of `security_big_sample.evtx` runs 10% fewer instructions as XML and 5% fewer as JSONL than with a plain `cargo build --release`. The table above was measured with binaries from 0.17.0 or earlier, which used jemalloc and whose profile did not match the `evtx` crate, so it does not show this gain.
+The numbers above come from a profile-guided build (`./build_pgo.sh`): it trains an instrumented binary on the sample corpus, then rebuilds with that profile. Every release binary is built this way (output is byte-identical to a normal build). On Linux x86-64, a single-threaded dump of `security_big_sample.evtx` runs 10% fewer instructions as XML and 5% fewer as JSONL than with a plain `cargo build --release`. The table above was measured with binaries from 0.17.0 or earlier, which used jemalloc and whose profile did not match the `evtx` crate, so it does not show this gain.
 
 ## Fuzzing
 
