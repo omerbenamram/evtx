@@ -81,6 +81,8 @@ Clearing a log resets its chunks but leaves the old records in them. `--recover-
 - `evtx_dump --carve -o jsonl unallocated.bin`
 - `evtx_dump --carve --recover-records -v -o jsonl disk.raw` also reads the slack of each chunk, and lists where each chunk was found.
 
+A log on a volume is often in pieces, and a chunk can start in one and go on in another. `--carve` looks for the rest of such a chunk and puts it together. The search has a limit for each chunk. When it stops there, the rest of the chunk can still be in the source: `evtx_dump` says so on stderr and exits with status 3, and `-v` names the chunk.
+
 A record can survive the loss of its chunk header. `--carve` looks for these lone records too and recovers the ones it can match to the templates and strings they need. In the library, `evtx::carve::CarvedEvtx` turns a source into a virtual EVTX file for `EvtxParser::from_read_seek`.
 
 ### Rebuild event logs
@@ -100,7 +102,7 @@ Repeat either flag as needed. Use `-` once with either flag for stdin. The `-o` 
 
 The command writes one log per computer and channel. Different events that reuse record IDs start new generations (`_gen2`, `_gen3`). It drops verified duplicates. Events with no reliable channel or computer go to `unknown-log.evtx`. Use `-v` for byte offsets and the extents of reassembled chunks. Add `--recover-records` to search cleared chunks and slack.
 
-`logs/rebuild-report.json` lists the files, gaps in record IDs and the counts for each input. `--json` also prints this run's report to stdout, including on failure. Diagnostics go to stderr. Exit 0 means the run completed, 3 means some input or data was lost, 1 means the run stopped and 2 means invalid arguments.
+`logs/rebuild-report.json` lists the files, gaps in record IDs and the counts for each input. `--json` also prints this run's report to stdout, including on failure. Diagnostics go to stderr. Exit 0 means the run completed, 3 means some input or data was lost or the search for the rest of a cut chunk stopped at its limit, 1 means the run stopped and 2 means invalid arguments.
 
 Work from a stable copy. If the CRC32 of a whole chunk changes between reads, records that need the second read count as lost, even when only slack changed.
 

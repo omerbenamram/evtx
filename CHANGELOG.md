@@ -23,6 +23,21 @@ and this project adheres to
   `Timestamp` can hold, which is 9999-12-30T22:00 UTC. The parser returned an error for such a
   record. `DeserializationError::InvalidRecordTimestamp`, that error, is gone, and so is
   `DeserializationError::InvalidDateTimeError`, which nothing returns any more.
+- `evtx_dump --carve` and `evtx_dump rebuild` exit with status 3 when the search for the rest of
+  a cut chunk stopped at its limit, and say so on stderr without `-v`:
+  `The search for the rest of 1 cut chunk stopped at its limit: records of that chunk may be
+  missing from the output.` A log on a volume is often in pieces, and the carve looks for the
+  rest of a chunk that is cut short. It tries 64 ways of putting each chunk together, within a
+  budget of bytes for the whole source. When it stopped there, the run exited with 0 unless
+  something else was wrong, and only a warning with `-v` said so: a script could not tell that
+  the source may hold more of the chunk. One of 36 test volumes that Windows wrote came back
+  without 142 of its 12,268 records this way. A script that takes status 3 as a failure now
+  gets it for such a source. `-v` names each of these chunks, and `rebuild-report.json` has
+  their number for each raw source as `searches_stopped`, with `incomplete` true when it is
+  not 0. In the library, `CarvedChunk::search_stopped` and `CarvedEvtx::searches_stopped()`
+  are new, `InputKind::Carve` has the new field `searches_stopped`,
+  `RebuildReport::searches_stopped()` is new, and `InputReport::is_incomplete()` is true for a
+  carve that stopped such a search.
 
 ### Changed
 
@@ -198,6 +213,19 @@ and this project adheres to
   compressed piece of the chunk and the chunk's next record does not start after it, its end
   no longer settles where the pieces after that one are: the carve then looks with every
   cluster size.
+- `--carve` no longer reads the bytes after a cut compressed chunk as the chunk's own because
+  a record of another log lies there. NTFS stores a chunk in several compressed pieces, and
+  the carve reads the second piece from where each cluster size would put it. When the chunk's
+  events CRC32 does not match, it took any record there with an ID in the range of the chunk's
+  header as proof of that cluster size, and the first records of many logs have the same IDs.
+  It then printed the other log's bytes as records of this chunk, some with wrong values, and
+  reported records as lost that the chunk never had. The records after the first piece now
+  count only when the chunk shows that they are its own: one of its records lies across the
+  end of the first piece, or the record with the next ID starts right there, or the chunk's
+  last record is where its header says. Otherwise the chunk keeps the records of its first
+  piece, and the bytes after that piece are searched for lone records. On 288 test volumes
+  that hold one compressed log in two fragments, the carve now prints 9 records that are not
+  in the log, where 0.17.0 printed 29.
 - `evtx_dump` and the library no longer panic when the system refuses to start a thread, as it
   does at a limit on the threads of a user or of a container. A dump goes on with the threads
   that it has. The scan of `--carve`, of `rebuild --from-raw` and of `CarvedEvtx` searches for

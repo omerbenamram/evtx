@@ -577,6 +577,37 @@ fn carve_reports_a_single_fragmented_chunk_and_a_single_lone_record() {
 }
 
 #[test]
+fn carve_says_when_the_search_for_the_rest_of_a_cut_chunk_stopped_at_its_limit() {
+    use crate::test_carve_fragments::cut_chunk_among_cut_copies_of_its_rest;
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("image.raw");
+    let carve = |verbose: bool| {
+        let verbose = verbose.then_some("-v".as_ref());
+        let args = ["--carve".as_ref(), path.as_os_str()];
+        dump_jsonl(&args.into_iter().chain(verbose).collect::<Vec<_>>())
+    };
+    let stopped = "The search for the rest of 1 cut chunk stopped at its limit: records of that \
+                   chunk may be missing from the output. Use -v for the offsets.\n";
+    let chunk_stopped = "; cut short, and the search for its rest stopped at its limit\n";
+    let error_stopped = " bytes of the input, and the search for the rest of 1 cut chunk stopped \
+                         at its limit. See the errors above";
+
+    // The rest of the chunk can be in the image: the run says so without -v, and in the error
+    // that comes with exit status 3. -v names the chunk.
+    std::fs::write(&path, cut_chunk_among_cut_copies_of_its_rest(48)).unwrap();
+    let (status, _, stderr) = carve(false);
+    assert_eq!(status, Some(3), "{stderr}");
+    assert!(stderr.contains("Carved 1 chunk from "), "{stderr}");
+    assert!(stderr.contains(stopped), "{stderr}");
+    assert!(stderr.contains(error_stopped), "{stderr}");
+    assert!(!stderr.contains(chunk_stopped), "{stderr}");
+    let (_, _, stderr) = carve(true);
+    assert!(stderr.contains(stopped), "{stderr}");
+    assert!(stderr.contains(chunk_stopped), "{stderr}");
+}
+
+#[test]
 fn it_carves_records_whose_chunk_header_is_gone() {
     let evtx = std::fs::read(regular_sample()).unwrap();
     // The log's chunk 3, whose header sector is overwritten, in noise.
@@ -1158,6 +1189,8 @@ fn it_carves_and_names_the_chunks_of_a_log_that_ntfs_compressed() {
         dump_jsonl(&["--carve".as_ref(), "-v".as_ref(), image.as_os_str()]);
     assert_eq!(status, Some(0), "{stderr}");
     assert!(stderr.contains("Carved 2 chunks from "), "{stderr}");
+    // No search for the rest of a chunk stopped at a limit: nothing says so.
+    assert!(!stderr.contains("stopped at its limit"), "{stderr}");
     assert!(
         stderr.contains("chunk 0: offset 364 (0x16c), NTFS-compressed: "),
         "{stderr}"
@@ -1557,6 +1590,32 @@ fn a_rebuild_that_leaves_records_out_says_so_in_its_report_and_exit_status() {
         run.stderr.contains("Incomplete rebuild: 1 record lost"),
         "{}",
         run.stderr
+    );
+    assert_eq!(run.status, Some(3), "{}", run.stderr);
+}
+
+#[test]
+fn a_rebuild_says_when_the_search_for_the_rest_of_a_cut_chunk_stopped_at_its_limit() {
+    let d = tempdir().unwrap();
+    let image_path = d.path().join("image.raw");
+    let image = crate::test_carve_fragments::cut_chunk_among_cut_copies_of_its_rest(48);
+    std::fs::write(&image_path, image).unwrap();
+    let out = d.path().join("logs");
+    let run = run_rebuild(&out, &["--from-raw".as_ref(), image_path.as_os_str()]);
+    let report = run.report.unwrap();
+    assert_eq!(report["inputs"][0]["searches_stopped"], 1, "{report}");
+    assert_eq!(report["incomplete"], true, "{report}");
+    assert!(
+        run.stderr
+            .contains("The search for the rest of 1 cut chunk stopped at its limit: "),
+        "{}",
+        run.stderr
+    );
+    let error = run.stderr.lines().last().unwrap();
+    assert!(error.starts_with("Error: Incomplete rebuild: "), "{error}");
+    assert!(
+        error.ends_with("1 search for the rest of a cut chunk stopped at its limit"),
+        "{error}"
     );
     assert_eq!(run.status, Some(3), "{}", run.stderr);
 }
