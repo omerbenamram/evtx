@@ -43,7 +43,10 @@ build() {
 }
 
 echo "Building binary for instrumented run"
-build "-Cprofile-generate=$PGO_DATA"
+# -instrprof-atomic-counter-update-all makes each addition to a counter atomic. The run on 8
+# threads below adds to the same counters from every thread. Without the flag some additions are
+# lost by chance, so two builds of the same code get different profiles and differ in speed.
+build "-Cprofile-generate=$PGO_DATA" "-Cllvm-args=-instrprof-atomic-counter-update-all"
 
 # Some samples are damaged on purpose. evtx_dump writes what it can read of such a log and
 # exits with status 3, which is a good profiling run. Any other failure stops the build.
@@ -57,11 +60,17 @@ profile_run() {
     fi
 }
 
+# The compiler builds for size the code that no run here reaches. A mode of evtx_dump that has hot
+# code of its own needs a run of its own.
 echo "Running instrumented binary"
 find samples -name "*.evtx" -print0 | while IFS= read -r -d '' i; do
     echo "Processing $i"
     profile_run -t 1 -o json "$i"
     profile_run -t 1 -o xml "$i"
+    # The flag has code of its own for the attributes, and with it more records are rendered
+    # from their tree.
+    profile_run -t 1 -o json --separate-json-attributes "$i"
+    # This run reaches the code that shares the work between threads.
     profile_run -t 8 -o json "$i"
 done
 

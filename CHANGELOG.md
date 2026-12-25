@@ -119,6 +119,19 @@ and this project adheres to
   musl. The output is the same. The ARM64 binary is now linked on an old Linux in a container,
   where it was linked with Zig. It runs with glibc 2.17 or newer, where it needed 2.18, and it
   needs `libgcc_s.so.1`, as the x86-64 binary does.
+- The released `evtx_dump` binaries dump faster with `--separate-json-attributes`. The flag has
+  code of its own for the attributes, and with it more records are rendered from their tree:
+  half of the records of `Application.evtx`, where it is 3% without the flag. The run that
+  records the profile never used the flag, so the compiler built that code for size. The run now
+  also dumps each sample with the flag. On GitHub's runners, `Application.evtx` and a log of
+  CAPI2 events take 2 to 5% less time with the flag, on Linux x86-64, Linux ARM64, Linux with
+  musl and Windows. The other dumps take the same time. Counted in instructions on Linux x86-64,
+  `security_big_sample.evtx` runs 0.5% more as XML and 0.4% fewer as JSONL.
+- Two release builds of the same code are now equally fast. The run that records the profile
+  also dumps each sample on 8 threads, and the threads lost counts by chance. So each build got
+  a slightly different profile: one build ran 1.7% more instructions than another for
+  `security_big_sample.evtx` as XML. The counters are now atomic, and two builds from separate
+  profiles were within 0.03% of each other on ten dumps.
 - Numbers, dates and short strings are written faster in a build without a profile. There a
   dump of `security_big_sample.evtx` on one thread takes 6% less time as XML and 3% less as
   JSON. That is the build of `cargo install evtx` and of a program that uses the library. The
