@@ -114,13 +114,12 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
         .flatten();
     let wevt_cache_path = matches.get_one::<PathBuf>("wevt-cache");
     let dir = matches.get_one::<PathBuf>("output").expect("required");
-    if evtx_paths
+    let stdin_inputs = evtx_paths
         .clone()
         .chain(carve_paths.clone())
         .filter(|path| is_stdin_input(path))
-        .nth(1)
-        .is_some()
-    {
+        .count();
+    if stdin_inputs > 1 {
         clap::Error::raw(
             clap::error::ErrorKind::ArgumentConflict,
             "Use stdin only once, with --from-log - or --from-raw -.\n",
@@ -134,6 +133,9 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
             .filter(|p| !is_stdin_input(p))
             .chain(wevt_cache_path),
     );
+    if stdin_inputs == 1 {
+        dir = dir.protect_stdin();
+    }
     if matches.get_flag("overwrite") {
         dir = dir.on_existing(OnExisting::Replace);
     }

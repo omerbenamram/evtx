@@ -795,7 +795,9 @@ impl<'a> EvtxInput<'a> {
         }
     }
 
-    /// Creates an input that reads `reader`. The reader stays open until the rebuild ends.
+    /// Creates an input that reads `reader`. The reader stays open until the rebuild ends. The
+    /// rebuild does not know which file the reader reads: name it with `OutputDir::protect`,
+    /// or call `OutputDir::protect_stdin` for standard input.
     pub fn from_reader<R: Read + Seek + 'a>(label: impl Into<String>, reader: R) -> Self {
         EvtxInput {
             label: label.into(),
@@ -805,7 +807,9 @@ impl<'a> EvtxInput<'a> {
         }
     }
 
-    /// Creates an input that `open` opens each time the rebuild reads it.
+    /// Creates an input that `open` opens each time the rebuild reads it. Use
+    /// `OutputDir::protect` for files that it opens, and `OutputDir::protect_stdin` when it
+    /// reads standard input.
     ///
     /// ```no_run
     /// use evtx::rebuild::{EvtxInput, OutputDir, Rebuild};
@@ -904,7 +908,8 @@ impl<'a> CarveInput<'a> {
 
     /// Supply a custom carve, for example to use a WEVT cache. The rebuild runs the
     /// closure once before indexing and keeps the carve until it ends. Failures appear
-    /// in [`InputReport::error`]. Use `OutputDir::protect` for files opened by the closure.
+    /// in [`InputReport::error`]. Use `OutputDir::protect` for files opened by the closure,
+    /// and `OutputDir::protect_stdin` when it reads standard input.
     pub fn from_fn<F, R>(label: impl Into<String>, carve: F) -> Self
     where
         F: FnOnce() -> io::Result<CarvedEvtx<R>> + 'a,

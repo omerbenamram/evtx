@@ -1214,11 +1214,20 @@ struct RebuildRun {
 /// Runs `evtx_dump rebuild -o <out>` with `args`, with no terminal to ask, and reads the
 /// report that it wrote.
 fn run_rebuild<S: AsRef<std::ffi::OsStr>>(out: &std::path::Path, args: &[S]) -> RebuildRun {
+    run_rebuild_with_stdin(out, args, std::process::Stdio::null())
+}
+
+/// Like [`run_rebuild`], with `stdin` as the standard input.
+fn run_rebuild_with_stdin<S: AsRef<std::ffi::OsStr>>(
+    out: &std::path::Path,
+    args: &[S],
+    stdin: impl Into<std::process::Stdio>,
+) -> RebuildRun {
     let output = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
         .args(["rebuild", "-o"])
         .arg(out)
         .args(args)
-        .stdin(std::process::Stdio::null())
+        .stdin(stdin)
         .output()
         .unwrap();
     let report = std::fs::read(out.join("rebuild-report.json"))
@@ -1839,6 +1848,72 @@ fn rebuild_never_overwrites_an_input_alias() {
         run.stderr
     );
     assert!(same_file::is_same_file(&alias, &cache).unwrap());
+}
+
+#[test]
+fn rebuild_never_overwrites_the_file_on_standard_input() {
+    let log = sample("new-user-security.evtx");
+    for option in ["--from-log", "--from-raw"] {
+        let d = tempdir().unwrap();
+        let out = d.path().join("logs");
+        let source = d.path().join("source.evtx");
+        std::fs::write(&source, &log).unwrap();
+        let rebuild = |stdin: &std::path::Path| {
+            let args = ["--overwrite", option, "-"];
+            run_rebuild_with_stdin(&out, &args, File::open(stdin).unwrap())
+        };
+
+        // The first run creates the folder. The second one replaces a file that it doesn't read.
+        for _ in 0..2 {
+            let run = rebuild(&source);
+            assert_eq!(run.status, Some(0), "{}", run.stderr);
+        }
+
+        // Under the name of the rebuilt log: the log itself, then a hard link to it.
+        let target = out.join("Security_IE8Win7.evtx");
+        for link in [false, true] {
+            std::fs::remove_file(&target).unwrap();
+            let run = if link {
+                std::fs::hard_link(&source, &target).unwrap();
+                rebuild(&source)
+            } else {
+                std::fs::write(&target, &log).unwrap();
+                rebuild(&target)
+            };
+            assert_eq!(run.status, Some(1), "{}", run.stderr);
+            assert!(
+                run.stderr.contains("is the file on standard input"),
+                "{}",
+                run.stderr
+            );
+            assert!(std::fs::read(&target).unwrap() == log);
+        }
+    }
+}
+
+/// A folder that can be written to but not listed, and a log through a pipe: nothing there can
+/// be the input, and the run needn't look.
+#[cfg(unix)]
+#[test]
+fn rebuild_from_a_pipe_overwrites_in_a_folder_that_it_cannot_list() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let d = tempdir().unwrap();
+    let out = d.path().join("logs");
+    std::fs::create_dir(&out).unwrap();
+    std::fs::write(out.join("Security_IE8Win7.evtx"), b"previous log").unwrap();
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let run = assert_cmd::Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+        .args(["rebuild", "--overwrite", "--from-log", "-", "-o"])
+        .arg(&out)
+        .write_stdin(sample("new-user-security.evtx"))
+        .output()
+        .unwrap();
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{stderr}");
+    let rebuilt = std::fs::read(out.join("Security_IE8Win7.evtx")).unwrap();
+    assert!(rebuilt.starts_with(b"ElfFile"));
 }
 
 #[test]
