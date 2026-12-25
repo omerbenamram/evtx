@@ -22,7 +22,8 @@ pub enum OnExisting {
     /// Fail, and leave the file as it was.
     #[default]
     Fail,
-    /// Replace a regular file, unless it is one that [`OutputDir::protect`] names.
+    /// Replace a regular file, unless it is one that [`OutputDir::protect`] names, or the file
+    /// on standard input after [`OutputDir::protect_stdin`].
     /// Symbolic links and special files are never replaced. The target must be readable
     /// so the writer can confirm its identity. A protected path whose identity cannot
     /// be checked also prevents replacement, unless that path is missing.
@@ -241,19 +242,6 @@ fn file_id(path: &Path) -> io::Result<FileId> {
     Handle::from_path(path)
 }
 
-/// The identity of what standard input is. For a pipe or a terminal, it is that of no file.
-fn stdin_id() -> Option<FileId> {
-    let stdin = Handle::stdin().ok()?;
-    #[cfg(unix)]
-    {
-        Some((stdin.dev(), stdin.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        Some(stdin)
-    }
-}
-
 /// The existing target, if any, is the only file this write may replace.
 struct Destination {
     path: PathBuf,
@@ -264,18 +252,10 @@ struct Destination {
 struct Publisher<'d> {
     dir: &'d OutputDir,
     protected: Vec<(PathBuf, Option<FileId>)>,
-    /// What standard input is, when the directory protects it.
-    stdin: Option<FileId>,
 }
 
 impl<'d> Publisher<'d> {
     fn new(dir: &'d OutputDir, inputs: &[Input<'_>]) -> Self {
-        let replaces = dir.on_existing == OnExisting::Replace;
-        let stdin = if replaces && dir.protect_stdin {
-            stdin_id()
-        } else {
-            None
-        };
         let protected = match dir.on_existing {
             OnExisting::Fail => Vec::new(),
             OnExisting::Replace => dir
@@ -291,11 +271,7 @@ impl<'d> Publisher<'d> {
                 .map(|path| (path.clone(), file_id(path).ok()))
                 .collect(),
         };
-        Self {
-            dir,
-            protected,
-            stdin,
-        }
+        Self { dir, protected }
     }
 
     fn check_destination(&self, name: &str) -> io::Result<Destination> {
@@ -324,11 +300,8 @@ impl<'d> Publisher<'d> {
             Ok(_) => {}
         }
         let file = Handle::from_path(target)?;
-        #[cfg(unix)]
-        let id = &(file.dev(), file.ino());
-        #[cfg(not(unix))]
-        let id = &file;
-        if self.stdin.as_ref() == Some(id) {
+        // A pipe or a terminal on standard input is never the target, which is a regular file.
+        if self.dir.protect_stdin && Handle::stdin().is_ok_and(|stdin| stdin == file) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!(
@@ -337,6 +310,10 @@ impl<'d> Publisher<'d> {
                 ),
             ));
         }
+        #[cfg(unix)]
+        let id = &(file.dev(), file.ino());
+        #[cfg(not(unix))]
+        let id = &file;
         for (path, protected) in &self.protected {
             let same = match protected {
                 Some(original) => original == id,
