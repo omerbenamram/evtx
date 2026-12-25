@@ -36,11 +36,11 @@ echo "Using llvm-profdata at: $PROFDATA"
 # function by its symbol, and the symbols of a crate change with its features: a profile from a
 # build with other features matches no function of `evtx`.
 build() {
-    RUSTFLAGS="$1" cargo "${CARGO_BUILD:-build}" --release --bin evtx_dump --target "$TARGET"
+    RUSTFLAGS="$2" cargo "$1" --release --bin evtx_dump --target "$TARGET"
 }
 
 echo "Building binary for instrumented run"
-build "-Cprofile-generate=$PGO_DATA"
+build build "-Cprofile-generate=$PGO_DATA"
 
 # Some samples are damaged on purpose. evtx_dump writes what it can read of such a log and
 # exits with status 3, which is a good profiling run. Any other failure stops the build.
@@ -79,7 +79,7 @@ echo "Merging profile data"
 # one that does not. A count of 0 is trusted: if a new toolchain words the warnings differently,
 # a profile that does not match looks fine here.
 echo "Building binary with profile data"
-build "-Cprofile-use=$PGO_DATA/merged.profdata -Cllvm-args=-pgo-warn-missing-function" \
+build "${CARGO_BUILD:-build}" "-Cprofile-use=$PGO_DATA/merged.profdata -Cllvm-args=-pgo-warn-missing-function" \
     2>&1 | tee "$PGO_DATA/build.log"
 unmatched=$(grep -c -e "no profile data available for function" \
     -e "function control flow change detected" "$PGO_DATA/build.log") || true
