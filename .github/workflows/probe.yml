@@ -3,74 +3,60 @@ on:
   push:
     branches: [claude/project-thread-8b0uek-winprobe]
 permissions:
-  contents: read
+  contents: write
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 40
-    env:
-      PYTHONUTF8: 1
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
-      - name: Get evtx_dump 0.17.0
-        shell: bash
-        run: |
-          curl -sSfL -o evtx_dump.exe https://github.com/omerbenamram/evtx/releases/download/v0.17.0/evtx_dump-v0.17.0.exe
-          ./evtx_dump.exe --version
-          mkdir logs && cp samples/*.evtx logs/
-      - name: Windows' reading of the logs
-        shell: powershell
-        run: ./scripts/windows/render-samples.ps1 -Samples "$env:GITHUB_WORKSPACE\logs" -OutDir "$env:GITHUB_WORKSPACE\winxml"
-      - name: Rebuild from raw bytes
-        shell: bash
-        run: |
-          python - <<'P'
-          import glob, random
-          r = random.Random(1)
-          with open("raw.img", "wb") as f:
-              for p in sorted(glob.glob("logs/*.evtx")):
-                  f.write(r.randbytes(1 << 20)); f.write(open(p, "rb").read())
-          P
-          ./evtx_dump.exe rebuild --from-raw raw.img --recover-records -o rebuilt | tail -n 3 || true
-          rm -rf rebuilt-logs && mkdir rebuilt-logs && cp rebuilt/*.evtx rebuilt-logs/
-      - name: Windows' reading of the rebuilt logs
-        shell: powershell
-        run: ./scripts/windows/render-samples.ps1 -Samples "$env:GITHUB_WORKSPACE\rebuilt-logs" -OutDir "$env:GITHUB_WORKSPACE\rebuiltxml"
-      - name: Compare
-        shell: bash
-        run: python probe/compare_rebuilt.py winxml rebuiltxml rebuilt/rebuild-report.json
+      # Small volumes, so that they fit in git: three logs copied into a compressed folder, and
+      # one log that the Event Log service itself writes there.
       - name: Compressed volumes written by Windows
-        if: always()
         shell: powershell
         run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory vols | Out-Null
           foreach ($c in 512, 1024, 2048, 4096) {
-            $vhd = "$env:GITHUB_WORKSPACE\v$c.vhd"
+            $vhd = "$env:GITHUB_WORKSPACE\vols\v$c.vhd"
             @"
-          create vdisk file="$vhd" maximum=400 type=fixed
+          create vdisk file="$vhd" maximum=40 type=fixed
           attach vdisk
           create partition primary
           format fs=ntfs unit=$c quick
           assign letter=V
           "@ | Set-Content -Encoding ascii dp.txt
-            diskpart /s dp.txt | Select-Object -Last 3
-            foreach ($i in 1, 2) {
-              New-Item -ItemType Directory "V:\$i" | Out-Null
-              compact /c "V:\$i" | Out-Null
-              Copy-Item logs\*.evtx "V:\$i"
+            diskpart /s dp.txt | Select-Object -Last 1
+            New-Item -ItemType Directory V:\copied, V:\service | Out-Null
+            compact /c V:\copied V:\service | Out-Null
+            Copy-Item samples\security.evtx, samples\system.evtx, samples\post-Security.evtx V:\copied
+            icacls V:\service /grant '*S-1-1-0:(OI)(CI)F' | Out-Null
+            $log = "Probe$c"
+            New-EventLog -LogName $log -Source "ProbeSource$c"
+            wevtutil sl $log "/lfn:V:\service\$log.evtx" /ms:20971520
+            foreach ($i in 1..8000) {
+              Write-EventLog -LogName $log -Source "ProbeSource$c" -EventId ($i % 1000) -EntryType Information -Message "Event number $i of a log that the service writes to a compressed folder: $([guid]::NewGuid())"
             }
-            compact /q "/s:V:\" | Select-Object -Last 4
+            wevtutil gl $log
+            wevtutil epl $log "vols\$log-export.evtx"
+            Get-ChildItem V:\ -Recurse -File | Format-Table FullName, Length, Attributes -AutoSize | Out-String -Width 200
             Write-VolumeCache V
+            Start-Sleep 3
+            compact /s:V:\ | Out-String
+            foreach ($f in (Get-ChildItem V:\copied, V:\service -File)) { fsutil file queryextents $f.FullName | Select-Object -First 12 }
+            wevtutil sl $log "/lfn:C:\Windows\System32\winevt\Logs\$log.evtx"
             "select vdisk file=`"$vhd`"`r`ndetach vdisk" | Set-Content -Encoding ascii dp.txt
             diskpart /s dp.txt | Select-Object -Last 2
           }
-      - name: Carve them
-        if: always()
+      - name: Push them to a branch
         shell: bash
         run: |
-          for c in 512 1024 2048 4096; do
-            echo "== clusters of $c bytes"
-            ./evtx_dump.exe --carve -v -o jsonl v$c.vhd 2> v$c.log > v$c.jsonl || echo "exit $?"
-            grep -c 'NTFS-compressed' v$c.log || true
-            grep -v 'INFO\|WARN' v$c.log | head -n 5
-            python probe/match.py winxml evtx=v$c.jsonl
-          done
+          for c in 512 1024 2048 4096; do gzip -9 vols/v$c.vhd; done
+          gzip -9 vols/*-export.evtx
+          ls -la vols
+          git config user.name probe && git config user.email probe@users.noreply.github.com
+          git checkout -q --orphan claude/project-thread-8b0uek-winprobe-out
+          git rm -rq --cached . 
+          git add -f vols
+          git commit -q -m "Compressed NTFS volumes written by Windows"
+          git push -q -f origin claude/project-thread-8b0uek-winprobe-out
