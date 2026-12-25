@@ -9,10 +9,11 @@ use crate::err::{
     ChunkError, DeserializationError, DeserializationResult, EvtxChunkResult, EvtxError,
 };
 use crate::evtx_record::{
-    EVTX_RECORD_HEADER_SIZE, EVTX_RECORD_MAGIC, EvtxRecord, EvtxRecordHeader, whole_record_end,
+    EVTX_RECORD_HEADER_SIZE, EVTX_RECORD_MAGIC, EvtxRecord, RecordHeader, whole_record_end,
 };
 use crate::string_cache::LazyStringCache;
 use crate::utils::bytes;
+use crate::utils::windows::FileTime;
 use crate::{ParserSettings, checksum_ieee};
 
 /// Size in bytes of an EVTX chunk header.
@@ -368,7 +369,8 @@ impl<'a> IterChunkRecords<'a> {
                 Ok((content, nodes)) => finish(Ok(EvtxRecord {
                     chunk,
                     event_record_id: raw.event_record_id,
-                    timestamp: raw.timestamp,
+                    timestamp: raw.filetime.saturating_timestamp(),
+                    filetime: raw.filetime,
                     content,
                     nodes,
                     binxml_offset: raw.binxml_offset,
@@ -395,7 +397,8 @@ impl<'a> IterChunkRecords<'a> {
 /// One raw record: identifying header fields plus its BinXML byte window.
 pub(crate) struct RawRecord<'a> {
     pub(crate) event_record_id: u64,
-    pub(crate) timestamp: crate::evtx_record::Timestamp,
+    /// The time in the record's header, as it is stored.
+    pub(crate) filetime: FileTime,
     pub(crate) binxml_offset: u64,
     pub(crate) bytes: &'a [u8],
     /// Carved from unallocated chunk space (see `ParserSettings::recover_records`).
@@ -451,8 +454,7 @@ impl<'a> Iterator for IterRawRecords<'a> {
                 // the file cut the chunk off between two records.
                 if self.cut_off()
                     && offset < u64::from(self.chunk.header.free_space_offset)
-                    && let Err(err) =
-                        EvtxRecordHeader::from_bytes_at(self.chunk.data, offset as usize)
+                    && let Err(err) = RecordHeader::checked_at(self.chunk.data, offset as usize)
                 {
                     return Some(Err(self.unreadable_record(offset, err.into())));
                 }
@@ -690,14 +692,14 @@ impl<'a> IterRawRecords<'a> {
         carving: bool,
     ) -> std::result::Result<(RawRecord<'a>, u64), EvtxError> {
         let chunk = self.chunk;
-        let record_header = EvtxRecordHeader::from_bytes_at(chunk.data, record_start as usize)?;
+        let record_header = RecordHeader::checked_at(chunk.data, record_start as usize)?;
 
         trace!(
             "Record id - {} header - {:?}",
             record_header.event_record_id, record_header
         );
 
-        let binxml_data_size = record_header.record_data_size()?;
+        let binxml_data_size = record_header.binxml_size()?;
 
         trace!("Need to deserialize {} bytes of binxml", binxml_data_size);
 
@@ -711,7 +713,7 @@ impl<'a> IterRawRecords<'a> {
         }
 
         if carving
-            && bytes::read_u32_le(chunk.data, binxml_end as usize) != Some(record_header.data_size)
+            && bytes::read_u32_le(chunk.data, binxml_end as usize) != Some(record_header.size)
         {
             return Err(EvtxError::FailedToCreateRecordModel(
                 "carved record size copy mismatch",
@@ -720,12 +722,12 @@ impl<'a> IterRawRecords<'a> {
 
         let raw = RawRecord {
             event_record_id: record_header.event_record_id,
-            timestamp: record_header.timestamp,
+            filetime: FileTime(record_header.filetime),
             binxml_offset: binxml_start,
             bytes: &chunk.data[binxml_start as usize..binxml_end as usize],
             recovered: carving,
         };
-        Ok((raw, record_start + u64::from(record_header.data_size)))
+        Ok((raw, record_start + u64::from(record_header.size)))
     }
 }
 

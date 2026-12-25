@@ -1735,3 +1735,18 @@ fn rebuild_rejects_dump_flags_even_when_output_looks_like_a_dump_option() {
     assert_eq!(result.status.code(), Some(2), "{result:?}");
     assert!(!out.exists());
 }
+
+#[test]
+fn a_dump_writes_a_record_whose_header_time_is_out_of_range() {
+    let log = sample("new-user-security.evtx");
+    let d = tempdir().unwrap();
+    let path = d.path().join("log.evtx");
+    std::fs::write(&path, &log).unwrap();
+    let (_, expected, _) = dump_jsonl(&[path.as_os_str()]);
+    assert_eq!(expected.lines().count(), 4);
+
+    std::fs::write(&path, with_header_time(&log, 1, i64::MAX as u64)).unwrap();
+    let (status, stdout, stderr) = dump_jsonl(&[path.as_os_str()]);
+    assert_eq!(status, Some(0), "{stderr}");
+    assert_eq!(stdout, expected);
+}

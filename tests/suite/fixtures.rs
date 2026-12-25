@@ -737,6 +737,15 @@ pub fn records_in(chunk: &[u8]) -> Vec<std::ops::Range<usize>> {
     out
 }
 
+/// `log` with the FILETIME in the header of record `n` of its first chunk set to `filetime`. The
+/// chunk's events CRC32 no longer matches.
+pub fn with_header_time(log: &[u8], n: usize, filetime: u64) -> Vec<u8> {
+    let mut log = log.to_vec();
+    let record = EVTX_FILE_HEADER_SIZE + records_in(chunk_of(&log, 0))[n].start;
+    log[record + 16..record + 24].copy_from_slice(&filetime.to_le_bytes());
+    log
+}
+
 /// A source that counts the bytes read from it.
 pub struct Counting<R> {
     pub inner: R,
