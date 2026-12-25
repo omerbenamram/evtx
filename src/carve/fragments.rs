@@ -31,6 +31,13 @@
 //!   for in the clusters before that unit: the sub-blocks of the units from the break on must
 //!   end where it starts.
 //!
+//! In a compressed chunk, the ways of going on after a break between units are few, and those
+//! after a break inside a unit are many: more than the tries that a chunk has, when many units
+//! hold its records. So where a break has a lead of the first kind, the leads of that kind
+//! alone are followed first, break after break, and the chunk is taken if they prove it. That
+//! has a few tries of its own. When they do not prove the chunk, the search is back at that
+//! break, and weighs the ways after a break inside a unit there, with the tries that it had.
+//!
 //! A chunk put together this way is kept only when it is proven: its events CRC32 matches the
 //! bytes put together, or, if its flags say that it has no CRC32, its records follow each other
 //! from its header to its free space, with each record ID one more than the one before, from the
@@ -62,8 +69,9 @@
 //! where it ends does not show where the units of a compressed chunk are.
 //!
 //! The search has a budget: the decoding that a source is allowed (see the
-//! [module docs](super)), and [`MAX_TRIES`] joins for each cut chunk, so its time grows with
-//! the source. Each chunk is in at most 8 pieces.
+//! [module docs](super)), and [`MAX_TRIES`] joins for each cut chunk, with [`FOLLOW_TRIES`]
+//! more for following the leads between units of a compressed one, so its time grows with the
+//! source. Those joins are charged to that decoding. Each chunk is in at most 8 pieces.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -84,8 +92,15 @@ use crate::utils::bytes;
 
 /// How many pieces of the source a chunk is put together from, at most.
 const MAX_FRAGMENTS: usize = 8;
-/// How many ways of putting a cut chunk together are decoded or checked, at most.
+/// How many ways of putting a cut chunk together are decoded or checked, at most, apart from
+/// the [`FOLLOW_TRIES`].
 const MAX_TRIES: usize = 64;
+/// How many more ways are decoded or checked, at most, where the leads between units alone are
+/// followed before the other ways at a break are weighed (see
+/// [`Break::follow_between_units`]). These tries are
+/// that step's own: when it leads nowhere, the other ways have every try that they had before
+/// it. A chunk in [`MAX_FRAGMENTS`] pieces that each start with a unit takes 6 of them.
+const FOLLOW_TRIES: usize = 16;
 /// How many places that may go on with a cut chunk are tried for each record that shows where,
 /// of those at a cluster boundary of the chunk: a crafted source can hold a record ID anywhere.
 const MAX_PLACES: usize = 16;
@@ -774,6 +789,20 @@ struct Lead {
     units: Option<Units>,
     chain: Chain,
     decoded: Option<Decoded>,
+    /// Whether the leads between units were followed from this one, in vain (see
+    /// [`Break::follow_between_units`]).
+    followed: bool,
+}
+
+/// A cut chunk as it was at a break, before the search went on from the lead there.
+struct Before {
+    joined: Joined,
+    units: Option<Units>,
+    chain: Chain,
+    decoded: Vec<(Units, Decoded)>,
+    /// The `units` and `decoded` of that lead.
+    lead: (Option<Units>, Option<Decoded>),
+    followed: bool,
 }
 
 /// Where a unit that goes on with a cut compressed chunk is in the chunk.
@@ -803,6 +832,10 @@ struct Break<'h> {
     /// What `joined` decodes to with each way of laying out its units tried at this break.
     decoded: Vec<(Units, Decoded)>,
     lead: Option<Lead>,
+    /// How many of the [`FOLLOW_TRIES`] are left.
+    follow_tries: usize,
+    /// Whether the chunk is at this break by a lead that was followed in vain.
+    followed: bool,
     /// The way being tried, and what it decodes to.
     trial: Joined,
     chunk: Vec<u8>,
@@ -871,6 +904,8 @@ fn put_together<R: Read + Seek>(
         chain,
         decoded: Vec::new(),
         lead: None,
+        follow_tries: FOLLOW_TRIES,
+        followed: false,
         chunk,
         window,
     };
@@ -916,41 +951,111 @@ impl Break<'_> {
         } else {
             Vec::new()
         };
-        for _ in 1..MAX_FRAGMENTS {
-            match self.look(search, &next_chunk_units) {
+        // A way at this break adds this piece to the chunk.
+        for piece in 2..=MAX_FRAGMENTS {
+            match self.look(search, &next_chunk_units, MAX_FRAGMENTS - piece) {
                 Weight::Proven(units) => return self.finish(units),
                 Weight::Spent => return None,
                 Weight::Lead | Weight::Nothing => {}
             }
             let lead = self.lead.take()?;
-            self.decoded.clear();
-            if let (Some(units), Some(decoded)) = (lead.units, lead.decoded) {
-                self.decoded.push((units, decoded));
-            }
-            self.trial = std::mem::replace(&mut self.joined, lead.joined);
-            self.units = lead.units.or(self.units);
-            self.chain = lead.chain;
+            self.trial = self.go_on(lead).joined;
         }
         None
     }
 
+    /// Goes on from `lead`: the chunk is as that way makes it, at its own break. Gives the chunk
+    /// as it was.
+    fn go_on(&mut self, lead: Lead) -> Before {
+        let decoded = lead.units.zip(lead.decoded).into_iter().collect();
+        let units = lead.units.or(self.units);
+        Before {
+            joined: std::mem::replace(&mut self.joined, lead.joined),
+            units: std::mem::replace(&mut self.units, units),
+            chain: std::mem::replace(&mut self.chain, lead.chain),
+            decoded: std::mem::replace(&mut self.decoded, decoded),
+            lead: (lead.units, lead.decoded),
+            followed: std::mem::replace(&mut self.followed, lead.followed),
+        }
+    }
+
+    /// Takes the chunk back to the break where it was `before`, with the lead that it went on
+    /// from as its lead: one that was followed in vain.
+    fn go_back(&mut self, before: Before) {
+        let (units, decoded) = before.lead;
+        self.lead = Some(Lead {
+            joined: std::mem::replace(&mut self.joined, before.joined),
+            units,
+            chain: std::mem::replace(&mut self.chain, before.chain),
+            decoded,
+            followed: true,
+        });
+        self.units = before.units;
+        self.decoded = before.decoded;
+        self.followed = before.followed;
+    }
+
+    /// Goes on from the lead at this break, and then from the lead between units at each break
+    /// after it, for up to `more` breaks: to the way that proves the chunk, when they lead to
+    /// one. When they do not, or the [`FOLLOW_TRIES`] of the chunk run out first, the chunk is
+    /// at this break as it was, with its lead, and the answer is [`Weight::Nothing`].
+    ///
+    /// The search can then go on from that same lead, when no other way at this break gives a
+    /// better one. The lead between units at the next break is then one of those that were
+    /// followed in vain, and so on: they are not followed again.
+    fn follow_between_units<R: Read + Seek>(
+        &mut self,
+        search: &mut Search<'_, R>,
+        more: usize,
+    ) -> Weight {
+        if self.followed {
+            if let Some(lead) = &mut self.lead {
+                lead.followed = true;
+            }
+            return Weight::Nothing;
+        }
+        // The tries here are this step's own.
+        let tries = std::mem::replace(&mut search.tries, self.follow_tries);
+        let mut behind = Vec::new();
+        let mut weight = Weight::Nothing;
+        while behind.len() < more
+            && matches!(weight, Weight::Lead | Weight::Nothing)
+            && let Some(lead) = self.lead.take()
+        {
+            behind.push(self.go_on(lead));
+            weight = self.weigh_between_units(search);
+        }
+        self.follow_tries = std::mem::replace(&mut search.tries, tries);
+        if matches!(weight, Weight::Proven(_)) {
+            return weight;
+        }
+        for before in behind.into_iter().rev() {
+            self.go_back(before);
+        }
+        Weight::Nothing
+    }
+
     /// Tries each way of going on with the chunk at this break: those the record after the
-    /// break shows, then, for a compressed chunk, those that start at a unit further on.
+    /// break shows, then, for a compressed chunk, those that start at a unit further on. A way
+    /// here adds a piece to the chunk, and up to `more` can follow it.
     fn look<R: Read + Seek>(
         &mut self,
         search: &mut Search<'_, R>,
         next_chunk_units: &[u64],
+        more: usize,
     ) -> Weight {
-        let splices = if self.compressed {
-            match self.between_units(search) {
-                Some(splices) => splices,
-                None => return Weight::Spent,
-            }
+        let weight = if self.compressed {
+            self.weigh_between_units(search)
         } else {
-            self.raw_splices(search)
+            let splices = self.raw_splices(search);
+            self.weigh_all(search, splices)
         };
-        let weight = self.weigh_all(search, splices);
         if matches!(weight, Weight::Proven(_) | Weight::Spent) || !self.compressed {
+            return weight;
+        }
+        // The ways below are many. When a way between units gives a lead here, the leads of
+        // that kind alone are followed first: they take few tries (see the module docs).
+        if let weight @ Weight::Proven(_) = self.follow_between_units(search, more) {
             return weight;
         }
         // A unit that goes on with the records after a break between units can also come after
@@ -977,6 +1082,14 @@ impl Break<'_> {
             }
         }
         Weight::Nothing
+    }
+
+    /// Weighs each way of going on with a compressed chunk after a break between units.
+    fn weigh_between_units<R: Read + Seek>(&mut self, search: &mut Search<'_, R>) -> Weight {
+        match self.between_units(search) {
+            Some(splices) => self.weigh_all(search, splices),
+            None => Weight::Spent,
+        }
     }
 
     /// The ways that the units can follow each other, for one that starts at `unit` in the
@@ -1057,6 +1170,7 @@ impl Break<'_> {
             units: splice.units,
             chain: verdict.chain,
             decoded,
+            followed: false,
         };
         if let Some(old) = self.lead.replace(lead) {
             self.trial = old.joined;
@@ -1505,13 +1619,15 @@ fn source_before<R: Read + Seek>(search: &mut Search<'_, R>, offset: u64) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::evtx_parser::EVTX_FILE_HEADER_SIZE;
+    use std::io::Cursor;
 
-    #[test]
-    fn a_splice_where_the_last_piece_goes_on_in_the_source_adds_no_piece() {
-        let mut source = std::io::Cursor::new((0..=255).collect::<Vec<u8>>());
-        let mut search = Search {
-            source: &mut source,
-            source_len: 256,
+    /// A search of `source` that found nothing to go on with, and has nothing left to spend.
+    fn spent_search(source: &mut Cursor<Vec<u8>>) -> Search<'_, Cursor<Vec<u8>>> {
+        let source_len = source.get_ref().len() as u64;
+        Search {
+            source,
+            source_len,
             budget: 0,
             tries: 0,
             limited: false,
@@ -1520,7 +1636,203 @@ mod tests {
             lone: Index::default(),
             next_chunks: Index::default(),
             scratch: Scratch::default(),
+        }
+    }
+
+    /// The header of the first chunk of a sample log.
+    fn chunk_header() -> EvtxChunkHeader {
+        let log = include_bytes!("../../samples/security.evtx");
+        EvtxChunkHeader::from_bytes(&log[EVTX_FILE_HEADER_SIZE..]).unwrap()
+    }
+
+    /// A cut compressed chunk at a break, with `lead` there. Its data is `[1; 64]` from offset
+    /// 512, decoded as with the cluster size not known.
+    fn at_a_break(header: &EvtxChunkHeader, lead: Lead) -> Break<'_> {
+        let mut chunk = vec![0; EVTX_CHUNK_SIZE];
+        let joined = Joined {
+            pieces: vec![Piece { at: 0, from: 512 }],
+            input: vec![1; 64],
         };
+        let way = Units::FIRST_UNIT;
+        let decoded = decode(&joined.input, 512, way, &mut chunk);
+        Break {
+            offset: 512,
+            header,
+            compressed: true,
+            joined,
+            units: None,
+            spread: Vec::new(),
+            chain: AT_THE_BREAK,
+            decoded: vec![(way, decoded)],
+            lead: Some(lead),
+            follow_tries: FOLLOW_TRIES,
+            followed: false,
+            trial: Joined::default(),
+            chunk,
+            window: Vec::new(),
+        }
+    }
+
+    /// The records of the chunk of [`at_a_break`].
+    const AT_THE_BREAK: Chain = Chain {
+        last: 4000,
+        end: 4400,
+        next_id: 4,
+        cut_size: Some(400),
+        own_record: true,
+    };
+
+    /// A way of going on from [`at_a_break`]: `[2; 64]`, with a second piece.
+    fn led() -> Joined {
+        Joined {
+            pieces: vec![Piece { at: 0, from: 512 }, Piece { at: 32, from: 2048 }],
+            input: vec![2; 64],
+        }
+    }
+
+    /// That the chunk is as [`at_a_break`] made it, with `chain` and `decoded` for a lead that
+    /// is [`led`] with `units`, and that was followed in vain.
+    fn assert_back_at_the_break(
+        at: &Break<'_>,
+        units: Units,
+        chain: Chain,
+        decoded: Option<Decoded>,
+    ) {
+        assert_eq!(at.joined.extents(64), [512..576]);
+        assert_eq!(at.joined.input, [1; 64]);
+        assert_eq!((at.units, at.chain), (None, AT_THE_BREAK));
+        assert!(!at.followed);
+        let way = Units::FIRST_UNIT;
+        let first = decode(&at.joined.input, 512, way, &mut vec![0; EVTX_CHUNK_SIZE]);
+        assert_eq!(at.decoded, [(way, first)]);
+        let lead = at.lead.as_ref().unwrap();
+        assert_eq!(lead.joined.extents(64), [512..544, 2048..2080]);
+        assert_eq!(lead.joined.input, [2; 64]);
+        assert_eq!((lead.units, lead.chain), (Some(units), chain));
+        assert_eq!(lead.decoded, decoded);
+        assert!(lead.followed);
+    }
+
+    #[test]
+    fn leads_followed_in_vain_leave_the_chunk_at_its_break_with_its_lead() {
+        let header = chunk_header();
+        let mut source = Cursor::new(vec![0; 256]);
+        let mut search = spent_search(&mut source);
+        // No unit goes on with the lead.
+        let units = Units::packed_at(0).nth(1).unwrap();
+        let chain = Chain {
+            last: 9000,
+            end: 9400,
+            next_id: header.first_event_record_id + 9,
+            cut_size: None,
+            own_record: false,
+        };
+        let decoded = decode(&led().input, 512, units, &mut vec![0; EVTX_CHUNK_SIZE]);
+        let mut at = at_a_break(
+            &header,
+            Lead {
+                joined: led(),
+                units: Some(units),
+                chain,
+                decoded: Some(decoded),
+                followed: false,
+            },
+        );
+        assert_eq!(at.follow_between_units(&mut search, 1), Weight::Nothing);
+        assert_back_at_the_break(&at, units, chain, Some(decoded));
+    }
+
+    /// A lead whose break is 112 bytes into a unit of the chunk, before a record.
+    fn lead_before_a_record(header: &EvtxChunkHeader) -> Lead {
+        let unit_at = 2 * SMALLEST_UNIT - CHUNK_IN_UNIT;
+        Lead {
+            joined: led(),
+            units: Units::packed_at(0).find(|&units| starts_unit(units, unit_at)),
+            chain: Chain {
+                last: unit_at - 300,
+                end: unit_at + 112,
+                next_id: header.first_event_record_id + 9,
+                cut_size: None,
+                own_record: false,
+            },
+            decoded: None,
+            followed: false,
+        }
+    }
+
+    /// A search with tries and budget to spend, where a unit of the source holds the record
+    /// after the break of [`lead_before_a_record`]. To see where that unit starts in the chunk's
+    /// data, going on from the lead takes one try, which decodes the chunk as the lead has it.
+    /// The data has no unit there.
+    fn search_with_a_unit<'s>(
+        source: &'s mut Cursor<Vec<u8>>,
+        header: &EvtxChunkHeader,
+    ) -> Search<'s, Cursor<Vec<u8>>> {
+        let mut search = spent_search(source);
+        search.budget = 8 * EVTX_CHUNK_SIZE as u64;
+        search.tries = 5;
+        let record = lead_before_a_record(header).chain.next_id;
+        search.units = Index::new(vec![((record, 112), 4096)]);
+        search
+    }
+
+    #[test]
+    fn following_leads_takes_none_of_the_tries_of_the_other_ways() {
+        let header = chunk_header();
+        let mut source = Cursor::new(vec![0; 256]);
+        let mut search = search_with_a_unit(&mut source, &header);
+        let lead = lead_before_a_record(&header);
+        let (units, chain) = (lead.units.unwrap(), lead.chain);
+        let mut at = at_a_break(&header, lead);
+        at.follow_tries = 1;
+        assert_eq!(at.follow_between_units(&mut search, 2), Weight::Nothing);
+        assert_eq!(
+            (at.follow_tries, search.tries, search.limited),
+            (0, 5, false)
+        );
+        assert_back_at_the_break(&at, units, chain, None);
+        // With none left, the search goes on with the other ways, and notes the limit.
+        assert_eq!(at.follow_between_units(&mut search, 2), Weight::Nothing);
+        assert_eq!(
+            (at.follow_tries, search.tries, search.limited),
+            (0, 5, true)
+        );
+        assert_back_at_the_break(&at, units, chain, None);
+    }
+
+    #[test]
+    fn leads_followed_in_vain_are_not_followed_again_from_the_breaks_after() {
+        let header = chunk_header();
+        let mut source = Cursor::new(vec![0; 256]);
+        let mut search = search_with_a_unit(&mut source, &header);
+        let mut at = at_a_break(&header, lead_before_a_record(&header));
+        assert_eq!(at.follow_between_units(&mut search, 2), Weight::Nothing);
+        assert_eq!(at.follow_tries, FOLLOW_TRIES - 1);
+        // The search goes on from that lead, as `run` does when no other way at the break gave
+        // a better one, and finds the next lead between units: one of those followed before.
+        let lead = at.lead.take().unwrap();
+        at.go_on(lead);
+        at.lead = Some(lead_before_a_record(&header));
+        assert_eq!(at.follow_between_units(&mut search, 1), Weight::Nothing);
+        assert_eq!((at.follow_tries, search.limited), (FOLLOW_TRIES - 1, false));
+        assert_eq!(at.joined.input, [2; 64]);
+        // And so from the break after that one.
+        let lead = at.lead.take().unwrap();
+        at.go_on(lead);
+        at.lead = Some(lead_before_a_record(&header));
+        assert_eq!(at.follow_between_units(&mut search, 1), Weight::Nothing);
+        assert_eq!(at.follow_tries, FOLLOW_TRIES - 1);
+        // A lead that another way gave was not followed: the leads after it are.
+        at.go_on(lead_before_a_record(&header));
+        at.lead = Some(lead_before_a_record(&header));
+        assert_eq!(at.follow_between_units(&mut search, 1), Weight::Nothing);
+        assert_eq!(at.follow_tries, FOLLOW_TRIES - 2);
+    }
+
+    #[test]
+    fn a_splice_where_the_last_piece_goes_on_in_the_source_adds_no_piece() {
+        let mut source = Cursor::new((0..=255).collect::<Vec<u8>>());
+        let mut search = spent_search(&mut source);
         let joined = Joined {
             pieces: vec![Piece { at: 0, from: 16 }],
             input: (16..80).collect(),

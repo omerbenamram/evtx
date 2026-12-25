@@ -11,6 +11,7 @@ and this project adheres to
 ### Fixed
 
 - `evtx_dump rebuild --overwrite` no longer replaces the log that it reads from standard input. With `--from-log -` or `--from-raw -`, a log in the output directory that had the name of a rebuilt one was replaced, even when it was the input: `evtx_dump rebuild --overwrite --from-log - -o logs < logs/Security_PC1.evtx`. The run now stops, as it does for an input that is given by its path. A program that uses `evtx::rebuild` gets the same from the new `OutputDir::protect_stdin`.
+- `--carve` and `evtx_dump rebuild --from-raw` recover more chunks of a compressed log that are in three or more places on the volume. The carve looks for the rest of such a chunk with 64 tries. When the second piece started with a compression unit, the carve found it early, and then spent all its tries on other ways of going on from the first piece before it looked for the third. It now goes on from such a piece first, to the pieces after it that start with a unit too, with up to 16 tries of their own. When that does not lead to the whole chunk, it tries the other ways as before, with the 64 tries. A test volume that Windows wrote with 512-byte clusters came back with 12,126 of its 12,268 records in 0.18.0, and now comes back whole.
 
 ## [0.18.0 - 2026-12-25]
 

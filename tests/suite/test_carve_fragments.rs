@@ -871,6 +871,91 @@ fn a_break_in_the_unit_where_a_record_that_another_chunk_ends_starts_is_found() 
     assert_eq!(pieces[1].start, rest_at);
 }
 
+/// `pieces` one after the other, each padded to a multiple of `align` bytes and with 64 free
+/// clusters of 512 bytes after it. Gives the image and where each piece is.
+fn with_free_clusters_after(pieces: &[&[u8]], align: usize) -> (Vec<u8>, Vec<u64>) {
+    let mut image = Vec::new();
+    let mut at = Vec::new();
+    for piece in pieces {
+        at.push(image.len() as u64);
+        image.extend_from_slice(piece);
+        image.resize(image.len().next_multiple_of(align) + 64 * 512, 0);
+    }
+    (image, at)
+}
+
+#[test]
+fn a_chunk_in_three_pieces_that_each_start_with_a_unit_is_put_together() {
+    // A log that grew on a Windows volume with 512-byte clusters: the chunk's first compression
+    // unit, its last one and those between them are in three places. The units between them go
+    // on with the first one nearly up to the end of the chunk, but do not prove it: many ways of
+    // going on after a break inside the first unit are left then, more than the search tries.
+    let cluster = 512;
+    let size = 16 * cluster;
+    let image = copied_log(cluster);
+    // The first 4 KiB of the ninth unit end the chunk.
+    let last = 8 * size;
+    let (laid_out, at) =
+        with_free_clusters_after(&[&image[..size], &image[last..], &image[size..last]], 1);
+    let pieces = pieces_of_first_chunk(laid_out);
+    assert_eq!(pieces.len(), 3, "{pieces:?}");
+    assert_eq!(pieces[0].end, size as u64);
+    assert_eq!(pieces[1], at[2]..at[2] + (last - size) as u64);
+    assert_eq!(pieces[2].start, at[1]);
+}
+
+#[test]
+fn a_chunk_cut_inside_a_unit_and_then_between_units_is_put_together() {
+    // The first chunk of a log on a Windows volume with 512-byte clusters, in four places: it
+    // breaks one cluster into its third compression unit, after its fourth unit and after its
+    // eighth. The piece after the first break starts inside a unit, and the ways of going on
+    // there are of the kind that takes many tries. Each piece after it starts with a unit: the
+    // search follows those first from the second break too, where it came by another way.
+    let cluster = 512;
+    let size = 16 * cluster;
+    let image = copied_log(cluster);
+    let at_break = 2 * size + cluster;
+    // The first piece, then the others from the last one back, each from a multiple of 16
+    // clusters.
+    let (laid_out, at) = with_free_clusters_after(
+        &[
+            &image[..at_break],
+            &image[8 * size..],
+            &image[4 * size..8 * size],
+            &image[at_break..4 * size],
+        ],
+        size,
+    );
+    let pieces = pieces_of_first_chunk(laid_out);
+    assert_eq!(pieces.len(), 4, "{pieces:?}");
+    assert_eq!(pieces[0].end, at_break as u64);
+    let starts: Vec<u64> = pieces[1..].iter().map(|piece| piece.start).collect();
+    assert_eq!(starts, [at[3], at[2], at[1]]);
+}
+
+#[test]
+fn a_chunk_is_put_together_from_up_to_eight_pieces() {
+    // The nine compression units that hold the first chunk, the last with the rest of the log,
+    // each in a place of its own, the last one first. With the first two in one piece the chunk
+    // is in eight pieces.
+    let cluster = 512;
+    let size = 16 * cluster;
+    let image = copied_log(cluster);
+    for (units_in_first, whole) in [(2, true), (1, false)] {
+        let mut pieces = vec![&image[..units_in_first * size]];
+        pieces.extend((units_in_first..8).map(|unit| &image[unit * size..][..size]));
+        pieces.push(&image[8 * size..]);
+        pieces.reverse();
+        let (laid_out, _) = with_free_clusters_after(&pieces, 1);
+        let carved = carve(laid_out);
+        let n = carved.chunk_offsets().len() - 1;
+        assert_eq!(reassembled(&carved, n), whole, "{} pieces", pieces.len());
+        if whole {
+            assert_eq!(extents(&carved, n).len(), 8);
+        }
+    }
+}
+
 #[test]
 fn the_rest_of_a_cut_chunk_is_found_between_the_units_of_another_log() {
     // The log of `a_log_that_grew_on_windows_is_put_together`, with the cluster that goes on

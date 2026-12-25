@@ -251,6 +251,10 @@ The search for the rest of 1 cut chunk stopped at its limit: records of that chu
 
 `-v` names the chunk, and `rebuild-report.json` counts these chunks for each raw source as `searches_stopped`. 0.17.0 exits with 0 then, and shows only a warning with `-v`. One of 36 test volumes that Windows wrote with clusters smaller than 4 KiB came back with 12,126 of 12,268 records this way.
 
+<Callout title="Not in a release yet" type="warn">
+The next release reads that volume whole. For a compressed chunk it first tries up to 16 more ways, which go from one piece that starts with a compression unit to the next.
+</Callout>
+
 ## Rebuild event logs
 
 Use `evtx_dump rebuild` (0.17 and later) when the next tool needs `.evtx` files. Give each input a flag. You can use either flag alone, repeat it or combine both. The command leaves your inputs alone and writes new files to the directory named by `-o`.
