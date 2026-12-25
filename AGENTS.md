@@ -96,6 +96,19 @@ CI does not run clippy here.
 
 Other commands: `cargo bench` runs the benchmarks. The default features are `multithreading` and `evtx_dump`.
 
+### When a macOS job gets no runner
+
+GitHub is often short of Macs. A macOS job of a pull request then waits in the queue, or GitHub cancels it with no steps and no logs. This is about the newest run of the pull request: a run that a later push replaced is cancelled too, and means nothing. When the job has waited 15 minutes, or was cancelled that way, run its commands on Omer's Mac instead of re-running it. If they pass there, the job does not block the merge. Omer allowed this on 25 December 2026, for pull requests of `evtx`.
+
+- This is only for a pull request that Claude opened, from a `claude/` branch of this repository. Never run the code of a fork, or of another author, on his Mac: it would run with his files and his logins.
+- It stands in for the macOS job and for nothing else. Every other step of "How a change ships" still applies, and rule 1 still decides when a release pull request merges. A release run on a tag is not a job of a pull request: "When GitHub has no Mac" in `RELEASING.md` covers it, and asks Omer first.
+- Test what will merge, as the job does. If `master` has moved since the branch last took it in, merge it into the branch first. Then go on at once: the macOS job of the new run need not wait 15 minutes again.
+- Start a Remote Control session in `/Users/omerba/Workspace/evtx`. If it cannot start, or `df -h /tmp` shows less than 5 GB free there, follow "How a change ships" as if this section were not here.
+- Work in the `git worktree` `/tmp/evtx-mac-checks`, with `git lfs pull` in it, and remove it at the end. If that folder is already there, another session is running these commands: look again in a few minutes. One run at a time keeps the pull requests that wait for a Mac together from filling its disk together. A folder that is more than 30 minutes old was left by a session that ended: remove it with `git worktree remove --force`, then start.
+- Run the commands that the job runs on macOS, from `.github/workflows/test.yml`, and none that it skips there. Use the toolchain that the job installs. Where that is `stable`, run `rustup update stable --no-self-update` first, so that it is the current one.
+- Before you merge, look at the job on GitHub again. If it got a runner in the meantime, its result is the one that counts. After the merge, cancel the run if its macOS job is still in the queue: it would take a Mac from the next pull request.
+- Say in the pull request which commands ran on the Mac, on which commit, and the lines that show each result.
+
 ### Code rules
 
 - The input is evidence, and it is often damaged or crafted. No file may make the parser panic, hang, overflow the stack or allocate without bound. Each fix of that kind adds a crafted-input test (see `tests/suite/test_crafted_records.rs`).

@@ -26,8 +26,8 @@ binaries attached to a GitHub release.
    it fails when `evtx` needs what that one lacks. When `evtx` builds on it all the same, nothing
    fails, and the published `evtx` builds on the old `utf16-simd`.
 3. Merge it when the macOS tests have passed on its last commit: in the `macos-latest` job of
-   its CI, or with `cargo test` on Omer's Mac when GitHub had no Mac for that job. Nothing later
-   in the release tests macOS, and the crate is published without waiting for a Mac.
+   its CI, or on Omer's Mac, as "When a macOS job gets no runner" in `AGENTS.md` says. Nothing
+   later in the release tests macOS, and the crate is published without waiting for a Mac.
 
 The merge runs `.github/workflows/auto-tag.yml`. It sees a `Cargo.toml` version with no tag,
 pushes the `vX.Y.Z` tag on the merge commit, and runs `.github/workflows/release.yml` on the
