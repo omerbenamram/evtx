@@ -136,6 +136,8 @@ pub(super) struct Layout {
     pub(super) decoded_len: usize,
     /// How many bytes of the source the units decoded take, from the chunk's offset.
     pub(super) input_len: usize,
+    /// Which of them are the data of a unit: the others are between two units.
+    pub(super) data: UnitData,
     /// How many bytes of the source decoding looks at, from the chunk's offset: decoding them
     /// again gives the same chunk.
     pub(super) read_len: usize,
@@ -147,6 +149,7 @@ impl Layout {
             units,
             decoded_len,
             input_len: 0,
+            data: UnitData::default(),
             read_len: 0,
         }
     }
@@ -175,6 +178,7 @@ impl Layout {
         );
         chunk[decoded.len..].fill(0);
         self.input_len = decoded.input_len;
+        self.data = decoded.data();
         self.read_len = decoded.read_len;
         decoded
     }
@@ -304,8 +308,6 @@ pub(super) struct DecodedChunk {
     pub(super) held: usize,
     /// How it decodes.
     pub(super) layout: Layout,
-    /// Which bytes of the source, from the chunk's offset, `layout` decodes it from.
-    pub(super) data: UnitData,
     /// Whether its events CRC32 matches.
     pub(super) crc32_matches: bool,
     /// How many bytes of the source are the chunk's data: its compression units, as the way
@@ -408,8 +410,8 @@ pub(super) fn decode_chunk(
 
     let mut prefix = Prefix::default();
     let mut best: Option<Candidate> = None;
-    // How what is in `chunk` was decoded, and whether that is the decode that `best` keeps.
-    let mut last: Option<(Layout, bool)> = None;
+    // How what is in `chunk` was decoded, and its length.
+    let mut last: Option<(Layout, usize)> = None;
     if records_end > SUB_BLOCK_SIZE {
         // Whether the last way tried met zeros that could be an end marker or a unit's start.
         let mut ambiguous = false;
@@ -434,11 +436,11 @@ pub(super) fn decode_chunk(
             let decoded = layout.decode(input, start, &mut prefix, chunk);
             ambiguous = decoded.ambiguous;
             *budget = budget.saturating_sub(decoded.work as u64);
+            last = Some((layout, decoded.len));
             let records = &chunk[..decoded.len];
             let first_unit = first_unit_len(units.clusters.size);
             let (score, verified_to) = Score::of(records, &header, first_unit);
-            let is_best = best.is_none_or(|best| score > best.score);
-            if is_best {
+            if best.is_none_or(|best| score > best.score) {
                 best = Some(Candidate {
                     score,
                     verified_to,
@@ -446,7 +448,6 @@ pub(super) fn decode_chunk(
                     decoded,
                 });
             }
-            last = Some((layout, is_best));
             if score == Score::Crc32 {
                 break;
             }
@@ -495,25 +496,25 @@ pub(super) fn decode_chunk(
             (Layout::new(None, shortest), data_len, Vec::new())
         }
     };
-    let (layout, decoded) = match (last, best) {
-        (Some((last, true)), Some(best))
+    let (layout, len) = match last {
+        Some((last, len))
             if (last.units, last.decoded_len) == (layout.units, layout.decoded_len) =>
         {
-            (last, best.decoded)
+            (last, len)
         }
         _ => {
             let mut layout = layout;
-            let decoded = layout.decode(input, start, &mut prefix, chunk);
-            (layout, decoded)
+            let len = layout.decode(input, start, &mut prefix, chunk).len;
+            (layout, len)
         }
     };
-    let records = &chunk[..decoded.len];
+    let records = &chunk[..len];
     if records.len() < CHUNK_HEAD_SIZE {
         return None;
     }
     let crc32_matches = events_crc_matches(records, &header);
     let held = if crc32_matches {
-        decoded.len
+        len
     } else {
         let verified_to = whole_records(records, &header)
             .last()
@@ -525,7 +526,6 @@ pub(super) fn decode_chunk(
         held,
         layout,
         crc32_matches,
-        data: decoded.data(),
         data_len: data_len.max(layout.input_len),
         gaps,
     })
@@ -857,7 +857,7 @@ mod tests {
                     };
                     decoded += 1;
                     let layout = found.layout;
-                    let data: Vec<Range<usize>> = found.data.iter().collect();
+                    let data: Vec<Range<usize>> = layout.data.iter().collect();
                     assert_eq!(data.first().map(|data| data.start), Some(0));
                     assert_eq!(data.last().map(|data| data.end), Some(layout.input_len));
                     assert!(data.is_sorted_by(|a, b| a.end <= b.start));
@@ -1478,7 +1478,10 @@ mod tests {
         let decoded = decode_chunk(&[], &source, 0, &mut None, &mut budget, &mut chunk).unwrap();
         assert_eq!(decoded.layout.units, None);
         assert_eq!(decoded.layout.input_len, first.len());
-        assert_eq!(decoded.data.iter().collect::<Vec<_>>(), [0..first.len()]);
+        assert_eq!(
+            decoded.layout.data.iter().collect::<Vec<_>>(),
+            [0..first.len()]
+        );
     }
 
     #[test]

@@ -143,8 +143,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use self::compressed::Layout;
-use self::lznt1::{SUB_BLOCK_SIZE, UnitData};
-use self::stored::{Compressed, Stored};
+use self::lznt1::SUB_BLOCK_SIZE;
+use self::stored::Stored;
 use crate::checksum_ieee;
 use crate::err::{ChunkError, EvtxError};
 use crate::evtx_chunk::{
@@ -272,20 +272,19 @@ pub struct CarvedChunk<'a> {
     /// in them (see [Logs that NTFS compressed](crate::carve#logs-that-ntfs-compressed)).
     /// [`CarvedChunk::data_extents`] leaves them out.
     pub extents: &'a [Range<u64>],
-    /// The source ranges that the chunk was read from, in order, without what is between
-    /// them. For a chunk stored uncompressed, they are its [`CarvedChunk::extents`]. For a
-    /// compressed chunk, they are the LZNT1 data of each piece that NTFS compressed, without
-    /// what is between two pieces: the rest of a cluster and the clusters that Windows left
-    /// free.
+    /// The source ranges that the chunk was read from, in order. For a chunk stored
+    /// uncompressed, they are its [`CarvedChunk::extents`]. For a compressed chunk, they are
+    /// the LZNT1 data of each compressed piece, without what is between two of them: the rest
+    /// of a cluster, and the clusters that Windows left free.
     ///
-    /// Compare these ranges, not the extents, with a part of the source such as the clusters of
-    /// a file. A chunk in one piece can have several of them: [`CarvedChunk::is_reassembled`]
-    /// tells whether it was reassembled.
+    /// To tell whether a chunk is inside a part of the source, such as the clusters of a file,
+    /// compare these ranges with it, not the extents. Their count does not tell whether the
+    /// chunk was reassembled: [`CarvedChunk::is_reassembled`] does.
     ///
-    /// The chunk's records show that these bytes are the chunk's, up to its last whole record.
-    /// The compressed piece that holds that record is decoded to its end, and nothing checks
-    /// the bytes of the piece after the record. Where the chunk's file is fragmented there, or
-    /// the chunk is cut short, they are another file's, and the last range includes them.
+    /// The last range can end in bytes that are not the chunk's. The compressed piece that
+    /// holds the chunk's last whole record is decoded to its end, and nothing checks the bytes
+    /// after that record. They are another file's where the chunk's file is fragmented there,
+    /// or the chunk is cut short.
     pub data_extents: &'a [Range<u64>],
     /// How the chunk was compressed, or `None` for a chunk stored uncompressed in the source.
     pub compression: Option<NtfsCompression>,
@@ -1118,7 +1117,6 @@ enum Kind {
     Lznt1 {
         held: usize,
         layout: Layout,
-        data: UnitData,
         data_len: usize,
         gaps: Vec<Range<u64>>,
     },
@@ -1319,7 +1317,6 @@ fn find_chunks<R: Read + Seek>(
                     kind: Kind::Lznt1 {
                         held: chunk.held,
                         layout: chunk.layout,
-                        data: chunk.data,
                         data_len: chunk.data_len,
                         gaps: chunk
                             .gaps
@@ -1427,12 +1424,9 @@ fn find_chunks<R: Read + Seek>(
                     std::mem::swap(&mut chunk, &mut last_chunk);
                     last = Some(reading);
                 }
-                Kind::Lznt1 {
-                    held, layout, data, ..
-                } => {
+                Kind::Lznt1 { held, layout, .. } => {
                     let held = whole_records_len(&decoded, &reading.header, held);
-                    let compressed = Compressed { layout, data };
-                    let stored = Stored::whole(reading.offset, layout.read_len, Some(compressed));
+                    let stored = Stored::whole(reading.offset, layout.read_len, Some(layout));
                     add(&mut found, &mut after, &reading, &mut decoded, held, stored);
                 }
             }

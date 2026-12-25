@@ -264,9 +264,7 @@ fn a_search_that_stops_at_its_attempt_limit_marks_the_cut_chunk() {
         // Either way the chunk is carved up to the break.
         assert_eq!(carved.chunk_offsets().len(), 1);
         assert_eq!(extents(&carved, 0).len(), 1, "{copies} copies");
-        let Some(ChunkOrigin::Carved(chunk)) = carved.chunk_origin(0) else {
-            panic!("chunk 0 is not a carved chunk");
-        };
+        let chunk = carved_chunk(&carved, 0);
         assert_eq!(chunk.search_stopped, stops, "{copies} copies");
         assert_eq!(
             carved.searches_stopped(),
@@ -701,19 +699,17 @@ fn check_compressed_split(
     assert_eq!(pieces.len(), 2, "{what}");
     assert_eq!(pieces[0], data..first_at + at_break as u64, "{what}");
     assert_eq!(pieces[1].start, second_at, "{what}");
-    // The data of its units, and no more, on both sides of the break.
-    let in_source = |at: usize| match at.checked_sub(at_break) {
-        Some(past) => second_at + past as u64,
-        None => first_at + at as u64,
-    };
+    // The data of its units, and no more: the part of each unit on each side of the break.
+    let sides = [(0..at_break, first_at), (at_break..image.len(), second_at)];
     let mut expected: Vec<Range<u64>> = Vec::new();
     for unit in first_chunk_units(image, cluster, starts) {
-        let cut = at_break.clamp(unit.start, unit.end);
-        for part in [unit.start..cut, cut..unit.end] {
-            if part.is_empty() {
+        for (side, at) in &sides {
+            let (start, end) = (unit.start.max(side.start), unit.end.min(side.end));
+            if start >= end {
                 continue;
             }
-            let part = in_source(part.start)..in_source(part.end - 1) + 1;
+            let part = at + (start - side.start) as u64..at + (end - side.start) as u64;
+            // A unit stored as it is ends where the next one starts.
             match expected.last_mut() {
                 Some(last) if last.end == part.start => last.end = part.end,
                 _ => expected.push(part),
@@ -772,7 +768,7 @@ fn the_data_extents_of_a_compressed_chunk_leave_out_what_is_between_its_units() 
             let carved = carve(image.clone());
             let chunk = carved_chunk(&carved, 0);
             assert_eq!(chunk.data_extents, units, "{cluster}");
-            // One piece, for all that.
+            // Several ranges, and still not reassembled.
             assert!(!chunk.is_reassembled());
             let compressed_len = chunk.compression.unwrap().compressed_len;
             assert_eq!(chunk.offset + compressed_len, units.last().unwrap().end);

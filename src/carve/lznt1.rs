@@ -520,11 +520,12 @@ impl Decoded {
     /// and the clusters that are free up to the second.
     pub(crate) fn data(&self) -> UnitData {
         let mut data = UnitData::default();
-        let ends = self.units().iter().skip(1).map(|unit| unit.after);
+        let units = self.units();
         // In crafted data a unit can start before the data of the one before it ends. No byte
         // is given twice.
         let mut given = 0;
-        for (unit, end) in self.units().iter().zip(ends.chain([self.input_len])) {
+        for (n, unit) in units.iter().enumerate() {
+            let end = units.get(n + 1).map_or(self.input_len, |next| next.after);
             let start = unit.start.max(given);
             if start < end {
                 data.ranges[data.count] = (start, end);
