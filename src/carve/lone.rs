@@ -658,6 +658,8 @@ pub(super) struct LoneFound {
 /// costs, and so costs little more time.
 pub(super) struct LoneSearch<'scope, 'env> {
     scan: LoneScan,
+    /// Where the threads start. `None` for a search without threads, and once the system has
+    /// refused one.
     scope: Option<&'scope std::thread::Scope<'scope, 'env>>,
     /// The block being searched on a thread.
     job: Option<Job<'scope>>,
@@ -707,9 +709,7 @@ impl<'scope, 'env> LoneSearch<'scope, 'env> {
     ) -> Vec<u8> {
         let Some(scope) = self.scope else {
             let gaps = self.scan.gaps(start, len, at_end);
-            let manifests = self.scan.wants_manifests();
-            let hits = find_magic(&block[..block_len], len, start, &gaps, manifests, at_end);
-            self.take(&block[..block_len], start, &gaps, hits);
+            self.search_here(&block[..block_len], start, len, &gaps, at_end);
             let mut block = block;
             block.copy_within(block_len - carried..block_len, 0);
             return block;
@@ -720,22 +720,33 @@ impl<'scope, 'env> LoneSearch<'scope, 'env> {
         let gaps = self.scan.gaps(start, len, at_end);
         next[..carried].copy_from_slice(&block[block_len - carried..block_len]);
         let block = Arc::new(block);
-        let thread = {
+        let manifests = self.scan.wants_manifests();
+        let search = {
             let (block, gaps) = (Arc::clone(&block), gaps.clone());
-            let manifests = self.scan.wants_manifests();
-            scope.spawn(move || {
-                find_magic(&block[..block_len], len, start, &gaps, manifests, at_end)
-            })
+            move || find_magic(&block[..block_len], len, start, &gaps, manifests, at_end)
         };
-        self.job = Some(Job {
-            block,
-            start,
-            len,
-            block_len,
-            at_end,
-            gaps,
-            thread,
-        });
+        // `Scope::spawn` panics when the system refuses the thread.
+        match std::thread::Builder::new().spawn_scoped(scope, search) {
+            Ok(thread) => {
+                self.job = Some(Job {
+                    block,
+                    start,
+                    len,
+                    block_len,
+                    at_end,
+                    gaps,
+                    thread,
+                });
+            }
+            Err(err) => {
+                log::warn!(
+                    "carving: the system gave no thread for the search for lone records \
+                     ({err}), which goes on without one"
+                );
+                self.scope = None;
+                self.search_here(&block[..block_len], start, len, &gaps, at_end);
+            }
+        }
         next
     }
 
@@ -762,6 +773,20 @@ impl<'scope, 'env> LoneSearch<'scope, 'env> {
         self.take(&job.block[..job.block_len], job.start, &job.gaps, hits);
         // The thread is done with it.
         Arc::try_unwrap(job.block).ok()
+    }
+
+    /// Searches `block` on the calling thread and takes its lone records.
+    fn search_here(
+        &mut self,
+        block: &[u8],
+        start: u64,
+        len: usize,
+        gaps: &[Range<u64>],
+        at_end: bool,
+    ) {
+        let manifests = self.scan.wants_manifests();
+        let hits = find_magic(block, len, start, gaps, manifests, at_end);
+        self.take(block, start, gaps, hits);
     }
 
     fn take(&mut self, block: &[u8], start: u64, gaps: &[Range<u64>], hits: Hits) {
