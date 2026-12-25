@@ -112,23 +112,18 @@ impl EvtxDump {
             .get_one::<String>("output-target")
             .map(PathBuf::from);
         let overwrite_output = match &output_file {
-            Some(output_file) => {
-                let read = (!is_stdin_input(&input)).then_some(input.as_path());
-                Self::check_output_file(
-                    output_file,
-                    !matches.get_flag("overwrite"),
-                    read.into_iter()
-                        .chain(wevt_cache_path)
-                        .chain(mta_path)
-                        .chain(
-                            messages_paths
-                                .clone()
-                                .into_iter()
-                                .flatten()
-                                .map(PathBuf::as_path),
-                        ),
-                )?
-            }
+            Some(output_file) => Self::check_output_file(
+                output_file,
+                !matches.get_flag("overwrite"),
+                &input,
+                wevt_cache_path.into_iter().chain(mta_path).chain(
+                    messages_paths
+                        .clone()
+                        .into_iter()
+                        .flatten()
+                        .map(PathBuf::as_path),
+                ),
+            )?,
             None => false,
         };
 
@@ -303,13 +298,14 @@ impl EvtxDump {
     }
 
     /// Refuse an output file that this run can't or mustn't write, without touching it.
-    /// `inputs` are the files the run reads. If `prompt` is passed, will display a
+    /// `input` and `side_files` are the files the run reads. If `prompt` is passed, will display a
     /// confirmation prompt before overwriting a file. Returns whether a file is there to
     /// overwrite.
     fn check_output_file<'a>(
         p: &Path,
         prompt: bool,
-        inputs: impl Iterator<Item = &'a Path>,
+        input: &'a Path,
+        side_files: impl Iterator<Item = &'a Path>,
     ) -> Result<bool> {
         if p.is_dir() {
             bail!(
@@ -332,16 +328,16 @@ impl EvtxDump {
             }
             return Ok(false);
         }
-        // Creating the output empties it, under any of its names (a link, another spelling).
-        for input in inputs {
-            if is_same_file(input, p) {
-                bail!(
-                    "The output file {} is {}, which this run reads: refusing to overwrite it",
-                    p.display(),
-                    input.display()
-                );
-            }
+        let stdin_input = is_stdin_input(input);
+        if stdin_input && is_stdin_file(p) {
+            bail!(
+                "The output file {} is the file that this run reads from standard input: \
+                 refusing to overwrite it",
+                p.display()
+            );
         }
+        let named_input = (!stdin_input).then_some(input);
+        refuse_input_as_output(p, named_input.into_iter().chain(side_files))?;
         if prompt {
             confirm(format!(
                 "Are you sure you want to override output file at {}",
@@ -837,6 +833,24 @@ fn confirm(prompt: String) -> Result<()> {
     }
 }
 
+/// Fails when `output` is one of `inputs`, the files the run reads, under any of its names (a
+/// link, another spelling): creating the output empties it.
+fn refuse_input_as_output<'a>(
+    output: &Path,
+    inputs: impl IntoIterator<Item = &'a Path>,
+) -> Result<()> {
+    for input in inputs {
+        if is_same_file(input, output) {
+            bail!(
+                "The output file {} is {}, which this run reads: refusing to overwrite it",
+                output.display(),
+                input.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Whether `a` and `b` are one file, under any of its names (a link, another spelling). A file
 /// that can't be examined can't be read either: the run then stops at that file, before it
 /// creates the output.
@@ -844,14 +858,40 @@ fn is_same_file(a: &Path, b: &Path) -> bool {
     // Unix gives a file's identity without opening it. Opening would wait on a named pipe.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt as _;
-        let identity = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+        let identity = |p: &Path| fs::metadata(p).ok().map(|m| file_identity(&m));
         identity(a).is_some_and(|id| identity(b) == Some(id))
     }
     #[cfg(not(unix))]
     {
         same_file::is_same_file(a, b).unwrap_or(false)
     }
+}
+
+/// Whether standard input is the file at `path`, as it is after `< path`.
+fn is_stdin_file(path: &Path) -> bool {
+    // As in `is_same_file`, `path` is not opened on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd as _;
+        let stdin = io::stdin().as_fd().try_clone_to_owned();
+        let stdin = stdin.and_then(|fd| File::from(fd).metadata());
+        stdin.is_ok_and(|stdin| {
+            fs::metadata(path).is_ok_and(|m| file_identity(&m) == file_identity(&stdin))
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        use same_file::Handle;
+        Handle::stdin()
+            .is_ok_and(|stdin| Handle::from_path(path).is_ok_and(|handle| handle == stdin))
+    }
+}
+
+/// The device and inode numbers, which two files never share.
+#[cfg(unix)]
+fn file_identity(metadata: &fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+    (metadata.dev(), metadata.ino())
 }
 
 /// The exit status of a run that wrote everything it could read, but could not read it all.

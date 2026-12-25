@@ -837,6 +837,112 @@ fn a_file_the_run_reads_is_refused_as_the_output_file() {
     }
 }
 
+/// Runs `cmd`, which must fail because its output is a file that it reads.
+fn assert_refuses_its_input_as_output(cmd: &mut Command) {
+    let assert = cmd.assert().failure().code(1);
+    let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
+    assert!(stderr.contains("refusing to overwrite it"), "{stderr}");
+}
+
+#[test]
+fn a_dump_refuses_the_log_on_its_standard_input_as_the_output_file() {
+    let d = tempdir().unwrap();
+    let log = d.path().join("log.evtx");
+    std::fs::copy(regular_sample(), &log).unwrap();
+    let original = std::fs::read(&log).unwrap();
+    let link = d.path().join("link.evtx");
+    std::fs::hard_link(&log, &link).unwrap();
+
+    for (output, input) in [(&log, "-"), (&log, "/dev/stdin"), (&link, "-")] {
+        assert_refuses_its_input_as_output(
+            Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+                .args(["--overwrite", "-f"])
+                .arg(output)
+                .arg(input)
+                .stdin(File::open(&log).unwrap()),
+        );
+        assert!(std::fs::read(&log).unwrap() == original);
+    }
+}
+
+#[test]
+fn a_dump_from_standard_input_overwrites_a_file_that_it_does_not_read() {
+    let d = tempdir().unwrap();
+    let output = d.path().join("out.xml");
+    std::fs::write(&output, b"old").unwrap();
+    Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+        .args(["--overwrite", "-f"])
+        .arg(&output)
+        .arg("-")
+        .stdin(File::open(samples_dir().join("new-user-security.evtx")).unwrap())
+        .assert()
+        .success();
+    assert!(std::fs::read(&output).unwrap().starts_with(b"Record "));
+}
+
+#[test]
+fn apply_wevt_cache_refuses_a_file_it_reads_as_the_output() {
+    let d = tempdir().unwrap();
+    let cache = d.path().join("templates.wevtcache");
+    Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+        .args(["extract-wevt-templates", "--output"])
+        .arg(&cache)
+        .arg("--input")
+        .arg(samples_dir().join("dlls").join("adtschema.dll"))
+        .assert()
+        .success();
+    let log = d.path().join("log.evtx");
+    std::fs::copy(regular_sample(), &log).unwrap();
+    let substitutions = d.path().join("substitutions.json");
+    std::fs::write(&substitutions, r#"["0", "0x35cb0"]"#).unwrap();
+    let link = d.path().join("link.evtx");
+    std::fs::hard_link(&log, &link).unwrap();
+
+    // Each run is a good one but for its output: it used to write the XML there and succeed.
+    let from_log = ["--record-id", "3", "--evtx", log.to_str().unwrap()];
+    let from_json = ["--substitutions-file", substitutions.to_str().unwrap()];
+    for (output, values) in [
+        (&log, &from_log[..]),
+        (&link, &from_log),
+        (&cache, &from_log),
+        (&substitutions, &from_json),
+    ] {
+        let original = std::fs::read(output).unwrap();
+        assert_refuses_its_input_as_output(
+            Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+                .args(["apply-wevt-cache", "--cache"])
+                .arg(&cache)
+                .args(["--provider-guid", "54849625-5478-4994-a5ba-3e3b0328c30d"])
+                .args(["--event-id", "4902", "--version", "0"])
+                .args(values)
+                .arg("--output")
+                .arg(output),
+        );
+        assert!(std::fs::read(output).unwrap() == original, "{output:?}");
+    }
+}
+
+#[test]
+fn extract_wevt_templates_refuses_a_file_it_reads_as_the_output() {
+    let d = tempdir().unwrap();
+    // It is refused before it is read, so it needn't be a PE file.
+    let input = d.path().join("input.wevtcache");
+    std::fs::write(&input, b"precious").unwrap();
+    let link = d.path().join("link.wevtcache");
+    std::fs::hard_link(&input, &link).unwrap();
+
+    for output in [&input, &link] {
+        assert_refuses_its_input_as_output(
+            Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+                .args(["extract-wevt-templates", "--overwrite", "--input"])
+                .arg(&input)
+                .arg("--output")
+                .arg(output),
+        );
+        assert_eq!(std::fs::read(&input).unwrap(), b"precious");
+    }
+}
+
 /// On Unix, `new/../log.evtx` names no file until `new` exists, so the check of the output
 /// can't see what it leads to. The run creates `new` for its output.
 #[test]

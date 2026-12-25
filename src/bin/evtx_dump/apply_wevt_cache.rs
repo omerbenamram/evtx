@@ -8,6 +8,8 @@ use serde_json::Value as JsonValue;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::refuse_input_as_output;
+
 pub fn command() -> Command {
     Command::new("apply-wevt-cache")
         .about("Render a WEVT template using an offline cache + substitution values")
@@ -133,6 +135,15 @@ fn values_from_json_array<'a>(
 }
 
 pub fn run(matches: &ArgMatches) -> Result<()> {
+    let output = matches.get_one::<String>("output");
+    if let Some(output) = output {
+        let inputs = ["cache", "evtx", "substitutions-file"]
+            .into_iter()
+            .filter_map(|option| matches.get_one::<String>(option))
+            .map(Path::new);
+        refuse_input_as_output(Path::new(output), inputs)?;
+    }
+
     let cache_path = PathBuf::from(matches.get_one::<String>("cache").expect("required"));
     let crim_blobs = load_crim_blobs(&cache_path)?;
     let manifests = crim_blobs
@@ -305,7 +316,7 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
         )?
     };
 
-    if let Some(out_path) = matches.get_one::<String>("output") {
+    if let Some(out_path) = output {
         fs::write(out_path, xml.as_bytes())
             .with_context(|| format!("failed to write output `{out_path}`"))?;
     } else {

@@ -206,6 +206,17 @@ and this project adheres to
 - `evtx_dump -f` can write to a named pipe on Unix. It waited forever, because the check of the
   output against the files that the run reads opened the pipe. The check now compares device and
   inode numbers and opens nothing.
+- `evtx_dump -f log.evtx - < log.evtx` no longer replaces the log with its own dump. The check of
+  the output did not look at the file on standard input, so with `--overwrite`, or after a yes to
+  the question, the log was lost and the run exited with 0. The run now fails before it reads
+  anything, and leaves the log as it was. `/dev/stdin` as the input works the same way.
+- `evtx_dump apply-wevt-cache --output` no longer overwrites a file that the same command names
+  as an input. When the output was the `--evtx` log, the `--cache` file or the
+  `--substitutions-file`, also under another name such as a hard link, the rendered XML replaced
+  it and the run exited with 0. The run now fails at the start and leaves the file as it was.
+- `evtx_dump extract-wevt-templates --overwrite` no longer empties a file that it reads. When the
+  `--output` was one of the input files, also under another name such as a link, the command
+  emptied it before it read it. The run now fails and leaves the file as it was.
 
 ## [0.17.0 - 2026-12-12]
 
