@@ -9,25 +9,15 @@ Download a binary for Windows, macOS or Linux. Each is one file with nothing to 
 
 - `evtx_dump`: [github.com/omerbenamram/evtx/releases](https://github.com/omerbenamram/evtx/releases)
 - `mft_dump`: [github.com/omerbenamram/mft/releases](https://github.com/omerbenamram/mft/releases)
+- `evtx-recover`: the same releases of `mft`, from version 0.12
 
 Or build them, if you have a Rust toolchain:
 
 ```bash
 cargo install evtx   # installs evtx_dump
 cargo install mft    # installs mft_dump
+cargo install --git https://github.com/omerbenamram/mft evtx-recover   # not on crates.io
 ```
-
-### Disk image recovery
-
-<Callout title="Not in a release yet" type="warn">
-Install `evtx-recover` directly from the `mft` repository. The `evtx_dump` and `mft_dump` downloads do not include it.
-</Callout>
-
-```bash
-cargo install --git https://github.com/omerbenamram/mft evtx-recover
-```
-
-[Recover event logs from a disk image](/docs/guides/deleted-events#recover-logs-from-a-disk-image).
 
 ## Python
 
@@ -48,6 +38,7 @@ cargo add evtx mft
 ```bash
 evtx_dump --version
 mft_dump --version
+evtx-recover --version
 python -c "import evtx, mft"
 ```
 

@@ -13,11 +13,7 @@ Start with the file you have and the output you need. These tools run on Linux, 
 | Raw bytes | Recovered events | `evtx_dump --carve disk.raw` |
 | Disk image | Reconstructed logs | `evtx-recover disk.E01 -o logs` |
 
-[`evtx_dump`](/docs/cli/evtx-dump) prints events. Use [`--carve`](/docs/guides/deleted-events#no-log-file---carve) to search raw bytes even when the file system is gone. [`evtx-recover`](/docs/guides/deleted-events#recover-logs-from-a-disk-image) reads a disk image directly and writes new `.evtx` files and a report in `logs/`.
-
-<Callout title="Not in a release yet" type="warn">
-`evtx-recover` is a separate tool in the `mft` repository. [Install it from source](/docs/install#disk-image-recovery).
-</Callout>
+[`evtx_dump`](/docs/cli/evtx-dump) prints events. Use [`--carve`](/docs/guides/deleted-events#no-log-file---carve) to search raw bytes even when the file system is gone. [`evtx-recover`](/docs/guides/deleted-events#recover-logs-from-a-disk-image) reads a disk image directly and writes new `.evtx` files and a report in `logs/`. [Install](/docs/install) has the downloads.
 
 ## NTFS metadata
 

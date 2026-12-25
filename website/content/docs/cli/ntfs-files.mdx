@@ -19,7 +19,7 @@ If you don't know which one you need, read [Which NTFS file answers my question?
 
 ## $UsnJrnl:$J
 
-The [mft_dump page](/docs/cli/mft-dump) ends with a problem: CCleaner renamed thousands of files to `ZZZZ.ZZZ` before it deleted them, so the `$MFT` no longer knows what they were called. The change journal does. It logs a rename as two records for the same file, one with the old name and one with the new. This prints the old name of every file that was renamed to `Z`s:
+The [mft_dump page](/docs/cli/mft-dump) ends with a problem: CCleaner renamed thousands of files to `ZZZZ.ZZZ` before it deleted them, so their records in the `$MFT` no longer say what they were called. The change journal does. It logs a rename as two records for the same file, one with the old name and one with the new. This prints the old name of every file that was renamed to `Z`s:
 
 ```bash
 mft_dump -o jsonl -m '$MFT' '$J' > usn.jsonl
