@@ -98,7 +98,7 @@ Other commands: `cargo bench` runs the benchmarks. The default features are `mul
 
 ### When a macOS job gets no runner
 
-GitHub is often short of Macs. A macOS job of a pull request then waits in the queue, or GitHub cancels it with no steps and no logs. When the job has waited 15 minutes, or was cancelled that way, run its commands on Omer's Mac instead of re-running it. If they pass there, the job does not block the merge. Omer allowed this on 25 December 2026, for pull requests of `evtx`.
+GitHub is often short of Macs. A macOS job of a pull request then waits in the queue, or GitHub cancels it with no steps and no logs. This is about the newest run of the pull request: a run that a later push replaced is cancelled too, and means nothing. When the job has waited 15 minutes, or was cancelled that way, run its commands on Omer's Mac instead of re-running it. If they pass there, the job does not block the merge. Omer allowed this on 25 December 2026, for pull requests of `evtx`.
 
 - This is only for a pull request that Claude opened, from a `claude/` branch of this repository. Never run the code of a fork, or of another author, on his Mac: it would run with his files and his logins.
 - It stands in for the macOS job and for nothing else. Every other step of "How a change ships" still applies, and rule 1 still decides when a release pull request merges. A release run on a tag is not a job of a pull request: "When GitHub has no Mac" in `RELEASING.md` covers it, and asks Omer first.
