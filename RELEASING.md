@@ -46,11 +46,10 @@ After the merge, check that the `release.yml` run passed, that the GitHub releas
 exists, and that crates.io shows the new versions.
 
 Pushing a `vX.Y.Z` tag by hand still works if the version has notes; auto-tag skips a version
-whose tag exists. If auto-tag pushed the tag but
-no release started, run `release.yml` on the tag from the Actions tab. To retry a failed release,
-re-run the failed jobs of its `release.yml` run. If it failed because of the code, leave the tag
-where it is and ship the fix as the next patch release; the crates.io publish runs last, so that
-version never reached crates.io.
+whose tag exists. If auto-tag pushed the tag but no release started, run `release.yml` on the tag
+from the Actions tab. To retry a failed release, re-run the failed jobs of its `release.yml` run.
+If it failed because of the code, leave the tag where it is and ship the fix as the next patch
+release; the crates.io publish runs last, so that version never reached crates.io.
 
 The Python bindings ([pyevtx-rs](https://github.com/omerbenamram/pyevtx-rs)) release next,
 once the crate is on crates.io.
