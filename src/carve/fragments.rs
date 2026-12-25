@@ -78,7 +78,7 @@ use crate::utils::bytes;
 /// How many pieces of the source a chunk is put together from, at most.
 const MAX_FRAGMENTS: usize = 8;
 /// How many ways of putting a cut chunk together are decoded or checked, at most.
-const MAX_TRIES: usize = 128;
+const MAX_TRIES: usize = 64;
 /// How many places that may go on with a cut chunk are tried for each record that shows where,
 /// of those at a cluster boundary of the chunk: a crafted source can hold a record ID anywhere.
 const MAX_PLACES: usize = 16;
@@ -805,13 +805,14 @@ fn put_together<R: Read + Seek>(
     joined.input.resize(len, 0);
     search.read(offset, &mut joined.input);
     chunk.resize(EVTX_CHUNK_SIZE, 0);
-    // The scan takes the cluster size that decodes the most bytes of whole records. When the
-    // records that follow each other end in the first unit, a unit from elsewhere can decode
-    // whole records with another cluster size, at other places in the chunk: then the cluster
-    // size is not known.
+    // The scan takes the cluster size that decodes the most bytes of whole records. Only a
+    // record that starts past the first unit shows that the units after it were found: a unit
+    // from elsewhere can decode whole records with another cluster size, at other places in the
+    // chunk, and the end of the record at the break can be that of another chunk of the log.
+    // Without one, the cluster size is not known.
     let units = layout
         .and_then(|layout| layout.units)
-        .filter(|units| chain.end > first_unit_len(units.clusters.size));
+        .filter(|units| chain.last >= first_unit_len(units.clusters.size));
     let spread = if compressed && units.is_none() {
         let before = source_before(search, offset);
         compressed::spread_ways(&before, offset)
@@ -1202,10 +1203,15 @@ impl Break<'_> {
         for way in ways {
             let size = way.clusters.unit_size();
             // The break is in the unit where the record cut by it starts, or in one that the
-            // rest of that record would be in.
+            // rest of that record would be in. That record can be the last one that holds up:
+            // its end can be that of another chunk's record.
             let unit_of = |at: usize| (at + CHUNK_IN_UNIT) / size;
-            let first = unit_of(self.chain.end);
+            let first = unit_of(self.chain.last);
             let last = unit_of(self.chain.end + self.chain.cut_size.unwrap_or(1) - 1);
+            // The first record that does not hold up ends before here, or its header does when
+            // that does not give its size.
+            let wrong_before =
+                self.chain.end + (self.chain.cut_size).unwrap_or(EVTX_RECORD_HEADER_SIZE);
             for broken in first..=last {
                 let anchor_unit = match which {
                     Anchor::AfterBreak => broken + 1,
@@ -1215,7 +1221,12 @@ impl Break<'_> {
                     continue;
                 }
                 let decoded = self.decoded(search, way)?;
-                let Some(&DecodedUnit { start: unit_in, .. }) = decoded.units().get(broken) else {
+                let Some(&DecodedUnit {
+                    start: unit_in,
+                    out: unit_out,
+                    ..
+                }) = decoded.units().get(broken)
+                else {
                     continue;
                 };
                 let walk = Walk {
@@ -1223,6 +1234,10 @@ impl Break<'_> {
                     offset: self.offset,
                     units: way,
                     unit_in,
+                    // With the units known, the records were walked in what this way decodes.
+                    // With the units not known, they were walked in the first unit alone, and
+                    // a way that finds the units after it can decode further.
+                    wrong_within: (self.units).map(|_| wrong_before.saturating_sub(unit_out)),
                     units_from: broken,
                     units_to: anchor_unit,
                     window: &self.window,
@@ -1281,6 +1296,9 @@ struct Walk<'w> {
     /// Where the first unit walked starts in the data, and its number in the chunk.
     unit_in: usize,
     units_from: usize,
+    /// How many bytes the first unit walked decodes to, as the data is, up to the end of the
+    /// first record that does not hold up, when the records show that.
+    wrong_within: Option<usize>,
     /// The number of the unit where the walk ends.
     units_to: usize,
     /// The source from `window_start`, which holds the data after the break.
@@ -1289,8 +1307,9 @@ struct Walk<'w> {
 }
 
 impl Walk<'_> {
-    /// Each break at a cluster boundary of the first unit walked, with the data after it in the
-    /// clusters right before `anchor`, where the walk ends: at most `units` units' worth of them.
+    /// Each break at a cluster boundary of the first unit walked that can make the chunk, with
+    /// the data after it in the clusters right before `anchor`, where the walk ends: at most
+    /// `units` units' worth of them. Of the breaks that make the same chunk, the first one.
     fn splices<R: Read + Seek>(
         &self,
         search: &mut Search<'_, R>,
@@ -1306,11 +1325,18 @@ impl Walk<'_> {
             .units
             .clusters
             .next_boundary(self.offset + self.unit_in as u64 + 1);
+        let (last_break, alike_from) = self.limits();
+        let last_break = last_break.min(self.unit_in + size);
         let breaks = (first_break - self.offset..)
             .step_by(cluster)
             .map(|at| at as usize)
-            .take_while(|&at| at <= self.unit_in + size && at <= self.joined.input.len());
+            .take_while(|&at| at <= last_break && at <= self.joined.input.len());
+        let mut alike_found = false;
         for at in breaks {
+            let alike = at >= alike_from;
+            if alike && alike_found {
+                break;
+            }
             for clusters in 1..=most / cluster {
                 let Some(from) = anchor.checked_sub((clusters * cluster) as u64) else {
                     break;
@@ -1325,8 +1351,40 @@ impl Walk<'_> {
                         units: Some(self.units),
                         past,
                     });
+                    alike_found |= alike;
                 }
             }
+        }
+    }
+
+    /// What the first unit walked shows, as the data is, of the breaks in it: the last place
+    /// where one can make the chunk, and the place from which each makes the same chunk as the
+    /// one before it. A break past the headers that tell how the unit is stored leaves it
+    /// stored as it is now.
+    fn limits(&self) -> (usize, usize) {
+        let clusters = self.units.clusters;
+        let first = self.units_from == 0;
+        let wanted = if first {
+            first_unit_len(clusters.size)
+        } else {
+            clusters.unit_size()
+        };
+        let input = &self.joined.input;
+        let header = |at: usize| lznt1::header_at(input, at);
+        let shape = lznt1::unit_shape(header, input.len(), self.unit_in, clusters, wanted, first);
+        match (shape.kind, self.wrong_within) {
+            // Sub-blocks: after such a break the unit decodes to what it decodes to now. Of
+            // units that are 16 clusters apart, the next one starts at the same place, too.
+            (UnitKind::Compressed | UnitKind::Ended, _) if self.units.is_spread() => {
+                (usize::MAX, shape.looked)
+            }
+            // Stored as it is: the bytes before such a break are the chunk's as they are. With
+            // a record that does not hold up among them, the break does not make the chunk.
+            (UnitKind::Stored, Some(wrong)) => {
+                let wrong_from = shape.looked.max(self.unit_in + wrong);
+                (wrong_from.saturating_sub(1), usize::MAX)
+            }
+            _ => (usize::MAX, usize::MAX),
         }
     }
 

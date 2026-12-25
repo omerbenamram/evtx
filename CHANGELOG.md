@@ -145,8 +145,8 @@ and this project adheres to
   When the end of another chunk of the same log came right after the break, its bytes could
   complete the record at the break, and the record came out with text from both. The records
   after it were then those of the other chunk. The carve now looks for the rest of the chunk from
-  the start of the last record before the break, and tries up to 128 ways to complete a chunk,
-  up from 64.
+  the start of the last record before the break, and does not take that record as a sign of
+  where the compressed pieces after it are.
 - `evtx_dump` and the library no longer panic when the system refuses to start a thread, as it
   does at a limit on the threads of a user or of a container. A dump goes on with the threads
   that it has. The scan of `--carve`, of `rebuild --from-raw` and of `CarvedEvtx` searches for

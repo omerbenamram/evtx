@@ -20,6 +20,10 @@ compressed pieces in different places:
   clusters, then the one from another place that holds the rest of the chunk.
 - `windows_grown_c512.bin` is a chunk of such a log. One free cluster lies between its first
   compressed piece and its second, and the pieces after that are 16 clusters apart.
+- `windows_grown_moved_c512.bin` is a chunk of such a log whose first compressed piece is not
+  where the others are. Its other eight pieces come first, 16 clusters apart, then the 16
+  clusters of its first piece. A piece of another chunk of the log follows the first piece
+  there.
 
 `scripts/make_ntfs_compressed_fixture.sh` makes the ones from Linux.
 `scripts/windows/make-compressed-volume.ps1` makes the volumes that the ones from Windows were
