@@ -12,14 +12,18 @@ HOST=$(rustc --print host-tuple)
 TARGET=${TARGET:-$HOST}
 echo "Using target: $TARGET"
 
-# The profile is kept in the build folder of this checkout. In one folder for the whole machine,
-# such as /tmp, two checkouts that build at the same time share it: each run deletes the folder
-# when it starts, and each binary is built from a mix of both profiles.
-#
-# rustc and evtx_dump are Windows programs in Git Bash, and do not know its paths.
+# The profile is kept in the build folder of this checkout. In a folder that checkouts share, such
+# as /tmp, two builds at the same time mix their profiles.
 PGO_DATA=$PWD/target/$TARGET/pgo-data
+# In Git Bash, rustc and evtx_dump are Windows programs, and need the Windows form of the path.
 if command -v cygpath >/dev/null; then
     PGO_DATA=$(cygpath -m "$PGO_DATA")
+fi
+# LLVM reads a % in this path as a pattern, such as %p for the id of the process, and the
+# instrumented evtx_dump then writes its profile to another folder.
+if [[ $PGO_DATA == *%* ]]; then
+    echo "Error: LLVM reads the % in $PGO_DATA as a pattern. Build in another folder." >&2
+    exit 1
 fi
 
 echo "Cleaning up previous profile data"
@@ -77,14 +81,6 @@ find samples -name "*.evtx" -print0 | while IFS= read -r -d '' i; do
     # This run reaches the code that shares the work between threads.
     profile_run -t 8 -o json "$i"
 done
-
-# LLVM reads a % in the folder's path as a pattern, such as %p for the id of the process, and the
-# instrumented program then writes its counts to another folder.
-if [ -z "$(find "$PGO_DATA" -name '*.profraw' 2>/dev/null)" ]; then
-    echo "Error: the instrumented evtx_dump wrote no profile to $PGO_DATA" >&2
-    echo "A % in the path of this checkout causes that: LLVM reads it as a pattern." >&2
-    exit 1
-fi
 
 echo "Merging profile data"
 "$PROFDATA" merge -o "$PGO_DATA/merged.profdata" "$PGO_DATA"
