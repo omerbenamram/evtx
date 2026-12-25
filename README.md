@@ -41,7 +41,7 @@ What it does:
 
 - Download `evtx_dump` for Windows, macOS or Linux (64-bit) from the [releases page](https://github.com/omerbenamram/evtx/releases).
 - Or build it with `cargo install evtx`.
-- The disk image tool `evtx-recover` is available from source. Install it with `cargo install --git https://github.com/omerbenamram/mft evtx-recover`.
+- The disk image tool `evtx-recover` is on the [releases page of `mft`](https://github.com/omerbenamram/mft/releases), beside `mft_dump`.
 
 ## `evtx_dump`
 

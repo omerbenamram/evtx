@@ -164,4 +164,4 @@ With [`evtx_dump rebuild`](/docs/guides/deleted-events#rebuild-event-logs) (0.17
 | Text from a system with a non-Western code page comes out garbled | `--ansi-codec windows-1251` (or `gbk`, `shift_jis`, ...) | |
 | A log looks damaged and you want to see its chunks before parsing it | `evtx_dump info Security.evtx` | [Deleted and damaged logs](/docs/guides/deleted-events) |
 
-`evtx_dump` parses on every core and still writes records in file order. A 30 MB Security log with 62,031 records takes about 30 ms on a 4-core machine. `-t 1` keeps it to one thread, for when you run many copies side by side.
+`evtx_dump` parses on every core and still writes records in file order. With version 0.18, a 30 MB Security log with 62,031 records takes about 25 ms on a 4-core machine. `-t 1` keeps it to one thread, for when you run many copies side by side.
