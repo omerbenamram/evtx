@@ -494,6 +494,13 @@ impl Decoded {
         &self.units[..self.unit_count]
     }
 
+    /// How many bytes of the input the first unit takes.
+    pub(crate) fn first_unit_input_len(&self) -> usize {
+        self.units()
+            .get(1)
+            .map_or(self.input_len, |second| second.after)
+    }
+
     /// The bytes of the input between the units, which hold none of their data.
     pub(crate) fn gaps(&self) -> impl Iterator<Item = Range<usize>> {
         self.units()
