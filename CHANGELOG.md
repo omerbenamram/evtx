@@ -12,13 +12,17 @@ and this project adheres to
 
 `evtx_dump` is faster. On Linux x86-64, against the released binary of 0.17.0, a dump of
 `security_big_sample.evtx` or `Application.evtx` takes 29 to 36% less time on four threads and
-14 to 19% less on one. The output of the 37 sample logs is the same, as XML and as JSONL. Every
-released binary is now built with a profile, where only those for Linux x86-64 and macOS were.
+14 to 19% less on one. The output of the 37 sample logs is the same, as XML and as JSONL. The
+released binaries for Windows, Linux ARM64 and Linux with musl are now built with
+profile-guided optimization too, as those for Linux x86-64 and macOS were.
 
-The parser also reads records that it lost without an error before: those after a live record
-with a damaged size, and those after a record that has the ID of the chunk's last one.
+The parser now reads records that it used to lose without an error: those after a record with
+a damaged size, and those after a record with the same record ID as the last record of its
+chunk.
 
-The API of `evtx` has not changed. The breaking changes are in the `utf16-simd` crate.
+The documented API of the `evtx` crate has not changed. `evtx_dump -t N` now dumps a log on at
+most N threads. The one breaking change is in `utf16-simd`, a separate crate of this
+repository, and matters only to code that depends on `utf16-simd` directly.
 
 ### Breaking changes
 
