@@ -28,6 +28,8 @@ import EvtxStorage from "./lib/storage";
 import { fetchRecords, getSessionId } from "./lib/duckdb";
 import { errorMessage } from "./lib/types";
 
+// Built from website/, and served with the viewer.
+const DOCS_URL = "https://dfir.omerba.dev/docs/";
 const PANEL_MIN_WIDTH = 220;
 const PANEL_MAX_WIDTH = 400;
 // Below the supported 1024px width the side panes float over the grid instead of docking.
@@ -135,6 +137,9 @@ const DropArea = styled.div`
   div {
     display: flex;
     gap: 8px;
+    margin-top: 8px;
+  }
+  div + p {
     margin-top: 8px;
   }
 `;
@@ -374,6 +379,11 @@ export default function App() {
           onClick: () => document.getElementById("search-help")?.click(),
         },
         {
+          id: "docs",
+          label: "Documentation",
+          onClick: () => window.open(DOCS_URL, "_blank", "noopener,noreferrer"),
+        },
+        {
           id: "about",
           label: "About EVTX Viewer",
           onClick: () =>
@@ -522,6 +532,10 @@ export default function App() {
                     </Button>
                     <Button onClick={() => void openSample()}>Try example log</Button>
                   </div>
+                  <p>
+                    <a href={DOCS_URL}>Read the docs</a> for the command-line tools and the Python
+                    and Rust libraries.
+                  </p>
                 </DropArea>
               </Empty>
             )}
