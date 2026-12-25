@@ -12,7 +12,10 @@ jobs:
       - uses: actions/checkout@v6
       - shell: bash
         run: cargo build --release
+      # Making the same log again and again fails now and then: the volumes made before that
+      # are still read.
       - shell: powershell
+        continue-on-error: true
         run: |
           foreach ($r in 1..4) {
             foreach ($c in 512, 1024, 2048) {
@@ -26,6 +29,7 @@ jobs:
           kept=0
           for d in vols/r*; do
             for c in 512 1024 2048; do
+              [ -f "$d/Probe$c-export.evtx" ] || continue
               n=$(./target/release/evtx_dump --carve -o jsonl "$d/v$c.vhd" | wc -l)
               echo "$d $c $n" | tee -a out/counts.txt
               if [ "$n" != 12268 ] && [ "$kept" -lt 4 ]; then
@@ -36,7 +40,7 @@ jobs:
               fi
             done
           done
-          cp gen.log out/
+          cp gen.log out/ || true
           ls -la out
           git config user.name probe && git config user.email probe@users.noreply.github.com
           git checkout -q --orphan claude/project-thread-8b0uek-winprobe-out3
