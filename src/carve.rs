@@ -282,10 +282,10 @@ pub struct CarvedChunk<'a> {
     /// a file. A chunk in one piece can have several of them: [`CarvedChunk::is_reassembled`]
     /// tells whether it was reassembled.
     ///
-    /// Every byte of them is the chunk's when its events CRC32 matches. A compressed chunk
-    /// that is cut short where its file is fragmented is decoded to the end of the compressed
-    /// piece that holds its last whole record. The bytes of that piece after the break are
-    /// another file's, and the last range includes them.
+    /// The chunk's records show that these bytes are the chunk's, up to its last whole record.
+    /// The compressed piece that holds that record is decoded to its end, and nothing checks
+    /// the bytes of the piece after the record. Where the chunk's file is fragmented there, or
+    /// the chunk is cut short, they are another file's, and the last range includes them.
     pub data_extents: &'a [Range<u64>],
     /// How the chunk was compressed, or `None` for a chunk stored uncompressed in the source.
     pub compression: Option<NtfsCompression>,
