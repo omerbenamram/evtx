@@ -92,7 +92,8 @@
 //! starts of compression units for a compressed one, and at the next chunk of the log. A chunk
 //! reassembled this way is kept only when its events CRC32 matches the reassembled bytes, or,
 //! for a chunk whose flags say that it has no CRC32, when its record IDs count up by one from
-//! record to record. Otherwise the carve keeps what it can read of the cut chunk.
+//! record to record. Otherwise the carve keeps what it can read of the cut chunk. What follows
+//! the part that it keeps can be another file's, and is searched for lone records.
 //! If the byte or per-chunk attempt limit stops the search for a chunk's rest, or the listing of
 //! the places where a compressed chunk can go on, the rest can be in the source without being
 //! found: [`CarvedChunk::search_stopped`] is `true` for that chunk. The carve logs how many
@@ -1351,11 +1352,11 @@ fn find_chunks<R: Read + Seek>(
                 (None, None) => continue,
             };
 
+            let gaps = reading.gaps();
             // The bytes it holds are not searched for lone records. Past a byte of a raw chunk
             // that can't be read, the virtual file reads zeros: a record whose bytes are there,
             // up to the chunk's free space, is a lone record. Its slack is not searched, as that
             // of a chunk without a hole is not: the records there were deleted.
-            let gaps = reading.gaps();
             if let Some(lone) = lone.as_deref_mut() {
                 match reading.kind {
                     Kind::Raw { .. } => {

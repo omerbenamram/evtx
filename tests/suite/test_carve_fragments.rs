@@ -805,18 +805,19 @@ fn lone_records_after_the_break_of_a_compressed_chunk_are_found() {
     // cluster size, and the rest of it is gone. Records of another log follow, uncompressed:
     // where the next units of the chunk would be, they read as units stored as they are.
     let log = sample("sysmon.evtx");
-    let other = &chunk_of(&log, 0)[512..];
-    let records: Vec<usize> = records_in(chunk_of(&log, 0))
+    let chunk = chunk_of(&log, 0);
+    let other = &chunk[512..];
+    let records: Vec<usize> = records_in(chunk)
         .into_iter()
         .map(|record| record.start - 512)
         .collect();
     for cluster in [512usize, 1024, 2048] {
-        let packed = compressed_log(cluster);
-        let packed_starts = unit_starts(&packed, cluster);
-        let copied = copied_log(cluster);
-        let copied_starts = copied_unit_starts(&copied, cluster);
+        let (packed, copied) = (compressed_log(cluster), copied_log(cluster));
         let last = 64 * 1024 / (16 * cluster);
-        for (image, starts) in [(packed, packed_starts), (copied, copied_starts)] {
+        for (image, starts) in [
+            (&packed, unit_starts(&packed, cluster)),
+            (&copied, copied_unit_starts(&copied, cluster)),
+        ] {
             for &at_break in &starts[2..=last] {
                 let carved = carve([&image[..at_break], other].concat());
                 assert_eq!(cluster_size(&carved, 0), Some(cluster as u32));

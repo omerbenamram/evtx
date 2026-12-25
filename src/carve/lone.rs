@@ -682,9 +682,8 @@ impl<'scope, 'env> LoneSearch<'scope, 'env> {
         }
     }
 
-    /// A chunk holds the bytes of the source in `range`: from its start to the end of its 64
-    /// KiB, or to the first byte of them that can't be read, if that is before. The chunks
-    /// must come in the order of their starts.
+    /// A chunk holds the bytes of the source in `range`: they are not searched for lone
+    /// records. The chunks must come in the order of their starts.
     pub(super) fn chunk_at(&mut self, range: Range<u64>) {
         self.scan.chunk_at(range);
     }
