@@ -1,18 +1,9 @@
 use jiff::{Timestamp, civil::DateTime, tz::Offset};
 
-use crate::err::{DeserializationError, DeserializationResult};
-
 const WINDOWS_TO_UNIX_SECS: i64 = 11_644_473_600;
 /// FILETIME ticks (100 ns) in a second and in a day.
 const TICKS_PER_SEC: u64 = 10_000_000;
 const TICKS_PER_DAY: u64 = 86_400 * TICKS_PER_SEC;
-
-#[inline]
-pub(crate) fn filetime_to_timestamp(filetime: u64) -> DeserializationResult<Timestamp> {
-    let secs = (filetime / TICKS_PER_SEC) as i64 - WINDOWS_TO_UNIX_SECS;
-    let nanos = ((filetime % TICKS_PER_SEC) * 100) as i32;
-    Timestamp::new(secs, nanos).map_err(|_| DeserializationError::InvalidDateTimeError)
-}
 
 /// A FILETIME as stored: the 100 ns intervals since 1601-01-01 UTC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -20,8 +11,18 @@ pub struct FileTime(pub u64);
 
 impl FileTime {
     /// The instant it counts to, if jiff can represent it: until 9999-12-30T22:00 UTC.
+    #[inline]
     pub fn to_timestamp(self) -> Option<Timestamp> {
-        filetime_to_timestamp(self.0).ok()
+        let secs = (self.0 / TICKS_PER_SEC) as i64 - WINDOWS_TO_UNIX_SECS;
+        let nanos = ((self.0 % TICKS_PER_SEC) * 100) as i32;
+        Timestamp::new(secs, nanos).ok()
+    }
+
+    /// The instant it counts to, or [`Timestamp::MAX`] if it is past the last one that jiff can
+    /// represent, 9999-12-30T22:00 UTC.
+    #[inline]
+    pub fn saturating_timestamp(self) -> Timestamp {
+        self.to_timestamp().unwrap_or(Timestamp::MAX)
     }
 
     /// The date and time Windows renders for it. Years past 9999 keep their last four digits,
@@ -192,6 +193,25 @@ mod tests {
             second: dt.second() as u8,
             ticks: (dt.subsec_nanosecond() / 100) as u32,
         }
+    }
+
+    #[test]
+    fn filetimes_past_the_last_timestamp_saturate() {
+        // 9999-12-30T22:00:00.9999999Z, the last FILETIME in jiff's range.
+        let last = 2_650_466_808_009_999_999;
+        let exact = FileTime(last).to_timestamp().unwrap();
+        assert_eq!(exact.to_string(), "9999-12-30T22:00:00.9999999Z");
+        assert_eq!(FileTime(last).saturating_timestamp(), exact);
+        assert!(exact < Timestamp::MAX);
+
+        for past in [last + 1, i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX] {
+            assert_eq!(FileTime(past).to_timestamp(), None, "FILETIME {past:#x}");
+            assert_eq!(FileTime(past).saturating_timestamp(), Timestamp::MAX);
+        }
+
+        // Its first value, in 1601, is in jiff's range.
+        let first = FileTime(0).saturating_timestamp();
+        assert_eq!(first.to_string(), "1601-01-01T00:00:00Z");
     }
 
     #[test]

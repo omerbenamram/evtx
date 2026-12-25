@@ -11,7 +11,9 @@ use std::time::Instant;
 use evtx::EvtxParser;
 use evtx::carve::{CarveOptions, CarvedChunk, CarvedEvtx, ChunkOrigin, Scan};
 
-use crate::fixtures::{Counting, chunk_of, json_by_id, noise, records_in, sample, samples_dir};
+use crate::fixtures::{
+    Counting, chunk_of, json_by_id, noise, records_in, sample, with_header_time,
+};
 
 /// The records of chunk `n` of `log`, by record ID.
 fn chunk_records(log: &[u8], n: usize) -> BTreeMap<u64, String> {
@@ -29,6 +31,17 @@ fn extents(carved: &CarvedEvtx<Cursor<Vec<u8>>>, n: usize) -> Vec<Range<u64>> {
     match carved.chunk_origin(n) {
         Some(ChunkOrigin::Carved(chunk)) => chunk.extents.to_vec(),
         other => panic!("chunk {n} is not a carved chunk: {other:?}"),
+    }
+}
+
+/// The cluster size of the volume that chunk `n` of `carved` was compressed on.
+fn cluster_size(carved: &CarvedEvtx<Cursor<Vec<u8>>>, n: usize) -> Option<u32> {
+    match carved.chunk_origin(n) {
+        Some(ChunkOrigin::Carved(CarvedChunk {
+            compression: Some(compression),
+            ..
+        })) => compression.cluster_size,
+        other => panic!("chunk {n} is not a compressed chunk: {other:?}"),
     }
 }
 
@@ -241,6 +254,22 @@ fn a_chunk_cut_short_with_nothing_to_go_on_with_is_carved_as_before() {
     let carved = CarvedEvtx::with_options(Cursor::new(image), options()).unwrap();
     assert_eq!(carved.chunk_offsets().len(), 1);
     assert!(!reassembled(&carved, 0));
+}
+
+#[test]
+fn a_record_with_any_header_time_does_not_cut_its_chunk_short() {
+    let log = sample("new-user-security.evtx");
+    let expected = chunk_records(&log, 0);
+    // The events CRC32 does not match, so the carver follows the chunk's records.
+    let log = with_header_time(&log, 1, u64::MAX);
+    let (image, at) = lay_out(&[(chunk_of(&log, 0), 4096)]);
+    let carved = carve(image);
+    assert_eq!(carved.chunk_offsets(), at);
+    assert!(carved.lone_records().is_empty());
+    assert_eq!(
+        json_by_id(EvtxParser::from_read_seek(carved).unwrap()),
+        expected
+    );
 }
 
 #[test]
@@ -505,8 +534,7 @@ fn unit_starts(image: &[u8], cluster: usize) -> Vec<usize> {
 /// `scripts/make_ntfs_compressed_fixture.sh`): its first chunk is full, and its second ends
 /// 25080 bytes in.
 fn compressed_log(cluster: usize) -> Vec<u8> {
-    let name = format!("ntfs_compressed/post-Security_c{cluster}.bin");
-    std::fs::read(samples_dir().join(name)).unwrap()
+    sample(&format!("ntfs_compressed/post-Security_c{cluster}.bin"))
 }
 
 /// Where the data of the compressed chunk whose magic is the first in `image` starts.
@@ -529,6 +557,21 @@ fn copied_log(cluster: usize) -> Vec<u8> {
     sample(&format!(
         "ntfs_compressed/windows_post-Security_c{cluster}.bin"
     ))
+}
+
+/// Carves `image`, which holds `samples/post-Security.evtx` as a compressed volume has it, with
+/// its first chunk in pieces. Gives the places of those pieces, the first of which starts where
+/// the first chunk magic of the image is, and checks that every record of the log comes back.
+fn pieces_of_first_chunk(image: Vec<u8>) -> Vec<Range<u64>> {
+    let data = first_chunk_data(&image) as u64;
+    let carved = carve(image);
+    assert_eq!(carved.chunk_offsets()[0], data);
+    let pieces = extents(&carved, 0);
+    assert_eq!(pieces[0].start, data, "{pieces:?}");
+    let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
+    let log = sample("post-Security.evtx");
+    assert_eq!(got, json_by_id(EvtxParser::from_buffer(log).unwrap()));
+    pieces
 }
 
 /// Carves `image`, which is `samples/post-Security.evtx` compressed on a volume with
@@ -559,24 +602,17 @@ fn check_compressed_split(
     assert_eq!(first_at % cluster as u64, 0, "{what}");
     assert_eq!(second_at % cluster as u64, 0, "{what}");
     let carved = carve(laid_out);
-    let data = (first_at + first_chunk_data(image) as u64, 0);
+    let data = first_at + first_chunk_data(image) as u64;
     let n = carved
         .chunk_offsets()
         .iter()
-        .position(|&offset| offset == data.0)
+        .position(|&offset| offset == data)
         .unwrap_or_else(|| panic!("{what}: the first chunk was not carved"));
     assert!(reassembled(&carved, n), "{what}");
-    let Some(ChunkOrigin::Carved(CarvedChunk {
-        compression: Some(compression),
-        ..
-    })) = carved.chunk_origin(n)
-    else {
-        panic!("{what}: the chunk is not compressed");
-    };
-    assert_eq!(compression.cluster_size, Some(cluster as u32), "{what}");
+    assert_eq!(cluster_size(&carved, n), Some(cluster as u32), "{what}");
     let pieces = extents(&carved, n);
     assert_eq!(pieces.len(), 2, "{what}");
-    assert_eq!(pieces[0], data.0..first_at + at_break as u64, "{what}");
+    assert_eq!(pieces[0], data..first_at + at_break as u64, "{what}");
     assert_eq!(pieces[1].start, second_at, "{what}");
     let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
     for n in 0..2 {
@@ -635,6 +671,9 @@ fn a_compressed_chunk_split_between_units_is_put_together() {
     }
 }
 
+/// The record IDs of the chunk in `windows_grown_c4096.bin` and `windows_grown_c512.bin`.
+const GROWN_LOG_IDS: RangeInclusive<u64> = 2502..=2648;
+
 /// The texts of the records `ids` of a log that the Event Log service of Windows Server 2025
 /// wrote to a compressed folder (see `scripts/windows/make-compressed-volume.ps1`). Each must be
 /// there, with the number that the script gave it.
@@ -660,9 +699,10 @@ fn a_log_that_grew_on_windows_is_put_together() {
     assert!(reassembled(&carved, 0));
     assert_eq!(extents(&carved, 0), [1254..24_576, 28_672..29_936]);
     let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
-    let texts = service_log_texts(&got, 2502..=2648);
+    let texts = service_log_texts(&got, GROWN_LOG_IDS);
     // As Windows exports it.
-    assert!(texts[2639 - 2502].ends_with("6d9d7f30-7c6a-4b74-bf95-1dcb3c163d6f"));
+    let text = &texts[(2639 - GROWN_LOG_IDS.start()) as usize];
+    assert!(text.ends_with("6d9d7f30-7c6a-4b74-bf95-1dcb3c163d6f"));
 }
 
 #[test]
@@ -674,13 +714,10 @@ fn a_log_that_grew_on_windows_with_small_clusters_is_put_together() {
     let carved = carve(sample("ntfs_compressed/windows_grown_c512.bin"));
     assert_eq!(carved.chunk_offsets(), [1294]);
     assert!(reassembled(&carved, 0));
-    let Some(ChunkOrigin::Carved(chunk)) = carved.chunk_origin(0) else {
-        panic!("the chunk is not carved");
-    };
-    assert_eq!(chunk.compression.unwrap().cluster_size, Some(512));
+    assert_eq!(cluster_size(&carved, 0), Some(512));
     let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
     assert_eq!(got.len(), 147);
-    service_log_texts(&got, 2502..=2648);
+    service_log_texts(&got, GROWN_LOG_IDS);
 }
 
 #[test]
@@ -695,10 +732,7 @@ fn a_record_that_another_chunk_ends_does_not_show_where_the_units_are() {
     let carved = carve(sample("ntfs_compressed/windows_grown_moved_c512.bin"));
     assert_eq!(carved.chunk_offsets(), [58_659, 62_166]);
     assert_eq!(extents(&carved, 1), [62_166..69_120, 0..58_659]);
-    let Some(ChunkOrigin::Carved(chunk)) = carved.chunk_origin(1) else {
-        panic!("the chunk is not carved");
-    };
-    assert_eq!(chunk.compression.unwrap().cluster_size, Some(512));
+    assert_eq!(cluster_size(&carved, 1), Some(512));
     let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
     // The chunk's records, and the five that the first 4 KiB of the next chunk hold.
     let ids: Vec<u64> = got.keys().copied().collect();
@@ -721,16 +755,10 @@ fn a_chunk_cut_after_a_record_that_ends_past_the_first_unit_is_put_together() {
     image.resize(at_break + 64 * cluster, 0);
     let rest_at = image.len() as u64;
     image.extend(rest);
-    let data = first_chunk_data(&image) as u64;
-    let carved = carve(image);
-    assert_eq!(carved.chunk_offsets()[0], data);
-    let pieces = extents(&carved, 0);
+    let pieces = pieces_of_first_chunk(image);
     assert_eq!(pieces.len(), 2, "{pieces:?}");
-    assert_eq!(pieces[0], data..at_break as u64);
+    assert_eq!(pieces[0].end, at_break as u64);
     assert_eq!(pieces[1].start, rest_at);
-    let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
-    let log = sample("post-Security.evtx");
-    assert_eq!(got, json_by_id(EvtxParser::from_buffer(log).unwrap()));
 }
 
 #[test]
@@ -743,13 +771,13 @@ fn a_break_in_the_unit_where_a_record_that_another_chunk_ends_starts_is_found() 
     let size = 16 * cluster;
     let log = sample("post-Security.evtx");
     let image = copied_log(cluster);
-    // The first record that starts in the third unit of the log.
-    let mut record = 4096 + 512;
-    while record < 2 * size {
-        record += u32::from_le_bytes(log[record + 4..record + 8].try_into().unwrap()) as usize;
-    }
+    // The first record that starts in the third unit of the log, which is 4 KiB less into its
+    // first chunk.
+    let records = records_in(chunk_of(&log, 0));
+    let in_third = |record: &Range<usize>| record.start + 4096 >= 2 * size;
+    let record = records.into_iter().find(in_third).unwrap();
     let mut other = log[2 * size..3 * size].to_vec();
-    let id = record - 2 * size + 8;
+    let id = record.start + 4096 - 2 * size + 8;
     other[id..id + 8].copy_from_slice(&u64::MAX.to_le_bytes());
     let at_break = size + 5 * cluster;
     let mut laid_out = image[..at_break].to_vec();
@@ -758,15 +786,10 @@ fn a_break_in_the_unit_where_a_record_that_another_chunk_ends_starts_is_found() 
     laid_out.resize(laid_out.len() + 64 * cluster, 0);
     let rest_at = laid_out.len() as u64;
     laid_out.extend_from_slice(&image[at_break..]);
-    let data = first_chunk_data(&laid_out) as u64;
-    let carved = carve(laid_out);
-    assert_eq!(carved.chunk_offsets()[0], data);
-    let pieces = extents(&carved, 0);
+    let pieces = pieces_of_first_chunk(laid_out);
     assert_eq!(pieces.len(), 2, "{pieces:?}");
-    assert_eq!(pieces[0], data..at_break as u64);
+    assert_eq!(pieces[0].end, at_break as u64);
     assert_eq!(pieces[1].start, rest_at);
-    let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
-    assert_eq!(got, json_by_id(EvtxParser::from_buffer(log).unwrap()));
 }
 
 #[test]
@@ -776,14 +799,14 @@ fn the_rest_of_a_cut_chunk_is_found_between_the_units_of_another_log() {
     // a log that it copied: after the first 0x6000 bytes of that log, and before its 0x10000.
     let grown = sample("ntfs_compressed/windows_grown_c4096.bin");
     let (first, rest) = grown.split_at(28_672);
-    let mut copied = sample("ntfs_compressed/windows_post-Security_c4096.bin");
+    let mut copied = copied_log(4096);
     copied[0x8000..0x9000].copy_from_slice(rest);
     let rest_at = first.len() as u64 + 0x8000;
     let carved = carve([first, &copied[..]].concat());
     assert!(reassembled(&carved, 0));
     assert_eq!(extents(&carved, 0), [1254..24_576, rest_at..rest_at + 1264]);
     let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
-    service_log_texts(&got, 2502..=2648);
+    service_log_texts(&got, GROWN_LOG_IDS);
     // And every record of the log that was copied.
     let copied = json_by_id(EvtxParser::from_buffer(sample("post-Security.evtx")).unwrap());
     for (id, json) in copied {
@@ -878,17 +901,11 @@ fn zeros_where_a_unit_was_do_not_use_up_the_search() {
     image.resize(image.len().next_multiple_of(cluster) + 64 * cluster, 0);
     let moved_at = image.len();
     image.extend(moved);
-    let data = first_chunk_data(&image);
-    let carved = carve(image);
-    assert_eq!(carved.chunk_offsets()[0], data as u64);
-    let pieces = extents(&carved, 0);
+    let pieces = pieces_of_first_chunk(image);
     assert_eq!(pieces.len(), 3, "{pieces:?}");
-    assert_eq!(pieces[0], data as u64..2 * size as u64);
+    assert_eq!(pieces[0].end, 2 * size as u64);
     assert_eq!(pieces[1], moved_at as u64..(moved_at + size) as u64);
     assert_eq!(pieces[2].start, 3 * size as u64);
-    let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
-    let log = sample("post-Security.evtx");
-    assert_eq!(got, json_by_id(EvtxParser::from_buffer(log).unwrap()));
 }
 
 #[test]

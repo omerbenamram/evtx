@@ -8,12 +8,13 @@ use evtx::rebuild::{
     CarveInput, EvtxInput, InputKind, MemoryRebuild, OnExisting, OutputDir, Rebuild,
     RebuildErrorKind, RebuildReport, RebuiltFile, RebuiltLog,
 };
-use evtx::{EvtxParser, ParserSettings};
+use evtx::{EvtxParser, ParserSettings, Timestamp};
 
 use crate::fixtures::{
     self, BinXml, CLUSTER, Counted, EVTX_CHUNK_HEADER_SIZE, EVTX_CHUNK_SIZE, EVTX_FILE_HEADER_SIZE,
     EVTX_RECORD_MAGIC, FailsAfter, RenderedChunks, crafted_instance, crafted_record, json_by_id,
     noise, records_in, sample, samples_dir, synthetic_evtx, synthetic_evtx_records, value,
+    with_header_time,
 };
 
 /// A rebuild of the EVTX file `log`, held in memory.
@@ -799,6 +800,23 @@ fn log_naming(records: &[(&str, &str)]) -> Vec<u8> {
         }
         binxml.eof();
     })
+}
+
+#[test]
+fn a_rebuild_keeps_a_header_time_past_the_last_timestamp() {
+    let log = sample("new-user-security.evtx");
+    let log = with_header_time(&log, 3, u64::MAX);
+    let rebuilt = rebuild_evtx(log).write_to_memory().unwrap();
+    check_balance(&rebuilt.report);
+    let file: Vec<_> = rebuilt.report.files().collect();
+    assert_eq!(file.len(), 1);
+    assert_eq!(file[0].records, 4);
+    assert_eq!(file[0].last.timestamp, Timestamp::MAX);
+
+    // The file holds the time as the log did, not the one in the report.
+    let chunk = chunks_of(&rebuilt.files[0].bytes)[0];
+    let last = records_in(chunk)[3].start;
+    assert_eq!(u64_at(chunk, last + 16), u64::MAX);
 }
 
 #[test]
