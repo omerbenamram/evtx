@@ -1,62 +1,21 @@
-name: probe-recovery
+name: probe
 on:
   push:
     branches: [claude/project-thread-8b0uek-winprobe]
 permissions:
-  contents: write
+  contents: read
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
-      # Small volumes, so that they fit in git: three logs copied into a compressed folder, and
-      # one log that the Event Log service itself writes there.
-      - name: Compressed volumes written by Windows
-        shell: powershell
+      - shell: powershell
         run: |
-          $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory vols | Out-Null
-          foreach ($c in 512, 1024, 2048, 4096) {
-            $vhd = "$env:GITHUB_WORKSPACE\vols\v$c.vhd"
-            @"
-          create vdisk file="$vhd" maximum=40 type=fixed
-          attach vdisk
-          create partition primary
-          format fs=ntfs unit=$c quick
-          assign letter=V
-          "@ | Set-Content -Encoding ascii dp.txt
-            diskpart /s dp.txt | Select-Object -Last 1
-            New-Item -ItemType Directory V:\copied, V:\service | Out-Null
-            compact /c V:\copied V:\service | Out-Null
-            Copy-Item samples\security.evtx, samples\system.evtx, samples\post-Security.evtx V:\copied
-            icacls V:\service /grant '*S-1-1-0:(OI)(CI)F' | Out-Null
-            $log = "Probe$c"
-            New-EventLog -LogName $log -Source "ProbeSource$c"
-            wevtutil sl $log "/lfn:V:\service\$log.evtx" /ms:20971520
-            foreach ($i in 1..8000) {
-              Write-EventLog -LogName $log -Source "ProbeSource$c" -EventId ($i % 1000) -EntryType Information -Message "Event number $i of a log that the service writes to a compressed folder: $([guid]::NewGuid())"
-            }
-            wevtutil gl $log
-            wevtutil epl $log "vols\$log-export.evtx"
-            Get-ChildItem V:\ -Recurse -File | Format-Table FullName, Length, Attributes -AutoSize | Out-String -Width 200
-            Write-VolumeCache V
-            Start-Sleep 3
-            compact /s:V:\ | Out-String
-            foreach ($f in (Get-ChildItem V:\copied, V:\service -File)) { fsutil file queryextents $f.FullName | Select-Object -First 12 }
-            wevtutil sl $log "/lfn:C:\Windows\System32\winevt\Logs\$log.evtx"
-            "select vdisk file=`"$vhd`"`r`ndetach vdisk" | Set-Content -Encoding ascii dp.txt
-            diskpart /s dp.txt | Select-Object -Last 2
-          }
-      - name: Push them to a branch
-        shell: bash
+          ./scripts/windows/make-compressed-volume.ps1 -ClusterSize 512 -OutDir vols
+          ./scripts/windows/make-compressed-volume.ps1 -ClusterSize 4096 -OutDir vols
+          Get-ChildItem vols
+      - shell: bash
         run: |
-          for c in 512 1024 2048 4096; do gzip -9 vols/v$c.vhd; done
-          gzip -9 vols/*-export.evtx
-          ls -la vols
-          git config user.name probe && git config user.email probe@users.noreply.github.com
-          git checkout -q --orphan claude/project-thread-8b0uek-winprobe-out
-          git rm -rq --cached . 
-          git add -f vols
-          git commit -q -m "Compressed NTFS volumes written by Windows"
-          git push -q -f origin claude/project-thread-8b0uek-winprobe-out
+          cargo build --release
+          for c in 512 4096; do ./target/release/evtx_dump --carve -o jsonl vols/v$c.vhd | wc -l; done
