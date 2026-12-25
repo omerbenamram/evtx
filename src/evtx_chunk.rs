@@ -851,6 +851,9 @@ pub(crate) fn events_crc_matches(chunk: &[u8], header: &EvtxChunkHeader) -> bool
 /// How far a chunk's records follow each other from the end of its header (see [`verdict`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Chain {
+    /// Where the last of them starts. Their end when there is none, and when the events CRC32
+    /// matches: the records are not walked then.
+    pub(crate) last: usize,
     /// Where they end.
     pub(crate) end: usize,
     /// The record ID that the record there must have.
@@ -858,6 +861,10 @@ pub(crate) struct Chain {
     /// The size of the record there, when its magic is there and its size fits before the
     /// free space.
     pub(crate) cut_size: Option<usize>,
+    /// Whether the chunk's next record starts there: a record's magic, before the free space,
+    /// with that record ID. A record of another chunk has another record ID, where the pieces
+    /// of two chunks of a log meet.
+    pub(crate) own_record: bool,
 }
 
 /// What a chunk's bytes show about it.
@@ -901,14 +908,17 @@ pub(crate) fn verdict_after_crc(
             proven: true,
             crc32_matches: true,
             chain: Chain {
+                last: live_end,
                 end: live_end,
                 next_id: last_id.wrapping_add(1),
                 cut_size: None,
+                own_record: false,
             },
         };
     }
     let walk_end = live_end.min(chunk.len());
     let mut at = EVTX_CHUNK_HEADER_SIZE;
+    let mut last = at;
     let mut id = header.first_event_record_id;
     // Whether the walk reached the last record ID that the header names: it stops there, as
     // the next ID can be past `u64::MAX`.
@@ -916,6 +926,7 @@ pub(crate) fn verdict_after_crc(
     while at < walk_end && !all && id <= last_id {
         match whole_record_end(chunk, at, walk_end, &(id..=id)) {
             Some(end) => {
+                last = at;
                 at = end;
                 all = id == last_id;
                 id = id.wrapping_add(1);
@@ -923,16 +934,22 @@ pub(crate) fn verdict_after_crc(
             None => break,
         }
     }
-    let cut_size = chunk
+    let record_there = chunk
         .get(at..)
-        .filter(|rest| rest.starts_with(EVTX_RECORD_MAGIC))
-        .and_then(|_| bytes::read_u32_le(chunk, at + 4))
+        .filter(|rest| at < live_end && rest.starts_with(EVTX_RECORD_MAGIC));
+    let cut_size = record_there
+        .and_then(|record| bytes::read_u32_le(record, 4))
         .map(|size| size as usize)
         .filter(|&size| size >= EVTX_RECORD_HEADER_SIZE + 4 && size <= live_end.saturating_sub(at));
+    let own_record = record_there
+        .and_then(|record| bytes::read_u64_le(record, 8))
+        .is_some_and(|there| there == id);
     let chain = Chain {
+        last,
         end: at,
         next_id: id,
         cut_size,
+        own_record,
     };
     Verdict {
         proven: header.flags.contains(ChunkFlags::NO_CRC32) && at == live_end && all,
