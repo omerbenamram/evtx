@@ -6,6 +6,8 @@ use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::refuse_input_as_output;
+
 pub fn command() -> Command {
     Command::new("extract-wevt-templates")
         .about("Build a WEVT template cache from PE files (EXE/DLL)")
@@ -126,6 +128,8 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
             "No files to read: the inputs match no file (directories need --recursive, and their files one of the --extensions)"
         );
     }
+
+    refuse_input_as_output(&output, files.iter().map(PathBuf::as_path))?;
 
     let mut writer = evtx::wevt_templates::wevtcache::WevtCacheWriter::create(&output, overwrite)?;
 
