@@ -20,12 +20,11 @@ binaries attached to a GitHub release.
    If `utf16-simd` changed since its last release and still has the version that is on
    crates.io, bump its version too, in `utf16-simd/Cargo.toml` and in the `utf16-simd`
    requirement of `Cargo.toml`. A pull request that breaks the API of `utf16-simd` bumps both
-   itself. No check catches a requirement that is left behind, because CI builds against the
-   `utf16-simd` of the repository. The published `evtx` then builds on the old `utf16-simd`,
-   or, when `evtx` needs what the old one lacks, `cargo publish` fails after the tag.
-   Run `cargo publish --dry-run` before you open it; CI runs the tests. When the version of
-   `utf16-simd` is not on crates.io yet, the dry run cannot find it: add
-   `--config "patch.crates-io.utf16-simd.path=\"$PWD/utf16-simd\""`, as CI does.
+   itself. The tests build against the `utf16-simd` of the repository, so they pass when its
+   version is left behind. The `release` run of the pull request packages both crates with
+   `cargo publish --dry-run`, against the `utf16-simd` on crates.io when the version is not new:
+   it fails when `evtx` needs what that one lacks. When `evtx` builds on it all the same, nothing
+   fails, and the published `evtx` builds on the old `utf16-simd`.
 3. Merge it when the macOS tests have passed on its last commit: in the `macos-latest` job of
    its CI, or with `cargo test` on Omer's Mac when GitHub had no Mac for that job. Nothing later
    in the release tests macOS, and the crate is published without waiting for a Mac.
@@ -33,14 +32,14 @@ binaries attached to a GitHub release.
 The merge runs `.github/workflows/auto-tag.yml`. It sees a `Cargo.toml` version with no tag,
 pushes the `vX.Y.Z` tag on the merge commit, and runs `.github/workflows/release.yml` on the
 tag: Linux and Windows binaries, GitHub release, then `cargo publish`. The macOS binaries are
-built after the GitHub release exists, and join it when they are ready. If the version has no
-notes in `CHANGELOG.md`, auto-tag fails without tagging it; merging a PR that adds them runs it
-again.
+built beside the others, and join the GitHub release when it exists and both are built. If the
+version has no notes in `CHANGELOG.md`, auto-tag fails without tagging it; merging a PR that
+adds them runs it again.
 
 `release.yml` publishes only when it runs on a tag. On a pull request that changes `Cargo.toml`,
-`Cargo.lock`, `build_pgo.sh` or the workflow itself, it builds the Linux and Windows binaries,
-packages the crates with `cargo publish --dry-run`, and publishes nothing.
-`gh workflow run release.yml --ref <branch>` does the same and builds the macOS binaries too.
+`Cargo.lock`, `build_pgo.sh` or the workflow itself, it builds the Linux and Windows binaries and
+packages the crates with `cargo publish --dry-run`. `gh workflow run release.yml --ref <branch>`
+does the same and builds the macOS binaries too.
 
 After the merge, check that the `release.yml` run passed, that the GitHub release `vX.Y.Z`
 exists, and that crates.io shows the new versions.
@@ -49,7 +48,9 @@ Pushing a `vX.Y.Z` tag by hand still works if the version has notes; auto-tag sk
 whose tag exists. If auto-tag pushed the tag but no release started, run `release.yml` on the tag
 from the Actions tab. To retry a failed release, re-run the failed jobs of its `release.yml` run.
 If it failed because of the code, leave the tag where it is and ship the fix as the next patch
-release; the crates.io publish runs last, so that version never reached crates.io.
+release. A failed Linux or Windows build, or a failed GitHub release, stops the run before
+crates.io, so that version never reached it. A failed macOS build does not: the version is on
+crates.io without its macOS binaries.
 
 The Python bindings ([pyevtx-rs](https://github.com/omerbenamram/pyevtx-rs)) release next,
 once the crate is on crates.io.
@@ -57,29 +58,22 @@ once the crate is on crates.io.
 ## When GitHub has no Mac
 
 GitHub sometimes has no Mac for a job. It cancels the job after 15 minutes, with no steps and no
-logs. The release goes out without that macOS binary, and its run ends as failed.
+logs. The release goes out without the macOS binaries, and its run ends as failed.
 
-1. Re-run the failed jobs of the run. That builds and attaches only the binaries that are
-   missing. If there is still no Mac, try again after one hour and after four.
-2. If those runs got no Mac either, build the binaries on Omer's Mac. On Apple
-   silicon this builds both. Rosetta runs the Intel one for its profile.
+1. Re-run the failed jobs of the run. That builds the binary that is missing and attaches both.
+   If there is still no Mac, try again after one hour and after four.
+2. If those runs got no Mac either, build both binaries on Omer's Mac and attach them:
 
    ```sh
    (
      set -e
-     export VERSION=vX.Y.Z RUSTUP_TOOLCHAIN=1.92.0 MACOSX_DEPLOYMENT_TARGET=10.12
-     git clone --depth 1 --branch "$VERSION" https://github.com/omerbenamram/evtx "/tmp/evtx-$VERSION"
+     export VERSION=vX.Y.Z
+     GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --branch "$VERSION" \
+       https://github.com/omerbenamram/evtx "/tmp/evtx-$VERSION"
      cd "/tmp/evtx-$VERSION"
-     rustup toolchain install "$RUSTUP_TOOLCHAIN" --no-self-update --component llvm-tools \
-       --target x86_64-apple-darwin
-     mkdir dist
-     for target in aarch64-apple-darwin x86_64-apple-darwin; do
-       TARGET=$target REQUIRE_PROFILE_MATCH=1 ./build_pgo.sh
-       cp "target/$target/release/evtx_dump" "dist/evtx_dump-$VERSION-$target"
-     done
+     scripts/build_macos_release.sh aarch64-apple-darwin x86_64-apple-darwin
      gh release upload "$VERSION" dist/*
    )
    ```
 
-   The toolchain is the one in `release.yml`. `gh release upload` refuses to replace a file, so
-   leave out a target whose binary GitHub built.
+   `scripts/build_macos_release.sh` is what the release runs on GitHub's Macs.

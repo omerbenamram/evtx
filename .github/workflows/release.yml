@@ -19,6 +19,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # A new push replaces the dry run of a pull request. A release is never cancelled.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The toolchain of every release build. scripts/build_macos_release.sh reads this line.
+  RUST_TOOLCHAIN: 1.92.0
+
 jobs:
   # Fails a bad tag or missing notes before anything is built or published.
   preflight:
@@ -50,7 +59,6 @@ jobs:
     needs: preflight
     runs-on: ${{ matrix.os }}
     env:
-      TARGET_DIR: ./target
       RUST_BACKTRACE: 1
       RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
 
@@ -58,13 +66,6 @@ jobs:
       # One failed build doesn't cancel the others, so a failed release shows every platform.
       fail-fast: false
       matrix:
-        build:
-          [
-            linux,
-            linux-aarch64,
-            linux-static,
-            windows,
-          ]
         include:
           - build: linux
             os: ubuntu-22.04
@@ -82,13 +83,11 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
-        with:
-          fetch-depth: 1
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.92.0
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ matrix.target }}
           components: llvm-tools
 
@@ -161,44 +160,38 @@ jobs:
       - name: Download artifacts
         uses: actions/download-artifact@v8
         with:
+          pattern: evtx_dump-*
           merge-multiple: true
           path: dist
 
       - name: Show downloaded artifacts
         run: ls -l dist
 
+      # One path for a first run and for a re-run. A run that stopped half-way left a draft, or a
+      # release that lacks a binary, and the same commands finish it.
       - name: Create GitHub release
         if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.preflight.outputs.version }}
         run: |
-          # A re-run finds the release of the first attempt, which may have stopped before every
-          # binary was attached or before the draft became public.
-          if gh release view "$VERSION" > /dev/null 2>&1; then
-            gh release upload "$VERSION" dist/* --clobber
-            gh release edit "$VERSION" --draft=false
-            exit 0
+          if ! gh release view "$VERSION" > /dev/null 2>&1; then
+            # The version's CHANGELOG.md notes, then GitHub's list of merged PRs.
+            scripts/release-notes.sh "${VERSION#v}" > notes.md
+            gh release create "$VERSION" --draft --verify-tag --title "$VERSION" \
+              --notes-file notes.md --generate-notes
           fi
-          # The version's CHANGELOG.md notes, then GitHub's list of merged PRs.
-          scripts/release-notes.sh "${VERSION#v}" > notes.md
-          gh release create "$VERSION" dist/* --verify-tag --title "$VERSION" \
-            --notes-file notes.md --generate-notes
+          gh release upload "$VERSION" dist/* --clobber
+          gh release edit "$VERSION" --draft=false
 
   # Not part of build-release, so that nothing waits for it. GitHub sometimes has no Mac for a job,
   # and cancels the job after 15 minutes. RELEASING.md says how the binaries then reach the release.
   build-macos:
     name: build-macos
-    # On a pull request, the `release-build` job of test.yml runs build_pgo.sh on a Mac.
+    # On a pull request, the `release-build` job of test.yml runs the same script on a Mac.
     if: github.event_name != 'pull_request'
-    needs: ["preflight", "publish-release"]
+    needs: preflight
     runs-on: ${{ matrix.os }}
-    permissions:
-      contents: write
-    env:
-      RUST_BACKTRACE: 1
-      MACOSX_DEPLOYMENT_TARGET: 10.12
-      RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
@@ -210,32 +203,43 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+
+      - name: Build the binary
+        run: scripts/build_macos_release.sh ${{ matrix.target }}
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
         with:
-          fetch-depth: 1
+          name: macos-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@master
+  release-macos:
+    name: release-macos
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: ["publish-release", "build-macos"]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
         with:
-          toolchain: 1.92.0
-          components: llvm-tools
+          pattern: macos-*
+          merge-multiple: true
+          path: dist
 
-      - name: Build PGO binary
-        run: |
-          TARGET=${{ matrix.target }} ./build_pgo.sh
-          mkdir dist
-          cp target/${{ matrix.target }}/release/evtx_dump "dist/evtx_dump-$RELEASE_VERSION-${{ matrix.target }}"
-
-      - name: Add it to the GitHub release
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Add the macOS binaries to the GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "$RELEASE_VERSION" dist/* --clobber
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/* --clobber
 
   publish-crates:
     name: publish-crates
-    # Last: crates.io is irreversible, so only publish once every Linux and Windows binary built and
-    # the release exists. A run that is not on a tag packages the crates and uploads nothing: it
-    # gets `--dry-run` and no token.
+    # crates.io is irreversible, so only publish once every Linux and Windows binary built and the
+    # release exists. A run that is not on a tag packages the crates and uploads nothing: it gets
+    # `--dry-run` and no token.
     needs: publish-release
     runs-on: ubuntu-latest
     env:
@@ -244,13 +248,11 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
-        with:
-          fetch-depth: 1
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.92.0
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
 
       - name: Publish utf16-simd (if version is new)
         id: utf16

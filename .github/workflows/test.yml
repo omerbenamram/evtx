@@ -55,8 +55,8 @@ jobs:
         run: cargo package --config "patch.crates-io.utf16-simd.path=\"$PWD/utf16-simd\""
 
   # The release builds evtx_dump for Linux and macOS with build_pgo.sh. This job runs it with
-  # the runners and toolchain of release.yml's build-release job: keep the two in step. The
-  # Intel macOS build runs only in the release.
+  # the runners and toolchain of release.yml's build-release and build-macos jobs: keep them in
+  # step. The Intel macOS build runs only in the release.
   release-build:
     name: Check the release build script
     runs-on: ${{ matrix.os }}
@@ -75,7 +75,11 @@ jobs:
       # No cache: the release builds from nothing too. The script counts the functions that the
       # profile does not name, and with this variable it fails when the profile does not match.
       - name: Build evtx_dump as the release does
+        if: runner.os != 'macOS'
         run: REQUIRE_PROFILE_MATCH=1 ./build_pgo.sh
+      - name: Build evtx_dump as the release does (macOS)
+        if: runner.os == 'macOS'
+        run: REQUIRE_PROFILE_MATCH=1 scripts/build_macos_release.sh aarch64-apple-darwin
 
   fuzz:
     name: Check fuzz targets
