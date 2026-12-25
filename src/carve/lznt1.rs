@@ -457,7 +457,7 @@ pub(crate) fn header_at(input: &[u8], at: usize) -> Option<u16> {
 pub(crate) struct Decoded {
     /// How much of `out` it filled.
     pub(crate) len: usize,
-    /// How many bytes of the input the units decoded take.
+    /// How many bytes of the input the units decoded take: where the data of the last one ends.
     pub(crate) input_len: usize,
     /// How many of them the first unit takes.
     pub(crate) first_unit_input_len: usize,
@@ -641,16 +641,16 @@ pub(crate) fn decode_units(
         let (next, ambiguous) =
             units.next_unit(start, unit_start, at, compressed, |at| header_at(input, at));
         decoded.ambiguous |= ambiguous;
-        let after = std::mem::replace(&mut at, next);
-        if at >= input.len() {
+        if next >= input.len() {
             break;
         }
-        unit_start = at;
         decoded.add_unit(DecodedUnit {
-            start: at,
-            after,
+            start: next,
+            after: at,
             out: decoded.len,
         });
+        at = next;
+        unit_start = next;
         let wanted = unit_size.min(out.len() - decoded.len);
         let unit_out = &mut out[decoded.len..decoded.len + wanted];
         let mut looked = 0;
@@ -694,7 +694,7 @@ pub(crate) fn decode_units(
             }
         }
     }
-    decoded.input_len = at.min(input.len());
+    decoded.input_len = at;
     decoded
 }
 

@@ -539,6 +539,26 @@ fn lone_records_after_the_break_of_a_cut_copy_of_a_chunk_are_kept() {
     }
 }
 
+/// Where the sub-blocks end that start at `start` in `image`, up to `most` of them: `None` for
+/// the data of a unit stored as it is, which does not start with one.
+fn sub_blocks_end(image: &[u8], start: usize, most: usize) -> Option<usize> {
+    let mut at = start;
+    for _ in 0..most {
+        let header = match image.get(at..at + 2) {
+            Some(header) => u16::from_le_bytes([header[0], header[1]]),
+            None => break,
+        };
+        if header == 0 {
+            break;
+        }
+        if header & 0x7000 != 0x3000 {
+            return None;
+        }
+        at += 2 + usize::from(header & 0xFFF) + 1;
+    }
+    (at > start).then_some(at)
+}
+
 /// The places where the compression units of a log stored compressed as `image` start, from
 /// its first cluster at offset 0, as ntfs-3g writes them: each unit's sub-blocks, its end
 /// marker (in a cluster of its own when its data ends on a cluster boundary), the rest of that
@@ -549,26 +569,14 @@ fn unit_starts(image: &[u8], cluster: usize) -> Vec<usize> {
     let mut at = 0;
     while at + 2 <= image.len() {
         starts.push(at);
-        let start = at;
-        let mut stored = false;
-        for _ in 0..unit / 4096 {
-            let header = u16::from_le_bytes([image[at], image[at + 1]]);
-            if header == 0 {
-                break;
-            }
-            if header & 0x7000 != 0x3000 {
-                stored = true;
-                break;
-            }
-            at += 2 + usize::from(header & 0xFFF) + 1;
-            if at + 2 > image.len() {
-                return starts;
-            }
-        }
-        if stored {
-            at = start + unit;
+        let Some(end) = sub_blocks_end(image, at, unit / 4096) else {
+            at += unit;
             continue;
+        };
+        if end + 2 > image.len() {
+            break;
         }
+        at = end;
         if image[at..at + 2] == [0, 0] {
             at += 2;
         }
@@ -677,8 +685,7 @@ fn records_in_a_stored_sub_block_of_a_compressed_tail_come_out_once() {
     let (start, end) = (starts[2], starts[3]);
     // Store the first sub-block of the third 8 KiB unit as literals. Its whole
     // records are visible in the raw tail during the search for lone records.
-    let block = u16::from_le_bytes(image[start..start + 2].try_into().unwrap());
-    let next = start + 3 + usize::from(block & 0xfff);
+    let next = sub_blocks_end(&image, start, 1).unwrap();
     let mut tail = vec![0xff, 0x3f];
     tail.extend_from_slice(&log[16_384..20_480]);
     tail.extend_from_slice(&image[next..end]);
@@ -695,6 +702,26 @@ fn records_in_a_stored_sub_block_of_a_compressed_tail_come_out_once() {
     );
     let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
     assert_eq!(got, json_by_id(EvtxParser::from_buffer(log).unwrap()));
+}
+
+#[test]
+fn a_lone_record_after_the_last_unit_of_a_compressed_chunk_cut_short_is_found() {
+    // The source ends in the clusters that Windows left free after the second compression unit
+    // of a chunk, and an older record is in them.
+    let cluster = 1024;
+    let size = 16 * cluster;
+    let mut image = copied_log(cluster);
+    image.truncate(2 * size);
+    let end = sub_blocks_end(&image, size, size / 4096).unwrap();
+    // The first record of another log, at a sector of the first free cluster.
+    let log = sample("security.evtx");
+    let record = &log[4096 + 512..];
+    let len = u32::from_le_bytes(record[4..8].try_into().unwrap()) as usize;
+    let at = end.next_multiple_of(cluster) + 512;
+    image[at..at + len].copy_from_slice(&record[..len]);
+    let carved = carve(image);
+    let lone: Vec<u64> = carved.lone_records().iter().map(|r| r.offset).collect();
+    assert_eq!(lone, [at as u64]);
 }
 
 #[test]
