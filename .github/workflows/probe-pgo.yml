@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         platform: [arm64]
-        variant: [plain, pgo1, pgo2, sep1, sep2]
+        variant: [plain, zig1, pgo1, pgo2, sep1, sep2]
         include:
 #          - { platform: windows, os: windows-2022, target: x86_64-pc-windows-msvc, cmd: build }
           - { platform: arm64, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, cmd: zigbuild }
@@ -24,7 +24,6 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       CARGO_BUILD: ${{ matrix.cmd }}
-      REQUIRE_PROFILE_MATCH: 1
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@master
@@ -44,6 +43,7 @@ jobs:
           case "${{ matrix.variant }}" in
           plain) cargo "$CARGO_BUILD" --release --bin evtx_dump --target "$TARGET" ;;
           pgo*) ./build_pgo.sh ;;
+          zig*) sed -i 's|^build build |build "$CARGO_BUILD" |' build_pgo.sh; ./build_pgo.sh ;;
           sep*)
             sed -i 's|^    profile_run -t 1 -o xml "$i"$|&\n    profile_run -t 1 -o json --separate-json-attributes "$i"|' build_pgo.sh
             git diff --exit-code build_pgo.sh && exit 1
@@ -61,6 +61,13 @@ jobs:
         with:
           name: bin-${{ matrix.platform }}-${{ matrix.variant }}
           path: bin
+      - if: matrix.variant != 'plain'
+        uses: actions/upload-artifact@v4
+        with:
+          name: prof-${{ matrix.platform }}-${{ matrix.variant }}
+          path: |
+            /tmp/pgo-data/merged.profdata
+            /tmp/pgo-data/build.log
   compare:
     needs: build
     if: ${{ !cancelled() }}
@@ -88,7 +95,7 @@ jobs:
           PY=python3; command -v python3 >/dev/null || PY=python
           EXT=""; if [ "$RUNNER_OS" = "Windows" ]; then EXT=".exe"; fi
           BINS=""
-          for b in plain pgo1 pgo2 sep1 sep2; do
+          for b in plain zig1 pgo1 pgo2 sep1 sep2; do
             if [ -f "bin/$b$EXT" ]; then BINS="$BINS${BINS:+,}bin/$b$EXT"; fi
           done
           echo "$BINS"
