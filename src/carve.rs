@@ -143,7 +143,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use self::compressed::Layout;
-use self::lznt1::SUB_BLOCK_SIZE;
+use self::lznt1::{SUB_BLOCK_SIZE, UnitData};
 use self::stored::{Compressed, Stored};
 use crate::checksum_ieee;
 use crate::err::{ChunkError, EvtxError};
@@ -272,14 +272,20 @@ pub struct CarvedChunk<'a> {
     /// in them (see [Logs that NTFS compressed](crate::carve#logs-that-ntfs-compressed)).
     /// [`CarvedChunk::data_extents`] leaves them out.
     pub extents: &'a [Range<u64>],
-    /// The source ranges that the chunk was read from and nothing else, in order. For a chunk
-    /// stored uncompressed, they are its [`CarvedChunk::extents`]. For a compressed chunk, they
-    /// are the LZNT1 data of each piece that NTFS compressed, without what is between two
-    /// pieces: the rest of a cluster and the clusters that Windows left free.
+    /// The source ranges that the chunk was read from, in order, without what is between
+    /// them. For a chunk stored uncompressed, they are its [`CarvedChunk::extents`]. For a
+    /// compressed chunk, they are the LZNT1 data of each piece that NTFS compressed, without
+    /// what is between two pieces: the rest of a cluster and the clusters that Windows left
+    /// free.
     ///
     /// Compare these ranges, not the extents, with a part of the source such as the clusters of
     /// a file. A chunk in one piece can have several of them: [`CarvedChunk::is_reassembled`]
     /// tells whether it was reassembled.
+    ///
+    /// Every byte of them is the chunk's when its events CRC32 matches. A compressed chunk
+    /// that is cut short where its file is fragmented is decoded to the end of the compressed
+    /// piece that holds its last whole record. The bytes of that piece after the break are
+    /// another file's, and the last range includes them.
     pub data_extents: &'a [Range<u64>],
     /// How the chunk was compressed, or `None` for a chunk stored uncompressed in the source.
     pub compression: Option<NtfsCompression>,
@@ -1112,7 +1118,7 @@ enum Kind {
     Lznt1 {
         held: usize,
         layout: Layout,
-        data: Vec<Range<usize>>,
+        data: UnitData,
         data_len: usize,
         gaps: Vec<Range<u64>>,
     },
@@ -1422,16 +1428,10 @@ fn find_chunks<R: Read + Seek>(
                     last = Some(reading);
                 }
                 Kind::Lznt1 {
-                    held,
-                    layout,
-                    ref mut data,
-                    ..
+                    held, layout, data, ..
                 } => {
                     let held = whole_records_len(&decoded, &reading.header, held);
-                    let compressed = Compressed {
-                        layout,
-                        data: std::mem::take(data),
-                    };
+                    let compressed = Compressed { layout, data };
                     let stored = Stored::whole(reading.offset, layout.read_len, Some(compressed));
                     add(&mut found, &mut after, &reading, &mut decoded, held, stored);
                 }

@@ -10,7 +10,7 @@ and this project adheres to
 
 ### Added
 
-- `CarvedChunk::data_extents`: the ranges of the source that a carved chunk was read from, and nothing else. `CarvedChunk::extents` has one range for each piece of the chunk's file, and for a chunk that NTFS compressed such a range can include clusters that are not the chunk's: Windows can leave clusters free between two compressed pieces of a file, and other data can be in them. `data_extents` leaves them out, so a program can tell whether a chunk is inside a part of the source, such as the clusters of a file.
+- `CarvedChunk::data_extents`: the ranges of the source that a carved chunk was read from, without what is between them. `CarvedChunk::extents` has one range for each piece of the chunk's file, and for a chunk that NTFS compressed such a range can include clusters that are not the chunk's: Windows can leave clusters free between two compressed pieces of a file, and other data can be in them. `data_extents` leaves them out, so a program can tell whether a chunk is inside a part of the source, such as the clusters of a file. For a compressed chunk that is cut short where its file is fragmented, the last range can still end in another file's data: the chunk is decoded to the end of the compressed piece that holds its last whole record.
 
 ### Fixed
 

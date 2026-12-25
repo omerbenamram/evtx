@@ -2,29 +2,33 @@
 
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use super::compressed::Layout;
-use super::lznt1::{Prefix, SUB_BLOCK_SIZE};
+use super::lznt1::{Prefix, SUB_BLOCK_SIZE, UnitData};
 use crate::evtx_parser::EVTX_CHUNK_SIZE;
 
 /// Where a carved chunk's bytes are in the source: the pieces of it whose bytes, one after the
 /// other, are the chunk's as they are, or its LZNT1 data when it was compressed. A chunk that
 /// the source holds in one place is one piece; a chunk put together from pieces of a fragmented
 /// file is more (see [`super::fragments`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(super) struct Stored {
     /// Never empty, and none of them is.
     extents: Vec<Range<u64>>,
-    /// How its LZNT1 data decodes, and where in the source that data is, when it was compressed.
-    lznt1: Option<(Layout, Vec<Range<u64>>)>,
+    /// How its LZNT1 data decodes, when it was compressed.
+    compressed: Option<Compressed>,
+    /// [`Stored::data_extents`] of a compressed chunk, once it is asked for: the scan makes a
+    /// `Stored` for each chunk that it decodes, and drops most of them as copies.
+    data_extents: OnceLock<Vec<Range<u64>>>,
 }
 
 /// How a compressed chunk decodes, and from what.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Compressed {
     pub(super) layout: Layout,
-    /// Which bytes of its extents, taken one after the other, `layout` decodes it from (see
-    /// [`super::lznt1::Decoded::data`]).
-    pub(super) data: Vec<Range<usize>>,
+    /// Which bytes of its extents, taken one after the other, `layout` decodes it from.
+    pub(super) data: UnitData,
 }
 
 impl Stored {
@@ -50,26 +54,20 @@ impl Stored {
                 at += extent.end - extent.start;
             }
         }
-        Some(Stored::of(extents, compressed))
+        Some(Stored {
+            extents,
+            compressed,
+            data_extents: OnceLock::new(),
+        })
     }
 
     /// A chunk that the source holds in one place: `len` bytes from `offset`.
     pub(super) fn whole(offset: u64, len: usize, compressed: Option<Compressed>) -> Stored {
-        Stored::of(vec![offset..offset + len.max(1) as u64], compressed)
-    }
-
-    fn of(extents: Vec<Range<u64>>, compressed: Option<Compressed>) -> Stored {
-        let lznt1 = compressed.map(|Compressed { layout, data }| {
-            let mut found: Vec<Range<u64>> = Vec::with_capacity(data.len());
-            for piece in data.into_iter().flat_map(|data| pieces(&extents, data)) {
-                match found.last_mut() {
-                    Some(last) if last.end == piece.start => last.end = piece.end,
-                    _ => found.push(piece),
-                }
-            }
-            (layout, found)
-        });
-        Stored { extents, lznt1 }
+        Stored {
+            extents: vec![offset..offset + len.max(1) as u64],
+            compressed,
+            data_extents: OnceLock::new(),
+        }
     }
 
     /// Where it starts in the source.
@@ -81,19 +79,33 @@ impl Stored {
         &self.extents
     }
 
-    /// Where the bytes are that it was read or decoded from, and no others.
+    /// Where the bytes are that it was read or decoded from, without what is between them:
+    /// ranges that touch are one.
     pub(super) fn data_extents(&self) -> &[Range<u64>] {
-        self.lznt1.as_ref().map_or(&self.extents, |(_, data)| data)
+        let Some(compressed) = &self.compressed else {
+            return &self.extents;
+        };
+        self.data_extents.get_or_init(|| {
+            let mut found: Vec<Range<u64>> = Vec::new();
+            let data = compressed.data.iter();
+            for piece in data.flat_map(|data| pieces(&self.extents, data)) {
+                match found.last_mut() {
+                    Some(last) if last.end == piece.start => last.end = piece.end,
+                    _ => found.push(piece),
+                }
+            }
+            found
+        })
     }
 
     /// How its LZNT1 data decodes, when it was compressed.
     pub(super) fn layout(&self) -> Option<Layout> {
-        self.lznt1.as_ref().map(|&(layout, _)| layout)
+        self.compressed.map(|compressed| compressed.layout)
     }
 
     /// Whether the source holds it as it is, in one place: its records are bytes of the source.
     pub(super) fn is_plain(&self) -> bool {
-        self.lznt1.is_none() && self.extents.len() == 1
+        self.compressed.is_none() && self.extents.len() == 1
     }
 
     /// Reads bytes `range` of the chunk, of which the first `held` are its own and the rest

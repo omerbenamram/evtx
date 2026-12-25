@@ -1436,7 +1436,7 @@ impl Break<'_> {
         );
         let compressed = Compressed {
             layout,
-            data: decoded.data().collect(),
+            data: decoded.data(),
         };
         Stored::new(joined.extents(layout.read_len), Some(compressed))
     }
