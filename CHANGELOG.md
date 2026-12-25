@@ -198,6 +198,19 @@ and this project adheres to
   compressed piece of the chunk and the chunk's next record does not start after it, its end
   no longer settles where the pieces after that one are: the carve then looks with every
   cluster size.
+- `--carve` no longer reads the bytes after a cut compressed chunk as the chunk's own because
+  a record of another log lies there. NTFS stores a chunk in several compressed pieces, and
+  the carve reads the second piece from where each cluster size would put it. When the chunk's
+  events CRC32 does not match, it took any record there with an ID in the range of the chunk's
+  header as proof of that cluster size, and the first records of many logs have the same IDs.
+  It then printed the other log's bytes as records of this chunk, some with wrong values, and
+  reported records as lost that the chunk never had. The records after the first piece now
+  count only when the chunk shows that they are its own: one of its records lies across the
+  end of the first piece, or the record with the next ID starts right there, or the chunk's
+  last record is where its header says. Otherwise the chunk keeps the records of its first
+  piece, and the bytes after that piece are searched for lone records. On 288 test volumes
+  that hold one compressed log in two fragments, the carve now prints 9 records that are not
+  in the log, where 0.17.0 printed 29.
 - `evtx_dump` and the library no longer panic when the system refuses to start a thread, as it
   does at a limit on the threads of a user or of a container. A dump goes on with the threads
   that it has. The scan of `--carve`, of `rebuild --from-raw` and of `CarvedEvtx` searches for
