@@ -683,13 +683,13 @@ pub(crate) fn decode_units(
         if next >= input.len() {
             break;
         }
-        let after = std::mem::replace(&mut at, next);
-        unit_start = at;
         decoded.add_unit(DecodedUnit {
-            start: at,
-            after,
+            start: next,
+            after: at,
             out: decoded.len,
         });
+        at = next;
+        unit_start = next;
         let wanted = unit_size.min(out.len() - decoded.len);
         let unit_out = &mut out[decoded.len..decoded.len + wanted];
         let mut looked = 0;
