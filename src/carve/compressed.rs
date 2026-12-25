@@ -9,30 +9,23 @@
 //!
 //! With 4 KiB clusters, a compression unit is 64 KiB, and a chunk is the last 15 sub-blocks of
 //! one unit and the first of the next. With 512-byte clusters a unit is 8 KiB, and a chunk is
-//! in 9 of them. When the file is not fragmented, the next unit starts either at the first
-//! cluster after the data of the one before, or 16 clusters after the start of the one before
-//! (see [`lznt1::Spacing`]). Neither the cluster size nor where the clusters start in the source
-//! is known, so each of the 15 ways (see [`Clusters::all`]) is tried until the chunk's events
-//! CRC32 matches. The way that worked last is tried first.
+//! in 9 of them. Neither the cluster size nor where the clusters start in the source is known,
+//! so each of the 15 ways (see [`Clusters::all`]) is tried until the chunk's events CRC32
+//! matches. The way that worked last is tried first.
 //!
 //! # How chunks are decoded and chosen
 //!
-//! NTFS compresses a file in units of 16 clusters, so a chunk is in 2 to 9 of them, depending on
-//! the cluster size (512 bytes to 4 KiB). The units are taken to follow each other on disk in
-//! one of the two ways that NTFS writes a file that is not fragmented. Each cluster size, with
-//! each place the clusters can start at in the source (at a 512-byte sector), is tried until the
-//! chunk's events CRC32 matches.
+//! The units of a file that is not fragmented follow each other on disk in one of two ways (see
+//! [`lznt1::Spacing`]). Each cluster size, with each place the clusters can start at in the
+//! source (at a 512-byte sector), is tried with each until the chunk's events CRC32 matches.
 //!
-//! - Each unit can start at the first cluster after the data of the one before. The Windows Event
-//!   Log service writes its logs so on a compressed volume, and so does ntfs-3g. A unit whose
-//!   data ends on a cluster boundary is followed by two zeros there when ntfs-3g wrote it, and
-//!   maybe not when Windows did: when such zeros are met, both readings are tried.
-//! - Each unit can start 16 clusters after the start of the one before, with the clusters
-//!   that it does not need free, or used for something else. Windows writes a log so that is
-//!   copied into a compressed folder. The start of the chunk's first unit is where the
-//!   sub-block that ends where the chunk's data starts begins, at a sector: without it (it is
-//!   overwritten, or can't be read), this way is not tried. The bytes between the units are not
-//!   the chunk's: they are searched as the rest of the source is.
+//! - With each unit right after the one before, a unit whose data ends on a cluster boundary is
+//!   followed by two zeros there when ntfs-3g wrote it, and maybe not when Windows did: when
+//!   such zeros are met, both readings are tried.
+//! - With the units 16 clusters apart, the chunk's first unit starts where the sub-block that
+//!   ends at the chunk's data begins, at a sector: without that sub-block (it is overwritten, or
+//!   can't be read), this way is not tried. The bytes between the units are not the chunk's:
+//!   they are searched as the rest of the source is.
 //! - A chunk whose records end in the first compression unit of more than one cluster size,
 //!   which decode them the same (in its first 4 KiB with any), keeps only what they all decode,
 //!   and its cluster size is not known (see `NtfsCompression::cluster_size`).
@@ -192,8 +185,8 @@ impl Layout {
 pub(super) const BEFORE_MAGIC: usize = 3;
 
 /// How far before a chunk magic the LZNT1 sub-block that holds it starts, if the (up to
-/// [`BEFORE_MAGIC`]) bytes `before` it are the start of one. Only these magics are decoded: the test costs
-/// nothing next to the search.
+/// [`BEFORE_MAGIC`]) bytes `before` it are the start of one. Only these magics are decoded: the
+/// test costs nothing next to the search.
 pub(super) fn sub_block_before(before: &[u8]) -> Option<usize> {
     match before {
         // A compressed sub-block with a flag byte of 8 literals.
@@ -212,7 +205,7 @@ pub(super) const BEFORE_CHUNK: usize = MAX_SUB_BLOCK_LEN;
 /// `start` in the source and whose data `before` comes before: how many bytes before `start`
 /// the sectors are whose sub-block ends there, as its header says. Almost always one, as only
 /// one in thousands of sectors that hold other data starts with such a header.
-pub(super) fn unit_starts_before(before: &[u8], start: u64) -> impl Iterator<Item = u32> {
+pub(super) fn first_unit_starts(before: &[u8], start: u64) -> impl Iterator<Item = u32> {
     let window = &before[before.len().saturating_sub(BEFORE_CHUNK)..];
     let window_start = start - window.len() as u64;
     let first = (window_start.next_multiple_of(SECTOR as u64) - window_start) as usize;
@@ -312,7 +305,7 @@ struct Candidate {
 /// data `before`, can be 16 clusters apart: with each place where its first unit may start, each
 /// cluster size with the clusters at a boundary there.
 pub(super) fn spread_ways(before: &[u8], start: u64) -> Vec<Units> {
-    unit_starts_before(before, start)
+    first_unit_starts(before, start)
         .flat_map(|before| {
             let unit = start - u64::from(before);
             Clusters::all_at(unit).map(move |clusters| Units {
@@ -324,7 +317,9 @@ pub(super) fn spread_ways(before: &[u8], start: u64) -> Vec<Units> {
 }
 
 /// The ways to decode the chunk whose data starts at `start` in the source, after the data
-/// `before`: `preferred` first.
+/// `before`: `preferred` first. The two ways of a cluster size with the units right after each
+/// other come one after the other, as [`Units::packed`] gives them: [`decode_chunk`] skips the
+/// second when the first met no end marker that could be read both ways.
 fn ways(before: &[u8], start: u64, preferred: Option<Preferred>) -> impl Iterator<Item = Units> {
     let spread = spread_ways(before, start);
     let last = preferred.map(|preferred| preferred.clusters);
@@ -343,8 +338,8 @@ fn ways(before: &[u8], start: u64, preferred: Option<Preferred>) -> impl Iterato
 }
 
 /// Decodes the chunk whose first sub-block starts at `input[0]`, at `start` in the source,
-/// into `chunk`, if it is one. `before` is the source before it, [`BEFORE_CHUNK`] bytes of it
-/// if there are as many. Tries `preferred` first, and sets it to what worked when the chunk's
+/// into `chunk`, if it is one. `before` is the source before it: its last [`BEFORE_CHUNK`]
+/// bytes are looked at. Tries `preferred` first, and sets it to what worked when the chunk's
 /// events CRC32 shows that it did. Each way tried takes what it decodes from `budget`: when that
 /// runs out, no more ways are tried.
 ///
@@ -442,7 +437,7 @@ pub(super) fn decode_chunk(
             if best.score == Score::Crc32 {
                 *preferred = Some(Preferred {
                     clusters: best.units.clusters,
-                    spread: matches!(best.units.spacing, Spacing::Spread { .. }),
+                    spread: best.units.is_spread(),
                 });
             }
             Layout::new(
@@ -495,7 +490,7 @@ pub(super) fn decode_chunk(
             .map_or(0, |best| best.decoded.input_len)
             .max(layout.input_len),
         gaps: best
-            .filter(|best| matches!(best.units.spacing, Spacing::Spread { .. }))
+            .filter(|best| best.units.is_spread())
             .map_or_else(Vec::new, |best| best.decoded.gaps().collect()),
     })
 }
@@ -698,8 +693,8 @@ mod tests {
                 }
                 // Compressed, it is much smaller than 64 KiB, but for the clusters that Windows
                 // leaves free between its compression units.
-                let gaps = match layout.units.map(|units| units.spacing) {
-                    Some(Spacing::Spread { .. }) => 48 * 1024,
+                let gaps = match layout.units {
+                    Some(units) if units.is_spread() => 48 * 1024,
                     _ => 0,
                 };
                 assert!(

@@ -55,7 +55,7 @@
 //! of a compressed one.
 //!
 //! The search has a budget: the decoding that a source is allowed (see the
-//! [module docs](super)), and a few hundred joins for each cut chunk, so its time grows with the
+//! [module docs](super)), and about a hundred joins for each cut chunk, so its time grows with the
 //! source. Each chunk is in at most 8 pieces.
 
 use std::cell::Cell;
@@ -69,7 +69,7 @@ use super::lznt1::{
     self, CLUSTERS_PER_UNIT, Decoded, DecodedUnit, Prefix, SUB_BLOCK_SIZE, UnitKind, Units,
 };
 use super::stored::Stored;
-use super::{Found, SCAN_BLOCK_SIZE, SECTOR, find_unit_starts, read_or_zero};
+use super::{Found, Intact, SCAN_BLOCK_SIZE, SECTOR, find_unit_starts, read_or_zero};
 use crate::evtx_chunk::{Chain, EvtxChunkHeader, verdict};
 use crate::evtx_parser::EVTX_CHUNK_SIZE;
 use crate::evtx_record::{EVTX_RECORD_HEADER_SIZE, EVTX_RECORD_MAGIC};
@@ -78,7 +78,7 @@ use crate::utils::bytes;
 /// How many pieces of the source a chunk is put together from, at most.
 const MAX_FRAGMENTS: usize = 8;
 /// How many ways of putting a cut chunk together are decoded or checked, at most.
-const MAX_TRIES: usize = 256;
+const MAX_TRIES: usize = 128;
 /// How many places that may go on with a cut chunk are tried for each record that shows where,
 /// of those at a cluster boundary of the chunk: a crafted source can hold a record ID anywhere.
 const MAX_PLACES: usize = 16;
@@ -541,6 +541,8 @@ fn unit_starts_before<R: Read + Seek>(
     let mut starts = Vec::new();
     let mut block = vec![0u8; SCAN_BLOCK_SIZE + lznt1::MAX_SUB_BLOCK_LEN + 2];
     let mut from = 0u64;
+    // No chunk's data is left out here: those of the proven chunks are, below.
+    let none = Intact::default();
     while from < end {
         let to = (from + SCAN_BLOCK_SIZE as u64).min(end);
         if !search.charge(to - from) {
@@ -552,7 +554,14 @@ fn unit_starts_before<R: Read + Seek>(
         }
         let len = search.read(from, &mut block);
         let block_start = from;
-        find_unit_starts(&mut starts, &block[..len], block_start, &mut from, to, 0);
+        find_unit_starts(
+            &mut starts,
+            &block[..len],
+            block_start,
+            &mut from,
+            to,
+            &none,
+        );
     }
     let proven = found.covers(|entry| entry.verdict.proven);
     starts.retain(|&at| !proven(at));
@@ -747,8 +756,8 @@ struct Break<'h> {
     joined: Joined,
     /// How its units follow each other, when it is compressed and that is known.
     units: Option<Units>,
-    /// The ways that its units can be 16 clusters apart, when it is compressed: a log whose file
-    /// grows can go on so after a break.
+    /// The ways that its units can be 16 clusters apart, when it is compressed and `units` is
+    /// not known: a log whose file grows can go on so after a break.
     spread: Vec<Units>,
     /// How far its records follow each other up to the break.
     chain: Chain,
@@ -803,7 +812,7 @@ fn put_together<R: Read + Seek>(
     let units = layout
         .and_then(|layout| layout.units)
         .filter(|units| chain.end > first_unit_len(units.clusters.size));
-    let spread = if compressed {
+    let spread = if compressed && units.is_none() {
         let before = source_before(search, offset);
         compressed::spread_ways(&before, offset)
     } else {
@@ -932,11 +941,11 @@ impl Break<'_> {
     /// source: the one that is known, when the unit is at a cluster boundary of it, else each
     /// that has a cluster boundary there.
     fn ways(&self, unit: u64) -> impl Iterator<Item = Units> {
-        let at_boundary = move |units: &Units| units.clusters.next_boundary(unit) == unit;
+        let at_boundary = move |units: &Units| units.clusters.has_boundary_at(unit);
         let known = self.units.filter(at_boundary);
         let all = self.units.is_none().then(|| {
             let spread = self.spread.iter().copied().filter(at_boundary);
-            Units::all_at(unit).chain(spread)
+            Units::packed_at(unit).chain(spread)
         });
         known.into_iter().chain(all.into_iter().flatten())
     }
@@ -1367,10 +1376,10 @@ impl Walk<'_> {
 }
 
 /// Where the compression unit that the compressed chunk whose data starts at `next_chunk`
-/// starts in may start (see [`compressed::unit_starts_before`]).
+/// starts in may start (see [`compressed::first_unit_starts`]).
 fn unit_before<R: Read + Seek>(search: &mut Search<'_, R>, next_chunk: u64) -> Vec<u64> {
     let before = source_before(search, next_chunk);
-    compressed::unit_starts_before(&before, next_chunk)
+    compressed::first_unit_starts(&before, next_chunk)
         .map(|before| next_chunk - u64::from(before))
         .collect()
 }

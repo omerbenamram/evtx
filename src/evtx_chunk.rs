@@ -739,7 +739,8 @@ pub(crate) fn events_crc_matches(chunk: &[u8], header: &EvtxChunkHeader) -> bool
 /// How far a chunk's records follow each other from the end of its header (see [`verdict`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Chain {
-    /// Where the last of them starts, or their end when there is none.
+    /// Where the last of them starts. Their end when there is none, and when the events CRC32
+    /// matches: the records are not walked then.
     pub(crate) last: usize,
     /// Where they end.
     pub(crate) end: usize,
