@@ -1,0 +1,97 @@
+# Temporary: times evtx_dump built with a profile against a plain release build, on the platforms
+# whose release is built without a profile. No pull request opens for this branch.
+name: probe-pgo-all
+on:
+  push:
+    branches: [claude/project-thread-7glp39-probe]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows, arm64, musl]
+        variant: [plain, pgo1, pgo2, sep1, sep2]
+        include:
+          - { platform: windows, os: windows-2022, target: x86_64-pc-windows-msvc, cmd: build }
+          - { platform: arm64, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, cmd: zigbuild }
+          - { platform: musl, os: ubuntu-22.04, target: x86_64-unknown-linux-musl, cmd: build }
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+      CARGO_BUILD: ${{ matrix.cmd }}
+      REQUIRE_PROFILE_MATCH: 1
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.92.0
+          targets: ${{ matrix.target }}
+          components: llvm-tools
+      - if: matrix.platform == 'arm64'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.11.0
+          use-cache: false
+      - if: matrix.platform == 'arm64'
+        run: cargo install cargo-zigbuild
+      - name: Build
+        run: |
+          case "${{ matrix.variant }}" in
+          plain) cargo "$CARGO_BUILD" --release --bin evtx_dump --target "$TARGET" ;;
+          pgo*) ./build_pgo.sh ;;
+          sep*)
+            sed -i 's|^    profile_run -t 1 -o xml "$i"$|&\n    profile_run -t 1 -o json --separate-json-attributes "$i"|' build_pgo.sh
+            git diff --exit-code build_pgo.sh && exit 1
+            ./build_pgo.sh ;;
+          esac
+          EXT=""; if [ "$RUNNER_OS" = "Windows" ]; then EXT=".exe"; fi
+          mkdir bin
+          cp "target/$TARGET/release/evtx_dump$EXT" "bin/${{ matrix.variant }}$EXT"
+          ls -l bin
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            file bin/*
+            readelf -V bin/* | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1 || true
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.platform }}-${{ matrix.variant }}
+          path: bin
+  compare:
+    needs: build
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows, arm64, musl]
+        machine: [1, 2]
+        include:
+          - { platform: windows, os: windows-2022 }
+          - { platform: arm64, os: ubuntu-22.04-arm }
+          - { platform: musl, os: ubuntu-22.04 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-${{ matrix.platform }}-*
+          merge-multiple: true
+          path: bin
+      - name: Compare
+        run: |
+          chmod +x bin/*
+          lscpu 2>/dev/null | head -20 || echo "$NUMBER_OF_PROCESSORS processors, $PROCESSOR_IDENTIFIER"
+          PY=python3; command -v python3 >/dev/null || PY=python
+          EXT=""; if [ "$RUNNER_OS" = "Windows" ]; then EXT=".exe"; fi
+          BINS=""
+          for b in plain pgo1 pgo2 sep1 sep2; do
+            if [ -f "bin/$b$EXT" ]; then BINS="$BINS${BINS:+,}bin/$b$EXT"; fi
+          done
+          echo "$BINS"
+          $PY probe/cmp.py "$BINS" 0
+          $PY probe/cmp.py "$BINS" 30
+          $PY probe/cmp.py "$BINS" 30
