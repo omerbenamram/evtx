@@ -1,5 +1,5 @@
 import { llms, loader } from 'fumadocs-core/source';
-import { docsRoute, linkBase } from './shared';
+import { docsRoute, siteUrl } from './shared';
 import { defineDocs } from 'fumadocs-mdx/macro';
 
 const docs = defineDocs({
@@ -17,7 +17,7 @@ export const source = loader({
 });
 
 export const docsLlms = llms(source, {
-  renderPage: async (page) => `# ${page.data.title} (${linkBase}${page.url})
+  renderPage: async (page) => `# ${page.data.title} (${siteUrl}${page.url})
 
-${(await page.data.getText('processed')).replace(/\]\(\/(?!\/)/g, `](${linkBase}/`)}`,
+${(await page.data.getText('processed')).replace(/\]\(\/(?!\/)/g, `](${siteUrl}/`)}`,
 });

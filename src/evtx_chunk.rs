@@ -1,7 +1,8 @@
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use bumpalo::Bump;
 use log::{debug, info, trace};
+use memchr::memmem;
 
 use crate::binxml::ir::{IrTemplateCache, build_record_content};
 use crate::err::{
@@ -252,6 +253,7 @@ impl<'chunk> EvtxChunk<'chunk> {
             chunk: self,
             walk: Some(EVTX_CHUNK_HEADER_SIZE as u64),
             carve: 0..0,
+            overwritten: None,
             stop_id: self.header.record_id_range().map(|ids| *ids.end()),
         }
     }
@@ -405,7 +407,8 @@ pub(crate) struct RawRecord<'a> {
 /// It walks the chunk's live records one after another, from the chunk header to the free
 /// space (`free_space_offset`) or the last record (`last_event_record_id`). Past a record it
 /// can't read, it reports the error and resyncs on the next live record (see
-/// [`IterRawRecords::find_live_record`]). With `recover_records`, it also carves the stale
+/// [`IterRawRecords::find_live_record`]). A record that does not end with the copy of its size
+/// ends at the next one inside it. With `recover_records`, it also carves the stale
 /// records between and after them.
 pub(crate) struct IterRawRecords<'a> {
     chunk: &'a EvtxChunk<'a>,
@@ -413,8 +416,12 @@ pub(crate) struct IterRawRecords<'a> {
     walk: Option<u64>,
     /// The span left to carve for stale records before walking on (`recover_records`).
     carve: std::ops::Range<u64>,
+    /// Where a stale record lies over the end of the last live one. The walk breaks after them,
+    /// and carving starts there (see [`IterRawRecords::cut_at_next_record`]).
+    overwritten: Option<u64>,
     /// The ID of the chunk's last record, after which the walk ends: the header's last ID,
-    /// unless its range says nothing ([`EvtxChunkHeader::record_id_range`]).
+    /// unless its range says nothing ([`EvtxChunkHeader::record_id_range`]). An earlier record
+    /// can have it too (see [`EvtxChunkHeader::has_no_record_after`]).
     stop_id: Option<u64>,
 }
 
@@ -423,7 +430,9 @@ impl<'a> Iterator for IterRawRecords<'a> {
 
     fn next(&mut self) -> Option<<Self as Iterator>::Item> {
         loop {
-            if let Some(raw) = self.carve_record() {
+            if !self.carve.is_empty()
+                && let Some(raw) = self.carve_record()
+            {
                 return Some(Ok(raw));
             }
             let offset = self.walk?;
@@ -450,8 +459,18 @@ impl<'a> Iterator for IterRawRecords<'a> {
                 continue;
             }
             match self.record_at(offset, false) {
-                Ok((raw, end)) => {
-                    if self.stop_id == Some(raw.event_record_id) {
+                Ok((mut raw, mut end)) => {
+                    if !self.ends_with_its_size(offset, end)
+                        && let Some(cut) = self.cut_at_next_record(offset, end)
+                    {
+                        (raw.bytes, end) = cut;
+                    }
+                    if self.stop_id == Some(raw.event_record_id)
+                        && self
+                            .chunk
+                            .header
+                            .has_no_record_after(offset, self.live_end())
+                    {
                         self.skip_to(end, None);
                     } else {
                         self.walk = Some(end);
@@ -459,7 +478,7 @@ impl<'a> Iterator for IterRawRecords<'a> {
                     return Some(Ok(raw));
                 }
                 Err(err) => {
-                    let next = self.find_live_record(offset + 1);
+                    let next = self.find_live_record(offset + 1, self.live_end());
                     self.skip_to(offset, next);
                     // Zeroes where a record should start are where the free space really
                     // starts when the header's `free_space_offset` is too large (issue
@@ -516,25 +535,102 @@ impl<'a> IterRawRecords<'a> {
     /// the stale records from `from` up to it, or to the chunk's end, first.
     fn skip_to(&mut self, from: u64, next: Option<u64>) {
         self.walk = next;
+        let from = self.overwritten.take().unwrap_or(from);
         if self.chunk.settings.should_recover_records() {
             self.carve = from..next.unwrap_or(self.chunk.data.len() as u64);
         }
     }
 
-    /// The offset of the next live record at or after `from`: a record magic whose header
-    /// and trailing size copy check out, whose record starts by the chunk's last record and
+    /// Whether the record from `start` to `end` ends with the copy of its size, after bytes that
+    /// are not a record magic. After a magic, the copy can be the size of a record that starts
+    /// 8 bytes before `end`: [`IterRawRecords::cut_at_next_record`] settles that.
+    fn ends_with_its_size(&self, start: u64, end: u64) -> bool {
+        bytes::read_u64_le(self.chunk.data, end as usize - 8).is_some_and(|tail| {
+            tail >> 32 == end - start && tail as u32 != u32::from_le_bytes(*EVTX_RECORD_MAGIC)
+        })
+    }
+
+    /// For the live record that runs from `start` to `end` by its size, and that a whole record
+    /// starts inside: its BinXML up to that record, and where to walk on. Either its size is
+    /// damaged and takes in the records after it, or a write to the chunk that was cut short
+    /// left another record over its end. `None` when the record is its own to its end.
+    ///
+    /// A size that leads to the next record, or to the free space, is right unless live records
+    /// fill the rest of its span: then a whole record inside it is its own data, and only the
+    /// copy of its size is damaged.
+    #[cold]
+    fn cut_at_next_record(&mut self, start: u64, end: u64) -> Option<(&'a [u8], u64)> {
+        debug_assert!(self.overwritten.is_none());
+        let data = self.chunk.data;
+        let any_id = 0..=u64::MAX;
+        let (tail, live_end) = (end as usize - 8, self.live_end() as usize);
+        // The copy of the size is there, after a record magic that starts no record: the
+        // padding before the copy holds whatever the chunk held there before.
+        if bytes::read_u32_le(data, tail + 4) == Some((end - start) as u32)
+            && whole_record_end(data, tail, live_end, &any_id).is_none()
+        {
+            return None;
+        }
+        let leads_on = end as usize == live_end
+            || bytes::read_u32_le(data, end as usize)
+                == Some(u32::from_le_bytes(*EVTX_RECORD_MAGIC));
+        let (cut, next) = if let Some(live) = self.find_live_record(start + 1, end)
+            && (!leads_on || self.live_records_fill(live, end))
+        {
+            (live, live)
+        } else if !leads_on && let Some(stale) = self.find_whole_record(start + 1, end, &any_id) {
+            // A record of another pass of the log over the chunk: the walk breaks at `end`.
+            self.overwritten = Some(stale);
+            (stale, end)
+        } else {
+            return None;
+        };
+        let binxml = start as usize + EVTX_RECORD_HEADER_SIZE;
+        Some((&data[binxml..binxml.max(cut as usize)], next))
+    }
+
+    /// Whether live records (see [`IterRawRecords::find_live_record`]) follow each other from
+    /// `from` to `end`, with nothing between them or after the last.
+    fn live_records_fill(&self, mut from: u64, end: u64) -> bool {
+        let ids = self.live_ids();
+        while from < end {
+            match whole_record_end(self.chunk.data, from as usize, end as usize, &ids) {
+                Some(next) => from = next as u64,
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// The record IDs of the chunk's live records: the chunk header's range, or any ID when
+    /// the range says nothing ([`EvtxChunkHeader::record_id_range`]).
+    fn live_ids(&self) -> std::ops::RangeInclusive<u64> {
+        self.chunk.header.record_id_range().unwrap_or(0..=u64::MAX)
+    }
+
+    /// The offset of the next live record that starts in `[from, until)`: a record magic whose
+    /// header and trailing size copy check out, whose record starts by the chunk's last record and
     /// ends in the live area, and whose ID is in the chunk header's range. A chunk caught
     /// while it was being reused (a volume shadow copy's, say) also holds records of the
-    /// log's other pass over it, whose IDs are outside that range. When the range says
-    /// nothing ([`EvtxChunkHeader::record_id_range`]), any ID goes.
-    fn find_live_record(&self, mut from: u64) -> Option<u64> {
-        let header = &self.chunk.header;
-        let ids = header.record_id_range().unwrap_or(0..=u64::MAX);
-        let live_end = self.live_end();
-        // Search up to the magic of a record at the last record's offset.
-        let search_end = live_end.min(u64::from(header.last_event_record_data_offset) + 4);
-        while let Some(pos) = self.find_magic(from, search_end) {
-            if whole_record_end(self.chunk.data, pos as usize, live_end as usize, &ids).is_some() {
+    /// log's other pass over it, whose IDs are outside that range (see
+    /// [`IterRawRecords::live_ids`]).
+    fn find_live_record(&self, from: u64, until: u64) -> Option<u64> {
+        let last = u64::from(self.chunk.header.last_event_record_data_offset);
+        self.find_whole_record(from, until.min(last + 1), &self.live_ids())
+    }
+
+    /// The offset of the next record that starts in `[from, until)` and ends in the live area
+    /// (see [`whole_record_end`]), with an ID in `ids`.
+    fn find_whole_record(
+        &self,
+        mut from: u64,
+        until: u64,
+        ids: &std::ops::RangeInclusive<u64>,
+    ) -> Option<u64> {
+        let live_end = self.live_end() as usize;
+        // Search up to the magic of a record that starts just before `until`.
+        while let Some(pos) = self.find_magic(from, until + 3) {
+            if whole_record_end(self.chunk.data, pos as usize, live_end, ids).is_some() {
                 return Some(pos);
             }
             from = pos + 1;
@@ -547,14 +643,18 @@ impl<'a> IterRawRecords<'a> {
         let data = self.chunk.data;
         let until = (until as usize).min(data.len());
         let from = (from as usize).min(until);
-        memchr::memmem::find(&data[from..until], EVTX_RECORD_MAGIC).map(|hit| (from + hit) as u64)
+        // Made once: the search for whole records calls this for each magic that starts none.
+        static MAGIC: LazyLock<memmem::Finder<'static>> =
+            LazyLock::new(|| memmem::Finder::new(EVTX_RECORD_MAGIC));
+        MAGIC
+            .find(&data[from..until])
+            .map(|hit| (from + hit) as u64)
     }
 
     /// Carve the next stale record that ends in the carve span, and move past it.
+    // Not part of the walk over live records, which its search would slow down.
+    #[inline(never)]
     fn carve_record(&mut self) -> Option<RawRecord<'a>> {
-        if self.carve.is_empty() {
-            return None;
-        }
         while let Some(pos) = self.find_magic(self.carve.start, self.carve.end) {
             match self.record_at(pos, true) {
                 Ok((raw, end)) if end <= self.carve.end => {
@@ -637,6 +737,16 @@ impl EvtxChunkHeader {
     pub(crate) fn record_id_range(&self) -> Option<std::ops::RangeInclusive<u64>> {
         (self.first_event_record_id <= self.last_event_record_id)
             .then_some(self.first_event_record_id..=self.last_event_record_id)
+    }
+
+    /// Whether the header puts no record after the one at `offset`: its last record starts there
+    /// or before, or its offset for that record is not before `live_end`, the end of the live
+    /// area, and says nothing. A record with the last record ID ends the chunk's records only
+    /// then: an earlier record can have that ID too.
+    #[cold]
+    pub(crate) fn has_no_record_after(&self, offset: u64, live_end: u64) -> bool {
+        let last = u64::from(self.last_event_record_data_offset);
+        offset >= last || last >= live_end
     }
 
     /// The offsets of the first template definition of each of the template table's 32
@@ -839,7 +949,7 @@ pub(crate) fn chunk_header_crc(chunk: &[u8]) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::ensure_env_logger_initialized;
     use crate::evtx_parser::EVTX_CHUNK_SIZE;
@@ -1068,7 +1178,7 @@ mod tests {
     }
 
     /// Chunk 0 of security.evtx (records 1 to 91), and the offset of each record by ID.
-    fn security_chunk() -> (Vec<u8>, Vec<usize>) {
+    pub(crate) fn security_chunk() -> (Vec<u8>, Vec<usize>) {
         let file = include_bytes!("../samples/security.evtx");
         let data = file[EVTX_FILE_HEADER_SIZE..EVTX_FILE_HEADER_SIZE + EVTX_CHUNK_SIZE].to_vec();
         let mut offsets = vec![0, EVTX_CHUNK_HEADER_SIZE];
@@ -1079,12 +1189,17 @@ mod tests {
         (data, offsets)
     }
 
+    /// Gives the record at `at` in a chunk the record ID `id`.
+    pub(crate) fn set_record_id(data: &mut [u8], at: usize, id: u64) {
+        data[at + 8..at + 16].copy_from_slice(&id.to_le_bytes());
+    }
+
     #[test]
     fn a_verdict_stops_at_a_last_record_id_of_u64_max() {
         let (mut data, offsets) = security_chunk();
         data[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
         data[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
-        data[offsets[1] + 8..offsets[1] + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+        set_record_id(&mut data, offsets[1], u64::MAX);
         let header = EvtxChunkHeader::from_bytes(&data).unwrap();
         let verdict = verdict(&data, &header);
         assert!(!verdict.proven);
@@ -1135,7 +1250,7 @@ mod tests {
         // Record 31 now has an ID from another pass of the log over the chunk.
         let (mut data, at) = security_chunk();
         data[at[30]] = b'X';
-        data[at[31] + 8..at[31] + 16].copy_from_slice(&1000_u64.to_le_bytes());
+        set_record_id(&mut data, at[31], 1000);
         let before = || live(1..=29).chain([None]);
         assert_eq!(
             raw_records(data.clone(), false),
@@ -1170,12 +1285,136 @@ mod tests {
     }
 
     #[test]
+    fn walk_goes_on_past_an_earlier_record_with_the_last_records_id() {
+        let (mut data, at) = security_chunk();
+        set_record_id(&mut data, at[10], 91);
+        let expected: Vec<_> = live(1..=9)
+            .chain(live(91..=91))
+            .chain(live(11..=91))
+            .collect();
+        assert_eq!(raw_records(data.clone(), false), expected);
+        assert_eq!(raw_records(data.clone(), true), expected);
+
+        // An offset of the last record past the live area says nothing: the ID ends the walk.
+        data[44..48].copy_from_slice(&u32::MAX.to_le_bytes());
+        let ten: Vec<_> = live(1..=9).chain(live(91..=91)).collect();
+        assert_eq!(raw_records(data, false), ten);
+    }
+
+    /// The BinXML window of record `id`, the first with that ID.
+    fn window(data: &[u8], id: u64) -> std::ops::Range<usize> {
+        let mut chunk_data = EvtxChunkData::new(data.to_vec(), false).unwrap();
+        let chunk = chunk_data.parse(Arc::new(ParserSettings::new())).unwrap();
+        let mut records = chunk.iter_raw().map(Result::unwrap);
+        let raw = records.find(|raw| raw.event_record_id == id).unwrap();
+        let start = raw.binxml_offset as usize;
+        start..start + raw.bytes.len()
+    }
+
+    #[test]
+    fn a_too_large_size_does_not_hide_the_next_records() {
+        // The size of record 30 runs to the start of record `to`, and `add` bytes further.
+        for (to, add) in [(32, 0), (36, 0), (31, 16), (33, 40)] {
+            let (mut data, at) = security_chunk();
+            let size = (at[to] - at[30]) as u32 + add;
+            data[at[30] + 4..at[30] + 8].copy_from_slice(&size.to_le_bytes());
+            let expected: Vec<_> = live(1..=91).collect();
+            assert_eq!(raw_records(data.clone(), false), expected, "{to}+{add}");
+            assert_eq!(raw_records(data.clone(), true), expected, "{to}+{add}");
+            assert_eq!(window(&data, 30), at[30] + 24..at[31], "{to}+{add}");
+        }
+    }
+
+    /// A whole record of 32 bytes with the record ID `id`.
+    fn small_record(id: u64) -> [u8; 32] {
+        let mut record = [0; 32];
+        record[..4].copy_from_slice(EVTX_RECORD_MAGIC);
+        record[4] = 32;
+        set_record_id(&mut record, 0, id);
+        record[28] = 32;
+        record
+    }
+
+    #[test]
+    fn a_damaged_copy_of_the_size_alone_changes_nothing() {
+        // Record 40 holds a whole record of its own: a stale one by its ID, or a live one.
+        for inner_id in [1000, 5] {
+            let (mut data, at) = security_chunk();
+            data[at[40] + 100..at[40] + 132].copy_from_slice(&small_record(inner_id));
+            let header = EvtxChunkHeader::from_bytes(&data).unwrap();
+            for end in [at[31], at[41], header.free_space_offset as usize] {
+                data[end - 1] = b'X';
+            }
+            let expected: Vec<_> = live(1..=91).collect();
+            assert_eq!(raw_records(data.clone(), false), expected, "{inner_id}");
+            assert_eq!(raw_records(data.clone(), true), expected, "{inner_id}");
+            assert_eq!(window(&data, 40), at[40] + 24..at[41] - 4, "{inner_id}");
+        }
+    }
+
+    #[test]
+    fn a_record_magic_before_the_copy_of_the_size_changes_nothing() {
+        // The bytes before the copy of a record's size are padding, and hold what the chunk
+        // held there before. Record 40 also holds a whole record, and record 41 is damaged.
+        let (mut data, at) = security_chunk();
+        data[at[40] + 100..at[40] + 132].copy_from_slice(&small_record(5));
+        data[at[41] - 8..at[41] - 4].copy_from_slice(EVTX_RECORD_MAGIC);
+        data[at[41]] = b'X';
+        let expected: Vec<_> = live(1..=40).chain([None]).chain(live(42..=91)).collect();
+        assert_eq!(raw_records(data.clone(), false), expected);
+        assert_eq!(raw_records(data.clone(), true), expected);
+        assert_eq!(window(&data, 40), at[40] + 24..at[41] - 4);
+    }
+
+    /// Moves record `id` 8 bytes back, over the end of the record before it.
+    fn move_back(data: &mut [u8], at: &[usize], id: usize) {
+        data.copy_within(at[id]..at[id + 1], at[id] - 8);
+    }
+
+    #[test]
+    fn a_record_over_the_end_of_another_is_read() {
+        // Record 31 has the size of record 30, so its size looks like the copy at the end of
+        // record 30. Record 33 has another size than record 32.
+        for id in [31, 33] {
+            let (mut data, at) = security_chunk();
+            move_back(&mut data, &at, id);
+            let expected: Vec<_> = live(1..=id as u64)
+                .chain([None])
+                .chain(live(id as u64 + 1..=91))
+                .collect();
+            assert_eq!(raw_records(data.clone(), false), expected);
+            assert_eq!(raw_records(data.clone(), true), expected);
+            assert_eq!(window(&data, id as u64 - 1), at[id - 1] + 24..at[id] - 8);
+        }
+    }
+
+    #[test]
+    fn a_stale_record_over_the_end_of_a_live_one_is_carved() {
+        let (mut data, at) = security_chunk();
+        set_record_id(&mut data, at[31], 1000);
+        move_back(&mut data, &at, 31);
+        assert_eq!(window(&data, 30), at[30] + 24..at[31] - 8);
+        let before = || live(1..=30).chain([None]);
+        assert_eq!(
+            raw_records(data.clone(), false),
+            before().chain(live(32..=91)).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            raw_records(data, true),
+            before()
+                .chain([Some((1000, true))])
+                .chain(live(32..=91))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn walk_follows_record_sizes_whatever_the_ids() {
         // Only the resync checks IDs: record 40, which record 39 leads to, stays live with an
         // ID from another pass of the log over the chunk, as in libevtx.
         let (mut data, at) = security_chunk();
         data[at[30]] = b'X';
-        data[at[40] + 8..at[40] + 16].copy_from_slice(&1000_u64.to_le_bytes());
+        set_record_id(&mut data, at[40], 1000);
         let expected: Vec<_> = live(1..=29)
             .chain([None])
             .chain(live(31..=39))
