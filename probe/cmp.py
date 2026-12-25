@@ -1,6 +1,6 @@
 """Times evtx_dump builds against each other, in turns, on several logs, after a check that they
 write the same bytes. Temporary: see the workflow."""
-import glob, hashlib, math, os, statistics as st, subprocess, sys, time
+import glob, hashlib, math, os, random, statistics as st, subprocess, sys, time
 
 bins, rounds = sys.argv[1].split(","), int(sys.argv[2])
 B = "samples/security_big_sample.evtx"
@@ -10,6 +10,7 @@ C = glob.glob("samples/E_Windows*CAPI2*")[0]
 S = ["-o", "jsonl", "--separate-json-attributes"]
 T = ["-t", "1"]
 work = {
+    "help": ["--help"],
     "big xml t1": T + ["-o", "xml", B],
     "big jsonl t1": T + ["-o", "jsonl", B],
     "big sep t1": T + S + [B],
@@ -23,6 +24,7 @@ work = {
     "app sep auto": S + [A],
     "fwd xml auto": ["-o", "xml", F],
     "capi xml t1": T + ["-o", "xml", C],
+    "capi jsonl t1": T + ["-o", "jsonl", C],
     "capi sep t1": T + S + [C],
     "carve big": ["--carve", "-o", "jsonl", B],
 }
@@ -45,8 +47,7 @@ ratios = {b: [] for b in bins}
 for name, args in work.items():
     times = {b: [] for b in bins}
     for i in range(rounds):
-        k = i % len(bins)
-        for b in bins[k:] + bins[:k]:
+        for b in random.sample(bins, len(bins)):
             t = time.perf_counter()
             subprocess.run([b] + args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
             times[b].append(time.perf_counter() - t)

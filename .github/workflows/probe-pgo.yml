@@ -1,5 +1,4 @@
-# Temporary: times evtx_dump built with a profile against a plain release build, on the platforms
-# whose release is built without a profile. No pull request opens for this branch.
+# Temporary: times evtx_dump built with different profiles. No pull request opens for this branch.
 name: probe-pgo-all
 on:
   push:
@@ -14,16 +13,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [arm64]
-        variant: [plain, plainc, zig1, pgo1, pgo2, sep1, sep2]
         include:
-#          - { platform: windows, os: windows-2022, target: x86_64-pc-windows-msvc, cmd: build }
-          - { platform: arm64, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, cmd: zigbuild }
-#          - { platform: musl, os: ubuntu-22.04, target: x86_64-unknown-linux-musl, cmd: build }
+          - { platform: windows, os: windows-2022, target: x86_64-pc-windows-msvc }
+          - { platform: arm64, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { platform: musl, os: ubuntu-22.04, target: x86_64-unknown-linux-musl }
+          - { platform: gnu, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
     runs-on: ${{ matrix.os }}
     env:
       TARGET: ${{ matrix.target }}
-      CARGO_BUILD: ${{ matrix.cmd }}
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@master
@@ -31,67 +28,37 @@ jobs:
           toolchain: 1.92.0
           targets: ${{ matrix.target }}
           components: llvm-tools
-      - if: matrix.platform == 'arm64'
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.11.0
-          use-cache: false
-      - if: matrix.platform == 'arm64'
-        run: cargo install cargo-zigbuild --version 0.25.1 --locked
       - name: Build
         run: |
-          in_old_linux() {
-            docker run --rm -u "$(id -u):$(id -g)" -e HOME -e TARGET -v "$HOME:$HOME" -v /tmp:/tmp -w "$PWD" \
-              quay.io/pypa/manylinux2014_aarch64 bash -c 'PATH="$HOME/.cargo/bin:$PATH"; "$@"' - "$@"
-          }
-          case "${{ matrix.variant }}" in
-          plain) cargo "$CARGO_BUILD" --release --bin evtx_dump --target "$TARGET" ;;
-          plainc) in_old_linux cargo build --release --bin evtx_dump --target "$TARGET" ;;
-          pgo*) in_old_linux ./build_pgo.sh ;;
-          zig*) sed -i 's|cargo build|cargo zigbuild|' build_pgo.sh; ./build_pgo.sh ;;
-          sep*)
-            sed -i 's|^    profile_run -t 1 -o xml "$i"$|&\n    profile_run -t 1 -o json --separate-json-attributes "$i"|' build_pgo.sh
-            git diff --exit-code build_pgo.sh && exit 1
-            in_old_linux ./build_pgo.sh ;;
-          esac
-          EXT=""; if [ "$RUNNER_OS" = "Windows" ]; then EXT=".exe"; fi
-          mkdir bin
-          cp "target/$TARGET/release/evtx_dump$EXT" "bin/${{ matrix.variant }}$EXT"
-          ls -l bin
-          if [ "$RUNNER_OS" = "Linux" ]; then
-            file bin/*
-            readelf -V bin/* | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1 || true
+          if [ "${{ matrix.platform }}" = arm64 ]; then
+            docker run --rm -u "$(id -u):$(id -g)" -e HOME -e TARGET -v "$HOME:$HOME" -w "$PWD" \
+              quay.io/pypa/manylinux2014_aarch64 bash -c 'PATH="$HOME/.cargo/bin:$PATH" probe/variants.sh'
+          else
+            probe/variants.sh
           fi
       - uses: actions/upload-artifact@v4
         with:
-          name: bin-${{ matrix.platform }}-${{ matrix.variant }}
+          name: bin-${{ matrix.platform }}
           path: bin
-      - if: matrix.variant != 'plain' && matrix.variant != 'plainc'
-        uses: actions/upload-artifact@v4
-        with:
-          name: prof-${{ matrix.platform }}-${{ matrix.variant }}
-          path: |
-            /tmp/pgo-data/merged.profdata
-            /tmp/pgo-data/build.log
   compare:
     needs: build
     if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
-        platform: [arm64]
+        platform: [windows, arm64, musl, gnu]
         machine: [1, 2]
         include:
-#          - { platform: windows, os: windows-2022 }
+          - { platform: windows, os: windows-2022 }
           - { platform: arm64, os: ubuntu-22.04-arm }
-#          - { platform: musl, os: ubuntu-22.04 }
+          - { platform: musl, os: ubuntu-22.04 }
+          - { platform: gnu, os: ubuntu-22.04 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/download-artifact@v4
         with:
-          pattern: bin-${{ matrix.platform }}-*
-          merge-multiple: true
+          name: bin-${{ matrix.platform }}
           path: bin
       - name: Compare
         run: |
@@ -100,10 +67,20 @@ jobs:
           PY=python3; command -v python3 >/dev/null || PY=python
           EXT=""; if [ "$RUNNER_OS" = "Windows" ]; then EXT=".exe"; fi
           BINS=""
-          for b in plain plainc zig1 pgo1 pgo2 sep1 sep2; do
-            if [ -f "bin/$b$EXT" ]; then BINS="$BINS${BINS:+,}bin/$b$EXT"; fi
-          done
-          echo "$BINS"
+          for b in plain base1 base2 thr1 thr2 det1 det2; do BINS="$BINS${BINS:+,}bin/$b$EXT"; done
           $PY probe/cmp.py "$BINS" 0
-          $PY probe/cmp.py "$BINS" 30
-          $PY probe/cmp.py "$BINS" 30
+          $PY probe/cmp.py "$BINS" 25
+          $PY probe/cmp.py "$BINS" 25
+      - name: Count instructions
+        if: runner.os == 'Linux' && matrix.machine == 1
+        run: |
+          sudo apt-get install -y -q valgrind > /dev/null
+          C=$(ls samples/E_Windows*CAPI2*)
+          for a in "--help" "-o xml samples/Application.evtx" "-o jsonl samples/Application.evtx" "-o jsonl --separate-json-attributes samples/Application.evtx" "-o xml samples/Archive-ForwardedEvents-test.evtx" "-o xml $C" "-o jsonl --separate-json-attributes $C" "-o xml samples/security_big_sample.evtx" "-o jsonl samples/security_big_sample.evtx"; do
+            line="INSTR $a"
+            for b in plain base1 base2 thr1 thr2 det1 det2; do
+              n=$(valgrind --tool=cachegrind --cache-sim=no --cachegrind-out-file=/dev/null bin/$b -t 1 $a 2>&1 >/dev/null | sed -n 's/.*I *refs: *//p')
+              line="$line | $b $n"
+            done
+            echo "$line"
+          done
