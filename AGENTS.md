@@ -94,6 +94,8 @@ Use plain words and full sentences: short ones, one idea each, in the active voi
 
 CI does not run clippy here.
 
+Other commands: `cargo bench` runs the benchmarks. The default features are `multithreading` and `evtx_dump`.
+
 ### When a macOS job gets no runner
 
 GitHub is often short of Macs. A macOS job of a pull request then waits in the queue, or GitHub cancels it with no steps and no logs. When the job has waited 15 minutes, or was cancelled that way, run its checks on Omer's Mac instead. If they pass there, the job does not block the merge, and you need not re-run it first. Omer allowed this on 25 December 2026, for pull requests of `evtx`.
@@ -106,8 +108,6 @@ GitHub is often short of Macs. A macOS job of a pull request then waits in the q
 - Before you merge, look at the job on GitHub again. If it got a runner in the meantime, its result is the one that counts.
 - Say in the pull request which commands ran on the Mac, on which commit, and what they printed.
 - When the session cannot start, or the Mac has too little space, follow "How a change ships" as if this section were not here.
-
-Other commands: `cargo bench` runs the benchmarks. The default features are `multithreading` and `evtx_dump`.
 
 ### Code rules
 
