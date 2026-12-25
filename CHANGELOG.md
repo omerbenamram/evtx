@@ -116,6 +116,13 @@ and this project adheres to
 - `--features fast-alloc` builds for Windows with the GNU toolchain
   (`x86_64-pc-windows-gnu`). The build failed there with "unresolved import
   `tikv_jemallocator`".
+- A log whose file header gives a wrong size for itself is read like any other. The parser
+  reads the chunks 4096 bytes into the file whatever that size is, but it counted them from
+  the size. With the largest size, 65,535, a log shorter than that could not be opened, with
+  the error "stream size is less than evtx header block size". A longer log lost the error
+  for a damaged last chunk, and `--recover-records` recovered nothing from that chunk. Windows
+  writes 4096 there, so a log with an intact header is read as before. For any other size the
+  parser now logs a warning, which `evtx_dump -v` shows.
 
 ## [0.17.0 - 2026-12-12]
 
