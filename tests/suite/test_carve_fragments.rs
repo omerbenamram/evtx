@@ -620,6 +620,33 @@ fn a_compressed_chunk_split_between_units_is_put_together() {
 }
 
 #[test]
+fn a_log_that_grew_on_windows_is_put_together() {
+    // Windows Server 2025 wrote this log to a compressed folder, and gave it more space each
+    // time that it grew: seven clusters of the volume, then one from another place that goes on
+    // with the chunk of records 2502 to 2648. What follows the first piece there is another
+    // chunk of the log, whose records have the same sizes at the same places, so the break is
+    // inside record 2639, and the rest of that record can be taken from the wrong chunk.
+    let image =
+        std::fs::read(samples_dir().join("ntfs_compressed/windows_grown_c4096.bin")).unwrap();
+    let carved = carve(image);
+    assert!(reassembled(&carved, 0));
+    assert_eq!(extents(&carved, 0), [1254..24_576, 28_672..29_936]);
+    let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
+    let texts: Vec<String> = (2502..=2648)
+        .map(|id| {
+            let json: serde_json::Value = serde_json::from_str(&got[&id]).unwrap();
+            let text = json["Event"]["EventData"]["Data"]["#text"].as_str();
+            text.unwrap().to_string()
+        })
+        .collect();
+    for (id, text) in (2502..).zip(&texts) {
+        assert!(text.starts_with(&format!("Event number {id} of")), "{text}");
+    }
+    // As Windows exports it.
+    assert!(texts[2639 - 2502].ends_with("6d9d7f30-7c6a-4b74-bf95-1dcb3c163d6f"));
+}
+
+#[test]
 fn a_compressed_chunk_split_inside_a_unit_is_put_together() {
     for cluster in [512usize, 1024, 2048, 4096] {
         let image = compressed_log(cluster);

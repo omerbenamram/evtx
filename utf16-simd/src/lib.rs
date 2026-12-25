@@ -3,9 +3,6 @@
 use core::mem::MaybeUninit;
 use std::io;
 
-#[cfg(feature = "sonic-writeext")]
-use sonic_rs::writer::WriteExt;
-
 mod scalar;
 mod simd;
 
@@ -14,13 +11,12 @@ pub use scalar::{
     escape_utf16le_raw_scalar, escape_xml_utf16_scalar, escape_xml_utf16le_scalar,
 };
 
-/// Reusable scratch buffer for UTF-16 escaping without zero-filling.
+/// Reusable scratch buffer for UTF-16 escaping.
 ///
-/// This owns a `Vec<MaybeUninit<u8>>` so we can resize without clearing and
-/// then safely expose the initialized prefix after an escape call.
+/// It keeps its allocation between calls, and each call returns the text that it wrote.
 #[derive(Default)]
 pub struct Scratch {
-    buf: Vec<MaybeUninit<u8>>,
+    buf: Vec<u8>,
 }
 
 impl Scratch {
@@ -28,20 +24,6 @@ impl Scratch {
     #[inline]
     pub fn new() -> Self {
         Scratch { buf: Vec::new() }
-    }
-
-    #[inline]
-    fn escape_with(
-        &mut self,
-        max_units: usize,
-        need_quote: bool,
-        escape: impl FnOnce(&mut [MaybeUninit<u8>]) -> usize,
-    ) -> &[u8] {
-        let needed = max_escaped_len(max_units, need_quote);
-        let dst = self.prepare(needed);
-        let len = escape(dst);
-        // SAFETY: `escape` initialized the first `len` bytes of `dst`.
-        unsafe { core::slice::from_raw_parts(dst.as_ptr() as *const u8, len) }
     }
 
     /// JSON-escape UTF-16LE data and return a borrowed UTF-8 slice.
@@ -52,10 +34,8 @@ impl Scratch {
         num_units: usize,
         need_quote: bool,
     ) -> &'a [u8] {
-        let max_units = scalar::max_units(num_units, utf16le.len());
-        self.escape_with(max_units, need_quote, |dst| {
-            escape_json_utf16le(utf16le, max_units, dst, need_quote)
-        })
+        escape_json_utf16le_into(utf16le, num_units, &mut self.buf, need_quote);
+        &self.buf
     }
 
     /// XML-escape UTF-16LE data and return a borrowed UTF-8 slice.
@@ -66,41 +46,36 @@ impl Scratch {
         num_units: usize,
         in_attribute: bool,
     ) -> &'a [u8] {
-        let max_units = scalar::max_units(num_units, utf16le.len());
-        self.escape_with(max_units, false, |dst| {
-            escape_xml_utf16le(utf16le, max_units, dst, in_attribute)
-        })
+        escape_xml_utf16le_into(utf16le, num_units, &mut self.buf, in_attribute);
+        &self.buf
     }
 
     /// Convert UTF-16LE data to raw UTF-8 and return a borrowed slice.
     #[inline]
     pub fn escape_utf16le_raw<'a>(&'a mut self, utf16le: &[u8], num_units: usize) -> &'a [u8] {
-        let max_units = scalar::max_units(num_units, utf16le.len());
-        self.escape_with(max_units, false, |dst| {
-            escape_utf16le_raw(utf16le, max_units, dst)
-        })
+        escape_utf16le_raw_into(utf16le, num_units, &mut self.buf);
+        &self.buf
     }
 
     /// JSON-escape UTF-16 code units (`u16`) and return a borrowed UTF-8 slice.
     #[inline]
     pub fn escape_json_utf16<'a>(&'a mut self, utf16: &[u16], need_quote: bool) -> &'a [u8] {
-        self.escape_with(utf16.len(), need_quote, |dst| {
-            escape_json_utf16(utf16, dst, need_quote)
-        })
+        escape_json_utf16_into(utf16, &mut self.buf, need_quote);
+        &self.buf
     }
 
     /// XML-escape UTF-16 code units (`u16`) and return a borrowed UTF-8 slice.
     #[inline]
     pub fn escape_xml_utf16<'a>(&'a mut self, utf16: &[u16], in_attribute: bool) -> &'a [u8] {
-        self.escape_with(utf16.len(), false, |dst| {
-            escape_xml_utf16(utf16, dst, in_attribute)
-        })
+        escape_xml_utf16_into(utf16, &mut self.buf, in_attribute);
+        &self.buf
     }
 
     /// Convert UTF-16 code units (`u16`) to raw UTF-8 bytes and return a borrowed slice.
     #[inline]
     pub fn escape_utf16_raw<'a>(&'a mut self, utf16: &[u16]) -> &'a [u8] {
-        self.escape_with(utf16.len(), false, |dst| escape_utf16_raw(utf16, dst))
+        escape_utf16_raw_into(utf16, &mut self.buf);
+        &self.buf
     }
 
     /// Write JSON-escaped UTF-16LE bytes into an `io::Write`, reusing this scratch buffer.
@@ -169,18 +144,6 @@ impl Scratch {
     ) -> io::Result<()> {
         writer.write_all(self.escape_utf16_raw(utf16))
     }
-
-    #[inline]
-    fn prepare(&mut self, needed: usize) -> &mut [MaybeUninit<u8>] {
-        if self.buf.len() < needed {
-            self.buf.reserve(needed - self.buf.len());
-            // SAFETY: We only write into the first `needed` bytes before reading.
-            unsafe {
-                self.buf.set_len(needed);
-            }
-        }
-        &mut self.buf[..needed]
-    }
 }
 
 /// Maximum number of bytes required to JSON-escape `num_units` UTF-16 code units.
@@ -212,23 +175,19 @@ pub fn escape_json_utf16le(
     simd::escape_json_utf16le_simd(utf16le, num_units, dst, need_quote)
 }
 
-/// JSON-escape UTF-16LE data directly into a `sonic-rs` `WriteExt` buffer.
+/// JSON-escape UTF-16LE data and append it to `out`, after what `out` holds.
 ///
-/// Enabled only with the `sonic-writeext` feature.
-#[cfg(feature = "sonic-writeext")]
-pub fn write_json_utf16le<W: WriteExt>(
-    writer: &mut W,
-    utf16le: &[u8],
-    num_units: usize,
-    need_quote: bool,
-) -> io::Result<()> {
+/// This reserves room for the longest escaped text and writes it in place. [`Scratch`] does the
+/// same for an `io::Write`, with one more copy.
+#[inline]
+pub fn append_json_utf16le(out: &mut Vec<u8>, utf16le: &[u8], num_units: usize, need_quote: bool) {
     let max_units = scalar::max_units(num_units, utf16le.len());
-    write_with(writer, max_units, need_quote, |buf| {
+    append_with(out, max_units, need_quote, |buf| {
         escape_json_utf16le(utf16le, max_units, buf, need_quote)
-    })
+    });
 }
 
-/// JSON-escape UTF-16LE data into `out`, reusing its allocation.
+/// JSON-escape UTF-16LE data into `out`, replacing what it holds and reusing its allocation.
 #[inline]
 pub fn escape_json_utf16le_into(
     utf16le: &[u8],
@@ -236,10 +195,8 @@ pub fn escape_json_utf16le_into(
     out: &mut Vec<u8>,
     need_quote: bool,
 ) {
-    let max_units = scalar::max_units(num_units, utf16le.len());
-    escape_into(max_units, out, need_quote, |buf| {
-        escape_json_utf16le(utf16le, max_units, buf, need_quote)
-    });
+    out.clear();
+    append_json_utf16le(out, utf16le, num_units, need_quote);
 }
 
 /// XML-escape UTF-16LE data into `dst`, using SIMD when available.
@@ -255,23 +212,18 @@ pub fn escape_xml_utf16le(
     simd::escape_xml_utf16le_simd(utf16le, num_units, dst, in_attribute)
 }
 
-/// XML-escape UTF-16LE data directly into a `sonic-rs` `WriteExt` buffer.
+/// XML-escape UTF-16LE data and append it to `out`, after what `out` holds.
 ///
-/// Enabled only with the `sonic-writeext` feature.
-#[cfg(feature = "sonic-writeext")]
-pub fn write_xml_utf16le<W: WriteExt>(
-    writer: &mut W,
-    utf16le: &[u8],
-    num_units: usize,
-    in_attribute: bool,
-) -> io::Result<()> {
+/// When `in_attribute` is true, the output will also escape `"` and `'`.
+#[inline]
+pub fn append_xml_utf16le(out: &mut Vec<u8>, utf16le: &[u8], num_units: usize, in_attribute: bool) {
     let max_units = scalar::max_units(num_units, utf16le.len());
-    write_with(writer, max_units, false, |buf| {
+    append_with(out, max_units, false, |buf| {
         escape_xml_utf16le(utf16le, max_units, buf, in_attribute)
-    })
+    });
 }
 
-/// XML-escape UTF-16LE data into `out`, reusing its allocation.
+/// XML-escape UTF-16LE data into `out`, replacing what it holds and reusing its allocation.
 #[inline]
 pub fn escape_xml_utf16le_into(
     utf16le: &[u8],
@@ -279,10 +231,8 @@ pub fn escape_xml_utf16le_into(
     out: &mut Vec<u8>,
     in_attribute: bool,
 ) {
-    let max_units = scalar::max_units(num_units, utf16le.len());
-    escape_into(max_units, out, false, |buf| {
-        escape_xml_utf16le(utf16le, max_units, buf, in_attribute)
-    });
+    out.clear();
+    append_xml_utf16le(out, utf16le, num_units, in_attribute);
 }
 
 /// Convert UTF-16LE data into raw UTF-8 bytes without escaping.
@@ -291,28 +241,21 @@ pub fn escape_utf16le_raw(utf16le: &[u8], num_units: usize, dst: &mut [MaybeUnin
     simd::escape_utf16le_raw_simd(utf16le, num_units, dst)
 }
 
-/// Convert UTF-16LE data to raw UTF-8 directly into a `sonic-rs` `WriteExt` buffer.
-///
-/// Enabled only with the `sonic-writeext` feature.
-#[cfg(feature = "sonic-writeext")]
-pub fn write_utf16le_raw<W: WriteExt>(
-    writer: &mut W,
-    utf16le: &[u8],
-    num_units: usize,
-) -> io::Result<()> {
-    let max_units = scalar::max_units(num_units, utf16le.len());
-    write_with(writer, max_units, false, |buf| {
-        escape_utf16le_raw(utf16le, max_units, buf)
-    })
-}
-
-/// Convert UTF-16LE data into raw UTF-8 bytes without escaping, reusing `out`.
+/// Convert UTF-16LE data into raw UTF-8 bytes without escaping and append them to `out`, after
+/// what `out` holds.
 #[inline]
-pub fn escape_utf16le_raw_into(utf16le: &[u8], num_units: usize, out: &mut Vec<u8>) {
+pub fn append_utf16le_raw(out: &mut Vec<u8>, utf16le: &[u8], num_units: usize) {
     let max_units = scalar::max_units(num_units, utf16le.len());
-    escape_into(max_units, out, false, |buf| {
+    append_with(out, max_units, false, |buf| {
         escape_utf16le_raw(utf16le, max_units, buf)
     });
+}
+
+/// Convert UTF-16LE data into raw UTF-8 bytes without escaping, replacing what `out` holds.
+#[inline]
+pub fn escape_utf16le_raw_into(utf16le: &[u8], num_units: usize, out: &mut Vec<u8>) {
+    out.clear();
+    append_utf16le_raw(out, utf16le, num_units);
 }
 
 /// JSON-escape UTF-16LE data into a new `Vec<u8>`.
@@ -320,21 +263,8 @@ pub fn escape_utf16le_raw_into(utf16le: &[u8], num_units: usize, out: &mut Vec<u
 /// This is a convenience wrapper around [`escape_json_utf16le`].
 #[inline]
 pub fn escape_json_utf16le_to_vec(utf16le: &[u8], num_units: usize, need_quote: bool) -> Vec<u8> {
-    let max_units = scalar::max_units(num_units, utf16le.len());
-    let needed = max_escaped_len(max_units, need_quote);
-    let mut out = Vec::with_capacity(needed);
-    let len = escape_json_utf16le(
-        utf16le,
-        max_units,
-        &mut out.spare_capacity_mut()[..needed],
-        need_quote,
-    );
-    debug_assert!(len <= needed);
-    // SAFETY: `escape_json_utf16le` initialized the first `len` bytes of
-    // `out`'s spare capacity, and `len <= needed <= out.capacity()`.
-    unsafe {
-        out.set_len(len);
-    }
+    let mut out = Vec::new();
+    append_json_utf16le(&mut out, utf16le, num_units, need_quote);
     out
 }
 
@@ -344,10 +274,12 @@ pub fn escape_json_utf16(utf16: &[u16], dst: &mut [MaybeUninit<u8>], need_quote:
     simd::escape_json_utf16_simd(utf16, dst, need_quote)
 }
 
-/// JSON-escape UTF-16 code units (`u16`) into `out`, reusing its allocation.
+/// JSON-escape UTF-16 code units (`u16`) into `out`, replacing what it holds and reusing its
+/// allocation.
 #[inline]
 pub fn escape_json_utf16_into(utf16: &[u16], out: &mut Vec<u8>, need_quote: bool) {
-    escape_into(utf16.len(), out, need_quote, |buf| {
+    out.clear();
+    append_with(out, utf16.len(), need_quote, |buf| {
         escape_json_utf16(utf16, buf, need_quote)
     });
 }
@@ -358,10 +290,12 @@ pub fn escape_xml_utf16(utf16: &[u16], dst: &mut [MaybeUninit<u8>], in_attribute
     simd::escape_xml_utf16_simd(utf16, dst, in_attribute)
 }
 
-/// XML-escape UTF-16 code units (`u16`) into `out`, reusing its allocation.
+/// XML-escape UTF-16 code units (`u16`) into `out`, replacing what it holds and reusing its
+/// allocation.
 #[inline]
 pub fn escape_xml_utf16_into(utf16: &[u16], out: &mut Vec<u8>, in_attribute: bool) {
-    escape_into(utf16.len(), out, false, |buf| {
+    out.clear();
+    append_with(out, utf16.len(), false, |buf| {
         escape_xml_utf16(utf16, buf, in_attribute)
     });
 }
@@ -372,50 +306,37 @@ pub fn escape_utf16_raw(utf16: &[u16], dst: &mut [MaybeUninit<u8>]) -> usize {
     simd::escape_utf16_raw_simd(utf16, dst)
 }
 
-/// Convert UTF-16 code units (`u16`) into raw UTF-8 bytes without escaping, reusing `out`.
+/// Convert UTF-16 code units (`u16`) into raw UTF-8 bytes without escaping, replacing what `out`
+/// holds.
 #[inline]
 pub fn escape_utf16_raw_into(utf16: &[u16], out: &mut Vec<u8>) {
-    escape_into(utf16.len(), out, false, |buf| escape_utf16_raw(utf16, buf));
+    out.clear();
+    append_with(out, utf16.len(), false, |buf| escape_utf16_raw(utf16, buf));
 }
 
-#[cfg(feature = "sonic-writeext")]
+/// Append what `escape` writes for `max_units` code units to `out`.
 #[inline]
-fn write_with<W: WriteExt>(
-    writer: &mut W,
-    max_units: usize,
-    need_quote: bool,
-    escape: impl FnOnce(&mut [MaybeUninit<u8>]) -> usize,
-) -> io::Result<()> {
-    let max_len = max_escaped_len(max_units, need_quote);
-    if max_len == 0 {
-        return Ok(());
-    }
-    let buf = writer.reserve_with(max_len)?;
-    let len = escape(buf);
-    // SAFETY: `escape` initialized the first `len` bytes in `buf`.
-    unsafe {
-        writer.flush_len(len)?;
-    }
-    Ok(())
-}
-
-#[inline]
-fn escape_into(
-    max_units: usize,
+fn append_with(
     out: &mut Vec<u8>,
+    max_units: usize,
     need_quote: bool,
     escape: impl FnOnce(&mut [MaybeUninit<u8>]) -> usize,
 ) {
     let needed = max_escaped_len(max_units, need_quote);
-    let buf = prepare_output(out, needed);
-    let len = escape(buf);
-    out.truncate(len);
-}
-
-#[inline]
-fn prepare_output(out: &mut Vec<u8>, needed: usize) -> &mut [MaybeUninit<u8>] {
-    out.clear();
-    out.resize(needed, 0);
-    // SAFETY: MaybeUninit<u8> has the same layout as u8.
-    unsafe { core::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut MaybeUninit<u8>, out.len()) }
+    // Nothing to write. Every other call gains from this return too: with it, the compiler
+    // does not keep the overflow flag of `needed` alive around `escape`.
+    if needed == 0 {
+        return;
+    }
+    out.reserve(needed);
+    // SAFETY: `reserve` made room for `needed` bytes after the `out.len()` bytes that `out`
+    // holds. `spare_capacity_mut()[..needed]` would check that again for every string.
+    let spare =
+        unsafe { core::slice::from_raw_parts_mut(out.as_mut_ptr().add(out.len()).cast(), needed) };
+    let len = escape(spare);
+    debug_assert!(len <= needed);
+    // SAFETY: `escape` initialized the first `len` bytes of `spare`, and `len <= needed`.
+    unsafe {
+        out.set_len(out.len() + len);
+    }
 }

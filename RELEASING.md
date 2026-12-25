@@ -17,11 +17,15 @@ binaries attached to a GitHub release.
    `CHANGELOG.md`, so that `## [Unreleased]` stays, empty, for the next pull request.
    The new section becomes the GitHub release's notes, followed by GitHub's list of merged PRs,
    and CI fails the PR without it. Give it one subsection of each kind.
-   If `utf16-simd` changed since its last release, bump its version too, in
-   `utf16-simd/Cargo.toml` and in the `utf16-simd` requirement of `Cargo.toml`. Nothing fails
-   when the requirement is left behind, and the published `evtx` could then build on the old
-   `utf16-simd`.
-   Run `cargo publish --dry-run` before you open it; CI runs the tests.
+   If `utf16-simd` changed since its last release and still has the version that is on
+   crates.io, bump its version too, in `utf16-simd/Cargo.toml` and in the `utf16-simd`
+   requirement of `Cargo.toml`. A pull request that breaks the API of `utf16-simd` bumps both
+   itself. No check catches a requirement that is left behind, because CI builds against the
+   `utf16-simd` of the repository. The published `evtx` then builds on the old `utf16-simd`,
+   or, when `evtx` needs what the old one lacks, `cargo publish` fails after the tag.
+   Run `cargo publish --dry-run` before you open it; CI runs the tests. When the version of
+   `utf16-simd` is not on crates.io yet, the dry run cannot find it: add
+   `--config "patch.crates-io.utf16-simd.path=\"$PWD/utf16-simd\""`, as CI does.
 3. Merge it.
 
 The merge runs `.github/workflows/auto-tag.yml`. It sees a `Cargo.toml` version with no tag,

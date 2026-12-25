@@ -8,8 +8,24 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Breaking changes
+
+- `utf16-simd` 0.3.0: the `sonic-writeext` feature is gone, with `write_json_utf16le`,
+  `write_xml_utf16le` and `write_utf16le_raw`, which wrote to a `sonic_rs` writer. Call
+  `append_json_utf16le`, `append_xml_utf16le` or `append_utf16le_raw` instead. They need no
+  feature, append to a `Vec<u8>`, and return nothing, as they cannot fail. The API of `evtx`
+  itself has not changed.
+
 ### Changed
 
+- `evtx` no longer depends on `sonic-rs`, and `utf16-simd` has no dependencies at all. `evtx`
+  used that JSON library for one thing, to escape UTF-8 text for JSON. `json-escape-simd` does
+  that now: it is the escaper of `sonic-rs` as a crate of its own. A build compiles 5 fewer
+  crates and spends 7 seconds less in the compiler: `sonic-rs`, `sonic-simd`, `sonic-number`,
+  `faststr`, `bytes`, `ref-cast` and `ref-cast-impl` are gone, and `json-escape-simd` and
+  `escape-simd` are new. The output is the same.
+- `utf16-simd`: the `escape_*_into` functions no longer fill the buffer with zeros before they
+  write to it.
 - `evtx_dump` uses the system's allocator on every platform, and `tikv-jemallocator` and
   `rpmalloc` are no longer dependencies. The `fast-alloc` feature built `evtx_dump` with
   jemalloc, or with rpmalloc on Windows. The released binaries for Linux with glibc, macOS
@@ -115,6 +131,21 @@ and this project adheres to
 
 ### Fixed
 
+- `--carve` and `evtx_dump rebuild --from-raw` recover logs from compressed NTFS volumes that
+  Windows wrote with clusters smaller than 4 KiB. NTFS compresses 16 clusters at a time. In a
+  log that was copied into a compressed folder, Windows leaves the clusters that a compressed
+  piece does not need free, and the carve looked for the next piece right after the one before.
+  It now looks in both places. On volumes that Windows Server 2025 wrote, with 12,268 records
+  in three copied logs and one that the Event Log service wrote itself, 0.17.0 recovered 565
+  records with 512-byte clusters, 2,128 with 1 KiB, 5,273 with 2 KiB and 12,241 with 4 KiB. The
+  carve now recovers all 12,268 with each. It searches the free clusters between the pieces for
+  other logs, and `NtfsCompression::compressed_len` counts them.
+- `--carve` no longer mixes two chunks of a compressed log that is fragmented on the volume.
+  When the end of another chunk of the same log came right after the break, its bytes could
+  complete the record at the break, and the record came out with text from both. The records
+  after it were then those of the other chunk. The carve now looks for the rest of the chunk from
+  the start of the last record before the break, and tries up to 256 ways to complete a chunk,
+  up from 64.
 - `evtx_dump` and the library no longer panic when the system refuses to start a thread, as it
   does at a limit on the threads of a user or of a container. A dump goes on with the threads
   that it has. The scan of `--carve`, of `rebuild --from-raw` and of `CarvedEvtx` searches for

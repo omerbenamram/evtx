@@ -1629,6 +1629,16 @@ impl<Op: CompiledOp> CompilerCore<Op> {
         }
     }
 
+    /// Append `text` to `lits`, escaped for `mode`. Each caller names its mode, and inlining
+    /// this lets the compiler keep only the writer for that mode there.
+    #[inline(always)]
+    fn push_text(&mut self, text: &Text<'_>, mode: StringEscapeMode) {
+        match text {
+            Text::Utf16(value) => self.vr.write_utf16_escaped(&mut self.lits, *value, mode),
+            Text::Utf8(value) => self.vr.write_str_escaped(&mut self.lits, value, mode),
+        }
+    }
+
     /// Compiles in the thread's buffers, which [`Self::end`] gives back.
     fn start(&mut self) {
         // Named one by one, so that a buffer left out here doesn't compile.
@@ -2384,15 +2394,19 @@ impl<'t, 'a> XmlCompiler<'t, 'a> {
     /// `XmlEmitter::render_single_node`.
     fn compile_literal_content_node(&mut self, node: &Node<'a>, in_attribute: bool) -> Result<()> {
         match node {
-            Node::Text(text) => self.compile_literal_text(text, in_attribute),
+            Node::Text(text) => self
+                .core
+                .push_text(text, StringEscapeMode::Xml { in_attribute }),
             Node::Value(value) => {
+                // Taken out of `self` on purpose. Writing through `&mut self.core.lits` is
+                // shorter, and cost 0.1% on the CAPI2 sample in a build with a profile.
                 let mut sink = std::mem::take(&mut self.core.lits);
                 let res = self
                     .core
                     .vr
                     .write_xml_value_text(&mut sink, value, in_attribute);
                 self.core.lits = sink;
-                res
+                res?
             }
             Node::EntityRef(name) => {
                 // XML defines five entities, and a record can't declare another: a reference
@@ -2404,7 +2418,6 @@ impl<'t, 'a> XmlCompiler<'t, 'a> {
                     .extend_from_slice(if defined { b"&" } else { b"&amp;" });
                 self.core.lits.extend_from_slice(name.as_bytes());
                 self.core.lits.push(b';');
-                Ok(())
             }
             Node::CharRef(ch) => {
                 // A reference to a character XML doesn't allow is no more allowed than the
@@ -2417,11 +2430,11 @@ impl<'t, 'a> XmlCompiler<'t, 'a> {
                     }
                     _ => self.core.lits.push(b'_'),
                 }
-                Ok(())
             }
             Node::CData(text) => {
                 if in_attribute {
-                    self.compile_literal_text(text, true)
+                    self.core
+                        .push_text(text, StringEscapeMode::Xml { in_attribute: true });
                 } else {
                     let start = self.core.lits.len();
                     self.compile_raw_text(text);
@@ -2436,29 +2449,14 @@ impl<'t, 'a> XmlCompiler<'t, 'a> {
                     }
                     self.core.lits.extend_from_slice(rest);
                     self.core.lits.extend_from_slice(b"]]>");
-                    Ok(())
                 }
             }
             // PIs contribute nothing in content position (`render_single_node`).
-            Node::PITarget(_) | Node::PIData(_) => Ok(()),
-            Node::Element(_) => Err(element_in_text()),
-            Node::Placeholder(_) => Err(unresolved_placeholder()),
+            Node::PITarget(_) | Node::PIData(_) => {}
+            Node::Element(_) => return Err(element_in_text()),
+            Node::Placeholder(_) => return Err(unresolved_placeholder()),
         }
-    }
-
-    fn compile_literal_text(&mut self, text: &Text<'a>, in_attribute: bool) -> Result<()> {
-        let mode = StringEscapeMode::Xml { in_attribute };
-        match text {
-            Text::Utf16(value) => {
-                self.core
-                    .vr
-                    .write_utf16_escaped(&mut self.core.lits, *value, mode)
-            }
-            Text::Utf8(value) => self
-                .core
-                .vr
-                .write_str_escaped(&mut self.core.lits, value, mode),
-        }
+        Ok(())
     }
 
     /// Text as it is, for where XML has no escapes (a CDATA section, a processing
@@ -2477,7 +2475,7 @@ impl<'t, 'a> XmlCompiler<'t, 'a> {
             }
         }
         let start = self.core.lits.len();
-        self.write_raw_text(text);
+        self.core.push_text(text, StringEscapeMode::Plain);
         let written = &self.core.lits[start..];
         if (0..written.len()).all(|at| not_allowed(written, at) == 0) {
             return;
@@ -2495,21 +2493,6 @@ impl<'t, 'a> XmlCompiler<'t, 'a> {
                     at += len;
                 }
             }
-        }
-    }
-
-    fn write_raw_text(&mut self, text: &Text<'a>) {
-        match text {
-            Text::Utf16(value) => {
-                let bytes = value.as_bytes();
-                let units = bytes.len() / 2;
-                if units > 0 {
-                    let mut sink = std::mem::take(&mut self.core.lits);
-                    let _ = utf16_simd::write_utf16le_raw(&mut sink, bytes, units);
-                    self.core.lits = sink;
-                }
-            }
-            Text::Utf8(value) => self.core.lits.extend_from_slice(value.as_bytes()),
         }
     }
 }
@@ -4677,7 +4660,7 @@ impl<'a> ValueSource<'a> for RawValues<'_, 'a> {
         let from = out.len();
         // Leave short strings to the formatter's ASCII path.
         if s.ty == value_ty::UTF16_STRING && usize::from(s.len) > SHORT_ASCII_BYTES {
-            self.pf.text.write(s.bytes(self.data), vr, out, mode)?;
+            self.pf.text.write(s.bytes(self.data), vr, out, mode);
         } else {
             vr.write_raw_value_text(
                 out,
@@ -5312,24 +5295,10 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         1 + same
     }
 
-    fn json_escaped_str_plain(&mut self, s: &str) -> Result<()> {
+    fn json_escaped_str_plain(&mut self, s: &str) {
         self.core
             .vr
-            .write_str_escaped(&mut self.core.lits, s, StringEscapeMode::Json)
-    }
-
-    fn json_text_plain(&mut self, text: &Text<'_>) -> Result<()> {
-        if text.is_empty() {
-            return Ok(());
-        }
-        match text {
-            Text::Utf16(value) => self.core.vr.write_utf16_escaped(
-                &mut self.core.lits,
-                *value,
-                StringEscapeMode::Json,
-            ),
-            Text::Utf8(value) => self.json_escaped_str_plain(value),
-        }
+            .write_str_escaped(&mut self.core.lits, s, StringEscapeMode::Json);
     }
 
     /// Pre-render a bare JSON number/bool (see `json_bare_value`).
@@ -5405,7 +5374,9 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
         for node in nodes {
             self.core.check_size()?;
             match node {
-                Node::Text(text) | Node::CData(text) => self.json_text_plain(text)?,
+                Node::Text(text) | Node::CData(text) => {
+                    self.core.push_text(text, StringEscapeMode::Json)
+                }
                 Node::Value(value) => {
                     let mut sink = std::mem::take(&mut self.core.lits);
                     let res = self.core.vr.write_json_value_text(&mut sink, value);
@@ -5418,10 +5389,10 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
                     let ch = char::from_u32(u32::from(*ch)).unwrap_or(char::REPLACEMENT_CHARACTER);
                     let mut buf = [0_u8; 4];
                     let s = ch.encode_utf8(&mut buf);
-                    self.json_escaped_str_plain(s)?;
+                    self.json_escaped_str_plain(s);
                 }
                 Node::EntityRef(name) => match predefined_entity(name.as_str()) {
-                    Some(s) => self.json_escaped_str_plain(s)?,
+                    Some(s) => self.json_escaped_str_plain(s),
                     None => {
                         self.core.lits.push(b'&');
                         self.core.lits.extend_from_slice(name.as_str().as_bytes());
@@ -5615,7 +5586,7 @@ impl<'t, 'a> JsonCompiler<'t, 'a> {
                     self.core.lits.extend_from_slice(empty);
                 } else {
                     self.core.lits.push(b'"');
-                    self.json_text_plain(text)?;
+                    self.core.push_text(text, StringEscapeMode::Json);
                     self.core.lits.push(b'"');
                 }
                 Ok(true)
