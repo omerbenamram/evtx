@@ -1842,6 +1842,50 @@ fn rebuild_never_overwrites_an_input_alias() {
 }
 
 #[test]
+fn rebuild_never_overwrites_the_file_on_standard_input() {
+    let log = sample("new-user-security.evtx");
+    let rebuild = |out: &std::path::Path, option: &str, stdin: &std::path::Path| {
+        Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+            .args(["rebuild", "--overwrite", option, "-", "-o"])
+            .arg(out)
+            .stdin(File::open(stdin).unwrap())
+            .output()
+            .unwrap()
+    };
+    for option in ["--from-log", "--from-raw"] {
+        let d = tempdir().unwrap();
+        let out = d.path().join("logs");
+        let source = d.path().join("source.evtx");
+        std::fs::write(&source, &log).unwrap();
+
+        // The first run creates the folder. The second one replaces a file that it doesn't read.
+        for _ in 0..2 {
+            let run = rebuild(&out, option, &source);
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            assert!(run.status.success(), "{stderr}");
+        }
+
+        // Under the name of the rebuilt log: the log itself, then a hard link to it.
+        let target = out.join("Security_IE8Win7.evtx");
+        for link in [false, true] {
+            std::fs::remove_file(&target).unwrap();
+            let stdin = if link {
+                std::fs::hard_link(&source, &target).unwrap();
+                &source
+            } else {
+                std::fs::write(&target, &log).unwrap();
+                &target
+            };
+            let run = rebuild(&out, option, stdin);
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            assert_eq!(run.status.code(), Some(1), "{stderr}");
+            assert!(stderr.contains("which may not be replaced"), "{stderr}");
+            assert!(std::fs::read(&target).unwrap() == log);
+        }
+    }
+}
+
+#[test]
 fn dump_and_rebuild_report_a_damaged_chunk_even_after_recovery() {
     let d = tempdir().unwrap();
     let log = d.path().join("damaged.evtx");

@@ -17,7 +17,7 @@ use evtx::rebuild::{
 
 use crate::{
     Incomplete, carve_options, describe_carve, init_logging, is_stdin_input, load_wevt_cache,
-    open_input, parser_args, plural, verbosity,
+    open_input, parser_args, path_identity, plural, stdin_identity, verbosity,
 };
 
 pub fn command() -> Command {
@@ -102,6 +102,28 @@ pub fn command() -> Command {
         )
 }
 
+/// The files in `dir` that are the file on standard input. [`OutputDir`] protects a file by its
+/// path, and standard input doesn't have one.
+fn names_of_stdin_in(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let Some(stdin) = stdin_identity() else {
+        return Ok(Vec::new());
+    };
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // The rebuild creates it.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path_identity(&path).as_ref() == Some(&stdin) {
+            names.push(path);
+        }
+    }
+    Ok(names)
+}
+
 pub fn run(matches: &ArgMatches) -> Result<()> {
     init_logging(verbosity(matches));
     let evtx_paths = matches
@@ -114,13 +136,12 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
         .flatten();
     let wevt_cache_path = matches.get_one::<PathBuf>("wevt-cache");
     let dir = matches.get_one::<PathBuf>("output").expect("required");
-    if evtx_paths
+    let stdin_inputs = evtx_paths
         .clone()
         .chain(carve_paths.clone())
         .filter(|path| is_stdin_input(path))
-        .nth(1)
-        .is_some()
-    {
+        .count();
+    if stdin_inputs > 1 {
         clap::Error::raw(
             clap::error::ErrorKind::ArgumentConflict,
             "Use stdin only once, with --from-log - or --from-raw -.\n",
@@ -135,6 +156,15 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
             .chain(wevt_cache_path),
     );
     if matches.get_flag("overwrite") {
+        if stdin_inputs > 0 {
+            let names = names_of_stdin_in(dir.path()).with_context(|| {
+                format!(
+                    "Failed to look for the file on stdin in {}",
+                    dir.path().display()
+                )
+            })?;
+            dir = dir.protect(names);
+        }
         dir = dir.on_existing(OnExisting::Replace);
     }
 
