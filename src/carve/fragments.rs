@@ -693,13 +693,20 @@ impl Joined {
         search.read(from, &mut out.input[at..]);
     }
 
-    /// Where the first `len` bytes of the data are in the source.
+    /// Where the first `len` bytes of the data are in the source. A piece that starts where the
+    /// one before it ends there is no break: a way of going on with a compressed chunk can
+    /// take the data from where it is, with other units.
     fn extents(&self, len: usize) -> Vec<Range<u64>> {
-        let mut extents = Vec::with_capacity(self.pieces.len());
+        let mut extents: Vec<Range<u64>> = Vec::with_capacity(self.pieces.len());
         for (n, piece) in self.pieces.iter().enumerate() {
             let end = self.pieces.get(n + 1).map_or(len, |next| next.at).min(len);
-            if end > piece.at {
-                extents.push(piece.from..piece.from + (end - piece.at) as u64);
+            if end <= piece.at {
+                continue;
+            }
+            let extent = piece.from..piece.from + (end - piece.at) as u64;
+            match extents.last_mut() {
+                Some(last) if last.end == extent.start => last.end = extent.end,
+                _ => extents.push(extent),
             }
         }
         extents
@@ -780,8 +787,37 @@ fn put_together<R: Read + Seek>(
     header: &EvtxChunkHeader,
     chain: Chain,
 ) -> Option<Stored> {
-    search.tries = MAX_TRIES;
     let compressed = layout.is_some();
+    // The scan takes the cluster size that decodes the most bytes of whole records. When the
+    // records that follow each other end in the first unit, a unit from elsewhere can decode
+    // whole records with another cluster size, at other places in the chunk: then the cluster
+    // size is not known.
+    let units = layout
+        .and_then(|layout| layout.units)
+        .filter(|units| chain.end > first_unit_len(units.clusters.size));
+    let stored = put_together_with(search, offset, compressed, units, header, chain);
+    match units {
+        // The last of those records starts in the first unit, so only its end shows where the
+        // units after that are, and that end can be the end of a record of another chunk of
+        // the log. The chunk is then looked for again with the cluster size not known.
+        Some(units) if stored.is_none() && chain.last < first_unit_len(units.clusters.size) => {
+            put_together_with(search, offset, compressed, None, header, chain)
+        }
+        _ => stored,
+    }
+}
+
+/// [`put_together`], with `units` as the units of a compressed chunk, or `None` when the
+/// cluster size is not known.
+fn put_together_with<R: Read + Seek>(
+    search: &mut Search<'_, R>,
+    offset: u64,
+    compressed: bool,
+    units: Option<Units>,
+    header: &EvtxChunkHeader,
+    chain: Chain,
+) -> Option<Stored> {
+    search.tries = MAX_TRIES;
     let len = if compressed {
         compressed::MAX_INPUT_LEN
     } else {
@@ -805,14 +841,6 @@ fn put_together<R: Read + Seek>(
     joined.input.resize(len, 0);
     search.read(offset, &mut joined.input);
     chunk.resize(EVTX_CHUNK_SIZE, 0);
-    // The scan takes the cluster size that decodes the most bytes of whole records. Only a
-    // record that starts past the first unit shows that the units after it were found: a unit
-    // from elsewhere can decode whole records with another cluster size, at other places in the
-    // chunk, and the end of the record at the break can be that of another chunk of the log.
-    // Without one, the cluster size is not known.
-    let units = layout
-        .and_then(|layout| layout.units)
-        .filter(|units| chain.last >= first_unit_len(units.clusters.size));
     let spread = if compressed && units.is_none() {
         let before = source_before(search, offset);
         compressed::spread_ways(&before, offset)
@@ -1203,10 +1231,9 @@ impl Break<'_> {
         for way in ways {
             let size = way.clusters.unit_size();
             // The break is in the unit where the record cut by it starts, or in one that the
-            // rest of that record would be in. That record can be the last one that holds up:
-            // its end can be that of another chunk's record.
+            // rest of that record would be in.
             let unit_of = |at: usize| (at + CHUNK_IN_UNIT) / size;
-            let first = unit_of(self.chain.last);
+            let first = unit_of(self.chain.end);
             let last = unit_of(self.chain.end + self.chain.cut_size.unwrap_or(1) - 1);
             // The first record that does not hold up ends before here, or its header does when
             // that does not give its size.
@@ -1449,4 +1476,24 @@ fn source_before<R: Read + Seek>(search: &mut Search<'_, R>, offset: u64) -> Vec
     let mut before = vec![0u8; (offset - start) as usize];
     search.read(start, &mut before);
     before
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pieces_that_follow_each_other_in_the_source_are_one_extent() {
+        let joined = Joined {
+            pieces: vec![
+                Piece { at: 0, from: 100 },
+                Piece { at: 50, from: 150 },
+                Piece { at: 80, from: 1000 },
+                Piece { at: 90, from: 1011 },
+            ],
+            input: Vec::new(),
+        };
+        assert_eq!(joined.extents(100), [100..180, 1000..1010, 1011..1021]);
+        assert_eq!(joined.extents(60), [100..160]);
+    }
 }

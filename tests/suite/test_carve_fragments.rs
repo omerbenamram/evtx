@@ -709,6 +709,31 @@ fn a_record_that_another_chunk_ends_does_not_show_where_the_units_are() {
 }
 
 #[test]
+fn a_chunk_cut_after_a_record_that_ends_past_the_first_unit_is_put_together() {
+    // The other case of a record that starts in the first unit and ends past it: here its end
+    // is the chunk's own, in the first cluster of the second unit, where that unit is taken to
+    // be. The break is after that cluster, in the next record, and the clusters after it are
+    // free.
+    let cluster = 512;
+    let mut image = copied_log(cluster);
+    let at_break = 17 * cluster;
+    let rest = image.split_off(at_break);
+    image.resize(at_break + 64 * cluster, 0);
+    let rest_at = image.len() as u64;
+    image.extend(rest);
+    let data = first_chunk_data(&image) as u64;
+    let carved = carve(image);
+    assert_eq!(carved.chunk_offsets()[0], data);
+    let pieces = extents(&carved, 0);
+    assert_eq!(pieces.len(), 2, "{pieces:?}");
+    assert_eq!(pieces[0], data..at_break as u64);
+    assert_eq!(pieces[1].start, rest_at);
+    let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
+    let log = sample("post-Security.evtx");
+    assert_eq!(got, json_by_id(EvtxParser::from_buffer(log).unwrap()));
+}
+
+#[test]
 fn the_rest_of_a_cut_chunk_is_found_between_the_units_of_another_log() {
     // The log of `a_log_that_grew_on_windows_is_put_together`, with the cluster that goes on
     // with its chunk among the clusters that Windows left free between two compression units of
