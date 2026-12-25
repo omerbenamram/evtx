@@ -734,6 +734,42 @@ fn a_chunk_cut_after_a_record_that_ends_past_the_first_unit_is_put_together() {
 }
 
 #[test]
+fn a_break_in_the_unit_where_a_record_that_another_chunk_ends_starts_is_found() {
+    // The second unit of the chunk is cut after five clusters, in the record that goes on into
+    // the third unit, and the clusters after the break are free. Where the third unit would be
+    // is a unit of another chunk, stored as it is, whose records have the same sizes at the
+    // same places: it ends that record, and the record after it has another record ID.
+    let cluster = 512;
+    let size = 16 * cluster;
+    let log = sample("post-Security.evtx");
+    let image = copied_log(cluster);
+    // The first record that starts in the third unit of the log.
+    let mut record = 4096 + 512;
+    while record < 2 * size {
+        record += u32::from_le_bytes(log[record + 4..record + 8].try_into().unwrap()) as usize;
+    }
+    let mut other = log[2 * size..3 * size].to_vec();
+    let id = record - 2 * size + 8;
+    other[id..id + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+    let at_break = size + 5 * cluster;
+    let mut laid_out = image[..at_break].to_vec();
+    laid_out.resize(2 * size, 0);
+    laid_out.extend(other);
+    laid_out.resize(laid_out.len() + 64 * cluster, 0);
+    let rest_at = laid_out.len() as u64;
+    laid_out.extend_from_slice(&image[at_break..]);
+    let data = first_chunk_data(&laid_out) as u64;
+    let carved = carve(laid_out);
+    assert_eq!(carved.chunk_offsets()[0], data);
+    let pieces = extents(&carved, 0);
+    assert_eq!(pieces.len(), 2, "{pieces:?}");
+    assert_eq!(pieces[0], data..at_break as u64);
+    assert_eq!(pieces[1].start, rest_at);
+    let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
+    assert_eq!(got, json_by_id(EvtxParser::from_buffer(log).unwrap()));
+}
+
+#[test]
 fn the_rest_of_a_cut_chunk_is_found_between_the_units_of_another_log() {
     // The log of `a_log_that_grew_on_windows_is_put_together`, with the cluster that goes on
     // with its chunk among the clusters that Windows left free between two compression units of

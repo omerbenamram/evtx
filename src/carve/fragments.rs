@@ -787,6 +787,7 @@ fn put_together<R: Read + Seek>(
     header: &EvtxChunkHeader,
     chain: Chain,
 ) -> Option<Stored> {
+    search.tries = MAX_TRIES;
     let compressed = layout.is_some();
     // The scan takes the cluster size that decodes the most bytes of whole records. When the
     // records that follow each other end in the first unit, a unit from elsewhere can decode
@@ -795,20 +796,25 @@ fn put_together<R: Read + Seek>(
     let units = layout
         .and_then(|layout| layout.units)
         .filter(|units| chain.end > first_unit_len(units.clusters.size));
-    let stored = put_together_with(search, offset, compressed, units, header, chain);
-    match units {
-        // The last of those records starts in the first unit, so only its end shows where the
-        // units after that are, and that end can be the end of a record of another chunk of
-        // the log. The chunk is then looked for again with the cluster size not known.
-        Some(units) if stored.is_none() && chain.last < first_unit_len(units.clusters.size) => {
-            put_together_with(search, offset, compressed, None, header, chain)
-        }
-        _ => stored,
+    // When the last of those records starts in the first unit, only its end shows where the
+    // units after that are, and that end can be the end of a record of another chunk of the
+    // log. Then the chunk is also looked for with the cluster size not known, with the tries
+    // that are left: first, when a record of another chunk follows that end.
+    let not_known = units
+        .filter(|units| chain.last < first_unit_len(units.clusters.size))
+        .map(|_| None);
+    let mut takes = [Some(units), not_known];
+    if chain.other_record {
+        takes.reverse();
     }
+    takes
+        .into_iter()
+        .flatten()
+        .find_map(|units| put_together_with(search, offset, compressed, units, header, chain))
 }
 
 /// [`put_together`], with `units` as the units of a compressed chunk, or `None` when the
-/// cluster size is not known.
+/// cluster size is not known, and the tries that the search has left.
 fn put_together_with<R: Read + Seek>(
     search: &mut Search<'_, R>,
     offset: u64,
@@ -817,7 +823,6 @@ fn put_together_with<R: Read + Seek>(
     header: &EvtxChunkHeader,
     chain: Chain,
 ) -> Option<Stored> {
-    search.tries = MAX_TRIES;
     let len = if compressed {
         compressed::MAX_INPUT_LEN
     } else {
@@ -1186,9 +1191,14 @@ impl Break<'_> {
     }
 
     /// The units that hold a record past the record that the break cut, in order of where they
-    /// are.
+    /// are. After a record of another chunk, the record that the break cut can be the last one
+    /// that holds up.
     fn units_after_break<R: Read + Seek>(&self, search: &Search<'_, R>) -> Vec<u64> {
-        let first = self.chain.next_id.saturating_add(1);
+        let first = if self.chain.other_record {
+            self.chain.next_id
+        } else {
+            self.chain.next_id.saturating_add(1)
+        };
         let last = self.header.last_event_record_id;
         if first > last {
             return Vec::new();
@@ -1235,11 +1245,15 @@ impl Break<'_> {
             let unit_of = |at: usize| (at + CHUNK_IN_UNIT) / size;
             let first = unit_of(self.chain.end);
             let last = unit_of(self.chain.end + self.chain.cut_size.unwrap_or(1) - 1);
+            // After a record of another chunk, the last record that holds up can be cut too:
+            // its end can be that chunk's. The unit where it starts is tried after the others.
+            let before = Some(unit_of(self.chain.last))
+                .filter(|&unit| unit < first && self.chain.other_record);
             // The first record that does not hold up ends before here, or its header does when
             // that does not give its size.
             let wrong_before =
                 self.chain.end + (self.chain.cut_size).unwrap_or(EVTX_RECORD_HEADER_SIZE);
-            for broken in first..=last {
+            for broken in (first..=last).chain(before) {
                 let anchor_unit = match which {
                     Anchor::AfterBreak => broken + 1,
                     Anchor::Last => EVTX_CHUNK_SIZE / size,
