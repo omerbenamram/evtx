@@ -496,6 +496,18 @@ impl Decoded {
         &self.units[..self.unit_count]
     }
 
+    /// The bytes of the input that the units were decoded from, in order. What is between two
+    /// units is in none of them: the end marker of the first and the rest of its last cluster,
+    /// and the clusters that are free up to the second.
+    pub(crate) fn data(&self) -> impl Iterator<Item = Range<usize>> {
+        let ends = self.units().iter().skip(1).map(|unit| unit.after);
+        self.units()
+            .iter()
+            .zip(ends.chain([self.input_len]))
+            .map(|(unit, end)| unit.start..end)
+            .filter(|data| !data.is_empty())
+    }
+
     /// The bytes of the input between the units, which hold none of their data.
     pub(crate) fn gaps(&self) -> impl Iterator<Item = Range<usize>> {
         self.units()

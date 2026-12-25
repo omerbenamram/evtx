@@ -83,7 +83,7 @@ use super::lone::FoundRecord;
 use super::lznt1::{
     self, CLUSTERS_PER_UNIT, Decoded, Prefix, SUB_BLOCK_SIZE, UnitKind, UnitShape, Units,
 };
-use super::stored::Stored;
+use super::stored::{Compressed, Stored};
 use super::{Found, Intact, SCAN_BLOCK_SIZE, SECTOR, find_unit_starts, read_or_zero};
 use crate::evtx_chunk::{Chain, EvtxChunkHeader, verdict};
 use crate::evtx_parser::EVTX_CHUNK_SIZE;
@@ -1428,13 +1428,17 @@ impl Break<'_> {
         }
         let units = units?;
         let mut layout = Layout::new(Some(units), unit_end(units.clusters, fso));
-        layout.decode(
+        let decoded = layout.decode(
             &joined.input,
             self.offset,
             &mut Prefix::default(),
             &mut self.chunk,
         );
-        Stored::new(joined.extents(layout.read_len), Some(layout))
+        let compressed = Compressed {
+            layout,
+            data: decoded.data().collect(),
+        };
+        Stored::new(joined.extents(layout.read_len), Some(compressed))
     }
 }
 

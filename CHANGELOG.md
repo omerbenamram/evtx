@@ -8,6 +8,10 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- `CarvedChunk::data_extents`: the ranges of the source that a carved chunk was read from, and nothing else. `CarvedChunk::extents` has one range for each piece of the chunk's file, and for a chunk that NTFS compressed such a range can include clusters that are not the chunk's: Windows can leave clusters free between two compressed pieces of a file, and other data can be in them. `data_extents` leaves them out, so a program can tell whether a chunk is inside a part of the source, such as the clusters of a file.
+
 ### Fixed
 
 - `evtx_dump rebuild --overwrite` no longer replaces the log that it reads from standard input. With `--from-log -` or `--from-raw -`, a log in the output directory that had the name of a rebuilt one was replaced, even when it was the input: `evtx_dump rebuild --overwrite --from-log - -o logs < logs/Security_PC1.evtx`. The run now stops, as it does for an input that is given by its path. A program that uses `evtx::rebuild` gets the same from the new `OutputDir::protect_stdin`.

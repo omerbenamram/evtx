@@ -69,7 +69,8 @@
 //! service writes. In a log copied into a compressed folder, and where the service made a log
 //! larger, each piece is 16 clusters after the start of the one before, with free clusters between
 //! them. Both are tried. Those free clusters can hold older data, and the carve searches them as
-//! it does the rest of the source.
+//! it does the rest of the source. [`CarvedChunk::data_extents`] tells where the pieces are,
+//! without the free clusters.
 //!
 //! Not handled:
 //!
@@ -143,7 +144,7 @@ use std::sync::Arc;
 
 use self::compressed::Layout;
 use self::lznt1::SUB_BLOCK_SIZE;
-use self::stored::Stored;
+use self::stored::{Compressed, Stored};
 use crate::checksum_ieee;
 use crate::err::{ChunkError, EvtxError};
 use crate::evtx_chunk::{
@@ -269,7 +270,17 @@ pub struct CarvedChunk<'a> {
     /// A range of a compressed chunk can include clusters that are not the chunk's: Windows
     /// can leave clusters free between the compressed pieces of a file, and other data can be
     /// in them (see [Logs that NTFS compressed](crate::carve#logs-that-ntfs-compressed)).
+    /// [`CarvedChunk::data_extents`] leaves them out.
     pub extents: &'a [Range<u64>],
+    /// The source ranges that the chunk was read from and nothing else, in order. For a chunk
+    /// stored uncompressed, they are its [`CarvedChunk::extents`]. For a compressed chunk, they
+    /// are the LZNT1 data of each piece that NTFS compressed, without what is between two
+    /// pieces: the rest of a cluster and the clusters that Windows left free.
+    ///
+    /// Compare these ranges, not the extents, with a part of the source such as the clusters of
+    /// a file. A chunk in one piece can have several of them: [`CarvedChunk::is_reassembled`]
+    /// tells whether it was reassembled.
+    pub data_extents: &'a [Range<u64>],
     /// How the chunk was compressed, or `None` for a chunk stored uncompressed in the source.
     pub compression: Option<NtfsCompression>,
     /// `true` if the chunk is cut short and a limit stopped the search for its rest, or the
@@ -660,6 +671,7 @@ impl<R: Read + Seek> CarvedEvtx<R> {
         ChunkOrigin::Carved(CarvedChunk {
             offset: self.offsets[n],
             extents: stored.extents(),
+            data_extents: stored.data_extents(),
             compression: stored.layout().map(|layout| NtfsCompression {
                 compressed_len: layout.input_len as u64,
                 cluster_size: layout.units.map(|units| units.clusters.size),
@@ -1100,6 +1112,7 @@ enum Kind {
     Lznt1 {
         held: usize,
         layout: Layout,
+        data: Vec<Range<usize>>,
         data_len: usize,
         gaps: Vec<Range<u64>>,
     },
@@ -1300,6 +1313,7 @@ fn find_chunks<R: Read + Seek>(
                     kind: Kind::Lznt1 {
                         held: chunk.held,
                         layout: chunk.layout,
+                        data: chunk.data,
                         data_len: chunk.data_len,
                         gaps: chunk
                             .gaps
@@ -1407,9 +1421,18 @@ fn find_chunks<R: Read + Seek>(
                     std::mem::swap(&mut chunk, &mut last_chunk);
                     last = Some(reading);
                 }
-                Kind::Lznt1 { held, layout, .. } => {
+                Kind::Lznt1 {
+                    held,
+                    layout,
+                    ref mut data,
+                    ..
+                } => {
                     let held = whole_records_len(&decoded, &reading.header, held);
-                    let stored = Stored::whole(reading.offset, layout.read_len, Some(layout));
+                    let compressed = Compressed {
+                        layout,
+                        data: std::mem::take(data),
+                    };
+                    let stored = Stored::whole(reading.offset, layout.read_len, Some(compressed));
                     add(&mut found, &mut after, &reading, &mut decoded, held, stored);
                 }
             }

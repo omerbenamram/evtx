@@ -15,19 +15,29 @@ use crate::evtx_parser::EVTX_CHUNK_SIZE;
 pub(super) struct Stored {
     /// Never empty, and none of them is.
     extents: Vec<Range<u64>>,
-    layout: Option<Layout>,
+    /// How its LZNT1 data decodes, and where in the source that data is, when it was compressed.
+    lznt1: Option<(Layout, Vec<Range<u64>>)>,
+}
+
+/// How a compressed chunk decodes, and from what.
+pub(super) struct Compressed {
+    pub(super) layout: Layout,
+    /// Which bytes of its extents, taken one after the other, `layout` decodes it from (see
+    /// [`super::lznt1::Decoded::data`]).
+    pub(super) data: Vec<Range<usize>>,
 }
 
 impl Stored {
-    /// A chunk stored as it is in `extents`, or, with `layout`, as LZNT1 data. `None` when an
-    /// extent is empty, or there is none, or, for LZNT1 data whose clusters are known, an
-    /// extent after the first does not start at a cluster boundary of the first: the data
+    /// A chunk stored as it is in `extents`, or as LZNT1 data when it is `compressed`. `None`
+    /// when an extent is empty, or there is none, or, for LZNT1 data whose clusters are known,
+    /// an extent after the first does not start at a cluster boundary of the first: the data
     /// decodes by where its clusters are, from where the first starts.
-    pub(super) fn new(extents: Vec<Range<u64>>, layout: Option<Layout>) -> Option<Stored> {
+    pub(super) fn new(extents: Vec<Range<u64>>, compressed: Option<Compressed>) -> Option<Stored> {
         let offset = extents.first()?.start;
         if extents.iter().any(|extent| extent.is_empty()) {
             return None;
         }
+        let layout = compressed.as_ref().map(|compressed| compressed.layout);
         if let Some(units) = layout.and_then(|layout| layout.units) {
             let cluster = u64::from(units.clusters.size);
             let mut at = 0u64;
@@ -40,15 +50,26 @@ impl Stored {
                 at += extent.end - extent.start;
             }
         }
-        Some(Stored { extents, layout })
+        Some(Stored::of(extents, compressed))
     }
 
     /// A chunk that the source holds in one place: `len` bytes from `offset`.
-    pub(super) fn whole(offset: u64, len: usize, layout: Option<Layout>) -> Stored {
-        Stored {
-            extents: vec![offset..offset + len.max(1) as u64],
-            layout,
-        }
+    pub(super) fn whole(offset: u64, len: usize, compressed: Option<Compressed>) -> Stored {
+        Stored::of(vec![offset..offset + len.max(1) as u64], compressed)
+    }
+
+    fn of(extents: Vec<Range<u64>>, compressed: Option<Compressed>) -> Stored {
+        let lznt1 = compressed.map(|Compressed { layout, data }| {
+            let mut found: Vec<Range<u64>> = Vec::with_capacity(data.len());
+            for piece in data.into_iter().flat_map(|data| pieces(&extents, data)) {
+                match found.last_mut() {
+                    Some(last) if last.end == piece.start => last.end = piece.end,
+                    _ => found.push(piece),
+                }
+            }
+            (layout, found)
+        });
+        Stored { extents, lznt1 }
     }
 
     /// Where it starts in the source.
@@ -60,14 +81,19 @@ impl Stored {
         &self.extents
     }
 
+    /// Where the bytes are that it was read or decoded from, and no others.
+    pub(super) fn data_extents(&self) -> &[Range<u64>] {
+        self.lznt1.as_ref().map_or(&self.extents, |(_, data)| data)
+    }
+
     /// How its LZNT1 data decodes, when it was compressed.
     pub(super) fn layout(&self) -> Option<Layout> {
-        self.layout
+        self.lznt1.as_ref().map(|&(layout, _)| layout)
     }
 
     /// Whether the source holds it as it is, in one place: its records are bytes of the source.
     pub(super) fn is_plain(&self) -> bool {
-        self.layout.is_none() && self.extents.len() == 1
+        self.lznt1.is_none() && self.extents.len() == 1
     }
 
     /// Reads bytes `range` of the chunk, of which the first `held` are its own and the rest
@@ -79,23 +105,14 @@ impl Stored {
         range: Range<usize>,
         out: &mut [u8],
     ) -> io::Result<()> {
-        let end = range.end.min(held);
-        let mut filled = range.start;
-        let mut piece = 0usize;
-        for extent in &self.extents {
-            let len = (extent.end - extent.start) as usize;
-            let (from, to) = (filled.max(piece), end.min(piece + len));
-            if from < to {
-                source.seek(SeekFrom::Start(extent.start + (from - piece) as u64))?;
-                source.read_exact(&mut out[from - range.start..to - range.start])?;
-                filled = to;
-            }
-            piece += len;
-            if piece >= end {
-                break;
-            }
+        let mut filled = 0;
+        for piece in pieces(&self.extents, range.start..range.end.min(held)) {
+            let len = (piece.end - piece.start) as usize;
+            source.seek(SeekFrom::Start(piece.start))?;
+            source.read_exact(&mut out[filled..filled + len])?;
+            filled += len;
         }
-        out[filled.max(range.start) - range.start..range.len()].fill(0);
+        out[filled..range.len()].fill(0);
         Ok(())
     }
 
@@ -112,7 +129,7 @@ impl Stored {
         chunk: &mut [u8],
     ) -> io::Result<()> {
         let len = len.min(EVTX_CHUNK_SIZE);
-        let Some(layout) = self.layout else {
+        let Some(layout) = self.layout() else {
             return self.read_raw(source, held, 0..len, &mut chunk[..len]);
         };
         let mut layout = if len <= SUB_BLOCK_SIZE {
@@ -138,4 +155,22 @@ impl Stored {
         }
         Ok(())
     }
+}
+
+/// Where bytes `range` of `extents`, taken one after the other, are in the source: a piece for
+/// each extent that holds some of them.
+fn pieces(extents: &[Range<u64>], range: Range<usize>) -> impl Iterator<Item = Range<u64>> {
+    let (from, to) = (range.start as u64, range.end as u64);
+    extents
+        .iter()
+        .scan(0, |at, extent| {
+            let start = *at;
+            *at += extent.end - extent.start;
+            Some((start, extent))
+        })
+        .map(move |(start, extent)| {
+            extent.start + from.saturating_sub(start)
+                ..extent.end.min(extent.start + to.saturating_sub(start))
+        })
+        .filter(|piece| !piece.is_empty())
 }
