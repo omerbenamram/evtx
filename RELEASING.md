@@ -22,12 +22,16 @@ binaries attached to a GitHub release.
    when the requirement is left behind, and the published `evtx` could then build on the old
    `utf16-simd`.
    Run `cargo publish --dry-run` before you open it; CI runs the tests.
-3. Merge it.
+3. Merge it when the macOS tests have passed on its last commit: in the `macos-latest` job of
+   its CI, or with `cargo test` on Omer's Mac when GitHub had no Mac for that job. Nothing later
+   in the release tests macOS, and the crate is published without waiting for a Mac.
 
 The merge runs `.github/workflows/auto-tag.yml`. It sees a `Cargo.toml` version with no tag,
 pushes the `vX.Y.Z` tag on the merge commit, and runs `.github/workflows/release.yml` on the
-tag: GitHub release, binaries, then `cargo publish` last. If the version has no notes in
-`CHANGELOG.md`, auto-tag fails without tagging it; merging a PR that adds them runs it again.
+tag: GitHub release, Linux and Windows binaries, then `cargo publish` last. The macOS binaries
+are built beside these and join the GitHub release when they are ready. If the version has no
+notes in `CHANGELOG.md`, auto-tag fails without tagging it; merging a PR that adds them runs it
+again.
 
 After the merge, check that the `release.yml` run passed, that the GitHub release `vX.Y.Z`
 exists, and that crates.io shows the new versions.
@@ -41,3 +45,34 @@ version never reached crates.io.
 
 The Python bindings ([pyevtx-rs](https://github.com/omerbenamram/pyevtx-rs)) release next,
 once the crate is on crates.io.
+
+## When GitHub has no Mac
+
+GitHub sometimes has no Mac for a job. It cancels the job after 15 minutes, with no steps and no
+logs. The release goes out without that macOS binary, and its run ends as failed.
+
+1. Re-run the failed jobs of the run. That builds and attaches only the binaries that are
+   missing. If there is still no Mac, try again after one hour and after four.
+2. If those runs got no Mac either, build the binaries on Omer's Mac, in an `evtx` checkout. On
+   Apple silicon this builds both. Rosetta runs the Intel one for its profile.
+
+   ```sh
+   (
+     set -e
+     export VERSION=vX.Y.Z RUSTUP_TOOLCHAIN=1.92.0 MACOSX_DEPLOYMENT_TARGET=10.12
+     git fetch origin tag "$VERSION"
+     git worktree add --detach "/tmp/evtx-$VERSION" "$VERSION"
+     cd "/tmp/evtx-$VERSION"
+     rustup toolchain install "$RUSTUP_TOOLCHAIN" --component llvm-tools \
+       --target x86_64-apple-darwin
+     mkdir dist
+     for target in aarch64-apple-darwin x86_64-apple-darwin; do
+       TARGET=$target REQUIRE_PROFILE_MATCH=1 ./build_pgo.sh
+       cp "target/$target/release/evtx_dump" "dist/evtx_dump-$VERSION-$target"
+     done
+     gh release upload "$VERSION" dist/*
+   )
+   ```
+
+   The toolchain is the one in `release.yml`. `gh release upload` refuses to replace a file, so
+   leave out a target whose binary GitHub built.

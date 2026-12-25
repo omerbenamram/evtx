@@ -68,7 +68,6 @@ jobs:
     env:
       TARGET_DIR: ./target
       RUST_BACKTRACE: 1
-      MACOSX_DEPLOYMENT_TARGET: 10.12
       RELEASE_VERSION: ${{ needs.create-release.outputs.version }}
 
     strategy:
@@ -80,8 +79,6 @@ jobs:
             linux,
             linux-aarch64,
             linux-static,
-            macos-aarch64,
-            macos-x86,
             windows,
           ]
         include:
@@ -94,12 +91,6 @@ jobs:
           - build: linux-static
             os: ubuntu-22.04
             target: x86_64-unknown-linux-musl
-          - build: macos-aarch64
-            os: macos-15
-            target: aarch64-apple-darwin
-          - build: macos-x86
-            os: macos-15-intel
-            target: x86_64-apple-darwin
           - build: windows
             os: windows-2022
             target: x86_64-pc-windows-msvc
@@ -127,7 +118,7 @@ jobs:
           echo "PATH=$LLVM_TOOLS_PATH:$HOME/.cargo/bin:$PATH" >> $GITHUB_ENV
 
       - name: Install Cross toolchain (zig)
-        if: matrix.build == 'macos-aarch64' || matrix.build == 'linux-aarch64'
+        if: matrix.build == 'linux-aarch64'
         uses: mlugg/setup-zig@v2
         with:
           version: 0.11.0
@@ -138,14 +129,6 @@ jobs:
       - name: Build PGO Binary (Linux)
         if: matrix.build == 'linux'
         shell: bash
-        run: |
-          export TARGET=${{ matrix.target }}
-          ./build_pgo.sh
-        env:
-          HOME: ${{ github.workspace }}
-
-      - name: Build release binary (macOS)
-        if: matrix.build == 'macos-x86' || matrix.build == 'macos-aarch64'
         run: |
           export TARGET=${{ matrix.target }}
           ./build_pgo.sh
@@ -186,9 +169,52 @@ jobs:
           fi
           gh release upload "$RELEASE_VERSION" "$upload_path" --clobber
 
+  # Not part of build-release, so that publish-crates does not wait for it. GitHub sometimes has
+  # no Mac for a job, and cancels the job after 15 minutes. RELEASING.md says how the binaries
+  # then reach the release.
+  build-macos:
+    name: build-macos
+    needs: ["create-release"]
+    runs-on: ${{ matrix.os }}
+    env:
+      RUST_BACKTRACE: 1
+      MACOSX_DEPLOYMENT_TARGET: 10.12
+      RELEASE_VERSION: ${{ needs.create-release.outputs.version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.92.0
+          components: llvm-tools
+
+      - name: Build PGO binary
+        run: |
+          TARGET=${{ matrix.target }} ./build_pgo.sh
+          mkdir dist
+          cp target/${{ matrix.target }}/release/evtx_dump "dist/evtx_dump-$RELEASE_VERSION-${{ matrix.target }}"
+
+      - name: Upload release archive
+        if: ${{ inputs.dry_run != true }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$RELEASE_VERSION" dist/* --clobber
+
   publish-crates:
     name: publish-crates
-    # Last: crates.io is irreversible, so only publish once every binary built.
+    # Last: crates.io is irreversible, so only publish once every Linux and Windows binary built.
     needs: ["create-release", "build-release"]
     runs-on: ubuntu-latest
     steps:
