@@ -225,6 +225,51 @@ fn a_piece_that_fits_the_records_but_not_the_crc32_is_refused() {
     }
 }
 
+/// The first 8 KiB of a chunk, then `copies` copies of what follows the break, each cut 600
+/// bytes after the one before, with another time in the header of its first whole record: no
+/// join has the chunk's CRC32. Each copy that is tried leads to another break, where the longer
+/// copies go on: 16 copies are all tried, and 48 are more ways than a search tries.
+pub fn cut_chunk_among_cut_copies_of_its_rest(copies: usize) -> Vec<u8> {
+    let log = sample("security.evtx");
+    let chunk = chunk_of(&log, 0);
+    let at_break = 8 * 1024;
+    let changed = records_in(chunk)
+        .into_iter()
+        .find(|record| record.start >= at_break)
+        .unwrap();
+    let rests: Vec<Vec<u8>> = (1..=copies)
+        .map(|n| {
+            let mut rest = chunk[at_break..at_break + 2048 + n * 600].to_vec();
+            rest[changed.start - at_break + 16] ^= 0x20;
+            rest
+        })
+        .collect();
+    let mut pieces: Vec<(&[u8], usize)> = vec![(&chunk[..at_break], 4096)];
+    pieces.extend(rests.iter().map(|rest| (&rest[..], 4096)));
+    lay_out(&pieces).0
+}
+
+#[test]
+fn a_search_that_stops_at_its_attempt_limit_marks_the_cut_chunk() {
+    // (copies, whether the search stops): with 16, every copy was tried and none goes on with
+    // the chunk, so the search came to its end.
+    for (copies, stops) in [(16, false), (48, true)] {
+        let carved = carve(cut_chunk_among_cut_copies_of_its_rest(copies));
+        // Either way the chunk is carved up to the break.
+        assert_eq!(carved.chunk_offsets().len(), 1);
+        assert_eq!(extents(&carved, 0).len(), 1, "{copies} copies");
+        let Some(ChunkOrigin::Carved(chunk)) = carved.chunk_origin(0) else {
+            panic!("chunk 0 is not a carved chunk");
+        };
+        assert_eq!(chunk.search_stopped, stops, "{copies} copies");
+        assert_eq!(
+            carved.searches_stopped(),
+            u64::from(stops),
+            "{copies} copies"
+        );
+    }
+}
+
 #[test]
 fn a_chunk_without_crc32s_is_put_together_when_all_of_its_records_follow_each_other() {
     let log = sample("Application_no_crc32.evtx");
@@ -254,6 +299,8 @@ fn a_chunk_cut_short_with_nothing_to_go_on_with_is_carved_as_before() {
     let carved = CarvedEvtx::with_options(Cursor::new(image), options()).unwrap();
     assert_eq!(carved.chunk_offsets().len(), 1);
     assert!(!reassembled(&carved, 0));
+    // The search found nothing, and it did not stop at a limit.
+    assert_eq!(carved.searches_stopped(), 0);
 }
 
 #[test]

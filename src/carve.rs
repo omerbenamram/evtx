@@ -92,8 +92,9 @@
 //! reassembled this way is kept only when its events CRC32 matches the reassembled bytes, or,
 //! for a chunk whose flags say that it has no CRC32, when its record IDs count up by one from
 //! record to record. Otherwise the carve keeps what it can read of the cut chunk.
-//! If the byte or per-chunk attempt limit stops the search, the carve logs how many
-//! chunks reached a limit.
+//! If the byte or per-chunk attempt limit stops the search for a chunk's rest, the rest can be in
+//! the source without being found: [`CarvedChunk::search_stopped`] is `true` for that chunk,
+//! and the carve logs how many chunks reached a limit.
 //!
 //! [`CarvedChunk::extents`] contains more than one range for a reassembled chunk. Such a chunk
 //! keeps its records up to its free space, without its slack, and its cut copies and the lone
@@ -239,6 +240,8 @@ struct Carved {
     /// The rest reads as zeros.
     held: usize,
     stored: Stored,
+    /// See [`CarvedChunk::search_stopped`].
+    search_stopped: bool,
 }
 
 /// Where a chunk of the virtual file came from: see [`CarvedEvtx::chunk_origins`].
@@ -268,6 +271,11 @@ pub struct CarvedChunk<'a> {
     pub extents: &'a [Range<u64>],
     /// How the chunk was compressed, or `None` for a chunk stored uncompressed in the source.
     pub compression: Option<NtfsCompression>,
+    /// `true` if the chunk is cut short and the search for its rest stopped at the byte or
+    /// per-chunk attempt limit. The rest of the chunk can then be in the source without being
+    /// in the virtual file (see
+    /// [Chunks split across fragments](crate::carve#chunks-split-across-fragments)).
+    pub search_stopped: bool,
 }
 
 impl CarvedChunk<'_> {
@@ -587,6 +595,16 @@ impl<R: Read + Seek> CarvedEvtx<R> {
         self.unreadable
     }
 
+    /// Returns the number of carved chunks that are cut short and whose rest the search stopped
+    /// looking for at its byte or per-chunk attempt limit ([`CarvedChunk::search_stopped`]).
+    /// The source can contain more of each of them than the virtual file does.
+    pub fn searches_stopped(&self) -> u64 {
+        self.chunks
+            .iter()
+            .filter(|chunk| chunk.search_stopped)
+            .count() as u64
+    }
+
     /// Returns the source offset of each carved chunk, by chunk number. A parser error about
     /// chunk `n` of the virtual file is about the chunk at `chunk_offsets()[n]`. The chunks of
     /// lone records, which follow the carved chunks, are not listed: use
@@ -629,7 +647,11 @@ impl<R: Read + Seek> CarvedEvtx<R> {
 
     /// Where carved chunk `n` came from.
     fn carved_origin(&self, n: usize) -> ChunkOrigin<'_> {
-        let stored = &self.chunks[n].stored;
+        let Carved {
+            stored,
+            search_stopped,
+            ..
+        } = &self.chunks[n];
         ChunkOrigin::Carved(CarvedChunk {
             offset: self.offsets[n],
             extents: stored.extents(),
@@ -637,6 +659,7 @@ impl<R: Read + Seek> CarvedEvtx<R> {
                 compressed_len: layout.input_len as u64,
                 cluster_size: layout.units.map(|units| units.clusters.size),
             }),
+            search_stopped: *search_stopped,
         })
     }
 
@@ -745,7 +768,7 @@ impl<R: Read + Seek> CarvedEvtx<R> {
         } else {
             (&mut self.decoded, EVTX_CHUNK_SIZE)
         };
-        let Carved { held, stored } = &self.chunks[index];
+        let Carved { held, stored, .. } = &self.chunks[index];
         decoded.index = None;
         decoded.bytes.resize(len, 0);
         stored.materialize(
@@ -765,7 +788,7 @@ impl<R: Read + Seek> CarvedEvtx<R> {
         let held = self.chunks[index].held;
         let available = held.saturating_sub(within).min(buf.len());
         if available > 0 {
-            let Carved { held, stored } = &self.chunks[index];
+            let Carved { held, stored, .. } = &self.chunks[index];
             if stored.layout().is_none() {
                 let range = within..within + available;
                 stored.read_raw(&mut self.source, *held, range, &mut buf[..available])?;
@@ -910,7 +933,11 @@ impl Found {
         verdict: &Verdict,
     ) -> Entry {
         Entry {
-            carved: Carved { held, stored },
+            carved: Carved {
+                held,
+                stored,
+                search_stopped: false,
+            },
             identity: chunk_identity(chunk, header, verdict),
             slack_crc: slack_crc(chunk, held, header, verdict),
             head_crc: checksum_ieee(&chunk[..EVTX_CHUNK_HEADER_SIZE]),

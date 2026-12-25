@@ -66,9 +66,11 @@
 //! or rendered, when it cannot be encoded again without changing how it renders, when it does
 //! not fit in a chunk with its templates, or when it is past the limit of files. For a carve,
 //! the losses also count the lone records that the carve left out, and
-//! [`InputKind::Carve`] counts the source bytes that could not be read. An input that cannot
-//! be opened is lost alone ([`InputReport::error`]): the rebuild goes on with the others.
-//! [`RebuildReport::is_incomplete`] returns whether anything was lost or the rebuild stopped.
+//! [`InputKind::Carve`] counts the source bytes that could not be read, and the cut chunks
+//! whose rest the carve stopped looking for at a limit: the source can contain more of those.
+//! An input that cannot be opened is lost alone ([`InputReport::error`]): the rebuild goes on
+//! with the others. [`RebuildReport::is_incomplete`] returns whether anything was lost, a carve
+//! stopped such a search, or the rebuild stopped.
 //!
 //! [`RebuiltFile::missing`] lists the record IDs that a file does not contain. Each range of
 //! missing IDs comes with the records on either side of it. Their timestamps are what the
@@ -415,6 +417,9 @@ pub enum InputKind {
         /// The number of source bytes that could not be read
         /// ([`CarvedEvtx::unreadable_bytes`](crate::carve::CarvedEvtx::unreadable_bytes)).
         unreadable_bytes: u64,
+        /// The number of cut chunks whose rest the carve stopped looking for at a limit
+        /// ([`CarvedEvtx::searches_stopped`](crate::carve::CarvedEvtx::searches_stopped)).
+        searches_stopped: u64,
     },
 }
 
@@ -514,17 +519,32 @@ impl InputReport {
     /// For a carve: the number of source bytes that could not be read. Zero for an EVTX file.
     fn unreadable_bytes(&self) -> u64 {
         match self.kind {
-            InputKind::Carve { unreadable_bytes } => unreadable_bytes,
+            InputKind::Carve {
+                unreadable_bytes, ..
+            } => unreadable_bytes,
             InputKind::Evtx { .. } => 0,
         }
     }
 
-    /// Returns `true` if the input contained something that no file contains.
+    /// For a carve: the number of cut chunks whose rest it stopped looking for at a limit. Zero
+    /// for an EVTX file.
+    fn searches_stopped(&self) -> u64 {
+        match self.kind {
+            InputKind::Carve {
+                searches_stopped, ..
+            } => searches_stopped,
+            InputKind::Evtx { .. } => 0,
+        }
+    }
+
+    /// Returns `true` if the input contained something that no file contains, or if a carve
+    /// stopped looking for the rest of a cut chunk at a limit, so that it can contain more.
     pub fn is_incomplete(&self) -> bool {
         self.error.is_some()
             || self.losses.total() > 0
             || self.unreadable_chunks > 0
             || self.unreadable_bytes() > 0
+            || self.searches_stopped() > 0
     }
 
     /// Counts `n` records found in the input whose fate is `fate`. Every count of records goes
@@ -608,6 +628,12 @@ impl RebuildReport {
     /// Returns the number of source bytes of all carves that could not be read.
     pub fn unreadable_bytes(&self) -> u64 {
         self.inputs.iter().map(InputReport::unreadable_bytes).sum()
+    }
+
+    /// Returns the number of cut chunks of all carves whose rest the carve stopped looking for
+    /// at a limit ([`CarvedEvtx::searches_stopped`](crate::carve::CarvedEvtx::searches_stopped)).
+    pub fn searches_stopped(&self) -> u64 {
+        self.inputs.iter().map(InputReport::searches_stopped).sum()
     }
 
     /// Returns the number of inputs that could not be read at all ([`InputReport::error`]).
@@ -937,6 +963,7 @@ trait Carve {
     /// Where the records of each chunk were found, unless they are in its slack.
     fn chunk_sources(&self) -> Vec<RecordSource>;
     fn unreadable_bytes(&self) -> u64;
+    fn searches_stopped(&self) -> u64;
     /// The lone records left out before any chunk was read.
     fn planning_losses(&self) -> LoneRecordLosses;
 }
@@ -974,6 +1001,10 @@ impl<R: Read + Seek> Carve for CarvedEvtx<R> {
         CarvedEvtx::unreadable_bytes(self)
     }
 
+    fn searches_stopped(&self) -> u64 {
+        CarvedEvtx::searches_stopped(self)
+    }
+
     fn planning_losses(&self) -> LoneRecordLosses {
         CarvedEvtx::planning_losses(self)
     }
@@ -1001,6 +1032,7 @@ impl<'a> Input<'a> {
             },
             Input::Carve(_) => InputKind::Carve {
                 unreadable_bytes: 0,
+                searches_stopped: 0,
             },
         };
         InputReport::new(self.label().to_owned(), kind)
@@ -1584,6 +1616,7 @@ impl FirstRead<'_, '_> {
                 let carved = input.carve()?;
                 report.kind = InputKind::Carve {
                     unreadable_bytes: carved.unreadable_bytes(),
+                    searches_stopped: carved.searches_stopped(),
                 };
                 for (loss, n) in carved.planning_losses().by_reason() {
                     report.count(Fate::Lost(Loss::LoneRecord(loss)), n);
@@ -3202,6 +3235,30 @@ mod tests {
         assert_eq!(threads(Rebuild::new().threads(1)), 1);
         assert_eq!(threads(Rebuild::new().threads(3)), 3);
         rayon::scope(|_| assert_eq!(threads(Rebuild::new().threads(3)), 1));
+    }
+
+    #[test]
+    fn a_carve_that_stopped_a_search_at_its_limit_is_incomplete_with_nothing_lost() {
+        let carve = |searches_stopped| {
+            let kind = InputKind::Carve {
+                unreadable_bytes: 0,
+                searches_stopped,
+            };
+            let report = RebuildReport {
+                inputs: vec![InputReport::new("image".to_owned(), kind)],
+                ..RebuildReport::default()
+            };
+            let json = serde_json::to_value(&report).unwrap();
+            assert_eq!(json["inputs"][0]["searches_stopped"], searches_stopped);
+            assert_eq!(json["incomplete"], report.is_incomplete());
+            (
+                report.records_lost(),
+                report.searches_stopped(),
+                report.is_incomplete(),
+            )
+        };
+        assert_eq!(carve(0), (0, 0, false));
+        assert_eq!(carve(2), (0, 2, true));
     }
 
     #[test]

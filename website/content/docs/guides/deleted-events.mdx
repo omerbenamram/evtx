@@ -243,6 +243,17 @@ All 2,261 records come out, the same as from the intact log.
 - `-v` shows where the pieces are: `chunk 1: put together from 2 pieces of the input: 69632..90112 (0x11000..0x16000), 1138688..1183600 (0x116000..0x120f70)`.
 - Two pieces are joined only when the chunk's CRC32 matches or, in a chunk without one, when every record ID follows the one before. Otherwise the chunk ends at the break, and records after it come out as [records without their chunk](#records-without-their-chunk).
 - The slack of a chunk put together this way is not searched, so `--recover-records` finds no old records there.
+- The search for the rest of a chunk has a limit: 64 ways of putting each chunk together, and a budget of bytes for the whole source. When it stops there, the rest of the chunk can still be in the source, and its records are missing from the output.
+
+<Callout title="Not in a release yet" type="warn">
+The next version says when a search stopped at its limit, without `-v`, and exits with status 3:
+
+```text
+The search for the rest of 1 cut chunk stopped at its limit: records of that chunk may be missing from the output. Use -v for the offsets.
+```
+
+`-v` names the chunk, and `rebuild-report.json` counts these chunks for each raw source as `searches_stopped`. 0.17.0 exits with 0 then, and shows only a warning with `-v`. One of 36 test volumes that Windows wrote with clusters smaller than 4 KiB came back with 12,126 of 12,268 records this way.
+</Callout>
 
 ## Rebuild event logs
 

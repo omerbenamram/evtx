@@ -307,6 +307,7 @@ pub(super) fn reassemble<R: Read + Seek>(
             found.remove(cut.index);
             outcome.copies += 1;
         } else if search.limited {
+            found.entries[cut.index].carved.search_stopped = true;
             outcome.limited += 1;
         }
     }
