@@ -131,6 +131,21 @@ and this project adheres to
 
 ### Fixed
 
+- `--carve` and `evtx_dump rebuild --from-raw` recover logs from compressed NTFS volumes that
+  Windows wrote with clusters smaller than 4 KiB. NTFS compresses 16 clusters at a time. In a
+  log that was copied into a compressed folder, Windows leaves the clusters that a compressed
+  piece does not need free, and the carve looked for the next piece right after the one before.
+  It now looks in both places. On volumes that Windows Server 2025 wrote, with 12,268 records
+  in three copied logs and one that the Event Log service wrote itself, 0.17.0 recovered 565
+  records with 512-byte clusters, 2,128 with 1 KiB, 5,273 with 2 KiB and 12,241 with 4 KiB. The
+  carve now recovers all 12,268 with each. It searches the free clusters between the pieces for
+  other logs, and `NtfsCompression::compressed_len` counts them.
+- `--carve` no longer mixes two chunks of a compressed log that is fragmented on the volume.
+  When the end of another chunk of the same log came right after the break, its bytes could
+  complete the record at the break, and the record came out with text from both. The records
+  after it were then those of the other chunk. The carve now looks for the rest of the chunk from
+  the start of the last record before the break, and tries up to 256 ways to complete a chunk,
+  up from 64.
 - `evtx_dump` and the library no longer panic when the system refuses to start a thread, as it
   does at a limit on the threads of a user or of a container. A dump goes on with the threads
   that it has. The scan of `--carve`, of `rebuild --from-raw` and of `CarvedEvtx` searches for

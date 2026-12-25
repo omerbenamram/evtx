@@ -739,6 +739,8 @@ pub(crate) fn events_crc_matches(chunk: &[u8], header: &EvtxChunkHeader) -> bool
 /// How far a chunk's records follow each other from the end of its header (see [`verdict`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Chain {
+    /// Where the last of them starts, or their end when there is none.
+    pub(crate) last: usize,
     /// Where they end.
     pub(crate) end: usize,
     /// The record ID that the record there must have.
@@ -789,6 +791,7 @@ pub(crate) fn verdict_after_crc(
             proven: true,
             crc32_matches: true,
             chain: Chain {
+                last: live_end,
                 end: live_end,
                 next_id: last_id.wrapping_add(1),
                 cut_size: None,
@@ -797,6 +800,7 @@ pub(crate) fn verdict_after_crc(
     }
     let walk_end = live_end.min(chunk.len());
     let mut at = EVTX_CHUNK_HEADER_SIZE;
+    let mut last = at;
     let mut id = header.first_event_record_id;
     // Whether the walk reached the last record ID that the header names: it stops there, as
     // the next ID can be past `u64::MAX`.
@@ -804,6 +808,7 @@ pub(crate) fn verdict_after_crc(
     while at < walk_end && !all && id <= last_id {
         match whole_record_end(chunk, at, walk_end, &(id..=id)) {
             Some(end) => {
+                last = at;
                 at = end;
                 all = id == last_id;
                 id = id.wrapping_add(1);
@@ -818,6 +823,7 @@ pub(crate) fn verdict_after_crc(
         .map(|size| size as usize)
         .filter(|&size| size >= EVTX_RECORD_HEADER_SIZE + 4 && size <= live_end.saturating_sub(at));
     let chain = Chain {
+        last,
         end: at,
         next_id: id,
         cut_size,
