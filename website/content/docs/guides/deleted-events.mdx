@@ -89,7 +89,7 @@ Carved 27 chunks from disk.raw
 
 The 2,138,112-byte test image contains `samples/security.evtx` without its file header or its third chunk, followed by the NTFS-compressed `post-Security.evtx`. Random bytes precede and separate the two logs.
 
-`--carve` reads the file from start to end. A chunk carries its own templates and strings. When chunks have the same header and live records, the carver usually keeps the fuller one. It keeps distinct slack from complete copies and from shorter copies that still contain a whole deleted record. Use [`rebuild`](#rebuild-event-logs) to remove duplicate events.
+`--carve` reads the file from start to end. A chunk carries its own templates and strings. An image can hold several copies of a chunk. The carver drops a copy that adds nothing, but an event can still come out more than once. Use [`rebuild`](#rebuild-event-logs) to remove duplicate events.
 
 Count the events by channel.
 
@@ -427,7 +427,7 @@ The command never asks anything, and never changes an input. When the output dir
 
 Both partial and failed runs set `incomplete`. A fatal error also sets `error`. Use `--json` for a copy of the report on stdout, even when it can't be saved. Diagnostics go to stderr.
 
-In Rust, combine `EvtxInput::from_path` and `CarveInput::from_path` on a `Rebuild`. Call `write_to(&OutputDir::new("logs"))` or `write_to_memory()`. Use `EvtxInput::open_with` to reopen large batches of files on demand. For a custom carve, pass `CarveInput::from_fn` and protect any paths the closure opens with `OutputDir::protect`.
+The same rebuild is in the [Rust library](/docs/rust/evtx#carve-chunks-from-raw-data).
 
 ## Inspect file and chunk headers
 
