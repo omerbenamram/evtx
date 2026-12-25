@@ -147,6 +147,10 @@ A log copied from a running system is marked dirty, and often has a half-written
 
 Keep stderr next to the output when a run exits with 3.
 
+<Callout title="Not in a release yet" type="warn">
+With `--carve`, the next version also exits with 3 when [the search for the rest of a chunk in pieces](/docs/guides/deleted-events#chunks-in-pieces) stopped at its limit. 0.17.0 exits with 0 then, and says so only as a warning with `-v`.
+</Callout>
+
 With [`evtx_dump rebuild`](/docs/guides/deleted-events#rebuild-event-logs) (0.17 and later), a partial rebuild exits with 3. A fatal error exits with 1 and can leave complete files from earlier in the run. Both mark the report `"incomplete": true`. Add `--json` to get this run's report on stdout even when the command cannot save it.
 
 ## When you need more

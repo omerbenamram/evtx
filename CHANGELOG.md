@@ -23,6 +23,21 @@ and this project adheres to
   `Timestamp` can hold, which is 9999-12-30T22:00 UTC. The parser returned an error for such a
   record. `DeserializationError::InvalidRecordTimestamp`, that error, is gone, and so is
   `DeserializationError::InvalidDateTimeError`, which nothing returns any more.
+- `evtx_dump --carve` and `evtx_dump rebuild` exit with status 3 when the search for the rest of
+  a cut chunk stopped at its limit, and say so on stderr without `-v`:
+  `The search for the rest of 1 cut chunk stopped at its limit: records of that chunk may be
+  missing from the output.` A log on a volume is often in pieces, and the carve looks for the
+  rest of a chunk that is cut short. It tries 64 ways of putting each chunk together, within a
+  budget of bytes for the whole source. When it stopped there, the run exited with 0 unless
+  something else was wrong, and only a warning with `-v` said so: a script could not tell that
+  the source may hold more of the chunk. One of 36 test volumes that Windows wrote came back
+  without 142 of its 12,268 records this way. A script that takes status 3 as a failure now
+  gets it for such a source. `-v` names each of these chunks, and `rebuild-report.json` has
+  their number for each raw source as `searches_stopped`, with `incomplete` true when it is
+  not 0. In the library, `CarvedChunk::search_stopped` and `CarvedEvtx::searches_stopped()`
+  are new, `InputKind::Carve` has the new field `searches_stopped`,
+  `RebuildReport::searches_stopped()` is new, and `InputReport::is_incomplete()` is true for a
+  carve that stopped such a search.
 
 ### Changed
 
