@@ -929,6 +929,33 @@ impl PartialEq for ParserSettings {
     }
 }
 
+/// Whether Rayon's global pool is there to queue chunks on. Starts the pool if nothing has.
+///
+/// Left alone, Rayon starts the pool at its first use, and panics at that use and at each one
+/// after it when the system refuses the pool a thread. Started here, a pool that can't start is
+/// an error, and the caller parses the chunks itself.
+#[cfg(feature = "multithreading")]
+fn rayon_pool_started() -> bool {
+    static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(|| {
+        // On a target without threads, the pool that Rayon starts by itself runs on the
+        // current thread. A pool that is started here has no such way out.
+        if cfg!(target_arch = "wasm32") {
+            return true;
+        }
+        let Err(err) = rayon::ThreadPoolBuilder::new().build_global() else {
+            return true;
+        };
+        // Without a source, the error says that the pool was started before. That is also what
+        // it says after a start that failed elsewhere, where Rayon panics as it always did.
+        let Some(refusal) = std::error::Error::source(&err) else {
+            return true;
+        };
+        warn!("Rayon's thread pool can't start ({refusal}); parsing chunks on the calling thread");
+        false
+    })
+}
+
 impl Default for ParserSettings {
     fn default() -> Self {
         ParserSettings {
@@ -983,11 +1010,14 @@ impl ParserSettings {
         None
     }
 
-    /// How many chunks the Rayon pipeline works on at a time. Zero is resolved only here, when
-    /// reading: setting it must never start the Rayon pool.
+    /// How many chunks the Rayon pipeline works on at a time: one when the caller parses them
+    /// itself, which it also does when Rayon's pool can't start. Zero is resolved only here,
+    /// when reading: setting it must never start the Rayon pool.
     pub(crate) fn worker_count(&self) -> usize {
         match self.threads_asked() {
             None => 1,
+            #[cfg(feature = "multithreading")]
+            Some(_) if !rayon_pool_started() => 1,
             #[cfg(feature = "multithreading")]
             Some(0) => rayon::current_num_threads(),
             Some(n) => n,

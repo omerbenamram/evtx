@@ -111,8 +111,13 @@ and this project adheres to
 
 ### Fixed
 
-- `evtx_dump` no longer panics when the system refuses to start a thread to dump a log. It goes
-  on with the threads that it has. The scan of `--carve` still needs its own.
+- `evtx_dump` and the library no longer panic when the system refuses to start a thread, as it
+  does at a limit on the threads of a user or of a container. A dump goes on with the threads
+  that it has. The scan of `--carve`, of `rebuild --from-raw` and of `CarvedEvtx` searches for
+  lone records without a thread of its own. `evtx_dump rebuild` and the record iterators of
+  `EvtxParser` parse each chunk on the calling thread when Rayon's pool can't start. To find
+  that out they start Rayon's global pool themselves at the first read, which is when Rayon
+  started it by itself.
 - `--features fast-alloc` builds for Windows with the GNU toolchain
   (`x86_64-pc-windows-gnu`). The build failed there with "unresolved import
   `tikv_jemallocator`".
