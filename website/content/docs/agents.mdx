@@ -7,14 +7,14 @@ If an agent is doing the parsing for you, it does not need a browser to read thi
 
 | What | Where |
 | --- | --- |
-| An index of all pages, with a link to each page's markdown | [`/llms.txt`](/llms.txt) |
-| Every page in one file | [`/llms-full.txt`](/llms-full.txt) |
+| An index of all pages, with a link to each page's markdown | [`llms.txt`](https://dfir.omerba.dev/llms.txt) |
+| Every page in one file | [`llms-full.txt`](https://dfir.omerba.dev/llms-full.txt) |
 | One page as markdown | the **Copy Markdown** button on the page, or `/llms.mdx/docs/<page>/content.md` |
 
 To hand an agent the tools in one message, paste this:
 
 ```text
-Read https://<this site>/llms-full.txt. Use evtx_dump (or `pip install evtx`) for .evtx files and
+Read https://dfir.omerba.dev/llms-full.txt. Use evtx_dump (or `pip install evtx`) for .evtx files and
 mft_dump (or `pip install mft`) for $MFT, $J, $I30, $LogFile, $Boot and $Secure:$SDS.
 Ask for `-o jsonl`: one JSON object per line.
 ```

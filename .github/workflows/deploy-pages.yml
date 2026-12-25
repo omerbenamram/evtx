@@ -1,17 +1,29 @@
-name: Deploy EVTX Viewer to GitHub Pages
+name: Deploy the log viewer and the docs to GitHub Pages
 
+# The two share https://dfir.omerba.dev/: the viewer has the front page and the
+# docs are under docs/. A deployment replaces the whole site, so each one builds both.
 on:
   push:
-    branches: [ wasm-viewer ]
+    branches: [master]
+    paths:
+      - "website/**"
+      - "evtx-wasm/**"
+      - ".github/workflows/website.yml"
+      - ".github/workflows/deploy-pages.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
 
 jobs:
-  build:
+  docs:
+    uses: ./.github/workflows/website.yml
+
+  viewer:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -62,15 +74,43 @@ jobs:
         working-directory: evtx-wasm/evtx-viewer
         run: bunx vite build
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: viewer
+          path: evtx-wasm/evtx-viewer/dist
+          retention-days: 7
+
+  deploy:
+    needs: [docs, viewer]
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: docs-site
+          path: docs-site
+      - uses: actions/download-artifact@v5
+        with:
+          name: viewer
+          path: viewer
+
+      - name: Put both in one folder
+        run: |
+          both="$(comm -12 <(cd docs-site && find . -type f | sort) <(cd viewer && find . -type f | sort))"
+          if [ -n "$both" ]; then
+            printf 'Both sites have these files:\n%s\n' "$both"
+            exit 1
+          fi
+          mkdir site
+          cp -r docs-site/. viewer/. site/
+
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v5
         with:
-          path: evtx-wasm/evtx-viewer/dist
+          path: site
 
-  deploy:
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5

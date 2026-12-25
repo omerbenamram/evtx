@@ -11,11 +11,10 @@ import {
   type SharedProps,
 } from 'fumadocs-ui/components/dialog/search';
 import { useStaticSearch } from 'fumadocs-core/search/client';
-import { basePath } from '@/lib/shared';
 
 export default function DefaultSearchDialog(props: SharedProps) {
   const search = useStaticSearch({
-    from: `${basePath}/api/search`,
+    from: '/api/search',
   });
 
   return (
