@@ -56,10 +56,10 @@
 //!
 //! Where the pieces of two chunks of a log meet, the end of a record of the second chunk can end
 //! the record that the break cut in the first, when both have the same size at the same place:
-//! that record then holds up, and the record after it has another record ID (see
-//! `Chain::other_record`). So after such a record the last record that holds up counts as cut
-//! too: the break is looked for from where it starts, and where it ends does not show where the
-//! units of a compressed chunk are.
+//! that record then holds up, and what follows it is not the chunk's next record (see
+//! `Chain::own_record`). So unless the chunk's next record starts after the last record that
+//! holds up, that record counts as cut too: the break is looked for from where it starts, and
+//! where it ends does not show where the units of a compressed chunk are.
 //!
 //! The search has a budget: the decoding that a source is allowed (see the
 //! [module docs](super)), and [`MAX_TRIES`] joins for each cut chunk, so its time grows with
@@ -827,11 +827,11 @@ fn put_together<R: Read + Seek>(
     // records that follow each other end in the first unit, a unit from elsewhere can decode
     // whole records with another cluster size, at other places in the chunk: then the cluster
     // size is not known. Nor is it when only the end of the last of them is past the first
-    // unit and the record after it has another record ID: that end can be another chunk's
+    // unit and the chunk's next record does not start there: that end can be another chunk's
     // (see the module docs).
     let units = layout.and_then(|layout| layout.units).filter(|units| {
         let first_unit = first_unit_len(units.clusters.size);
-        chain.end > first_unit && (chain.last >= first_unit || !chain.other_record)
+        chain.end > first_unit && (chain.last >= first_unit || chain.own_record)
     });
     let spread = if compressed && units.is_none() {
         let before = source_before(search, offset);
@@ -1181,13 +1181,13 @@ impl Break<'_> {
     }
 
     /// The units that hold a record past the record that the break cut, in order of where they
-    /// are. After a record of another chunk, the record that the break cut can be the last one
-    /// that holds up (see the module docs).
+    /// are. Unless the chunk's next record starts where its records stop, the record that the
+    /// break cut can be the last one that holds up (see the module docs).
     fn units_after_break<R: Read + Seek>(&self, search: &Search<'_, R>) -> Vec<u64> {
-        let first = if self.chain.other_record {
-            self.chain.next_id
-        } else {
+        let first = if self.chain.own_record {
             self.chain.next_id.saturating_add(1)
+        } else {
+            self.chain.next_id
         };
         let last = self.header.last_event_record_id;
         if first > last {
@@ -1239,10 +1239,11 @@ impl Break<'_> {
             let unit_of = |at: usize| (at + CHUNK_IN_UNIT) / size;
             let first = unit_of(chain.end);
             let last = unit_of(chain.end + chain.cut_size.unwrap_or(1) - 1);
-            // After a record of another chunk, that record can be the last one that holds up
-            // (see the module docs): the unit where it starts is tried after the others.
+            // Unless the chunk's next record starts where its records stop, the last record
+            // that holds up can be cut too (see the module docs): the unit where it starts is
+            // tried after the others.
             let before =
-                Some(unit_of(chain.last)).filter(|&unit| unit < first && chain.other_record);
+                Some(unit_of(chain.last)).filter(|&unit| unit < first && !chain.own_record);
             for broken in (first..=last).chain(before) {
                 let anchor_unit = match which {
                     Anchor::AfterBreak => broken + 1,

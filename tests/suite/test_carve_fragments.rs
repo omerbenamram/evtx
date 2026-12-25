@@ -743,6 +743,38 @@ fn a_record_that_another_chunk_ends_does_not_show_where_the_units_are() {
 }
 
 #[test]
+fn a_record_that_another_chunk_ends_with_nothing_after_it_does_not_show_where_the_units_are() {
+    // As in the test before this one, with a unit whose records end where it ends the record
+    // that starts in the first unit, as the last chunk of a log has: no record follows that
+    // record. The unit is stored as it is, right after the data of the first unit, where the
+    // units of a log that was not copied follow each other. The chunk's own units are 16
+    // clusters apart, at another place.
+    let cluster = 512;
+    let size = 16 * cluster;
+    let log = sample("post-Security.evtx");
+    let image = copied_log(cluster);
+    // The record that goes on from the first unit of the log into its second, which is 4 KiB
+    // less into its first chunk.
+    let records = records_in(chunk_of(&log, 0));
+    let record = records.into_iter().find(|record| record.end + 4096 > size);
+    let record = record.unwrap();
+    assert!(record.start + 4096 < size);
+    let mut other = log[size..2 * size].to_vec();
+    other[record.end + 4096 - size..].fill(0);
+    let first_unit_end = unit_starts(&image[..size], cluster)[1];
+    let mut laid_out = image[..first_unit_end].to_vec();
+    laid_out.extend(other);
+    laid_out.resize(laid_out.len() + 64 * cluster, 0);
+    let rest_at = laid_out.len() as u64;
+    laid_out.extend_from_slice(&image[size..]);
+    let pieces = pieces_of_first_chunk(laid_out);
+    assert_eq!(pieces.len(), 2, "{pieces:?}");
+    // The first piece ends where the second unit would start, 16 clusters after the first.
+    assert_eq!(pieces[0].end, size as u64);
+    assert_eq!(pieces[1].start, rest_at);
+}
+
+#[test]
 fn a_chunk_cut_after_a_record_that_ends_past_the_first_unit_is_put_together() {
     // The other case of a record that starts in the first unit and ends past it: here its end
     // is the chunk's own, in the first cluster of the second unit, where that unit is taken to
