@@ -414,7 +414,8 @@ pub(crate) struct IterRawRecords<'a> {
     /// The span left to carve for stale records before walking on (`recover_records`).
     carve: std::ops::Range<u64>,
     /// The ID of the chunk's last record, after which the walk ends: the header's last ID,
-    /// unless its range says nothing ([`EvtxChunkHeader::record_id_range`]).
+    /// unless its range says nothing ([`EvtxChunkHeader::record_id_range`]). An earlier record
+    /// can have it too (see [`IterRawRecords::is_past_last`]).
     stop_id: Option<u64>,
 }
 
@@ -451,7 +452,7 @@ impl<'a> Iterator for IterRawRecords<'a> {
             }
             match self.record_at(offset, false) {
                 Ok((raw, end)) => {
-                    if self.stop_id == Some(raw.event_record_id) {
+                    if self.stop_id == Some(raw.event_record_id) && self.is_past_last(offset) {
                         self.skip_to(end, None);
                     } else {
                         self.walk = Some(end);
@@ -505,6 +506,14 @@ impl<'a> IterRawRecords<'a> {
             }
             _ => false,
         }
+    }
+
+    /// Whether the chunk header puts no record after the one at `offset`: its last record starts
+    /// there or before, or its offset for that record is not in the live area and says nothing.
+    #[cold]
+    fn is_past_last(&self, offset: u64) -> bool {
+        let last = u64::from(self.chunk.header.last_event_record_data_offset);
+        offset >= last || last >= self.live_end()
     }
 
     /// End of the live area: the free space, or the chunk's end when it says more.
@@ -1167,6 +1176,23 @@ mod tests {
                 .chain((37..=91).map(|id| Some((id, true))))
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn walk_goes_on_past_an_earlier_record_with_the_last_records_id() {
+        let (mut data, at) = security_chunk();
+        data[at[10] + 8..at[10] + 16].copy_from_slice(&91_u64.to_le_bytes());
+        let expected: Vec<_> = live(1..=9)
+            .chain(live(91..=91))
+            .chain(live(11..=91))
+            .collect();
+        assert_eq!(raw_records(data.clone(), false), expected);
+        assert_eq!(raw_records(data.clone(), true), expected);
+
+        // An offset of the last record past the live area says nothing: the ID ends the walk.
+        data[44..48].copy_from_slice(&u32::MAX.to_le_bytes());
+        let ten: Vec<_> = live(1..=9).chain(live(91..=91)).collect();
+        assert_eq!(raw_records(data, false), ten);
     }
 
     #[test]
