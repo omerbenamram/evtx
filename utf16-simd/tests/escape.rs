@@ -1,16 +1,13 @@
 use std::mem::MaybeUninit;
 
-use sonic_rs::format::{CompactFormatter, Formatter};
-
 use utf16_simd::{
-    Scratch, escape_json_utf16, escape_json_utf16_scalar, escape_json_utf16le,
-    escape_json_utf16le_into, escape_json_utf16le_scalar, escape_json_utf16le_to_vec,
-    escape_utf16_raw, escape_utf16_raw_scalar, escape_utf16le_raw, escape_utf16le_raw_into,
+    Scratch, append_json_utf16le, append_utf16le_raw, append_xml_utf16le, escape_json_utf16,
+    escape_json_utf16_scalar, escape_json_utf16le, escape_json_utf16le_into,
+    escape_json_utf16le_scalar, escape_json_utf16le_to_vec, escape_utf16_raw,
+    escape_utf16_raw_scalar, escape_utf16le_raw, escape_utf16le_raw_into,
     escape_utf16le_raw_scalar, escape_xml_utf16, escape_xml_utf16_scalar, escape_xml_utf16le,
     escape_xml_utf16le_into, escape_xml_utf16le_scalar, max_escaped_len,
 };
-#[cfg(feature = "sonic-writeext")]
-use utf16_simd::{write_json_utf16le, write_utf16le_raw, write_xml_utf16le};
 
 fn utf16le_from_str(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len() * 2);
@@ -43,35 +40,25 @@ fn utf16le_to_string_lossy(bytes: &[u8], num_units: usize, replacement: char) ->
         .collect()
 }
 
-fn uppercase_json_u00xx_escapes_in_place(out: &mut [u8]) {
-    // sonic-rs uses lowercase hex digits in `\u00xx` escapes; this crate uses uppercase.
-    // JSON treats both as equivalent, but for byte-for-byte comparisons we normalize.
-    let mut i = 0usize;
-    while i + 5 < out.len() {
-        if out[i] == b'\\' && out[i + 1] == b'u' && out[i + 2] == b'0' && out[i + 3] == b'0' {
-            // Only treat this '\' as an escape initiator if it's at an odd position within a
-            // run of consecutive backslashes (so we don't rewrite literal "\\u00ff" content).
-            let mut j = i;
-            while j > 0 && out[j - 1] == b'\\' {
-                j -= 1;
-            }
-            let run_len = i - j + 1;
-            if run_len % 2 == 1 {
-                out[i + 4] = out[i + 4].to_ascii_uppercase();
-                out[i + 5] = out[i + 5].to_ascii_uppercase();
-            }
-        }
-        i += 1;
-    }
-}
-
 fn json_reference(bytes: &[u8], num_units: usize, need_quote: bool) -> Vec<u8> {
     let s = utf16le_to_string_lossy(bytes, num_units, char::REPLACEMENT_CHARACTER);
-    let mut fmt = CompactFormatter;
-    let mut out = Vec::new();
-    fmt.write_string_fast(&mut out, &s, need_quote).unwrap();
-    uppercase_json_u00xx_escapes_in_place(&mut out);
-    out
+    let quote = if need_quote { "\"" } else { "" };
+    let mut out = String::from(quote);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{c}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            '\0'..='\u{1f}' => out.push_str(&format!("\\u{:04X}", u32::from(ch))),
+            _ => out.push(ch),
+        }
+    }
+    out.push_str(quote);
+    out.into_bytes()
 }
 
 fn xml_reference(bytes: &[u8], num_units: usize, in_attribute: bool) -> Vec<u8> {
@@ -443,12 +430,9 @@ fn utf16le_clamps_oversized_num_units_before_allocating() {
                 expected
             );
 
-            #[cfg(feature = "sonic-writeext")]
-            {
-                let mut w = Vec::new();
-                write_json_utf16le(&mut w, bytes, usize::MAX, need_quote).unwrap();
-                assert_eq!(w, expected);
-            }
+            // `out` holds the text already, and this adds it once more.
+            append_json_utf16le(&mut out, bytes, usize::MAX, need_quote);
+            assert_eq!(out, expected.repeat(2));
         }
 
         for in_attribute in [false, true] {
@@ -463,12 +447,9 @@ fn utf16le_clamps_oversized_num_units_before_allocating() {
             escape_xml_utf16le_into(bytes, usize::MAX, &mut out, in_attribute);
             assert_eq!(out, expected);
 
-            #[cfg(feature = "sonic-writeext")]
-            {
-                let mut w = Vec::new();
-                write_xml_utf16le(&mut w, bytes, usize::MAX, in_attribute).unwrap();
-                assert_eq!(w, expected);
-            }
+            // `out` holds the text already, and this adds it once more.
+            append_xml_utf16le(&mut out, bytes, usize::MAX, in_attribute);
+            assert_eq!(out, expected.repeat(2));
         }
 
         let expected = raw_reference(bytes, exact);
@@ -482,11 +463,7 @@ fn utf16le_clamps_oversized_num_units_before_allocating() {
         escape_utf16le_raw_into(bytes, usize::MAX, &mut out);
         assert_eq!(out, expected);
 
-        #[cfg(feature = "sonic-writeext")]
-        {
-            let mut w = Vec::new();
-            write_utf16le_raw(&mut w, bytes, usize::MAX).unwrap();
-            assert_eq!(w, expected);
-        }
+        append_utf16le_raw(&mut out, bytes, usize::MAX);
+        assert_eq!(out, expected.repeat(2));
     }
 }

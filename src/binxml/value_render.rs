@@ -10,7 +10,6 @@ use crate::err::{EvtxError, Result};
 use crate::utils::Utf16LeSlice;
 use crate::utils::bytes::le;
 use crate::utils::windows::{DateTimeFields, FileTime, SysTime};
-use sonic_rs::format::{CompactFormatter, Formatter};
 use zmij::Buffer as ZmijBuffer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,9 +49,12 @@ macro_rules! render_array_arms {
                     if idx > 0 {
                         $writer.push(b',');
                     }
-                    $self
-                        .try_write_expandable_scalar($writer, &BinXmlValue::$scalar(*item), $mode)
-                        .expect("expandable array scalar item")?;
+                    let written = $self.try_write_expandable_scalar(
+                        $writer,
+                        &BinXmlValue::$scalar(*item),
+                        $mode,
+                    );
+                    assert!(written, "expandable array scalar item");
                 }
                 Ok(())
             })*
@@ -91,8 +93,8 @@ impl ValueRenderer {
         value: &BinXmlValue<'_>,
         string_mode: StringEscapeMode,
     ) -> Result<()> {
-        if let Some(res) = self.try_write_expandable_scalar(writer, value, string_mode) {
-            return res;
+        if self.try_write_expandable_scalar(writer, value, string_mode) {
+            return Ok(());
         }
         match value {
             BinXmlValue::NullType => {}
@@ -118,22 +120,18 @@ impl ValueRenderer {
         for_each_expandable_array!(render_array_arms(self, writer, value, string_mode))
     }
 
-    /// Format one of the 19 scalar variants that also have an expandable `*ArrayType` counterpart,
-    /// returning `None` for non-expandable or array variants.
+    /// Format one of the 19 scalar variants that also have an expandable `*ArrayType` counterpart.
+    /// Returns `false`, with nothing written, for a non-expandable or array variant.
     #[inline(always)]
     fn try_write_expandable_scalar(
         &mut self,
         writer: &mut Vec<u8>,
         value: &BinXmlValue<'_>,
         string_mode: StringEscapeMode,
-    ) -> Option<Result<()>> {
+    ) -> bool {
         match value {
-            BinXmlValue::StringType(s) => {
-                return Some(self.write_utf16_escaped(writer, *s, string_mode));
-            }
-            BinXmlValue::AnsiStringType(s) => {
-                return Some(self.write_str_escaped(writer, s, string_mode));
-            }
+            BinXmlValue::StringType(s) => self.write_utf16_escaped(writer, *s, string_mode),
+            BinXmlValue::AnsiStringType(s) => self.write_str_escaped(writer, s, string_mode),
             BinXmlValue::Int8Type(v) => write_int(writer, i64::from(*v)),
             BinXmlValue::UInt8Type(v) => write_uint(writer, u64::from(*v)),
             BinXmlValue::Int16Type(v) => write_int(writer, i64::from(*v)),
@@ -155,9 +153,9 @@ impl ValueRenderer {
                 self.write_hex_prefixed_u64_lower(writer, u64::from(*v))
             }
             BinXmlValue::HexInt64Type(v) => self.write_hex_prefixed_u64_lower(writer, *v),
-            _ => return None,
+            _ => return false,
         }
-        Some(Ok(()))
+        true
     }
 
     /// Write a substitution value's text directly from its raw chunk bytes
@@ -188,12 +186,10 @@ impl ValueRenderer {
             // ASCII check here to avoid reading short values twice.
             value_ty::UTF16_STRING => match short_unescaped_ascii(bytes) {
                 Some((text, len)) => put_short(writer, &text, len),
-                None => {
-                    return self.write_utf16_escaped(writer, Utf16LeSlice::until_nul(bytes), mode);
-                }
+                None => self.write_utf16_escaped(writer, Utf16LeSlice::until_nul(bytes), mode),
             },
             value_ty::ANSI_STRING => {
-                return self.write_str_escaped(writer, decoded_ansi.unwrap_or(""), mode);
+                self.write_str_escaped(writer, decoded_ansi.unwrap_or(""), mode)
             }
             value_ty::INT8 => write_int(writer, i64::from(bytes[0] as i8)),
             value_ty::UINT8 => write_uint(writer, u64::from(bytes[0])),
@@ -244,28 +240,25 @@ impl ValueRenderer {
         Ok(())
     }
 
+    /// Keep this small. The compiler inlines it where the strings of a record are rendered, and
+    /// stops when it grows: see `write_utf16_plain`.
     pub(crate) fn write_utf16_escaped(
         &mut self,
         writer: &mut Vec<u8>,
         value: Utf16LeSlice<'_>,
         mode: StringEscapeMode,
-    ) -> Result<()> {
+    ) {
         let bytes = value.as_bytes();
         let units = bytes.len() / 2;
         if units == 0 {
-            return Ok(());
+            return;
         }
         match mode {
-            StringEscapeMode::Json => {
-                utf16_simd::write_json_utf16le(writer, bytes, units, false).map_err(EvtxError::from)
-            }
+            StringEscapeMode::Json => utf16_simd::append_json_utf16le(writer, bytes, units, false),
             StringEscapeMode::Xml { in_attribute } => {
-                utf16_simd::write_xml_utf16le(writer, bytes, units, in_attribute)
-                    .map_err(EvtxError::from)
+                utf16_simd::append_xml_utf16le(writer, bytes, units, in_attribute)
             }
-            StringEscapeMode::Plain => {
-                utf16_simd::write_utf16le_raw(writer, bytes, units).map_err(EvtxError::from)
-            }
+            StringEscapeMode::Plain => write_utf16_plain(writer, bytes, units),
         }
     }
 
@@ -274,19 +267,34 @@ impl ValueRenderer {
         writer: &mut Vec<u8>,
         value: &str,
         mode: StringEscapeMode,
-    ) -> Result<()> {
+    ) {
         match mode {
-            StringEscapeMode::Json => {
-                return CompactFormatter
-                    .write_string_fast(writer, value, false)
-                    .map_err(EvtxError::from);
-            }
+            StringEscapeMode::Json => self.write_json_escaped_str(writer, value),
             StringEscapeMode::Xml { in_attribute } => {
                 self.write_xml_escaped_str(writer, value, in_attribute)
             }
             StringEscapeMode::Plain => writer.extend_from_slice(value.as_bytes()),
         }
-        Ok(())
+    }
+
+    fn write_json_escaped_str(&mut self, writer: &mut Vec<u8>, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        // `escape_into` writes the text in quotes, and this text may be one part of a string.
+        // So its opening quote goes over the last byte of `writer`, which is put back, and its
+        // closing quote is dropped. Nothing moves, unless `writer` was empty: a renderer has
+        // always written a `{`, a key or a quote before.
+        let before = writer.pop();
+        let start = writer.len();
+        json_escape_simd::escape_into(text, writer);
+        writer.pop();
+        match before {
+            Some(byte) => writer[start] = byte,
+            None => {
+                writer.remove(0);
+            }
+        }
     }
 
     fn write_xml_escaped_str(&mut self, writer: &mut Vec<u8>, text: &str, in_attribute: bool) {
@@ -582,6 +590,14 @@ fn short_unescaped_ascii(bytes: &[u8]) -> Option<([u8; SHORT_ASCII_BYTES / 2], u
     (rejected == 0).then_some((text, len))
 }
 
+/// UTF-16 text as it is. Few strings are written this way, so this stays out of
+/// `write_utf16_escaped`: with it inside, that function is too large for the compiler to inline
+/// where the strings of a record are rendered, in a build with a profile.
+#[inline(never)]
+fn write_utf16_plain(writer: &mut Vec<u8>, bytes: &[u8], units: usize) {
+    utf16_simd::append_utf16le_raw(writer, bytes, units);
+}
+
 fn to_hex_digit(value: u8) -> u8 {
     match value {
         0..=9 => b'0' + value,
@@ -601,12 +617,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn json_escapes_utf8_text() {
+        let assert_escaped = |text: &str| {
+            let quoted = serde_json::to_string(text).unwrap();
+            // The text follows other output, or it is the first output.
+            for before in ["before", ""] {
+                let mut out = before.as_bytes().to_vec();
+                ValueRenderer::new().write_str_escaped(&mut out, text, StringEscapeMode::Json);
+                let expected = format!("{before}{}", &quoted[1..quoted.len() - 1]);
+                assert_eq!(String::from_utf8(out).unwrap(), expected, "{text:?}");
+            }
+        };
+        assert_escaped("");
+        // Every ASCII character, and some longer ones, at each place around the ends of the
+        // blocks of 16 and of 32 bytes that the escaper reads.
+        for ch in ('\0'..='\x7f').chain("é日😀\u{2028}\u{ffff}".chars()) {
+            for pad in (0..36).chain(60..68) {
+                let pad = "a".repeat(pad);
+                assert_escaped(&format!("{pad}{ch}"));
+                assert_escaped(&format!("{pad}{ch}{ch}b"));
+                assert_escaped(&format!("{pad}{ch}{pad}{ch}"));
+            }
+        }
+    }
+
+    #[test]
     fn xml_escapes_utf8_text() {
         let escape = |text: &str, in_attribute: bool| {
             let mut out = Vec::new();
-            ValueRenderer::new()
-                .write_str_escaped(&mut out, text, StringEscapeMode::Xml { in_attribute })
-                .unwrap();
+            ValueRenderer::new().write_str_escaped(
+                &mut out,
+                text,
+                StringEscapeMode::Xml { in_attribute },
+            );
             String::from_utf8(out).unwrap()
         };
         let text = "<a & \"b\"> 'c' ünï 日本 😀";
@@ -637,9 +680,7 @@ mod tests {
                 .write_raw_value_text(&mut raw, value_ty::UTF16_STRING, &bytes, None, mode)
                 .unwrap();
             let slice = Utf16LeSlice::new(&bytes, nul);
-            renderer
-                .write_utf16_escaped(&mut escaped, slice, mode)
-                .unwrap();
+            renderer.write_utf16_escaped(&mut escaped, slice, mode);
             assert_eq!(raw, escaped, "{units:x?} in {mode:?}");
         }
     }

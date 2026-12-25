@@ -100,6 +100,7 @@ Other commands: `cargo bench` runs the benchmarks. The default features are `mul
 
 - The input is evidence, and it is often damaged or crafted. No file may make the parser panic, hang, overflow the stack or allocate without bound. Each fix of that kind adds a crafted-input test (see `tests/suite/test_crafted_records.rs`).
 - The library has `#![forbid(unsafe_code)]`. Keep it.
+- `utf16-simd/` is published as a crate of its own, and `mft` depends on it too. A pull request that breaks its API sets the new version in `utf16-simd/Cargo.toml` and in the `utf16-simd` requirement of `Cargo.toml`, and lists the break under `### Breaking changes` in `CHANGELOG.md`. That publishes nothing: only `version` in the root `Cargo.toml` starts a release, and that release publishes a new `utf16-simd` first. No check catches an old version that is left there, because CI builds against the `utf16-simd` of the repository, and the release's `cargo publish` of `evtx` then fails after the tag.
 - Errors use `thiserror` and say where in the file the problem is.
 - The XML and JSON output is an API: users' pipelines compare it, and so do the `insta` snapshots in `tests/suite/snapshots`. Review a changed snapshot with `cargo insta review`, accept only the changes that you intended, and list them in `CHANGELOG.md`.
 - Timestamps use `jiff`. Do not add `chrono`: Omer prefers `jiff`, and `chrono` is out of the dependency tree since #364.
