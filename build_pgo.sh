@@ -42,8 +42,12 @@ build() {
     CARGO_ENCODED_RUSTFLAGS="$*" cargo build --release --bin evtx_dump --target "$TARGET"
 }
 
+# The instrumented program counts atomically. Its run on several threads adds to the same
+# counters from each thread, and without this some of the additions are lost, by chance. Two
+# builds of the same code then got different profiles, and one of them ran 2.5% more instructions
+# in the function that renders XML. With it, two profiles give the same program.
 echo "Building binary for instrumented run"
-build "-Cprofile-generate=$PGO_DATA"
+build "-Cprofile-generate=$PGO_DATA" "-Cllvm-args=-instrprof-atomic-counter-update-all"
 
 # Some samples are damaged on purpose. evtx_dump writes what it can read of such a log and
 # exits with status 3, which is a good profiling run. Any other failure stops the build.
@@ -57,11 +61,15 @@ profile_run() {
     fi
 }
 
+# The first two runs render most records from compiled templates. The third renders every record
+# from its tree, which is code that the first two hardly reach: without it the compiler builds
+# that code for size. The last one runs the code that shares the work between threads.
 echo "Running instrumented binary"
 find samples -name "*.evtx" -print0 | while IFS= read -r -d '' i; do
     echo "Processing $i"
     profile_run -t 1 -o json "$i"
     profile_run -t 1 -o xml "$i"
+    profile_run -t 1 -o json --separate-json-attributes "$i"
     profile_run -t 8 -o json "$i"
 done
 
