@@ -95,7 +95,7 @@ Things to know:
 - `--messages-locale de-DE` reads the German text, if the image has that language installed.
 - A value such as `%%1793` in a message is a reference to a string in another DLL, `msobjs.dll` for Security events. It stays as it is when that DLL is not in the folder you gave.
 - If you pass both, the `--mta` text wins.
-- Parsing with `--messages` takes three times as long as without on the 2,261 records of `security.evtx`, and five times as long on a 30 MB Security log. In a library, build the catalog once and share it between files: reading the DLLs is the slow part.
+- `--messages` takes time. With version 0.18 on four cores and these five binaries, the 2,261 records of `security.evtx` take 23 ms in place of 6, and a 30 MB Security log takes 260 ms in place of 25. In a library, build the catalog once and share it between files, so that the DLLs are read once.
 
 In Rust:
 
