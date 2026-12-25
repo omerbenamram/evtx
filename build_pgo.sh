@@ -1,48 +1,46 @@
 #!/bin/bash
 set -e -o pipefail
 
-# Function to determine the default target
-get_default_target() {
-    case "$(uname -sm)" in
-    "Darwin x86_64") echo "x86_64-apple-darwin" ;;
-    "Darwin arm64") echo "aarch64-apple-darwin" ;;
-    "Linux x86_64") echo "x86_64-unknown-linux-gnu" ;;
-    "Linux aarch64") echo "aarch64-unknown-linux-gnu" ;;
-    *) echo "unknown" ;;
-    esac
-}
+# Builds evtx_dump with a profile of itself: an instrumented build dumps the samples, and a second
+# build is optimized with what the first one counted. The release makes every binary with it. It
+# runs on Linux, on macOS, and on Windows in Git Bash.
+#
+# TARGET        The target to build for, by default the one of this machine. This machine must be
+#               able to run its programs.
+# CARGO_BUILD   The cargo command that builds, by default `build`. The release sets `zigbuild` for
+#               Linux on ARM64, to link against an old glibc.
 
-echo "Cleaning up previous profile data"
-rm -rf /tmp/pgo-data
-
-# Use the provided TARGET or default to the current machine's target
-TARGET=${TARGET:-$(get_default_target)}
-
-if [ "$TARGET" = "unknown" ]; then
-    echo "Error: Unable to determine default target. Please specify TARGET explicitly."
-    exit 1
-fi
-
+HOST=$(rustc -vV | sed -n 's/host: //p')
+TARGET=${TARGET:-$HOST}
 echo "Using target: $TARGET"
 
-# llvm-profdata must match rustc's LLVM, so the one of rustup's llvm-tools component comes first.
-LLVM_TOOLS="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/host: //p')/bin"
-if [ -x "$LLVM_TOOLS/llvm-profdata" ]; then
-    PATH="$LLVM_TOOLS:$PATH"
+# rustc and evtx_dump are Windows programs in Git Bash, and do not know its /tmp.
+PGO_DATA=/tmp/pgo-data
+if command -v cygpath >/dev/null; then
+    PGO_DATA=$(cygpath -m "$PGO_DATA")
 fi
 
-echo "Using llvm-profdata version: $(llvm-profdata --version)"
-echo "Using llvm-profdata at: $(which llvm-profdata)"
+echo "Cleaning up previous profile data"
+rm -rf "$PGO_DATA"
+
+# llvm-profdata must match rustc's LLVM, so the one of rustup's llvm-tools component comes first.
+PROFDATA="$(rustc --print sysroot)/lib/rustlib/$HOST/bin/llvm-profdata"
+if [ ! -x "$PROFDATA" ]; then
+    PROFDATA=llvm-profdata
+fi
+
+echo "Using llvm-profdata version: $("$PROFDATA" --version)"
+echo "Using llvm-profdata at: $PROFDATA"
 
 # Both builds are this command, with different RUSTFLAGS and nothing else. A profile names each
 # function by its symbol, and the symbols of a crate change with its features: a profile from a
 # build with other features matches no function of `evtx`.
 build() {
-    RUSTFLAGS="$1" cargo build --release --bin evtx_dump --target "$TARGET"
+    RUSTFLAGS="$1" cargo "${CARGO_BUILD:-build}" --release --bin evtx_dump --target "$TARGET"
 }
 
 echo "Building binary for instrumented run"
-build "-Cprofile-generate=/tmp/pgo-data"
+build "-Cprofile-generate=$PGO_DATA"
 
 # Some samples are damaged on purpose. evtx_dump writes what it can read of such a log and
 # exits with status 3, which is a good profiling run. Any other failure stops the build.
@@ -65,7 +63,7 @@ find samples -name "*.evtx" -print0 | while IFS= read -r -d '' i; do
 done
 
 echo "Merging profile data"
-llvm-profdata merge -o /tmp/pgo-data/merged.profdata /tmp/pgo-data
+"$PROFDATA" merge -o "$PGO_DATA/merged.profdata" "$PGO_DATA"
 
 # LLVM says nothing about a function that the profile does not name, unless it is asked to warn.
 # It also warns about a function whose body differs from the one that was profiled. Cargo shows
@@ -81,10 +79,10 @@ llvm-profdata merge -o /tmp/pgo-data/merged.profdata /tmp/pgo-data
 # one that does not. A count of 0 is trusted: if a new toolchain words the warnings differently,
 # a profile that does not match looks fine here.
 echo "Building binary with profile data"
-build "-Cprofile-use=/tmp/pgo-data/merged.profdata -Cllvm-args=-pgo-warn-missing-function" \
-    2>&1 | tee /tmp/pgo-data/build.log
+build "-Cprofile-use=$PGO_DATA/merged.profdata -Cllvm-args=-pgo-warn-missing-function" \
+    2>&1 | tee "$PGO_DATA/build.log"
 unmatched=$(grep -c -e "no profile data available for function" \
-    -e "function control flow change detected" /tmp/pgo-data/build.log) || true
+    -e "function control flow change detected" "$PGO_DATA/build.log") || true
 case "$unmatched" in
 '' | *[!0-9]*) unmatched=unknown ;;
 esac
