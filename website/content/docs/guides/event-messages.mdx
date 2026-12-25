@@ -11,7 +11,7 @@ So by default you get the fields and no sentence. That is enough for most work, 
 
 | You are | Add messages? | Why |
 | --- | --- | --- |
-| Ingesting into a SIEM for detection | No | Rules match `EventID` and fields such as `TargetUserName`, which you already have. Messages double the size of the output and make parsing three to five times slower. |
+| Ingesting into a SIEM for detection | No | Rules match `EventID` and fields such as `TargetUserName`, which you already have. Messages double the size of the output and make parsing four to ten times slower. |
 | Working a case from a disk image | Yes | You have the machine's own DLLs, so you get the text it would have shown. It makes a timeline readable and lets you `grep` for phrases. |
 | Reading events from a provider you don't know | Yes | The event ID of a third-party product means nothing without its message. |
 | Showing events to analysts in a tool | For the events they open | Familiar text helps. Add it when one event is displayed, not at ingest. |
@@ -95,7 +95,7 @@ Things to know:
 - `--messages-locale de-DE` reads the German text, if the image has that language installed.
 - A value such as `%%1793` in a message is a reference to a string in another DLL, `msobjs.dll` for Security events. It stays as it is when that DLL is not in the folder you gave.
 - If you pass both, the `--mta` text wins.
-- `--messages` takes time. With version 0.18 on four cores and these five binaries, the 2,261 records of `security.evtx` take 23 ms in place of 6, and a 30 MB Security log takes 260 ms in place of 25. In a library, build the catalog once and share it between files, so that the DLLs are read once.
+- With version 0.18 on four cores and these five binaries, `--messages` takes the 2,261 records of `security.evtx` from 6 ms to 23, and a 30 MB Security log from 25 ms to 260. In a library, build the catalog once and share it between files, so that the DLLs are read once.
 
 In Rust:
 

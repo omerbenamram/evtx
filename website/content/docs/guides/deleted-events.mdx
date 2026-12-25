@@ -13,7 +13,7 @@ description: Get records back from cleared logs, chunk slack, disk images and un
 
 ## Recover logs from a disk image
 
-Start with the image itself. You don't need to extract `Security.evtx` first. The command reads allocated and deleted logs through NTFS, scans the image for surviving records and writes new `.evtx` files and `recover-report.json` in `logs/`. Use a fresh output directory. `evtx-recover` comes with the releases of `mft` from version 0.12: see [Install](/docs/install).
+Start with the image itself. You don't need to extract `Security.evtx` first. `evtx-recover` is a download of its own: see [Install](/docs/install). It reads allocated and deleted logs through NTFS, scans the image for surviving records and writes new `.evtx` files and `recover-report.json` in `logs/`. Use a fresh output directory.
 
 ```bash
 evtx-recover disk.E01 -o logs > summary.txt
@@ -203,7 +203,7 @@ jq -r '.Event.System.Channel' carved.jsonl | sort | uniq -c
 
 All 4,142 records of the two logs are there.
 
-Use version 0.18 or later for a compressed log that Windows wrote on a volume with clusters smaller than 4 KiB. `evtx_dump` 0.17.0 misses most of such a log: on a test volume with 512-byte clusters it found 565 of 12,268 records, and 0.18 finds all of them. In Python, that takes version 0.19. Most volumes have 4 KiB clusters, the Windows default: there, 0.17.0 found 12,241.
+Use version 0.18 or later (0.19 of the Python package) for a compressed log that Windows wrote on a volume with clusters smaller than 4 KiB. `evtx_dump` 0.17.0 misses most of such a log: on a test volume with 512-byte clusters it found 565 of 12,268 records, and 0.18 finds all of them. Most volumes have 4 KiB clusters, the Windows default: there, 0.17.0 found 12,241.
 
 - `-v` shows which chunks were compressed: `chunk 0: offset 2527599 (0x26916f), NTFS-compressed: 25163 bytes of LZNT1 data, 4096-byte clusters`. The offset is where the compressed data starts.
 - When a chunk is damaged or its rest is missing, `--carve` keeps the records that are whole. In a compressed chunk like that, a few records can hold values from another copy of the log. Records of a chunk whose CRC32 matches can't.
@@ -431,7 +431,7 @@ The command never asks anything, and never changes an input. When the output dir
 | 0 | The rebuild completed. Gaps in IDs alone do not indicate a read error. |
 | 1 | The run stopped. The report can list files completed before the error. |
 | 2 | Check the arguments. Put options and paths after `rebuild`. |
-| 3 | The run finished with losses. Check input errors, unreadable chunks and bytes, and `losses`. |
+| 3 | The run finished with losses, or a search for the rest of a cut chunk stopped at its limit. Check input errors, unreadable chunks and bytes, `searches_stopped` and `losses`. |
 
 Both partial and failed runs set `incomplete`. A fatal error also sets `error`. Use `--json` for a copy of the report on stdout, even when it can't be saved. Diagnostics go to stderr.
 

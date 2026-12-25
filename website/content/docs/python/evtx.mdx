@@ -156,12 +156,12 @@ First physical offset 4096
 
 The parser scans the source when you create it. Read `carve_report()` after iteration to include losses found while rereading the data. Calling it while the parser is reading the source can raise `RuntimeError`. Without `carve=True` the method returns `None`.
 
-- `chunk_origins` follows the chunk numbers in `parser.chunks()`. Each physical chunk lists its byte ranges in `extents`. The end of each range is exclusive. From version 0.19, a range of a compressed chunk can include clusters that Windows left free between the compressed pieces, so not every byte in it is the chunk's.
+- `chunk_origins` follows the chunk numbers in `parser.chunks()`. Each physical chunk lists its byte ranges in `extents`. The end of each range is exclusive. From version 0.19, a range of a compressed chunk can include clusters that Windows left free between the compressed pieces: other data can be in them.
 - `carved_chunk_offsets` lists only physical chunks. For a compressed chunk the offset points to the LZNT1 sub-block that holds its header. A fragmented chunk spans several ranges. Check `compression` and `extents` before reading bytes at an offset.
 - `ChunkHeader.offset` is `None` for a chunk built from isolated records. Zero is a valid offset. Use `lone_records` for the source offset of each isolated record. `lone_record_losses` counts records the parser could not include.
 - For each isolated record, `template` and `nested_templates` tell you where the field names came from. With `matched_by="id_and_value_types"` a different provider can match, so verify the names.
 - `template_manifests` lists provider manifests found in the source. Pass `wevt_cache` to supply more templates. Missing templates can leave values without field names.
-- `searches_stopped` (version 0.19 and later) counts the chunks whose rest the parser stopped looking for [at its limit](/docs/guides/deleted-events#chunks-in-pieces). Records of these chunks can be missing. `search_stopped` marks each one in `chunk_origins`.
+- `searches_stopped` (version 0.19 and later) counts the chunks where the search for the rest of the chunk [stopped at its limit](/docs/guides/deleted-events#chunks-in-pieces). Records of these chunks can be missing. `search_stopped` marks each one in `chunk_origins`.
 - `unreadable_bytes` counts skipped bytes. A nonzero count means part of the source went unsearched. You can also read it as `parser.carved_unreadable_bytes`. The file header describes the virtual log, so keep the report for source locations.
 
 For an E01 container, use [`evtx-recover`](/docs/guides/deleted-events#recover-logs-from-a-disk-image) or convert the image to raw bytes first. Avoid `mta` with `carve` or `recover_records` because an event can get another event's message.
@@ -191,7 +191,7 @@ memory.dmp 4 written, 0 duplicates
 Records lost 0
 ```
 
-The result is 4,272 records in seven files. If `report["incomplete"]` is true, inspect `report["inputs"]` for errors, and for a `searches_stopped` above zero: from version 0.19 that alone makes a report incomplete. A gap in record IDs alone does not mean the rebuild lost a record.
+The result is 4,272 records in seven files. If `report["incomplete"]` is true, inspect `report["inputs"]` for errors, and for a `searches_stopped` above zero, which alone makes a report incomplete. A gap in record IDs alone does not mean the rebuild lost a record.
 
 Existing output names raise `FileExistsError` unless you pass `overwrite=True`. Even then, the rebuild protects input files, a supplied cache file and their hard links. If you catch `OSError`, use `getattr(err, "report", None)` to check for a partial report.
 
