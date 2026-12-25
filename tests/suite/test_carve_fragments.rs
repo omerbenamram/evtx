@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::Cursor;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -245,13 +245,14 @@ fn a_chunk_cut_short_with_nothing_to_go_on_with_is_carved_as_before() {
 
 #[test]
 fn a_chunk_whose_records_end_at_the_largest_id_is_carved_without_a_panic() {
-    // First and last record IDs of u64::MAX, and a first record with that ID: the walk over the
-    // records stops there instead of counting past it, and nothing outside the header's range
-    // is taken as one of its records.
+    // First and last record IDs of u64::MAX, and a first record with that ID, which the header
+    // names as the last: the walk over the records stops there instead of counting past it, and
+    // nothing outside the header's range is taken as one of its records.
     let log = sample("security.evtx");
     let mut chunk = chunk_of(&log, 0).to_vec();
     chunk[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
     chunk[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+    chunk[44..48].copy_from_slice(&512_u32.to_le_bytes());
     chunk[512 + 8..512 + 16].copy_from_slice(&u64::MAX.to_le_bytes());
     let (image, _) = lay_out(&[(&chunk, 4096)]);
     let carved = carve(image);
@@ -521,12 +522,27 @@ fn first_chunk_data(image: &[u8]) -> usize {
     }
 }
 
-/// Carves the compressed log split at `at_break` (a cluster boundary) into two pieces `gap`
-/// bytes apart, the second first when `second_first`, and checks that every record of the log
-/// comes back, its first chunk put together from the two pieces.
-fn check_compressed_split(cluster: usize, at_break: usize, gap: usize, second_first: bool) {
+/// `samples/post-Security.evtx` as Windows Server 2025 copied it into a compressed folder of a
+/// volume with `cluster`-byte clusters: each compression unit starts 16 clusters after the one
+/// before.
+fn copied_log(cluster: usize) -> Vec<u8> {
+    sample(&format!(
+        "ntfs_compressed/windows_post-Security_c{cluster}.bin"
+    ))
+}
+
+/// Carves `image`, which is `samples/post-Security.evtx` compressed on a volume with
+/// `cluster`-byte clusters, split at `at_break` (a cluster boundary) into two pieces `gap` bytes
+/// apart, the second first when `second_first`, and checks that every record of the log comes
+/// back, its first chunk put together from the two pieces.
+fn check_compressed_split(
+    image: &[u8],
+    cluster: usize,
+    at_break: usize,
+    gap: usize,
+    second_first: bool,
+) {
     let what = format!("{cluster} {at_break} {gap} {second_first}");
-    let image = compressed_log(cluster);
     let log = sample("post-Security.evtx");
     let (first, second) = image.split_at(at_break);
     let pieces: Vec<(&[u8], usize)> = if second_first {
@@ -543,7 +559,7 @@ fn check_compressed_split(cluster: usize, at_break: usize, gap: usize, second_fi
     assert_eq!(first_at % cluster as u64, 0, "{what}");
     assert_eq!(second_at % cluster as u64, 0, "{what}");
     let carved = carve(laid_out);
-    let data = (first_at + first_chunk_data(&image) as u64, 0);
+    let data = (first_at + first_chunk_data(image) as u64, 0);
     let n = carved
         .chunk_offsets()
         .iter()
@@ -612,26 +628,25 @@ fn a_compressed_chunk_split_between_units_is_put_together() {
         for &at_break in starts.iter().take(units_in_chunk).step_by(3) {
             for gap in [cluster, 1 << 20] {
                 for second_first in [false, true] {
-                    check_compressed_split(cluster, at_break, gap, second_first);
+                    check_compressed_split(&image, cluster, at_break, gap, second_first);
                 }
             }
         }
     }
 }
 
-/// The texts of records 2502 to 2648 of a log that the Event Log service of Windows Server 2025
-/// wrote to a compressed folder (see `scripts/windows/make-compressed-volume.ps1`), which is one
-/// chunk of it. Each must be there, with the number that the script gave it.
-fn service_log_texts(got: &BTreeMap<u64, String>) -> Vec<String> {
-    (2502..=2648)
-        .map(|id| {
-            let json: serde_json::Value = serde_json::from_str(&got[&id]).unwrap();
-            let text = json["Event"]["EventData"]["Data"]["#text"].as_str();
-            let text = text.unwrap().to_string();
-            assert!(text.starts_with(&format!("Event number {id} of")), "{text}");
-            text
-        })
-        .collect()
+/// The texts of the records `ids` of a log that the Event Log service of Windows Server 2025
+/// wrote to a compressed folder (see `scripts/windows/make-compressed-volume.ps1`). Each must be
+/// there, with the number that the script gave it.
+fn service_log_texts(got: &BTreeMap<u64, String>, ids: RangeInclusive<u64>) -> Vec<String> {
+    ids.map(|id| {
+        let json: serde_json::Value = serde_json::from_str(&got[&id]).unwrap();
+        let text = json["Event"]["EventData"]["Data"]["#text"].as_str();
+        let text = text.unwrap().to_string();
+        assert!(text.starts_with(&format!("Event number {id} of")), "{text}");
+        text
+    })
+    .collect()
 }
 
 #[test]
@@ -645,7 +660,7 @@ fn a_log_that_grew_on_windows_is_put_together() {
     assert!(reassembled(&carved, 0));
     assert_eq!(extents(&carved, 0), [1254..24_576, 28_672..29_936]);
     let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
-    let texts = service_log_texts(&got);
+    let texts = service_log_texts(&got, 2502..=2648);
     // As Windows exports it.
     assert!(texts[2639 - 2502].ends_with("6d9d7f30-7c6a-4b74-bf95-1dcb3c163d6f"));
 }
@@ -665,7 +680,32 @@ fn a_log_that_grew_on_windows_with_small_clusters_is_put_together() {
     assert_eq!(chunk.compression.unwrap().cluster_size, Some(512));
     let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
     assert_eq!(got.len(), 147);
-    service_log_texts(&got);
+    service_log_texts(&got, 2502..=2648);
+}
+
+#[test]
+fn a_record_that_another_chunk_ends_does_not_show_where_the_units_are() {
+    // With 512-byte clusters, the first compression unit of a chunk holds its first 4 KiB. When
+    // this log grew, Windows wrote that unit of this chunk at a new place and left the other
+    // eight where they were: they come first here, 16 clusters apart. What follows the first
+    // unit is a unit of another chunk of the log, whose records have the same sizes at the same
+    // places. It ends record 155, which starts in the first unit, as the chunk's own second unit
+    // would: with it the records go on past the first unit, yet the units after that one are
+    // not there.
+    let carved = carve(sample("ntfs_compressed/windows_grown_moved_c512.bin"));
+    assert_eq!(carved.chunk_offsets(), [58_659, 62_166]);
+    assert_eq!(extents(&carved, 1), [62_166..69_120, 0..58_659]);
+    let Some(ChunkOrigin::Carved(chunk)) = carved.chunk_origin(1) else {
+        panic!("the chunk is not carved");
+    };
+    assert_eq!(chunk.compression.unwrap().cluster_size, Some(512));
+    let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
+    // The chunk's records, and the five that the first 4 KiB of the next chunk hold.
+    let ids: Vec<u64> = got.keys().copied().collect();
+    assert_eq!(ids, (150..=301).collect::<Vec<_>>());
+    let texts = service_log_texts(&got, 150..=301);
+    // As Windows exports it.
+    assert!(texts[155 - 150].ends_with("00f6919c-7753-4af4-a149-987903d8ceb0"));
 }
 
 #[test]
@@ -682,7 +722,7 @@ fn the_rest_of_a_cut_chunk_is_found_between_the_units_of_another_log() {
     assert!(reassembled(&carved, 0));
     assert_eq!(extents(&carved, 0), [1254..24_576, rest_at..rest_at + 1264]);
     let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
-    service_log_texts(&got);
+    service_log_texts(&got, 2502..=2648);
     // And every record of the log that was copied.
     let copied = json_by_id(EvtxParser::from_buffer(sample("post-Security.evtx")).unwrap());
     for (id, json) in copied {
@@ -717,10 +757,77 @@ fn a_compressed_chunk_split_inside_a_unit_is_put_together() {
         assert!(!breaks.is_empty(), "{cluster}");
         for &at_break in breaks.iter().step_by(3) {
             for second_first in [false, true] {
-                check_compressed_split(cluster, at_break, 64 * cluster, second_first);
+                check_compressed_split(&image, cluster, at_break, 64 * cluster, second_first);
             }
         }
     }
+}
+
+#[test]
+fn a_chunk_of_units_16_clusters_apart_split_inside_a_unit_is_put_together() {
+    // A cluster boundary in the data of the third and of the fourth unit of the first chunk.
+    for cluster in [512usize, 1024] {
+        let image = copied_log(cluster);
+        for unit in [2, 3] {
+            for clusters_in in 1..=3 {
+                let at_break = (unit * 16 + clusters_in) * cluster;
+                for second_first in [false, true] {
+                    check_compressed_split(&image, cluster, at_break, 64 * cluster, second_first);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_compressed_chunk_split_inside_a_unit_stored_as_it_is_is_put_together() {
+    let log = sample("post-Security.evtx");
+    for cluster in [512usize, 1024, 2048] {
+        let image = compressed_log(cluster);
+        let starts = unit_starts(&image, cluster);
+        let size = 16 * cluster;
+        // The second unit as NTFS stores one that does not get smaller: its 16 clusters of
+        // the log, as they are.
+        let mut stored = image[..starts[1]].to_vec();
+        stored.extend_from_slice(&log[size..2 * size]);
+        stored.extend_from_slice(&image[starts[2]..]);
+        // The bytes of that unit before the break are the chunk's, and the records in them
+        // show that: the break is not looked for only where the unit starts.
+        for clusters_in in [1, 8, 13] {
+            let at_break = starts[1] + clusters_in * cluster;
+            for second_first in [false, true] {
+                check_compressed_split(&stored, cluster, at_break, 64 * cluster, second_first);
+            }
+        }
+    }
+}
+
+#[test]
+fn zeros_where_a_unit_was_do_not_use_up_the_search() {
+    // As in a log that grew on a volume with 1 KiB clusters: the third unit of the chunk is at
+    // another place, and where the units before it lead there are zeros, which read as a unit
+    // stored as it is. The record that goes on into it does not hold up, so a break inside it
+    // makes no chunk. Trying each one, for each unit that could come after, took 125 tries
+    // of the 64 that a chunk gets, before the unit after the moved one was looked for.
+    let cluster = 1024;
+    let size = 16 * cluster;
+    let mut image = copied_log(cluster);
+    let moved = image[2 * size..3 * size].to_vec();
+    image[2 * size..3 * size].fill(0);
+    image.resize(image.len().next_multiple_of(cluster) + 64 * cluster, 0);
+    let moved_at = image.len();
+    image.extend(moved);
+    let data = first_chunk_data(&image);
+    let carved = carve(image);
+    assert_eq!(carved.chunk_offsets()[0], data as u64);
+    let pieces = extents(&carved, 0);
+    assert_eq!(pieces.len(), 3, "{pieces:?}");
+    assert_eq!(pieces[0], data as u64..2 * size as u64);
+    assert_eq!(pieces[1], moved_at as u64..(moved_at + size) as u64);
+    assert_eq!(pieces[2].start, 3 * size as u64);
+    let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
+    let log = sample("post-Security.evtx");
+    assert_eq!(got, json_by_id(EvtxParser::from_buffer(log).unwrap()));
 }
 
 #[test]

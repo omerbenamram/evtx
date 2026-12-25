@@ -67,10 +67,10 @@ fn recovers_records_from_chunk_slack() {
 fn resyncs_on_records_the_chunk_header_describes() {
     // Chunks 0 and 13 end with a 16 KiB block from the log's next pass over them. Past the
     // corrupt record where that block starts, its records have IDs outside the chunk header's
-    // range, so they are stale.
+    // range, so they are stale. The first one in chunk 13 starts inside that corrupt record.
     let path = sample_with_a_bad_checksum();
     assert_eq!(counts(&path, false), [(1910, 0); 2]);
-    assert_eq!(counts(&path, true), [(1910, 56); 2]);
+    assert_eq!(counts(&path, true), [(1910, 57); 2]);
 }
 
 #[test]

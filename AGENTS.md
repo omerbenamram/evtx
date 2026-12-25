@@ -83,7 +83,7 @@ Use plain words and full sentences: short ones, one idea each, in the active voi
 - `git lfs pull`, once in each checkout. Without it the WEVT template tests fail on LFS pointer files. In a cloud session `.claude/hooks/cloud-setup.sh` does this at startup.
 - When you change Rust code, tests, samples or dependencies: `cargo test`. Run one test with `cargo test <name>`, and add `RUST_LOG=debug` for logs.
 - When you change `utf16-simd/`: `cargo test --manifest-path utf16-simd/Cargo.toml --all-features`
-- When you change `build_pgo.sh`, the samples, or the exit status of `evtx_dump`: `rustup component add llvm-tools`, then `REQUIRE_PROFILE_MATCH=1 ./build_pgo.sh`. The release builds the Linux and macOS binaries with this script, the macOS ones through `scripts/build_macos_release.sh`. With the variable, the script fails when its profile does not match its second build, which makes the binary slower than one without a profile and shows nowhere else.
+- When you change `build_pgo.sh`, the samples, or the exit status of `evtx_dump`: `rustup component add llvm-tools`, then `REQUIRE_PROFILE_MATCH=1 ./build_pgo.sh`. The release builds every binary with this script, the macOS ones through `scripts/build_macos_release.sh`. `.github/workflows/release.yml` runs it for Linux and Windows on a pull request that changes the code or the samples, as a dry run that publishes nothing. With the variable, the script fails when its profile does not match its second build, which makes the binary slower than one without a profile and shows nowhere else.
 - When you change `include` in `Cargo.toml`, or make the build read a file outside `src/`: `cargo package --allow-dirty --config "patch.crates-io.utf16-simd.path=\"$PWD/utf16-simd\""`. Only the paths in `include` go to crates.io, and this builds the crate from them alone.
 - When you change `CHANGELOG.md` or `version` in `Cargo.toml`: `scripts/release-notes.sh <version in Cargo.toml>`. CI fails a pull request when the current version has no notes in `CHANGELOG.md`.
 - When you change the parser: `python3 fuzz/seed_corpus.py`, then `cargo +nightly fuzz run <target> -- -runs=0` for each target that `cargo fuzz list` prints. In a cloud session, add `--target x86_64-unknown-linux-gnu`, because the `cargo-fuzz` installed there defaults to musl.
@@ -95,6 +95,19 @@ Use plain words and full sentences: short ones, one idea each, in the active voi
 CI does not run clippy here.
 
 Other commands: `cargo bench` runs the benchmarks. The default features are `multithreading` and `evtx_dump`.
+
+### When a macOS job gets no runner
+
+GitHub is often short of Macs. A macOS job of a pull request then waits in the queue, or GitHub cancels it with no steps and no logs. This is about the newest run of the pull request: a run that a later push replaced is cancelled too, and means nothing. When the job has waited 15 minutes, or was cancelled that way, run its commands on Omer's Mac instead of re-running it. If they pass there, the job does not block the merge. Omer allowed this on 25 December 2026, for pull requests of `evtx`.
+
+- This is only for a pull request that Claude opened, from a `claude/` branch of this repository. Never run the code of a fork, or of another author, on his Mac: it would run with his files and his logins.
+- It stands in for the macOS job and for nothing else. Every other step of "How a change ships" still applies, and rule 1 still decides when a release pull request merges. A release run on a tag is not a job of a pull request: "When GitHub has no Mac" in `RELEASING.md` covers it, and asks Omer first.
+- Test what will merge, as the job does. If `master` has moved since the branch last took it in, merge it into the branch first. Then go on at once: the macOS job of the new run need not wait 15 minutes again.
+- Start a Remote Control session in `/Users/omerba/Workspace/evtx`. If it cannot start, or `df -h /tmp` shows less than 5 GB free there, follow "How a change ships" as if this section were not here.
+- Work in the `git worktree` `/tmp/evtx-mac-checks`, with `git lfs pull` in it, and remove it at the end. If that folder is already there, another session is running these commands: look again in a few minutes. One run at a time keeps the pull requests that wait for a Mac together from filling its disk together. A folder that is more than 30 minutes old was left by a session that ended: remove it with `git worktree remove --force`, then start.
+- Run the commands that the job runs on macOS, from `.github/workflows/test.yml`, and none that it skips there. Use the toolchain that the job installs. Where that is `stable`, run `rustup update stable --no-self-update` first, so that it is the current one.
+- Before you merge, look at the job on GitHub again. If it got a runner in the meantime, its result is the one that counts. After the merge, cancel the run if its macOS job is still in the queue: it would take a Mac from the next pull request.
+- Say in the pull request which commands ran on the Mac, on which commit, and the lines that show each result.
 
 ### Code rules
 

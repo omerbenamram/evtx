@@ -1,48 +1,60 @@
 #!/bin/bash
 set -e -o pipefail
 
-# Function to determine the default target
-get_default_target() {
-    case "$(uname -sm)" in
-    "Darwin x86_64") echo "x86_64-apple-darwin" ;;
-    "Darwin arm64") echo "aarch64-apple-darwin" ;;
-    "Linux x86_64") echo "x86_64-unknown-linux-gnu" ;;
-    "Linux aarch64") echo "aarch64-unknown-linux-gnu" ;;
-    *) echo "unknown" ;;
-    esac
-}
+# Builds evtx_dump twice: the first build dumps the samples and records a profile, and the second is
+# optimized with that profile. The release builds every binary with this script. It runs on Linux, on
+# macOS, and on Windows in Git Bash.
+#
+# TARGET is the target to build for, by default this machine's. This machine must be able to run
+# its programs.
 
-echo "Cleaning up previous profile data"
-rm -rf /tmp/pgo-data
+HOST=$(rustc --print host-tuple)
+TARGET=${TARGET:-$HOST}
+echo "Using target: $TARGET"
 
-# Use the provided TARGET or default to the current machine's target
-TARGET=${TARGET:-$(get_default_target)}
-
-if [ "$TARGET" = "unknown" ]; then
-    echo "Error: Unable to determine default target. Please specify TARGET explicitly."
+# The profile is kept in the build folder of this checkout. In a folder that checkouts share, such
+# as /tmp, two builds at the same time mix their profiles.
+PGO_DATA=$PWD/target/$TARGET/pgo-data
+# In Git Bash, rustc and evtx_dump are Windows programs, and need the Windows form of the path.
+if command -v cygpath >/dev/null; then
+    PGO_DATA=$(cygpath -m "$PGO_DATA")
+fi
+# LLVM reads a % in this path as a pattern, such as %p for the id of the process, and the
+# instrumented evtx_dump then writes its profile to another folder.
+if [[ $PGO_DATA == *%* ]]; then
+    echo "Error: LLVM reads the % in $PGO_DATA as a pattern. Build in another folder." >&2
     exit 1
 fi
 
-echo "Using target: $TARGET"
+echo "Cleaning up previous profile data"
+rm -rf "$PGO_DATA"
 
-# llvm-profdata must match rustc's LLVM, so the one of rustup's llvm-tools component comes first.
-LLVM_TOOLS="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/host: //p')/bin"
-if [ -x "$LLVM_TOOLS/llvm-profdata" ]; then
-    PATH="$LLVM_TOOLS:$PATH"
+# llvm-profdata must match rustc's LLVM, so rustup's llvm-tools component is used when it is there.
+PROFDATA="$(rustc --print sysroot)/lib/rustlib/$HOST/bin/llvm-profdata"
+if [ ! -x "$PROFDATA" ]; then
+    PROFDATA=llvm-profdata
 fi
 
-echo "Using llvm-profdata version: $(llvm-profdata --version)"
-echo "Using llvm-profdata at: $(which llvm-profdata)"
+echo "Using llvm-profdata version: $("$PROFDATA" --version)"
+echo "Using llvm-profdata at: $PROFDATA"
 
-# Both builds are this command, with different RUSTFLAGS and nothing else. A profile names each
-# function by its symbol, and the symbols of a crate change with its features: a profile from a
-# build with other features matches no function of `evtx`.
+# Both builds are this command, with different flags for rustc and nothing else. A profile names
+# each function by its symbol, and the symbols of a crate change with its features: a profile from
+# a build with other features matches no function of `evtx`.
+#
+# Each argument is one flag. Cargo splits RUSTFLAGS at spaces, and on Windows the folder of the
+# profile can have a space in its name, so the flags go in CARGO_ENCODED_RUSTFLAGS, which Cargo
+# splits at the byte 0x1f.
 build() {
-    RUSTFLAGS="$1" cargo build --release --bin evtx_dump --target "$TARGET"
+    local IFS=$'\x1f'
+    CARGO_ENCODED_RUSTFLAGS="$*" cargo build --release --bin evtx_dump --target "$TARGET"
 }
 
 echo "Building binary for instrumented run"
-build "-Cprofile-generate=/tmp/pgo-data"
+# -instrprof-atomic-counter-update-all makes each addition to a counter atomic. The run on 8
+# threads below adds to the same counters from every thread. Without the flag some additions are
+# lost by chance, so two builds of the same code get different profiles and differ in speed.
+build "-Cprofile-generate=$PGO_DATA" "-Cllvm-args=-instrprof-atomic-counter-update-all"
 
 # Some samples are damaged on purpose. evtx_dump writes what it can read of such a log and
 # exits with status 3, which is a good profiling run. Any other failure stops the build.
@@ -56,16 +68,22 @@ profile_run() {
     fi
 }
 
+# The compiler builds for size the code that no run here reaches. A mode of evtx_dump that has hot
+# code of its own needs a run of its own.
 echo "Running instrumented binary"
 find samples -name "*.evtx" -print0 | while IFS= read -r -d '' i; do
     echo "Processing $i"
     profile_run -t 1 -o json "$i"
     profile_run -t 1 -o xml "$i"
+    # The flag has code of its own for the attributes, and with it more records are rendered
+    # from their tree.
+    profile_run -t 1 -o json --separate-json-attributes "$i"
+    # This run reaches the code that shares the work between threads.
     profile_run -t 8 -o json "$i"
 done
 
 echo "Merging profile data"
-llvm-profdata merge -o /tmp/pgo-data/merged.profdata /tmp/pgo-data
+"$PROFDATA" merge -o "$PGO_DATA/merged.profdata" "$PGO_DATA"
 
 # LLVM says nothing about a function that the profile does not name, unless it is asked to warn.
 # It also warns about a function whose body differs from the one that was profiled. Cargo shows
@@ -73,18 +91,22 @@ llvm-profdata merge -o /tmp/pgo-data/merged.profdata /tmp/pgo-data
 #
 # A profile from a build with other features gave 3,041 warnings on Linux x86-64 and 3,072 on
 # macOS on Apple silicon: one for each function. A profile that matches gave none on Linux and
-# 130 on macOS. Those 130 are functions that `evtx_dump` never runs, such as
+# Windows, and 130 on macOS. Those 130 are functions that `evtx_dump` never runs, such as
 # `EvtxRecord::into_xml`. Some of them are the copies of generic functions that the compiler
 # makes in the `evtx` crate: `evtx_dump` runs the copies that the compiler makes in its own
-# crate. The profile from macOS does not name a function that never runs, and the profile from
-# Linux names it with a count of zero. The limit below sits between a profile that matches and
-# one that does not. A count of 0 is trusted: if a new toolchain words the warnings differently,
-# a profile that does not match looks fine here.
+# crate. The profile from macOS does not name a function that never runs, and the others name it
+# with a count of zero. The limit below sits between a profile that matches and one that does
+# not. A count of 0 is trusted: if a new toolchain words the warnings differently, a profile that
+# does not match looks fine here.
+#
+# The limit needs the system's linker. Zig's linker (`cargo zigbuild`) leaves the functions that
+# never run out of a Linux profile, as macOS does, and more of them: a profile that matches gave
+# 1,214 warnings for Linux ARM64, which is over the limit.
 echo "Building binary with profile data"
-build "-Cprofile-use=/tmp/pgo-data/merged.profdata -Cllvm-args=-pgo-warn-missing-function" \
-    2>&1 | tee /tmp/pgo-data/build.log
+build "-Cprofile-use=$PGO_DATA/merged.profdata" "-Cllvm-args=-pgo-warn-missing-function" \
+    2>&1 | tee "$PGO_DATA/build.log"
 unmatched=$(grep -c -e "no profile data available for function" \
-    -e "function control flow change detected" /tmp/pgo-data/build.log) || true
+    -e "function control flow change detected" "$PGO_DATA/build.log") || true
 case "$unmatched" in
 '' | *[!0-9]*) unmatched=unknown ;;
 esac
