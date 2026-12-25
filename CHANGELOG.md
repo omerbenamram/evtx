@@ -112,14 +112,18 @@ and this project adheres to
   that does not match. On Linux x86-64 on one thread, against a binary from the script as it
   was, `security_big_sample.evtx` runs 14.5% fewer instructions as XML and 6.6% fewer as
   JSONL, and takes 8 to 13% less time. `Application.evtx` runs 16.5% fewer as XML. On macOS
-  on Apple silicon, `security_big_sample.evtx` takes 15 to 18% less time on one thread. The
-  binaries for Windows, Linux ARM64 and musl are built without a profile, as before.
+  on Apple silicon, `security_big_sample.evtx` takes 15 to 18% less time on one thread.
+- The released `evtx_dump` binaries for Windows, Linux ARM64 and Linux with musl are now built
+  with a profile too. On GitHub's runners, against a build without one, 15 dumps of four sample
+  logs take 4 to 14% less time on Windows, 4 to 25% less on Linux ARM64 and 2 to 18% less with
+  musl. The output is the same. The ARM64 binary is now linked on an old Linux in a container,
+  where it was linked with Zig. It runs with glibc 2.17 or newer, where it needed 2.18, and it
+  needs `libgcc_s.so.1`, as the x86-64 binary does.
 - Numbers, dates and short strings are written faster in a build without a profile. There a
   dump of `security_big_sample.evtx` on one thread takes 6% less time as XML and 3% less as
-  JSON. That is the build of `cargo install evtx`, of a program that uses the library, and of
-  the released binaries for Windows, Linux ARM64 and musl. The released binaries for Linux
-  x86-64 and macOS are built with a profile: the one for Linux takes the same time as before,
-  and the ones for macOS were not measured.
+  JSON. That is the build of `cargo install evtx` and of a program that uses the library. The
+  released binaries are built with a profile: the one for Linux x86-64 takes the same time as
+  before, and the others were not measured.
 - In a build without a profile, `evtx_dump -o xml` takes another 3% less time on one thread
   for the same log. The renderer no longer makes a function call for each element to decide
   what to do with its value. The released binary for Linux x86-64, which is built with a
