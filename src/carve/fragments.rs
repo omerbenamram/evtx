@@ -55,7 +55,7 @@
 //! of a compressed one.
 //!
 //! The search has a budget: the decoding that a source is allowed (see the
-//! [module docs](super)), and a few hundred joins for each cut chunk, so its time grows with the
+//! [module docs](super)), and about a hundred joins for each cut chunk, so its time grows with the
 //! source. Each chunk is in at most 8 pieces.
 
 use std::cell::Cell;
@@ -78,7 +78,7 @@ use crate::utils::bytes;
 /// How many pieces of the source a chunk is put together from, at most.
 const MAX_FRAGMENTS: usize = 8;
 /// How many ways of putting a cut chunk together are decoded or checked, at most.
-const MAX_TRIES: usize = 256;
+const MAX_TRIES: usize = 128;
 /// How many places that may go on with a cut chunk are tried for each record that shows where,
 /// of those at a cluster boundary of the chunk: a crafted source can hold a record ID anywhere.
 const MAX_PLACES: usize = 16;
