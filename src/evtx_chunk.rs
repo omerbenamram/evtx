@@ -415,7 +415,7 @@ pub(crate) struct IterRawRecords<'a> {
     carve: std::ops::Range<u64>,
     /// The ID of the chunk's last record, after which the walk ends: the header's last ID,
     /// unless its range says nothing ([`EvtxChunkHeader::record_id_range`]). An earlier record
-    /// can have it too (see [`IterRawRecords::is_past_last`]).
+    /// can have it too (see [`EvtxChunkHeader::has_no_record_after`]).
     stop_id: Option<u64>,
 }
 
@@ -452,7 +452,12 @@ impl<'a> Iterator for IterRawRecords<'a> {
             }
             match self.record_at(offset, false) {
                 Ok((raw, end)) => {
-                    if self.stop_id == Some(raw.event_record_id) && self.is_past_last(offset) {
+                    if self.stop_id == Some(raw.event_record_id)
+                        && self
+                            .chunk
+                            .header
+                            .has_no_record_after(offset, self.live_end())
+                    {
                         self.skip_to(end, None);
                     } else {
                         self.walk = Some(end);
@@ -506,14 +511,6 @@ impl<'a> IterRawRecords<'a> {
             }
             _ => false,
         }
-    }
-
-    /// Whether the chunk header puts no record after the one at `offset`: its last record starts
-    /// there or before, or its offset for that record is not in the live area and says nothing.
-    #[cold]
-    fn is_past_last(&self, offset: u64) -> bool {
-        let last = u64::from(self.chunk.header.last_event_record_data_offset);
-        offset >= last || last >= self.live_end()
     }
 
     /// End of the live area: the free space, or the chunk's end when it says more.
@@ -650,6 +647,16 @@ impl EvtxChunkHeader {
 
     /// The offsets of the first template definition of each of the template table's 32
     /// buckets: 0 for an empty bucket.
+    /// Whether the header puts no record after the one at `offset`: its last record starts there
+    /// or before, or its offset for that record is not before `live_end`, the end of the live
+    /// area, and says nothing. A record with the last record ID ends the chunk's records only
+    /// then: an earlier record can have that ID too.
+    #[cold]
+    pub(crate) fn has_no_record_after(&self, offset: u64, live_end: u64) -> bool {
+        let last = u64::from(self.last_event_record_data_offset);
+        offset >= last || last >= live_end
+    }
+
     pub(crate) fn template_offsets(&self) -> &[u32; 32] {
         &self.template_offsets
     }
