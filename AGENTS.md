@@ -94,6 +94,8 @@ Use plain words and full sentences: short ones, one idea each, in the active voi
 
 CI does not run clippy here.
 
+A macOS job of a pull request sometimes gets no runner: it has waited 15 minutes in the queue, or GitHub cancelled it with no steps and no logs. Then run the `run:` commands of that job, from `.github/workflows/test.yml`, on Omer's Mac at the last commit of the pull request. If they pass, the job does not block the merge, and you need not wait for a re-run: Omer allowed this for every `evtx` pull request on 25 December 2026. Every other job must still be green, and a macOS job that ran and failed does block the merge. Start a Remote Control session in `/Users/omerba/Workspace/evtx` and work in a `git worktree` of your own under `/tmp`, with `git lfs pull` in it, because other sessions build on that Mac at the same time. Remove the worktree when you finish. Say in the pull request which commands ran there, on which commit, and what they printed. A release pull request needs the same macOS tests: `RELEASING.md` says so.
+
 Other commands: `cargo bench` runs the benchmarks. The default features are `multithreading` and `evtx_dump`.
 
 ### Code rules
