@@ -8,13 +8,24 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.18.0 - 2026-12-25]
+
+`evtx_dump` is faster. On Linux x86-64, against the released binary of 0.17.0, a dump of
+`security_big_sample.evtx` or `Application.evtx` takes 29 to 36% less time on four threads and
+14 to 19% less on one. The output of the 37 sample logs is the same, as XML and as JSONL. Every
+released binary is now built with a profile, where only those for Linux x86-64 and macOS were.
+
+The parser also reads records that it lost without an error before: those after a live record
+with a damaged size, and those after a record that has the ID of the chunk's last one.
+
+The API of `evtx` has not changed. The breaking changes are in the `utf16-simd` crate.
+
 ### Breaking changes
 
 - `utf16-simd` 0.3.0: the `sonic-writeext` feature is gone, with `write_json_utf16le`,
   `write_xml_utf16le` and `write_utf16le_raw`, which wrote to a `sonic_rs` writer. Call
   `append_json_utf16le`, `append_xml_utf16le` or `append_utf16le_raw` instead. They need no
-  feature, append to a `Vec<u8>`, and return nothing, as they cannot fail. The API of `evtx`
-  itself has not changed.
+  feature, append to a `Vec<u8>`, and return nothing, as they cannot fail.
 
 ### Changed
 
