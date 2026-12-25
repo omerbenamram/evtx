@@ -2,14 +2,12 @@ import { createMDX } from 'fumadocs-mdx/next';
 
 const withMDX = createMDX();
 
-const basePath = process.env.DOCS_BASE_PATH ?? '';
-
 /** @type {import('next').NextConfig} */
 const config = {
   output: 'export',
-  basePath: basePath || undefined,
-  // Inlined into client code too, such as the search dialog's index URL.
-  env: { DOCS_BASE_PATH: basePath },
+  // `docs/install/index.html` in place of `docs/install.html`: GitHub Pages serves a folder
+  // with and without the slash.
+  trailingSlash: true,
   reactStrictMode: true,
 };
 
