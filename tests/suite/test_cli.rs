@@ -853,21 +853,34 @@ fn a_file_behind_a_folder_that_the_run_creates_is_refused_as_the_output_file() {
 }
 
 /// The run creates a file only where it saw none, and opening through a link would create one
-/// at a place that it has not compared with the files it reads.
+/// at a place that it has not compared with the files it reads. The link is refused with the
+/// other checks of the output, before the input is read: this one doesn't exist.
 #[test]
 #[cfg(unix)]
-fn a_symbolic_link_that_leads_nowhere_is_refused_as_the_output_file() {
+fn a_symbolic_link_to_no_file_is_refused_as_the_output_file() {
     let d = tempdir().unwrap();
     let target = d.as_ref().join("target.xml");
     let link = d.as_ref().join("link.xml");
     std::os::unix::fs::symlink(&target, &link).unwrap();
+    let missing = d.as_ref().join("missing.evtx");
 
-    let stderr = failing_dump_to(&link, &[regular_sample().to_str().unwrap()]);
+    let stderr = failing_dump_to(&link, &[missing.to_str().unwrap()]);
     assert!(
-        stderr.contains("a symbolic link that leads nowhere"),
+        stderr.contains("is a symbolic link to a file that can't be found"),
         "{stderr}"
     );
     assert!(!target.exists());
+}
+
+/// `NUL` is no file that the run could find or create on Windows, and it is a common output.
+#[test]
+fn the_output_file_can_be_the_null_device() {
+    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+        .args(["--overwrite", "-f", null])
+        .arg(regular_sample())
+        .assert()
+        .success();
 }
 
 #[test]

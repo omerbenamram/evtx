@@ -321,6 +321,15 @@ impl EvtxDump {
             bail!("Output file cannot be root.");
         }
         if !p.exists() {
+            // `exists` follows a symbolic link. Through one that leads to no file, the run would
+            // create a file at a place that isn't compared with the files it reads.
+            if p.symlink_metadata().is_ok() {
+                bail!(
+                    "The output file {} is a symbolic link to a file that can't be found: \
+                     refusing to write through it",
+                    p.display()
+                );
+            }
             return Ok(false);
         }
         // Creating the output empties it, under any of its names (a link, another spelling).
@@ -356,9 +365,8 @@ impl EvtxDump {
         // can be here now: `new/../input` is the input once this run has created `new`.
         File::create_new(p).map_err(|e| match e.kind() {
             io::ErrorKind::AlreadyExists => anyhow::anyhow!(
-                "{} was no file when the options were checked, and something is there now (a \
-                 file that appeared since, or a symbolic link that leads nowhere): refusing to \
-                 overwrite it",
+                "{} was no file when the options were checked, and one is there now: refusing \
+                 to overwrite it",
                 p.display()
             ),
             _ => e.into(),
