@@ -58,6 +58,7 @@ foreach ($i in 1..8000) {
             break
         } catch {
             if ($try -eq 10) { throw }
+            Write-Warning "Event ${i}, try ${try}: $_"
             Start-Sleep 1
         }
     }
