@@ -717,6 +717,9 @@ fn check_compressed_split(
         }
     }
     assert_eq!(carved_chunk(&carved, n).data_extents, expected, "{what}");
+    // The records of a unit stored as it is are in the source as they are. They come out once,
+    // as the chunk's.
+    assert!(carved.lone_records().is_empty(), "{what}");
     let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
     for n in 0..2 {
         for (id, json) in chunk_records(&log, n) {
@@ -794,6 +797,38 @@ fn a_lone_record_after_the_last_unit_of_a_compressed_chunk_cut_short_is_found() 
     let carved = carve(image);
     let lone: Vec<u64> = carved.lone_records().iter().map(|r| r.offset).collect();
     assert_eq!(lone, [at as u64]);
+}
+
+#[test]
+fn lone_records_after_the_break_of_a_compressed_chunk_are_found() {
+    // The chunk is cut where one of its compression units starts, after a unit that shows the
+    // cluster size, and the rest of it is gone. Records of another log follow, uncompressed:
+    // where the next units of the chunk would be, they read as units stored as they are.
+    let log = sample("sysmon.evtx");
+    let other = &chunk_of(&log, 0)[512..];
+    let records: Vec<usize> = records_in(chunk_of(&log, 0))
+        .into_iter()
+        .map(|record| record.start - 512)
+        .collect();
+    for cluster in [512usize, 1024, 2048] {
+        let packed = compressed_log(cluster);
+        let packed_starts = unit_starts(&packed, cluster);
+        let copied = copied_log(cluster);
+        let copied_starts = copied_unit_starts(&copied, cluster);
+        let last = 64 * 1024 / (16 * cluster);
+        for (image, starts) in [(packed, packed_starts), (copied, copied_starts)] {
+            for &at_break in &starts[2..=last] {
+                let carved = carve([&image[..at_break], other].concat());
+                assert_eq!(cluster_size(&carved, 0), Some(cluster as u32));
+                let lone: Vec<usize> = carved
+                    .lone_records()
+                    .iter()
+                    .map(|record| record.offset as usize - at_break)
+                    .collect();
+                assert_eq!(lone, records, "{cluster}-byte clusters, cut at {at_break}");
+            }
+        }
+    }
 }
 
 #[test]

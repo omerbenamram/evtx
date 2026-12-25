@@ -507,6 +507,13 @@ impl UnitData {
             .iter()
             .map(|&(start, end)| start..end)
     }
+
+    /// The bytes of the input between two of the parts.
+    pub(crate) fn gaps(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        self.ranges[..self.count]
+            .windows(2)
+            .map(|pair| pair[0].1..pair[1].0)
+    }
 }
 
 impl Decoded {
@@ -534,14 +541,6 @@ impl Decoded {
             }
         }
         data
-    }
-
-    /// The bytes of the input between the units, which hold none of their data.
-    pub(crate) fn gaps(&self) -> impl Iterator<Item = Range<usize>> {
-        self.units()
-            .iter()
-            .skip(1)
-            .map(|unit| unit.after..unit.start)
     }
 
     fn add_unit(&mut self, unit: DecodedUnit) {
