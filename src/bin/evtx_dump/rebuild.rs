@@ -17,7 +17,7 @@ use evtx::rebuild::{
 
 use crate::{
     Incomplete, carve_options, describe_carve, init_logging, is_stdin_input, load_wevt_cache,
-    open_input, parser_args, path_identity, plural, stdin_identity, verbosity,
+    open_input, parser_args, plural, verbosity,
 };
 
 pub fn command() -> Command {
@@ -102,28 +102,6 @@ pub fn command() -> Command {
         )
 }
 
-/// The files in `dir` that are the file on standard input. [`OutputDir`] protects a file by its
-/// path, and standard input doesn't have one.
-fn names_of_stdin_in(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    let Some(stdin) = stdin_identity() else {
-        return Ok(Vec::new());
-    };
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        // The rebuild creates it.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
-    let mut names = Vec::new();
-    for entry in entries {
-        let path = entry?.path();
-        if path_identity(&path).as_ref() == Some(&stdin) {
-            names.push(path);
-        }
-    }
-    Ok(names)
-}
-
 pub fn run(matches: &ArgMatches) -> Result<()> {
     init_logging(verbosity(matches));
     let evtx_paths = matches
@@ -155,16 +133,10 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
             .filter(|p| !is_stdin_input(p))
             .chain(wevt_cache_path),
     );
+    if stdin_inputs == 1 {
+        dir = dir.protect_stdin();
+    }
     if matches.get_flag("overwrite") {
-        if stdin_inputs > 0 {
-            let names = names_of_stdin_in(dir.path()).with_context(|| {
-                format!(
-                    "Failed to look for the file on stdin in {}",
-                    dir.path().display()
-                )
-            })?;
-            dir = dir.protect(names);
-        }
         dir = dir.on_existing(OnExisting::Replace);
     }
 

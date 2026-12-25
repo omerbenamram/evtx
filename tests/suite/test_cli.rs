@@ -1879,10 +1879,43 @@ fn rebuild_never_overwrites_the_file_on_standard_input() {
             let run = rebuild(&out, option, stdin);
             let stderr = String::from_utf8_lossy(&run.stderr);
             assert_eq!(run.status.code(), Some(1), "{stderr}");
-            assert!(stderr.contains("which may not be replaced"), "{stderr}");
+            assert!(stderr.contains("is the file on standard input"), "{stderr}");
             assert!(std::fs::read(&target).unwrap() == log);
         }
     }
+}
+
+/// A folder that can be written to but not listed, and a log through a pipe: nothing there can
+/// be the input, and the run needn't look.
+#[cfg(unix)]
+#[test]
+fn rebuild_from_a_pipe_overwrites_in_a_folder_that_it_cannot_list() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Stdio;
+
+    let d = tempdir().unwrap();
+    let out = d.path().join("logs");
+    std::fs::create_dir(&out).unwrap();
+    std::fs::write(out.join("Security_IE8Win7.evtx"), b"previous log").unwrap();
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let mut child = std::process::Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+        .args(["rebuild", "--overwrite", "--from-log", "-", "-o"])
+        .arg(&out)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&sample("new-user-security.evtx")).unwrap();
+    drop(stdin);
+    let run = child.wait_with_output().unwrap();
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{stderr}");
+    let rebuilt = std::fs::read(out.join("Security_IE8Win7.evtx")).unwrap();
+    assert!(rebuilt.starts_with(b"ElfFile"));
 }
 
 #[test]

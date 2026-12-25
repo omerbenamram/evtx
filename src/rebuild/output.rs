@@ -44,6 +44,7 @@ pub struct OutputDir {
     path: PathBuf,
     on_existing: OnExisting,
     protected: Vec<PathBuf>,
+    protect_stdin: bool,
 }
 
 impl OutputDir {
@@ -55,6 +56,7 @@ impl OutputDir {
             path: path.into(),
             on_existing: OnExisting::Fail,
             protected: Vec::new(),
+            protect_stdin: false,
         }
     }
 
@@ -70,6 +72,14 @@ impl OutputDir {
     /// [`CarveInput::from_path`](super::CarveInput::from_path) are protected automatically.
     pub fn protect<P: Into<PathBuf>>(mut self, paths: impl IntoIterator<Item = P>) -> Self {
         self.protected.extend(paths.into_iter().map(Into::into));
+        self
+    }
+
+    /// Never replaces the file on standard input either, when standard input is a file, as it is
+    /// after `< log.evtx`. Use it when an input reads standard input: such an input has no path
+    /// for [`OutputDir::protect`].
+    pub fn protect_stdin(mut self) -> Self {
+        self.protect_stdin = true;
         self
     }
 
@@ -231,6 +241,19 @@ fn file_id(path: &Path) -> io::Result<FileId> {
     Handle::from_path(path)
 }
 
+/// The identity of what standard input is. For a pipe or a terminal, it is that of no file.
+fn stdin_id() -> Option<FileId> {
+    let stdin = Handle::stdin().ok()?;
+    #[cfg(unix)]
+    {
+        Some((stdin.dev(), stdin.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(stdin)
+    }
+}
+
 /// The existing target, if any, is the only file this write may replace.
 struct Destination {
     path: PathBuf,
@@ -241,10 +264,18 @@ struct Destination {
 struct Publisher<'d> {
     dir: &'d OutputDir,
     protected: Vec<(PathBuf, Option<FileId>)>,
+    /// What standard input is, when the directory protects it.
+    stdin: Option<FileId>,
 }
 
 impl<'d> Publisher<'d> {
     fn new(dir: &'d OutputDir, inputs: &[Input<'_>]) -> Self {
+        let replaces = dir.on_existing == OnExisting::Replace;
+        let stdin = if replaces && dir.protect_stdin {
+            stdin_id()
+        } else {
+            None
+        };
         let protected = match dir.on_existing {
             OnExisting::Fail => Vec::new(),
             OnExisting::Replace => dir
@@ -260,7 +291,11 @@ impl<'d> Publisher<'d> {
                 .map(|path| (path.clone(), file_id(path).ok()))
                 .collect(),
         };
-        Self { dir, protected }
+        Self {
+            dir,
+            protected,
+            stdin,
+        }
     }
 
     fn check_destination(&self, name: &str) -> io::Result<Destination> {
@@ -293,6 +328,15 @@ impl<'d> Publisher<'d> {
         let id = &(file.dev(), file.ino());
         #[cfg(not(unix))]
         let id = &file;
+        if self.stdin.as_ref() == Some(id) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "{} is the file on standard input, which may not be replaced",
+                    target.display()
+                ),
+            ));
+        }
         for (path, protected) in &self.protected {
             let same = match protected {
                 Some(original) => original == id,

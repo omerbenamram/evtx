@@ -10,7 +10,7 @@ and this project adheres to
 
 ### Fixed
 
-- `evtx_dump rebuild --overwrite` no longer replaces the log that it reads from standard input. With `--from-log -` or `--from-raw -`, a log in the output directory that had the name of a rebuilt one was replaced, even when it was the input: `evtx_dump rebuild --overwrite --from-log - -o logs < logs/Security_PC1.evtx`. The run now stops, as it does for an input that is given by its path.
+- `evtx_dump rebuild --overwrite` no longer replaces the log that it reads from standard input. With `--from-log -` or `--from-raw -`, a log in the output directory that had the name of a rebuilt one was replaced, even when it was the input: `evtx_dump rebuild --overwrite --from-log - -o logs < logs/Security_PC1.evtx`. The run now stops, as it does for an input that is given by its path. A program that uses `evtx::rebuild` gets the same from the new `OutputDir::protect_stdin`.
 
 ## [0.18.0 - 2026-12-25]
 
