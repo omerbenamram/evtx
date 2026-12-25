@@ -12,9 +12,9 @@ and this project adheres to
 
 `evtx_dump` is faster. On Linux x86-64, against the released binary of 0.17.0, a dump of `security_big_sample.evtx` or `Application.evtx` takes 32 to 41% less time on four threads and 14 to 22% less on one. The output of the 37 sample logs is the same, as XML and as JSONL. The released binaries for Windows, Linux ARM64 and Linux with musl are now built with profile-guided optimization too, as those for Linux x86-64 and macOS were.
 
-The parser now reads records that it used to lose: those after a record with a damaged size, those after a record with the same record ID as the last record of its chunk, and a record whose header holds a time past the year 9999. The first two kinds were lost without an error. The time is one field, which anyone who can change the log can set.
-
 `--carve` and `evtx_dump rebuild --from-raw` now also recover compressed logs that Windows wrote on a volume with clusters smaller than 4 KiB. On a test volume with 512-byte clusters, 0.17.0 recovered 565 of 12,268 records, and this version recovers all of them.
+
+The parser now reads records that it used to lose: those after a record with a damaged size, those after a record with the same record ID as the last record of its chunk, and a record whose header holds a time past the year 9999. The first two kinds were lost without an error. The time is one field, which anyone who can change the log can set.
 
 The fix for that time breaks the API of the `evtx` crate in two places: three record types have a new public field, `filetime`, and two error variants are gone. `evtx_dump -t N` now dumps a log on at most N threads. `utf16-simd`, a separate crate of this repository, has a breaking change of its own, which matters only to code that depends on `utf16-simd` directly.
 
