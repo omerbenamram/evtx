@@ -182,7 +182,7 @@ Things to know:
 - A record that is also in a carved chunk, or that is found twice, comes out once. With `--recover-records`, a copy in a chunk's slack can come out a second time.
 - A provider file that is fragmented or compressed on the disk gives only the templates that are whole.
 
-In Python, use `PyEvtxParser("disk.raw", carve=True)` (0.17 and later). Version 0.18 adds isolated records, NTFS compression, fragment recovery and [`carve_report()`](/docs/python/evtx#carve-events-from-raw-bytes). Only physical chunks have entries in `parser.carved_chunk_offsets`. In Rust, `CarveOptions` can turn the search for these records off.
+In Python, use `PyEvtxParser("disk.raw", carve=True)`, from version 0.17 of the Python package. Its version 0.18 adds isolated records, NTFS compression, fragment recovery and [`carve_report()`](/docs/python/evtx#carve-events-from-raw-bytes). Only physical chunks have entries in `parser.carved_chunk_offsets`. In Rust, `CarveOptions` can turn the search for these records off.
 
 ### Logs that NTFS compressed
 
