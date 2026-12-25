@@ -26,8 +26,8 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # A new push replaces the dry run of a pull request. A release is never cancelled.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # A newer dry run of the same branch replaces an older one. A release is never cancelled.
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   # The toolchain of every release build. scripts/build_macos_release.sh reads this line.
@@ -170,8 +170,9 @@ jobs:
           gh release upload "$VERSION" dist/* --clobber
           gh release edit "$VERSION" --draft=false
 
-  # Not part of build-release, so that nothing waits for it. GitHub sometimes has no Mac for a job,
-  # and cancels the job after 15 minutes. RELEASING.md says how the binaries then reach the release.
+  # Not part of build-release, so that nothing waits for it. GitHub sometimes has no Mac for a job:
+  # the job stays in the queue, or is cancelled with no steps. RELEASING.md says how the binaries
+  # then reach the release.
   build-macos:
     name: build-macos
     # On a pull request, the `release-build` job of test.yml runs the same script on a Mac.
@@ -202,7 +203,9 @@ jobs:
 
   release-macos:
     name: release-macos
-    if: startsWith(github.ref, 'refs/tags/')
+    # `always()`, so that this also runs when one macOS build failed or got no Mac: the binary of
+    # the other Mac does not wait for it. A re-run of the failed build runs this again.
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/') && needs.publish-release.result == 'success' }}
     needs: ["publish-release", "build-macos"]
     runs-on: ubuntu-latest
     permissions:
@@ -215,11 +218,24 @@ jobs:
           merge-multiple: true
           path: dist
 
+      # A binary that is on the release stays as it is: it may have come from another Mac, as
+      # RELEASING.md describes, and a released file does not change.
       - name: Add the macOS binaries to the GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-        run: gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+        run: |
+          shopt -s nullglob
+          files=(dist/*)
+          [ ${#files[@]} -gt 0 ] || { echo "No macOS build finished, so there is nothing to add."; exit 1; }
+          released=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')
+          for file in "${files[@]}"; do
+            if grep -qxF "${file#dist/}" <<<"$released"; then
+              echo "${file#dist/} is already on the release."
+            else
+              gh release upload "$GITHUB_REF_NAME" "$file"
+            fi
+          done
 
   publish-crates:
     name: publish-crates
