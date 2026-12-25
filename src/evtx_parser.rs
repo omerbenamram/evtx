@@ -1250,13 +1250,19 @@ impl EvtxParser<Cursor<Vec<u8>>> {
     }
 }
 
-/// The most chunks that a file of `file_size` bytes can hold. It counts each chunk that has a byte
-/// in the file, so also one that the end of the file cuts off.
+/// The whole chunks that a file of `file_size` bytes holds.
 ///
-/// This can be more than the whole chunks that [`EvtxParser`] counts. That count leaves out a
-/// chunk that is cut off, which is read too. It also relies on the size of the file header that
-/// the header itself gives, which can be wrong, while the chunks always start after
-/// `EVTX_FILE_HEADER_SIZE` bytes.
+/// The chunks start `EVTX_FILE_HEADER_SIZE` bytes into the file, where [`chunk_offset`] reads
+/// them. The file header also gives a size for itself, which Windows sets to the same 4096. It
+/// is not used: a header that is damaged or crafted can give any size, and the chunks are where
+/// they are.
+pub(crate) fn whole_chunks(file_size: u64) -> u64 {
+    file_size.saturating_sub(EVTX_FILE_HEADER_SIZE as u64) / EVTX_CHUNK_SIZE as u64
+}
+
+/// The most chunks that a file of `file_size` bytes can hold. It counts each chunk that has a byte
+/// in the file, so also one that the end of the file cuts off. [`whole_chunks`] leaves that chunk
+/// out, and it is read too.
 fn chunk_limit(file_size: u64) -> u64 {
     file_size
         .saturating_sub(EVTX_FILE_HEADER_SIZE as u64)
@@ -1306,23 +1312,7 @@ impl<T: ReadSeek> EvtxParser<T> {
     ) -> Result<Self> {
         let evtx_header = EvtxFileHeader::from_stream(&mut read_seek)?;
 
-        // Because an event log can be larger than u16 MAX * EVTX_CHUNK_SIZE,
-        // We need to calculate the chunk count instead of using the header value
-        // this allows us to continue parsing events past the 4294901760 bytes of
-        // chunk data
         let stream_size = ReadSeek::stream_len(&mut read_seek)?;
-        let chunk_data_size: u64 =
-            match stream_size.checked_sub(evtx_header.header_block_size.into()) {
-                Some(c) => c,
-                None => {
-                    return Err(EvtxError::calculation_error(format!(
-                        "Could not calculate valid chunk count because stream size is less \
-                            than evtx header block size. (stream_size: {}, header_block_size: {})",
-                        stream_size, evtx_header.header_block_size
-                    )));
-                }
-            };
-        let chunk_count = chunk_data_size / EVTX_CHUNK_SIZE as u64;
 
         debug!("EVTX Header: {:#?}", evtx_header);
         if !evtx_header.validate_checksum() {
@@ -1331,11 +1321,17 @@ impl<T: ReadSeek> EvtxParser<T> {
                 evtx_header.checksum, evtx_header.computed_checksum
             );
         }
+        if usize::from(evtx_header.header_block_size) != EVTX_FILE_HEADER_SIZE {
+            warn!(
+                "EVTX file header gives {} bytes for its own size, where Windows writes {}; reading the chunks from offset {} anyway",
+                evtx_header.header_block_size, EVTX_FILE_HEADER_SIZE, EVTX_FILE_HEADER_SIZE
+            );
+        }
         Ok(EvtxParser {
             data: into_reader(read_seek),
             header: evtx_header,
             config: Arc::new(ParserSettings::default()),
-            calculated_chunk_count: chunk_count,
+            calculated_chunk_count: whole_chunks(stream_size),
             chunk_limit: chunk_limit(stream_size),
         })
     }
@@ -2398,6 +2394,69 @@ mod tests {
                     let mut parser = EvtxParser::from_buffer(log).unwrap();
                     assert_eq!(parser.chunk_limit, limit);
                     assert_eq!(parser.chunks().count() as u64, limit);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_size_that_the_file_header_gives_for_itself_changes_nothing() {
+        // Each log is read with a file header that gives 4096 bytes for its own size, as Windows
+        // writes it, and with headers that give another size. The records and the errors must
+        // be the same.
+        let log = include_bytes!("../samples/security.evtx");
+        let (header, chunks) = log.split_at(EVTX_FILE_HEADER_SIZE);
+        let chunk = |n: usize| &chunks[n * EVTX_CHUNK_SIZE..][..EVTX_CHUNK_SIZE];
+        let mut no_magic = chunk(1).to_vec();
+        no_magic[..8].fill(b'x');
+        let logs = [
+            // A log shorter than the largest size that the header can give. With that size the
+            // parser refused to open it.
+            ("one chunk, cut off", [header, &chunk(0)[..30_000]].concat()),
+            ("whole chunks", [header, chunk(0), chunk(1)].concat()),
+            // With a size above 4096 the parser took this chunk for bytes after the end of the
+            // log: it gave no error for it, and recovered none of its records.
+            (
+                "a last chunk without its magic",
+                [header, chunk(0), &no_magic].concat(),
+            ),
+            // With a size of 0 these bytes counted as a whole chunk.
+            (
+                "a last chunk cut off near its end",
+                [header, chunk(0), &chunk(1)[..62_000]].concat(),
+            ),
+            (
+                "the oldest records in the last chunk",
+                [header, chunk(1), chunk(0)].concat(),
+            ),
+        ];
+        for (name, log) in logs {
+            for recover in [false, true] {
+                let read = |header_block_size: u16| {
+                    let mut log = log.clone();
+                    log[40..42].copy_from_slice(&header_block_size.to_le_bytes());
+                    let settings = ParserSettings::new()
+                        .num_threads(1)
+                        .recover_records(recover);
+                    let mut parser = EvtxParser::from_buffer(log)
+                        .unwrap()
+                        .with_configuration(settings);
+                    parser
+                        .records()
+                        .map(|record| match record {
+                            Ok(record) => Ok(record.event_record_id),
+                            Err(err) => Err(err.to_string()),
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let expected = read(EVTX_FILE_HEADER_SIZE as u16);
+                assert!(expected.iter().any(|record| record.is_ok()), "{name}");
+                for header_block_size in [0, 128, u16::MAX] {
+                    assert_eq!(
+                        read(header_block_size),
+                        expected,
+                        "{name}, recover {recover}, header_block_size {header_block_size}"
+                    );
                 }
             }
         }
