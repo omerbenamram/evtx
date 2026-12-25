@@ -12,7 +12,6 @@
 use std::cell::{Cell, RefCell};
 
 use crate::binxml::value_render::{StringEscapeMode, ValueRenderer};
-use crate::err::Result;
 use crate::utils::Utf16LeSlice;
 
 /// Entries in the table. A string uses the entry of its length in code units, modulo this.
@@ -72,10 +71,11 @@ impl<'a> TextCache<'a> {
         vr: &mut ValueRenderer,
         out: &mut Vec<u8>,
         mode: StringEscapeMode,
-    ) -> Result<()> {
+    ) {
         let misses = self.misses.get();
         if misses >= MAX_MISSES || bytes.len() > MAX_RAW {
-            return vr.write_utf16_escaped(out, Utf16LeSlice::until_nul(bytes), mode);
+            vr.write_utf16_escaped(out, Utf16LeSlice::until_nul(bytes), mode);
+            return;
         }
         let mut entries = self.entries.borrow_mut();
         if entries.is_empty() {
@@ -85,11 +85,11 @@ impl<'a> TextCache<'a> {
         if entry.mode == mode && entry.raw == bytes {
             self.misses.set(0);
             out.extend_from_slice(&entry.text[..usize::from(entry.len)]);
-            return Ok(());
+            return;
         }
         self.misses.set(misses + 1);
         let from = out.len();
-        vr.write_utf16_escaped(out, Utf16LeSlice::until_nul(bytes), mode)?;
+        vr.write_utf16_escaped(out, Utf16LeSlice::until_nul(bytes), mode);
         // A text that doesn't fit leaves the entry's previous key and text, which still match.
         let text = &out[from..];
         if text.len() <= MAX_TEXT {
@@ -98,7 +98,6 @@ impl<'a> TextCache<'a> {
             entry.len = text.len() as u8;
             entry.text[..text.len()].copy_from_slice(text);
         }
-        Ok(())
     }
 
     /// Misses since the last hit.
@@ -120,9 +119,7 @@ mod tests {
     /// What the formatter writes for `bytes`.
     fn expected(bytes: &[u8], mode: StringEscapeMode) -> Vec<u8> {
         let mut out = Vec::new();
-        ValueRenderer::new()
-            .write_utf16_escaped(&mut out, Utf16LeSlice::until_nul(bytes), mode)
-            .unwrap();
+        ValueRenderer::new().write_utf16_escaped(&mut out, Utf16LeSlice::until_nul(bytes), mode);
         out
     }
 
@@ -130,9 +127,7 @@ mod tests {
     /// formatter. The tests tell a hit by `misses` going to 0.
     fn write<'a>(cache: &TextCache<'a>, bytes: &'a [u8], mode: StringEscapeMode) {
         let mut out = b"earlier".to_vec();
-        cache
-            .write(bytes, &mut ValueRenderer::new(), &mut out, mode)
-            .unwrap();
+        cache.write(bytes, &mut ValueRenderer::new(), &mut out, mode);
         assert_eq!(&out[..7], b"earlier");
         assert_eq!(&out[7..], expected(bytes, mode), "{mode:?} {bytes:?}");
     }
