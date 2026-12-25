@@ -11,7 +11,9 @@ use std::time::Instant;
 use evtx::EvtxParser;
 use evtx::carve::{CarveOptions, CarvedChunk, CarvedEvtx, ChunkOrigin, Scan};
 
-use crate::fixtures::{Counting, chunk_of, json_by_id, noise, records_in, sample};
+use crate::fixtures::{
+    Counting, chunk_of, json_by_id, noise, records_in, sample, with_header_time,
+};
 
 /// The records of chunk `n` of `log`, by record ID.
 fn chunk_records(log: &[u8], n: usize) -> BTreeMap<u64, String> {
@@ -252,6 +254,22 @@ fn a_chunk_cut_short_with_nothing_to_go_on_with_is_carved_as_before() {
     let carved = CarvedEvtx::with_options(Cursor::new(image), options()).unwrap();
     assert_eq!(carved.chunk_offsets().len(), 1);
     assert!(!reassembled(&carved, 0));
+}
+
+#[test]
+fn a_record_with_any_header_time_does_not_cut_its_chunk_short() {
+    let log = sample("new-user-security.evtx");
+    let expected = chunk_records(&log, 0);
+    // The events CRC32 does not match, so the carver follows the chunk's records.
+    let log = with_header_time(&log, 1, u64::MAX);
+    let (image, at) = lay_out(&[(chunk_of(&log, 0), 4096)]);
+    let carved = carve(image);
+    assert_eq!(carved.chunk_offsets(), at);
+    assert!(carved.lone_records().is_empty());
+    assert_eq!(
+        json_by_id(EvtxParser::from_read_seek(carved).unwrap()),
+        expected
+    );
 }
 
 #[test]

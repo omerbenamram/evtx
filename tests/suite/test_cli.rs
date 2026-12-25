@@ -4,6 +4,7 @@ use assert_cmd::prelude::*;
 use evtx::EvtxParser;
 use std::fs::File;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::tempdir;
 
@@ -710,27 +711,41 @@ fn template_instance_dump_lists_the_instances_inside_the_outer_one() {
     assert_eq!(only, lines[1..]);
 }
 
+/// Builds a template cache in `dir` from `samples/dlls/adtschema.dll`.
+fn adtschema_cache(dir: &Path) -> PathBuf {
+    let cache = dir.join("templates.wevtcache");
+    Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+        .args(["extract-wevt-templates", "--output"])
+        .arg(&cache)
+        .arg("--input")
+        .arg(samples_dir().join("dlls").join("adtschema.dll"))
+        .assert()
+        .success();
+    cache
+}
+
+/// `apply-wevt-cache` for event 4902 of Microsoft-Windows-Security-Auditing, from the cache
+/// that `adtschema_cache` builds. The caller adds where the values come from.
+fn apply_event_4902(cache: &Path) -> Command {
+    let mut cmd = Command::new(assert_cmd::cargo_bin!("evtx_dump"));
+    cmd.args(["apply-wevt-cache", "--cache"])
+        .arg(cache)
+        .args(["--provider-guid", "54849625-5478-4994-a5ba-3e3b0328c30d"])
+        .args(["--event-id", "4902", "--version", "0"]);
+    cmd
+}
+
 #[test]
 fn applying_a_cached_template_takes_the_values_of_the_records_own_instance() {
     let d = tempdir().unwrap();
-    let cache = d.as_ref().join("templates.wevtcache");
-    let cache = cache.to_str().unwrap();
-    let dll = samples_dir().join("dlls").join("adtschema.dll");
-    Command::new(assert_cmd::cargo_bin!("evtx_dump"))
-        .args(["extract-wevt-templates", "--output", cache, "--input"])
-        .arg(dll)
-        .assert()
-        .success();
+    let cache = adtschema_cache(d.path());
 
-    // Event 4902 of Microsoft-Windows-Security-Auditing, with the values of record 3. It used
-    // to get the values of the instance that fills in `System`, and print 0 for both.
+    // The values of record 3. It used to get the values of the instance that fills in
+    // `System`, and print 0 for both.
     let sample = regular_sample();
     let apply = |extra: &[&str]| {
-        let output = Command::new(assert_cmd::cargo_bin!("evtx_dump"))
-            .args(["apply-wevt-cache", "--cache", cache])
-            .args(["--provider-guid", "54849625-5478-4994-a5ba-3e3b0328c30d"])
-            .args(["--event-id", "4902", "--version", "0", "--record-id", "3"])
-            .arg("--evtx")
+        let output = apply_event_4902(&cache)
+            .args(["--record-id", "3", "--evtx"])
             .arg(&sample)
             .args(extra)
             .output()
@@ -835,6 +850,170 @@ fn a_file_the_run_reads_is_refused_as_the_output_file() {
         assert!(stderr.contains("which this run reads"), "{stderr}");
         assert_eq!(std::fs::read(&side).unwrap(), b"precious");
     }
+}
+
+/// Runs `cmd`, which must fail because its output is a file that it reads.
+fn assert_refuses_its_input_as_output(cmd: &mut Command) {
+    let assert = cmd.assert().failure().code(1);
+    let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
+    assert!(stderr.contains("refusing to overwrite it"), "{stderr}");
+}
+
+#[test]
+fn a_dump_refuses_the_log_on_its_standard_input_as_the_output_file() {
+    let d = tempdir().unwrap();
+    let log = d.path().join("log.evtx");
+    std::fs::copy(regular_sample(), &log).unwrap();
+    let original = std::fs::read(&log).unwrap();
+    let link = d.path().join("link.evtx");
+    std::fs::hard_link(&log, &link).unwrap();
+
+    for (output, input) in [(&log, "-"), (&log, "/dev/stdin"), (&link, "-")] {
+        assert_refuses_its_input_as_output(
+            Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+                .args(["--overwrite", "-f"])
+                .arg(output)
+                .arg(input)
+                .stdin(File::open(&log).unwrap()),
+        );
+        assert!(std::fs::read(&log).unwrap() == original);
+    }
+}
+
+#[test]
+fn a_dump_from_standard_input_overwrites_a_file_that_it_does_not_read() {
+    let d = tempdir().unwrap();
+    let output = d.path().join("out.xml");
+    std::fs::write(&output, b"old").unwrap();
+    Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+        .args(["--overwrite", "-f"])
+        .arg(&output)
+        .arg("-")
+        .stdin(File::open(samples_dir().join("new-user-security.evtx")).unwrap())
+        .assert()
+        .success();
+    assert!(std::fs::read(&output).unwrap().starts_with(b"Record "));
+}
+
+#[test]
+fn apply_wevt_cache_refuses_a_file_it_reads_as_the_output() {
+    let d = tempdir().unwrap();
+    let cache = adtschema_cache(d.path());
+    let log = d.path().join("log.evtx");
+    std::fs::copy(regular_sample(), &log).unwrap();
+    let substitutions = d.path().join("substitutions.json");
+    std::fs::write(&substitutions, r#"["0", "0x35cb0"]"#).unwrap();
+    let link = d.path().join("link.evtx");
+    std::fs::hard_link(&log, &link).unwrap();
+
+    // Each run is a good one but for its output: it used to write the XML there and succeed.
+    let from_log = ["--record-id", "3", "--evtx", log.to_str().unwrap()];
+    let from_json = ["--substitutions-file", substitutions.to_str().unwrap()];
+    for (output, values) in [
+        (&log, &from_log[..]),
+        (&link, &from_log),
+        (&cache, &from_log),
+        (&substitutions, &from_json),
+    ] {
+        let original = std::fs::read(output).unwrap();
+        assert_refuses_its_input_as_output(
+            apply_event_4902(&cache)
+                .args(values)
+                .arg("--output")
+                .arg(output),
+        );
+        assert!(std::fs::read(output).unwrap() == original, "{output:?}");
+    }
+}
+
+#[test]
+fn extract_wevt_templates_refuses_a_file_it_reads_as_the_output() {
+    let d = tempdir().unwrap();
+    // It is refused before it is read, so it needn't be a PE file.
+    let input = d.path().join("input.wevtcache");
+    std::fs::write(&input, b"precious").unwrap();
+    let link = d.path().join("link.wevtcache");
+    std::fs::hard_link(&input, &link).unwrap();
+
+    for output in [&input, &link] {
+        assert_refuses_its_input_as_output(
+            Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+                .args(["extract-wevt-templates", "--overwrite", "--input"])
+                .arg(&input)
+                .arg("--output")
+                .arg(output),
+        );
+        assert_eq!(std::fs::read(&input).unwrap(), b"precious");
+    }
+}
+
+/// On Unix, `new/../log.evtx` names no file until `new` exists, so the check of the output
+/// can't see what it leads to. The run creates `new` for its output.
+#[test]
+fn a_file_behind_a_folder_that_the_run_creates_is_refused_as_the_output_file() {
+    let d = tempdir().unwrap();
+    let log = d.as_ref().join("log.evtx");
+    std::fs::copy(regular_sample(), &log).unwrap();
+    let original = std::fs::read(&log).unwrap();
+
+    let output = d.as_ref().join("new").join("..").join("log.evtx");
+    let stderr = failing_dump_to(&output, &[log.to_str().unwrap()]);
+    assert!(stderr.contains("refusing to overwrite it"), "{stderr}");
+    assert!(std::fs::read(&log).unwrap() == original);
+}
+
+/// The run creates a file only where it saw none, and opening through a link would create one
+/// at a place that it has not compared with the files it reads. The link is refused with the
+/// other checks of the output, before the input is read: this one doesn't exist.
+#[test]
+#[cfg(unix)]
+fn a_symbolic_link_to_no_file_is_refused_as_the_output_file() {
+    let d = tempdir().unwrap();
+    let target = d.as_ref().join("target.xml");
+    let link = d.as_ref().join("link.xml");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let missing = d.as_ref().join("missing.evtx");
+
+    let stderr = failing_dump_to(&link, &[missing.to_str().unwrap()]);
+    assert!(
+        stderr.contains("is a symbolic link to a file that can't be found"),
+        "{stderr}"
+    );
+    assert!(!target.exists());
+}
+
+/// `NUL` is no file that the run could find or create on Windows, and it is a common output.
+#[test]
+fn the_output_file_can_be_the_null_device() {
+    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+        .args(["--overwrite", "-f", null])
+        .arg(regular_sample())
+        .assert()
+        .success();
+}
+
+#[test]
+#[cfg(unix)]
+fn the_output_file_can_be_a_named_pipe() {
+    let d = tempdir().unwrap();
+    let pipe = d.as_ref().join("pipe");
+    let mkfifo = Command::new("mkfifo").arg(&pipe).status();
+    assert!(mkfifo.unwrap().success());
+    let reader = std::thread::spawn({
+        let pipe = pipe.clone();
+        move || std::fs::read(pipe).unwrap()
+    });
+
+    assert_cmd::Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+        .args(["-o", "jsonl", "--no-confirm-overwrite", "-f"])
+        .arg(&pipe)
+        .arg(regular_sample())
+        .timeout(std::time::Duration::from_secs(60))
+        .assert()
+        .success();
+    let written = reader.join().unwrap();
+    assert!(written.starts_with(b"{"), "{} bytes", written.len());
 }
 
 #[test]
@@ -1665,4 +1844,19 @@ fn rebuild_rejects_dump_flags_even_when_output_looks_like_a_dump_option() {
         .unwrap();
     assert_eq!(result.status.code(), Some(2), "{result:?}");
     assert!(!out.exists());
+}
+
+#[test]
+fn a_dump_writes_a_record_whose_header_time_is_out_of_range() {
+    let log = sample("new-user-security.evtx");
+    let d = tempdir().unwrap();
+    let path = d.path().join("log.evtx");
+    std::fs::write(&path, &log).unwrap();
+    let (_, expected, _) = dump_jsonl(&[path.as_os_str()]);
+    assert_eq!(expected.lines().count(), 4);
+
+    std::fs::write(&path, with_header_time(&log, 1, i64::MAX as u64)).unwrap();
+    let (status, stdout, stderr) = dump_jsonl(&[path.as_os_str()]);
+    assert_eq!(status, Some(0), "{stderr}");
+    assert_eq!(stdout, expected);
 }

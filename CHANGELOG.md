@@ -15,6 +15,14 @@ and this project adheres to
   `append_json_utf16le`, `append_xml_utf16le` or `append_utf16le_raw` instead. They need no
   feature, append to a `Vec<u8>`, and return nothing, as they cannot fail. The API of `evtx`
   itself has not changed.
+- `EvtxRecordHeader`, `EvtxRecord` and `SerializedEvtxRecord` have a new public field,
+  `filetime`: the time in the record's header as it is stored. Code that builds one of them with
+  a struct literal, or that matches all of its fields, must add it. Its type, `FileTime`, is now
+  also exported from the crate root, and `FileTime::saturating_timestamp()` is new.
+- `timestamp` in the same three types is `Timestamp::MAX` when the header's time is later than
+  `Timestamp` can hold, which is 9999-12-30T22:00 UTC. The parser returned an error for such a
+  record. `DeserializationError::InvalidRecordTimestamp`, that error, is gone, and so is
+  `DeserializationError::InvalidDateTimeError`, which nothing returns any more.
 
 ### Changed
 
@@ -148,6 +156,12 @@ and this project adheres to
 
 ### Fixed
 
+- A record whose header holds a time past the year 9999 is read like any other. That time is one
+  field, and anyone who can change the log can overwrite it. The parser returned an error for the
+  record and lost its content, and `evtx_dump` exited with status 3. When the record before it was
+  damaged too, or when it was a stale record, it was lost without an error, and
+  `evtx_dump rebuild` left it out of the new log. The new field `filetime` has the time as it is
+  stored. The test suite of the Hayabusa project found this bug.
 - A live record whose size is damaged no longer hides the records after it. When the size was
   too large, the parser went on after the bytes that it claims. If those took in whole records,
   they were lost without an error, also with `--recover-records`. The parser now checks the copy
@@ -201,6 +215,26 @@ and this project adheres to
   for a damaged last chunk, and `--recover-records` recovered nothing from that chunk. Windows
   writes 4096 there, so a log with an intact header is read as before. For any other size the
   parser now logs a warning, which `evtx_dump -v` shows.
+- `evtx_dump -f` no longer empties a file that it reads when the path leads through a folder that
+  the run creates. `-f new/../log.evtx log.evtx` names no file until `new` exists, so the check
+  of the output had nothing to refuse, and the run then created `new` and emptied the log, with
+  or without `--overwrite`. Where no file was at the `-f` path when the options were checked, the
+  run now only creates a new file, and fails if something is there by then. A symbolic link to a
+  file that does not exist is refused for the same reason, where the run created that file.
+- `evtx_dump -f` can write to a named pipe on Unix. It waited forever, because the check of the
+  output against the files that the run reads opened the pipe. The check now compares device and
+  inode numbers and opens nothing.
+- `evtx_dump -f log.evtx - < log.evtx` no longer replaces the log with its own dump. The check of
+  the output did not look at the file on standard input, so with `--overwrite`, or after a yes to
+  the question, the log was lost and the run exited with 0. The run now fails before it reads
+  anything, and leaves the log as it was. `/dev/stdin` as the input works the same way.
+- `evtx_dump apply-wevt-cache --output` no longer overwrites a file that the same command names
+  as an input. When the output was the `--evtx` log, the `--cache` file or the
+  `--substitutions-file`, also under another name such as a hard link, the rendered XML replaced
+  it and the run exited with 0. The run now fails at the start and leaves the file as it was.
+- `evtx_dump extract-wevt-templates --overwrite` no longer empties a file that it reads. When the
+  `--output` was one of the input files, also under another name such as a link, the command
+  emptied it before it read it. The run now fails and leaves the file as it was.
 
 ## [0.17.0 - 2026-12-12]
 

@@ -31,8 +31,8 @@
 //!   and its cluster size is not known (see `NtfsCompression::cluster_size`).
 //! - The bytes before a raw chunk can look like the start of a sub-block by chance. Of the chunk
 //!   decoded and the chunk as it is, the one whose events CRC32 matches is kept, then the one
-//!   with more bytes of whole records (a record is whole with its magic, its size at both ends,
-//!   a time stamp that reads and an ID in the chunk's range). When neither is ahead, the raw
+//!   with more bytes of whole records (a record is whole with its magic, its size at both ends
+//!   and an ID in the chunk's range). When neither is ahead, the raw
 //!   one is kept if it has records that hold up past its first 4 KiB, and else the decoded one:
 //!   those 4 KiB are a sub-block stored as it is, and LZNT1 data follows them.
 //! - Once a chunk's events CRC32 matches, the chunk magics in the data it was decoded from are
