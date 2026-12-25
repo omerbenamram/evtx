@@ -837,6 +837,75 @@ fn a_file_the_run_reads_is_refused_as_the_output_file() {
     }
 }
 
+/// On Unix, `new/../log.evtx` names no file until `new` exists, so the check of the output
+/// can't see what it leads to. The run creates `new` for its output.
+#[test]
+fn a_file_behind_a_folder_that_the_run_creates_is_refused_as_the_output_file() {
+    let d = tempdir().unwrap();
+    let log = d.as_ref().join("log.evtx");
+    std::fs::copy(regular_sample(), &log).unwrap();
+    let original = std::fs::read(&log).unwrap();
+
+    let output = d.as_ref().join("new").join("..").join("log.evtx");
+    let stderr = failing_dump_to(&output, &[log.to_str().unwrap()]);
+    assert!(stderr.contains("refusing to overwrite it"), "{stderr}");
+    assert!(std::fs::read(&log).unwrap() == original);
+}
+
+/// The run creates a file only where it saw none, and opening through a link would create one
+/// at a place that it has not compared with the files it reads. The link is refused with the
+/// other checks of the output, before the input is read: this one doesn't exist.
+#[test]
+#[cfg(unix)]
+fn a_symbolic_link_to_no_file_is_refused_as_the_output_file() {
+    let d = tempdir().unwrap();
+    let target = d.as_ref().join("target.xml");
+    let link = d.as_ref().join("link.xml");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let missing = d.as_ref().join("missing.evtx");
+
+    let stderr = failing_dump_to(&link, &[missing.to_str().unwrap()]);
+    assert!(
+        stderr.contains("is a symbolic link to a file that can't be found"),
+        "{stderr}"
+    );
+    assert!(!target.exists());
+}
+
+/// `NUL` is no file that the run could find or create on Windows, and it is a common output.
+#[test]
+fn the_output_file_can_be_the_null_device() {
+    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+        .args(["--overwrite", "-f", null])
+        .arg(regular_sample())
+        .assert()
+        .success();
+}
+
+#[test]
+#[cfg(unix)]
+fn the_output_file_can_be_a_named_pipe() {
+    let d = tempdir().unwrap();
+    let pipe = d.as_ref().join("pipe");
+    let mkfifo = Command::new("mkfifo").arg(&pipe).status();
+    assert!(mkfifo.unwrap().success());
+    let reader = std::thread::spawn({
+        let pipe = pipe.clone();
+        move || std::fs::read(pipe).unwrap()
+    });
+
+    assert_cmd::Command::new(assert_cmd::cargo_bin!("evtx_dump"))
+        .args(["-o", "jsonl", "--no-confirm-overwrite", "-f"])
+        .arg(&pipe)
+        .arg(regular_sample())
+        .timeout(std::time::Duration::from_secs(60))
+        .assert()
+        .success();
+    let written = reader.join().unwrap();
+    assert!(written.starts_with(b"{"), "{} bytes", written.len());
+}
+
 #[test]
 fn a_bad_output_path_fails_before_the_input_is_read() {
     let d = tempdir().unwrap();
@@ -1665,4 +1734,19 @@ fn rebuild_rejects_dump_flags_even_when_output_looks_like_a_dump_option() {
         .unwrap();
     assert_eq!(result.status.code(), Some(2), "{result:?}");
     assert!(!out.exists());
+}
+
+#[test]
+fn a_dump_writes_a_record_whose_header_time_is_out_of_range() {
+    let log = sample("new-user-security.evtx");
+    let d = tempdir().unwrap();
+    let path = d.path().join("log.evtx");
+    std::fs::write(&path, &log).unwrap();
+    let (_, expected, _) = dump_jsonl(&[path.as_os_str()]);
+    assert_eq!(expected.lines().count(), 4);
+
+    std::fs::write(&path, with_header_time(&log, 1, i64::MAX as u64)).unwrap();
+    let (status, stdout, stderr) = dump_jsonl(&[path.as_os_str()]);
+    assert_eq!(status, Some(0), "{stderr}");
+    assert_eq!(stdout, expected);
 }
