@@ -8,7 +8,7 @@ set -e -o pipefail
 # TARGET is the target to build for, by default this machine's. This machine must be able to run
 # its programs.
 
-HOST=$(rustc -vV | sed -n 's/host: //p')
+HOST=$(rustc --print host-tuple)
 TARGET=${TARGET:-$HOST}
 echo "Using target: $TARGET"
 
@@ -21,7 +21,7 @@ fi
 echo "Cleaning up previous profile data"
 rm -rf "$PGO_DATA"
 
-# llvm-profdata must match rustc's LLVM, so the one of rustup's llvm-tools component comes first.
+# llvm-profdata must match rustc's LLVM, so rustup's llvm-tools component is used when it is there.
 PROFDATA="$(rustc --print sysroot)/lib/rustlib/$HOST/bin/llvm-profdata"
 if [ ! -x "$PROFDATA" ]; then
     PROFDATA=llvm-profdata
@@ -81,6 +81,10 @@ echo "Merging profile data"
 # with a count of zero. The limit below sits between a profile that matches and one that does
 # not. A count of 0 is trusted: if a new toolchain words the warnings differently, a profile that
 # does not match looks fine here.
+#
+# The limit needs the system's linker. Zig's linker (`cargo zigbuild`) leaves the functions that
+# never run out of a Linux profile, as macOS does, and more of them: a profile that matches gave
+# 1,214 warnings for Linux ARM64, which is over the limit.
 echo "Building binary with profile data"
 build "-Cprofile-use=$PGO_DATA/merged.profdata" "-Cllvm-args=-pgo-warn-missing-function" \
     2>&1 | tee "$PGO_DATA/build.log"

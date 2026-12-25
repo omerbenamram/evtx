@@ -18,7 +18,7 @@ on:
       - Cargo.toml
       - Cargo.lock
       - src/**
-      - samples/**
+      - samples/**/*.evtx
       - utf16-simd/**
 
 permissions:
@@ -32,6 +32,8 @@ concurrency:
 env:
   # The toolchain of every release build. scripts/build_macos_release.sh reads this line.
   RUST_TOOLCHAIN: 1.92.0
+  # build_pgo.sh fails a dry run when its profile does not match the build. A release only warns.
+  REQUIRE_PROFILE_MATCH: ${{ !startsWith(github.ref, 'refs/tags/') && '1' || '' }}
 
 jobs:
   # Fails a bad tag or missing notes before anything is built or published.
@@ -78,6 +80,9 @@ jobs:
           - build: linux-aarch64
             os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
+            # A program needs a glibc as new as the one it was linked against. This image has 2.17,
+            # so the binary runs on every distribution since about 2014.
+            container: quay.io/pypa/manylinux2014_aarch64@sha256:9ca301a3e225feaec0fb59af402586a512dbf89d1c0db74984a7c9b60d20d1a0
           - build: linux-static
             os: ubuntu-22.04
             target: x86_64-unknown-linux-musl
@@ -100,16 +105,13 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-          # A dry run fails when the profile does not match the build. A release only warns.
-          REQUIRE_PROFILE_MATCH: ${{ !startsWith(github.ref, 'refs/tags/') && '1' || '' }}
+          CONTAINER: ${{ matrix.container }}
         run: |
-          if [ "${{ matrix.build }}" = "linux-aarch64" ]; then
-            # A program needs a glibc as new as the one it was linked against. This image has 2.17,
-            # so the binary runs on every distribution since about 2014.
+          if [ -n "$CONTAINER" ]; then
+            # The toolchain is in $HOME, and the checkout is under it.
             docker run --rm --user "$(id -u):$(id -g)" --volume "$HOME:$HOME" --workdir "$PWD" \
-              --env HOME --env TARGET --env REQUIRE_PROFILE_MATCH \
-              quay.io/pypa/manylinux2014_aarch64@sha256:9ca301a3e225feaec0fb59af402586a512dbf89d1c0db74984a7c9b60d20d1a0 \
-              bash -c 'PATH="$HOME/.cargo/bin:$PATH" ./build_pgo.sh'
+              --env HOME --env TARGET --env REQUIRE_PROFILE_MATCH --env RUST_BACKTRACE \
+              "$CONTAINER" bash -c 'PATH="$HOME/.cargo/bin:$PATH" ./build_pgo.sh'
           else
             ./build_pgo.sh
           fi
