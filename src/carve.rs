@@ -1689,20 +1689,15 @@ mod tests {
 
     #[test]
     fn a_cut_chunk_is_read_up_to_the_record_that_is_cut_whatever_the_ids() {
-        // Chunk 0 of security.evtx, records 1 to 91, held up to the middle of record 50.
-        let file = include_bytes!("../samples/security.evtx");
-        let mut chunk = file[4096..4096 + EVTX_CHUNK_SIZE].to_vec();
-        let mut at = vec![0, EVTX_CHUNK_HEADER_SIZE];
-        for id in 1..=50 {
-            let size = bytes::read_u32_le(&chunk, at[id] + 4).unwrap();
-            at.push(at[id] + size as usize);
-        }
+        use crate::evtx_chunk::tests::{security_chunk, set_record_id};
+        // Records 1 to 91, held up to the middle of record 50.
+        let (mut chunk, at) = security_chunk();
         let held = at[50] + 100;
         let header = EvtxChunkHeader::from_bytes(&chunk).unwrap();
         assert_eq!(whole_records_len(&chunk, &header, held), at[50]);
 
         // Record 10 has the ID of the last record, which the header puts further on.
-        chunk[at[10] + 8..at[10] + 16].copy_from_slice(&91_u64.to_le_bytes());
+        set_record_id(&mut chunk, at[10], 91);
         assert_eq!(whole_records_len(&chunk, &header, held), at[50]);
     }
 
