@@ -92,10 +92,10 @@
 //! reassembled this way is kept only when its events CRC32 matches the reassembled bytes, or,
 //! for a chunk whose flags say that it has no CRC32, when its record IDs count up by one from
 //! record to record. Otherwise the carve keeps what it can read of the cut chunk.
-//! If the byte or per-chunk attempt limit stops the search for a chunk's rest, the rest can be in
-//! the source without being found: [`CarvedChunk::search_stopped`] is `true` for that chunk.
-//! The carve logs how many chunks reached a limit, in that search or when they were compared
-//! with a whole copy.
+//! If the byte or per-chunk attempt limit stops the search for a chunk's rest, or the listing of
+//! the places where a compressed chunk can go on, the rest can be in the source without being
+//! found: [`CarvedChunk::search_stopped`] is `true` for that chunk. The carve logs how many
+//! chunks reached a limit, in that search or when they were compared with a whole copy.
 //!
 //! [`CarvedChunk::extents`] contains more than one range for a reassembled chunk. Such a chunk
 //! keeps its records up to its free space, without its slack, and its cut copies and the lone
@@ -272,16 +272,14 @@ pub struct CarvedChunk<'a> {
     pub extents: &'a [Range<u64>],
     /// How the chunk was compressed, or `None` for a chunk stored uncompressed in the source.
     pub compression: Option<NtfsCompression>,
-    /// `true` if the chunk is cut short and a limit stopped the search for its rest: the
-    /// attempts that each chunk has, or the carve's budget of bytes, which can also be spent
-    /// before the search for this chunk starts, or while the places where a compressed chunk
-    /// can go on are listed. The rest of the chunk can then be in the source without being in
-    /// the virtual file (see
+    /// `true` if the chunk is cut short and a limit stopped the search for its rest, or the
+    /// listing of the places where a compressed chunk can go on. The rest of the chunk can then
+    /// be in the source without being in the virtual file (see
     /// [Chunks split across fragments](crate::carve#chunks-split-across-fragments)).
     ///
-    /// `false` does not say that the source holds no more of a cut chunk: the search looks at
-    /// up to 16 places for each record that shows where the chunk goes on, and puts a chunk
-    /// together from up to 8 pieces.
+    /// `false` is no proof that the source holds no more of a cut chunk: the search has other
+    /// bounds, such as how many places it tries for each record and how many pieces it puts
+    /// together.
     pub search_stopped: bool,
 }
 
@@ -2267,17 +2265,40 @@ mod tests {
         );
     }
 
+    /// How many bytes of the chunk at the start of `chunk` are its header and records.
+    fn live(chunk: &[u8]) -> u64 {
+        u64::from(
+            EvtxChunkHeader::from_bytes(chunk)
+                .unwrap()
+                .free_space_offset,
+        )
+    }
+
+    /// `count` units stored as they are, each at a multiple of 512 bytes and holding a record
+    /// with each of `ids`, but at odd places in what they decode to: no unit of a chunk starts
+    /// there, so none goes on with a chunk cut before one of these records.
+    fn stored_units_holding(ids: impl IntoIterator<Item = u64>, count: usize) -> Vec<u8> {
+        let mut data = vec![0u8; SUB_BLOCK_SIZE];
+        for (n, id) in ids.into_iter().enumerate() {
+            let at = 101 + 16 * n;
+            data[at..at + 4].copy_from_slice(EVTX_RECORD_MAGIC);
+            data[at + 8..at + 16].copy_from_slice(&id.to_le_bytes());
+        }
+        let mut unit = [&[0xFF, 0x3F][..], &data, &[0, 0]].concat();
+        unit.resize(unit.len().next_multiple_of(512), 0);
+        unit.repeat(count)
+    }
+
     #[test]
     fn a_proven_join_survives_the_last_search_attempt() {
         let log = include_bytes!("../samples/security.evtx");
         let chunks = &log[EVTX_FILE_HEADER_SIZE..][..2 * EVTX_CHUNK_SIZE];
-        let header = EvtxChunkHeader::from_bytes(chunks).unwrap();
         // One possible splice, at the last sector of chunk 0. The following
         // chunk locates its tail after a gap.
         let cut = EVTX_CHUNK_SIZE - 512;
         let image = [&chunks[..cut], &[0u8; 4096], &chunks[cut..]].concat();
         // Exactly enough for the initial read and the trial that proves the join.
-        let budget = 2 * u64::from(header.free_space_offset);
+        let budget = 2 * live(chunks);
         let short = search_in(image.clone(), Some(budget - 1));
         assert_eq!((short.joined, short.limited, short.stopped), (0, 1, 1));
         let enough = search_in(image, Some(budget));
@@ -2301,13 +2322,6 @@ mod tests {
             &chunks[cut..2 * EVTX_CHUNK_SIZE],
         ]
         .concat();
-        let live = |chunk| {
-            u64::from(
-                EvtxChunkHeader::from_bytes(chunk)
-                    .unwrap()
-                    .free_space_offset,
-            )
-        };
         let budget = 2 * EVTX_CHUNK_SIZE as u64 + live(third) + 2 * live(chunks);
         let searched = search_in(image, Some(budget));
         assert_eq!(searched.joined, 1);
@@ -2394,33 +2408,26 @@ mod tests {
     fn comparing_a_cut_chunk_with_a_whole_one_obeys_the_read_budget() {
         let log = include_bytes!("../samples/security.evtx");
         let chunk = &log[EVTX_FILE_HEADER_SIZE..][..EVTX_CHUNK_SIZE];
+        // With nothing to spend, the rest of the cut chunk is not looked for either.
         let searched = search_in([chunk, &chunk[..8192]].concat(), Some(0));
         assert_eq!(searched.cut, 1);
-        assert_eq!(searched.limited, 1);
+        assert_eq!((searched.limited, searched.stopped), (1, 1));
         assert_eq!(searched.read, 0);
         let complete = search_in([chunk, &chunk[..8192]].concat(), None);
-        assert_eq!(complete.limited, 0);
+        assert_eq!((complete.limited, complete.stopped), (0, 0));
     }
 
     #[test]
     fn a_comparison_that_a_limit_stops_does_not_mark_the_cut_chunk() {
         let log = include_bytes!("../samples/security.evtx");
         let chunk = &log[EVTX_FILE_HEADER_SIZE..][..EVTX_CHUNK_SIZE];
-        let image = [chunk, &chunk[..8192]].concat();
         // Enough to read the cut chunk and look for its rest, which is nowhere, and not enough
         // to compare it with the whole one, which costs a chunk: the copy stays, and none of
         // its records is missing for that.
-        let budget = u64::from(
-            EvtxChunkHeader::from_bytes(chunk)
-                .unwrap()
-                .free_space_offset,
-        );
+        let budget = live(chunk);
         assert!(budget < EVTX_CHUNK_SIZE as u64);
-        let compared = search_in(image.clone(), Some(budget));
+        let compared = search_in([chunk, &chunk[..8192]].concat(), Some(budget));
         assert_eq!((compared.limited, compared.stopped), (1, 0));
-        // With nothing at all, the rest was not looked for either.
-        let nothing = search_in(image, Some(0));
-        assert_eq!((nothing.limited, nothing.stopped), (1, 1));
     }
 
     #[test]
@@ -2431,21 +2438,8 @@ mod tests {
         chunk.resize(EVTX_CHUNK_SIZE, 0);
         let Searched { cut, next_ids, .. } = search_in(chunk.clone(), None);
         assert_eq!(cut, 1);
-        // More than 1 MiB of units stored as they are, each holding the record that would come
-        // after the break at a place where no unit of the chunk starts: none goes on with it.
-        let mut units = Vec::new();
-        for _ in 0..300 {
-            let mut data = vec![0u8; SUB_BLOCK_SIZE];
-            for (n, id) in next_ids.iter().enumerate() {
-                let at = 101 + 16 * n;
-                data[at..at + 4].copy_from_slice(EVTX_RECORD_MAGIC);
-                data[at + 8..at + 16].copy_from_slice(&id.to_le_bytes());
-            }
-            units.extend_from_slice(&[0xFF, 0x3F]);
-            units.extend_from_slice(&data);
-            units.extend_from_slice(&[0, 0]);
-            units.resize(units.len().next_multiple_of(512), 0);
-        }
+        // More than 1 MiB of units that hold the record after the break.
+        let units = stored_units_holding(next_ids.iter().copied(), 300);
         // The units after the chunk, which the scan notes, and before it, where they are
         // looked for once a compressed chunk is cut.
         for image in [[&chunk[..], &units].concat(), [&units[..], &chunk].concat()] {
@@ -2457,6 +2451,33 @@ mod tests {
             // and which has not looked at every unit.
             let short = search_in(image, Some(600 << 10));
             assert_eq!((short.joined, short.limited, short.stopped), (0, 1, 1));
+        }
+    }
+
+    #[test]
+    fn a_cut_compressed_chunk_is_marked_when_the_list_of_records_to_go_on_with_is_full() {
+        let raw = include_bytes!("../samples/security.evtx");
+        let log = include_bytes!("../samples/ntfs_compressed/post-Security_c512.bin");
+        // A raw chunk cut short, and the first compressed chunk, cut in its third unit.
+        let mut chunks = raw[EVTX_FILE_HEADER_SIZE..][..8192].to_vec();
+        chunks.resize(EVTX_CHUNK_SIZE, 0);
+        chunks.extend_from_slice(&log[..11264]);
+        chunks.resize(2 * EVTX_CHUNK_SIZE, 0);
+        let Searched { cut, next_ids, .. } = search_in(chunks.clone(), None);
+        assert_eq!(cut, 2);
+        let next_id = *next_ids.last().unwrap();
+        // Units with as many records as fit in one, each with the ID that the compressed chunk
+        // goes on with: one unit short of what the search keeps, and one more.
+        const IN_UNIT: usize = 249;
+        let fits = (1 << 20) / IN_UNIT;
+        for (units, stopped) in [(fits, 0), (fits + 1, 1)] {
+            let units = stored_units_holding(std::iter::repeat_n(next_id, IN_UNIT), units);
+            let searched = search_in([&chunks[..], &units].concat(), None);
+            // Only the compressed chunk goes on in a unit: the raw one is not marked.
+            assert_eq!(
+                (searched.joined, searched.limited, searched.stopped),
+                (0, stopped, stopped)
+            );
         }
     }
 
@@ -2479,21 +2500,8 @@ mod tests {
         }
         let Searched { cut, next_ids, .. } = search_in(image.clone(), None);
         assert!(cut >= 40, "{cut} cut compressed chunks");
-        // Units stored as they are, each holding the records that would come after the breaks,
-        // but at odd places in what they decode to: no unit of a chunk starts there.
-        for _ in 0..500 {
-            let mut unit = vec![0xFF, 0x3F];
-            let mut data = vec![0u8; SUB_BLOCK_SIZE];
-            for (n, id) in next_ids.iter().enumerate() {
-                let at = 101 + 16 * n;
-                data[at..at + 4].copy_from_slice(EVTX_RECORD_MAGIC);
-                data[at + 8..at + 16].copy_from_slice(&id.to_le_bytes());
-            }
-            unit.extend_from_slice(&data);
-            unit.extend_from_slice(&[0, 0]);
-            image.extend_from_slice(&unit);
-            image.resize(image.len().next_multiple_of(512), 0);
-        }
+        // Units that hold the records that would come after the breaks.
+        image.extend(stored_units_holding(next_ids.iter().copied(), 500));
         let looked = search_in(image, None).looked;
         // Looking at every unit that holds the next record, for each cut chunk, looked at
         // 22,636 here, and grows with the units; now 90.

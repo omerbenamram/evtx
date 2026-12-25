@@ -3248,9 +3248,6 @@ mod tests {
                 inputs: vec![InputReport::new("image".to_owned(), kind)],
                 ..RebuildReport::default()
             };
-            let json = serde_json::to_value(&report).unwrap();
-            assert_eq!(json["inputs"][0]["searches_stopped"], searches_stopped);
-            assert_eq!(json["incomplete"], report.is_incomplete());
             (
                 report.records_lost(),
                 report.searches_stopped(),

@@ -605,12 +605,6 @@ fn carve_says_when_the_search_for_the_rest_of_a_cut_chunk_stopped_at_its_limit()
     let (_, _, stderr) = carve(true);
     assert!(stderr.contains(stopped), "{stderr}");
     assert!(stderr.contains(chunk_stopped), "{stderr}");
-
-    // A search that came to its end says nothing: the rest of the chunk is not in the image.
-    std::fs::write(&path, cut_chunk_among_cut_copies_of_its_rest(16)).unwrap();
-    let (_, _, stderr) = carve(true);
-    assert!(stderr.contains("Carved 1 chunk from "), "{stderr}");
-    assert!(!stderr.contains("stopped at its limit"), "{stderr}");
 }
 
 #[test]
@@ -1195,6 +1189,8 @@ fn it_carves_and_names_the_chunks_of_a_log_that_ntfs_compressed() {
         dump_jsonl(&["--carve".as_ref(), "-v".as_ref(), image.as_os_str()]);
     assert_eq!(status, Some(0), "{stderr}");
     assert!(stderr.contains("Carved 2 chunks from "), "{stderr}");
+    // No search for the rest of a chunk stopped at a limit: nothing says so.
+    assert!(!stderr.contains("stopped at its limit"), "{stderr}");
     assert!(
         stderr.contains("chunk 0: offset 364 (0x16c), NTFS-compressed: "),
         "{stderr}"

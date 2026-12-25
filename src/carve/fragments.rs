@@ -189,7 +189,6 @@ pub(super) fn reassemble<R: Read + Seek>(
             index,
             compared: 0,
             limited: false,
-            search_stopped: false,
         })
         .collect();
     if cut.is_empty() {
@@ -213,7 +212,6 @@ pub(super) fn reassemble<R: Read + Seek>(
         budget: after.budget,
         tries: 0,
         limited: false,
-        units_cut_short: false,
         copies_looked: 0,
         units: Index::default(),
         lone: Index::new(
@@ -247,11 +245,14 @@ pub(super) fn reassemble<R: Read + Seek>(
             Some(from) => unit_starts_before(&mut search, found, from),
             None => Vec::new(),
         };
-        // No place is noted past that many, here or in the scan.
-        search.units_cut_short |= starts.len().max(after.unit_starts.len()) >= MAX_UNIT_STARTS;
+        // The scan notes no place past that many either.
+        search.limited |= after.unit_starts.len() >= MAX_UNIT_STARTS;
         starts.extend(after.unit_starts);
         search.units = index_units(&mut search, &starts, &compressed_ids);
     }
+    // Whether a limit left units out of that list: the search of a cut compressed chunk looks
+    // among those listed, so it has then not looked everywhere, even when no limit stops it.
+    let units_cut_short = std::mem::take(&mut search.limited);
 
     // Only the first MAX_PLACES proven chunks per header are ever compared.
     // Bound insertion as well as reads when many headers share one CRC32.
@@ -282,7 +283,6 @@ pub(super) fn reassemble<R: Read + Seek>(
         let comparison_stopped = std::mem::take(&mut search.limited);
         let entry = &found.entries[index];
         let header = entry.header.clone();
-        let compressed = entry.carved.stored.layout().is_some();
         if let Some(stored) = put_together(
             &mut search,
             entry.carved.stored.offset(),
@@ -301,10 +301,12 @@ pub(super) fn reassemble<R: Read + Seek>(
                 twins.push(kept);
             }
         } else {
-            // The search of a compressed chunk looks among the units that were indexed: with
-            // those cut short by a limit, it has not looked everywhere either.
-            cut.search_stopped = search.limited || (compressed && search.units_cut_short);
-            cut.limited = comparison_stopped || cut.search_stopped;
+            // What `CarvedChunk::search_stopped` says: a limit stopped this search, or left
+            // units out of those that the search of a compressed chunk looks among.
+            let carved = &mut found.entries[index].carved;
+            carved.search_stopped =
+                search.limited || (carved.stored.layout().is_some() && units_cut_short);
+            cut.limited = comparison_stopped || carved.search_stopped;
         }
     }
     // A later join may prove an earlier copy. Count each unresolved cut once,
@@ -317,9 +319,8 @@ pub(super) fn reassemble<R: Read + Seek>(
         if copy_of_proven(found, &proven, &mut search, &mut cut) {
             found.remove(cut.index);
             outcome.copies += 1;
-        } else {
-            found.entries[cut.index].carved.search_stopped = cut.search_stopped;
-            outcome.limited += usize::from(search.limited);
+        } else if search.limited {
+            outcome.limited += 1;
         }
     }
     outcome.looked = search.units.looked.get()
@@ -342,8 +343,6 @@ struct Cut {
     /// A limit stopped the search for the rest of the chunk, or a comparison with a proven
     /// copy of it.
     limited: bool,
-    /// A limit stopped the search for the rest of the chunk (see `Carved::search_stopped`).
-    search_stopped: bool,
 }
 
 /// A cut copy must agree with a proven one up to the break and on every whole
@@ -464,11 +463,10 @@ struct Search<'s, R> {
     budget: u64,
     /// How many joins are left for the chunk being put together.
     tries: usize,
-    /// Whether a limit prevented a comparison or join on the current chunk.
+    /// Whether a limit has refused work since this was last reset: first the listing of the
+    /// units that may go on with the cut compressed chunks, then a comparison or join on the
+    /// current chunk.
     limited: bool,
-    /// Whether a limit stopped the listing of the units that may go on with the cut compressed
-    /// chunks (`units`), so that some are not in it.
-    units_cut_short: bool,
     /// The records of the cut compressed chunks in units that may go on with them, in the first
     /// sub-block of each unit that holds a record's magic: where the unit starts in the source,
     /// by record ID and where the record starts in what the unit decodes to, so that those at
@@ -576,7 +574,6 @@ fn unit_starts_before<R: Read + Seek>(
                 "carving: the places where a cut chunk could go on are looked for from offset \
                  {from}: the source has had its share of decoding"
             );
-            search.units_cut_short = true;
             break;
         }
         let len = search.read(from, &mut block);
@@ -590,6 +587,8 @@ fn unit_starts_before<R: Read + Seek>(
             &none,
         );
     }
+    // No place is noted past that many.
+    search.limited |= starts.len() >= MAX_UNIT_STARTS;
     let proven = found.covers(|entry| entry.verdict.proven);
     starts.retain(|&at| !proven(at));
     starts
@@ -628,7 +627,6 @@ fn index_units<R: Read + Seek>(
                 .map_or(UNIT_MAX, |&last| (last - start) as usize + UNIT_MAX);
             if !search.charge(len as u64) {
                 spent(start);
-                search.units_cut_short = true;
                 break;
             }
             window.resize(len, 0);
@@ -640,7 +638,6 @@ fn index_units<R: Read + Seek>(
         for sub_block in 0..CLUSTERS_PER_UNIT {
             if index.len() >= MAX_INDEXED || !search.charge(SUB_BLOCK_SIZE as u64) {
                 spent(start);
-                search.units_cut_short = true;
                 break 'units;
             }
             let Ok(taken) = lznt1::decode_sub_block(input, &mut out) else {
@@ -663,6 +660,8 @@ fn index_units<R: Read + Seek>(
             }
         }
     }
+    // No record is kept past that many.
+    search.limited |= index.len() >= MAX_INDEXED;
     Index::new(index)
 }
 
@@ -1516,7 +1515,6 @@ mod tests {
             budget: 0,
             tries: 0,
             limited: false,
-            units_cut_short: false,
             copies_looked: 0,
             units: Index::default(),
             lone: Index::default(),
