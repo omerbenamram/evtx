@@ -61,17 +61,16 @@ logs. The release goes out without that macOS binary, and its run ends as failed
 
 1. Re-run the failed jobs of the run. That builds and attaches only the binaries that are
    missing. If there is still no Mac, try again after one hour and after four.
-2. If those runs got no Mac either, build the binaries on Omer's Mac, in an `evtx` checkout. On
-   Apple silicon this builds both. Rosetta runs the Intel one for its profile.
+2. If those runs got no Mac either, build the binaries on Omer's Mac. On Apple
+   silicon this builds both. Rosetta runs the Intel one for its profile.
 
    ```sh
    (
      set -e
      export VERSION=vX.Y.Z RUSTUP_TOOLCHAIN=1.92.0 MACOSX_DEPLOYMENT_TARGET=10.12
-     git fetch origin tag "$VERSION"
-     git worktree add --detach "/tmp/evtx-$VERSION" "$VERSION"
+     git clone --depth 1 --branch "$VERSION" https://github.com/omerbenamram/evtx "/tmp/evtx-$VERSION"
      cd "/tmp/evtx-$VERSION"
-     rustup toolchain install "$RUSTUP_TOOLCHAIN" --component llvm-tools \
+     rustup toolchain install "$RUSTUP_TOOLCHAIN" --no-self-update --component llvm-tools \
        --target x86_64-apple-darwin
      mkdir dist
      for target in aarch64-apple-darwin x86_64-apple-darwin; do
