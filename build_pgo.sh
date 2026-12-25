@@ -30,11 +30,16 @@ fi
 echo "Using llvm-profdata version: $("$PROFDATA" --version)"
 echo "Using llvm-profdata at: $PROFDATA"
 
-# Both builds are this command, with different RUSTFLAGS and nothing else. A profile names each
-# function by its symbol, and the symbols of a crate change with its features: a profile from a
-# build with other features matches no function of `evtx`.
+# Both builds are this command, with different flags for rustc and nothing else. A profile names
+# each function by its symbol, and the symbols of a crate change with its features: a profile from
+# a build with other features matches no function of `evtx`.
+#
+# Each argument is one flag. Cargo splits RUSTFLAGS at spaces, and on Windows the folder of the
+# profile can have a space in its name, so the flags go in CARGO_ENCODED_RUSTFLAGS, which Cargo
+# splits at the byte 0x1f.
 build() {
-    RUSTFLAGS="$1" cargo build --release --bin evtx_dump --target "$TARGET"
+    local IFS=$'\x1f'
+    CARGO_ENCODED_RUSTFLAGS="$*" cargo build --release --bin evtx_dump --target "$TARGET"
 }
 
 echo "Building binary for instrumented run"
@@ -77,7 +82,7 @@ echo "Merging profile data"
 # not. A count of 0 is trusted: if a new toolchain words the warnings differently, a profile that
 # does not match looks fine here.
 echo "Building binary with profile data"
-build "-Cprofile-use=$PGO_DATA/merged.profdata -Cllvm-args=-pgo-warn-missing-function" \
+build "-Cprofile-use=$PGO_DATA/merged.profdata" "-Cllvm-args=-pgo-warn-missing-function" \
     2>&1 | tee "$PGO_DATA/build.log"
 unmatched=$(grep -c -e "no profile data available for function" \
     -e "function control flow change detected" "$PGO_DATA/build.log") || true
