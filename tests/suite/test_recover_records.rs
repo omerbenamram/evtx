@@ -1,6 +1,6 @@
 use crate::fixtures::*;
 use evtx::err::{ChunkError, DeserializationError, EvtxError};
-use evtx::{EvtxChunkData, EvtxParser, ParserSettings, RenderedChunkItem};
+use evtx::{EvtxChunkData, EvtxParser, FileTime, ParserSettings, RenderedChunkItem, Timestamp};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -67,10 +67,10 @@ fn recovers_records_from_chunk_slack() {
 fn resyncs_on_records_the_chunk_header_describes() {
     // Chunks 0 and 13 end with a 16 KiB block from the log's next pass over them. Past the
     // corrupt record where that block starts, its records have IDs outside the chunk header's
-    // range, so they are stale.
+    // range, so they are stale. The first one in chunk 13 starts inside that corrupt record.
     let path = sample_with_a_bad_checksum();
     assert_eq!(counts(&path, false), [(1910, 0); 2]);
-    assert_eq!(counts(&path, true), [(1910, 56); 2]);
+    assert_eq!(counts(&path, true), [(1910, 57); 2]);
 }
 
 #[test]
@@ -249,24 +249,47 @@ fn record_errors_say_where_the_record_is() {
 }
 
 #[test]
-fn record_timestamp_errors_name_the_field() {
-    let (evtx, _) =
-        with_a_damaged_second_record(|header| header[16..24].copy_from_slice(&[0xff; 8]));
-    let mut parser = EvtxParser::from_buffer(evtx).unwrap();
-    let error = parser.records().find_map(Result::err).unwrap();
-    let EvtxError::FailedToReadRecordAt { source, .. } = &error else {
-        panic!("{error:?}");
+fn a_record_with_any_header_time_is_found_past_damage() {
+    // The second record can't be read, and the third is the next one after it.
+    let (damaged, _) = with_a_damaged_second_record(|header| header[..4].fill(0xff));
+    let ids = |log: Vec<u8>| -> Vec<Option<u64>> {
+        EvtxParser::from_buffer(log)
+            .unwrap()
+            .records_json()
+            .map(|record| record.ok().map(|record| record.event_record_id))
+            .collect()
     };
-    let EvtxError::DeserializationError(
-        error @ DeserializationError::InvalidRecordTimestamp { filetime: u64::MAX },
-    ) = &**source
-    else {
-        panic!("{source:?}");
-    };
-    assert_eq!(
-        error.to_string(),
-        "The record header's timestamp (FILETIME 0xffffffffffffffff) is out of range"
+    let expected = ids(damaged.clone());
+    assert!(
+        matches!(expected[..3], [Some(_), None, Some(_)]),
+        "{:?}",
+        &expected[..3]
     );
+    for filetime in [i64::MAX as u64, u64::MAX] {
+        let found = ids(with_header_time(&damaged, 2, filetime));
+        assert_eq!(found, expected, "FILETIME {filetime:#x}");
+    }
+}
+
+#[test]
+fn a_stale_record_with_any_header_time_is_recovered() {
+    // The chunk's two records are stale: its header was reset.
+    let mut evtx = sample("Microsoft-Windows-WorkFolders%4WHC.evtx");
+    let first = EVTX_FILE_HEADER_SIZE + EVTX_CHUNK_HEADER_SIZE;
+    assert!(evtx[first..].starts_with(EVTX_RECORD_MAGIC));
+    let recover = |evtx: Vec<u8>| -> Vec<_> {
+        let settings = ParserSettings::new().recover_records(true);
+        let mut parser = EvtxParser::from_buffer(evtx)
+            .unwrap()
+            .with_configuration(settings);
+        parser.records_json().map(Result::unwrap).collect()
+    };
+    let mut expected = recover(evtx.clone());
+    assert_eq!(expected.len(), 2);
+    evtx[first + 16..first + 24].fill(0xff);
+    expected[0].timestamp = Timestamp::MAX;
+    expected[0].filetime = FileTime(u64::MAX);
+    assert_eq!(recover(evtx), expected);
 }
 
 #[test]

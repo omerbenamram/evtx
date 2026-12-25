@@ -1,2 +1,4 @@
 samples/dlls/*.dll filter=lfs diff=lfs merge=lfs -text
 samples/dlls/*.exe filter=lfs diff=lfs merge=lfs -text
+# Git Bash runs these on Windows, and stops at a carriage return.
+*.sh text eol=lf

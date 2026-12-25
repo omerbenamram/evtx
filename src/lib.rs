@@ -20,6 +20,7 @@ pub use evtx_record::{
 };
 pub use guid::Guid;
 pub use utils::utf16::{Utf16LeDecodeError, Utf16LeSlice};
+pub use utils::windows::FileTime;
 
 pub mod binxml;
 pub mod carve;

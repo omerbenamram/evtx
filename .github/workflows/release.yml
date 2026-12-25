@@ -10,11 +10,16 @@ on:
   # auto-tag.yml dispatches this on the tag it pushes (its tag push doesn't trigger workflows).
   workflow_dispatch:
   pull_request:
+    # The first build of build_pgo.sh dumps every sample on each platform, so a change to the
+    # code or to a sample can fail a release build.
     paths:
       - .github/workflows/release.yml
       - build_pgo.sh
       - Cargo.toml
       - Cargo.lock
+      - src/**
+      - samples/**/*.evtx
+      - utf16-simd/**
 
 permissions:
   contents: read
@@ -27,6 +32,8 @@ concurrency:
 env:
   # The toolchain of every release build. scripts/build_macos_release.sh reads this line.
   RUST_TOOLCHAIN: 1.92.0
+  # build_pgo.sh fails a dry run when its profile does not match the build. A release only warns.
+  REQUIRE_PROFILE_MATCH: ${{ !startsWith(github.ref, 'refs/tags/') && '1' || '' }}
 
 jobs:
   # Fails a bad tag or missing notes before anything is built or published.
@@ -55,7 +62,7 @@ jobs:
           scripts/release-notes.sh "${VERSION#v}" > /dev/null
 
   build-release:
-    name: build-release
+    name: build-release (${{ matrix.build }})
     needs: preflight
     runs-on: ${{ matrix.os }}
     env:
@@ -71,8 +78,11 @@ jobs:
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
           - build: linux-aarch64
-            os: ubuntu-22.04
+            os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
+            # A program needs a glibc as new as the one it was linked against. This image has 2.17,
+            # so the binary runs on every distribution since about 2014.
+            container: quay.io/pypa/manylinux2014_aarch64@sha256:9ca301a3e225feaec0fb59af402586a512dbf89d1c0db74984a7c9b60d20d1a0
           - build: linux-static
             os: ubuntu-22.04
             target: x86_64-unknown-linux-musl
@@ -91,44 +101,20 @@ jobs:
           targets: ${{ matrix.target }}
           components: llvm-tools
 
-      - name: Setup Rust environment (non-Windows)
-        if: runner.os != 'Windows'
+      - name: Build release binary
         shell: bash
-        run: |
-          echo "RUSTUP_HOME=$HOME/.rustup" >> $GITHUB_ENV
-          echo "CARGO_HOME=$HOME/.cargo" >> $GITHUB_ENV
-          LLVM_TOOLS_PATH=$(rustc --print sysroot)/lib/rustlib/${{ matrix.target }}/bin
-          echo "PATH=$LLVM_TOOLS_PATH:$HOME/.cargo/bin:$PATH" >> $GITHUB_ENV
-
-      - name: Install Cross toolchain (zig)
-        if: matrix.build == 'linux-aarch64'
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.11.0
-          use-cache: false
-
-      # The `release-build` job of test.yml runs build_pgo.sh on every pull request with this
-      # toolchain. Keep the two in step.
-      - name: Build PGO Binary (Linux)
-        if: matrix.build == 'linux'
-        shell: bash
-        run: |
-          export TARGET=${{ matrix.target }}
-          ./build_pgo.sh
         env:
-          HOME: ${{ github.workspace }}
-
-      # Every release build has the default features, as the two of build_pgo.sh do.
-      - name: Build release binary (Linux musl, Windows)
-        if: matrix.build == 'linux-static' || matrix.build == 'windows'
-        run: cargo build --target ${{ matrix.target }} --release
-
-      - name: Build release binary (Linux AARCH64)
-        if: matrix.build == 'linux-aarch64'
+          TARGET: ${{ matrix.target }}
+          CONTAINER: ${{ matrix.container }}
         run: |
-          # --locked: the newest dependencies of cargo-zigbuild can need a newer Rust than ours.
-          cargo install cargo-zigbuild --locked
-          cargo zigbuild --target ${{ matrix.target }} --release
+          if [ -n "$CONTAINER" ]; then
+            # The toolchain is in $HOME, and the checkout is under it.
+            docker run --rm --user "$(id -u):$(id -g)" --volume "$HOME:$HOME" --workdir "$PWD" \
+              --env HOME --env TARGET --env REQUIRE_PROFILE_MATCH --env RUST_BACKTRACE \
+              "$CONTAINER" bash -c 'PATH="$HOME/.cargo/bin:$PATH" ./build_pgo.sh'
+          else
+            ./build_pgo.sh
+          fi
 
       - name: Build archive
         shell: bash

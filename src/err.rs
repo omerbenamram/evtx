@@ -66,13 +66,6 @@ pub enum DeserializationError {
     #[error("Offset 0x{offset:08x}: WEVT inline name missing NUL terminator (found 0x{found:04x})")]
     WevtInlineNameMissingNulTerminator { found: u16, offset: u64 },
 
-    #[error("An out-of-range date, invalid month and/or day")]
-    InvalidDateTimeError,
-
-    /// A record header whose timestamp, a FILETIME, is past the dates evtx represents.
-    #[error("The record header's timestamp (FILETIME {filetime:#018x}) is out of range")]
-    InvalidRecordTimestamp { filetime: u64 },
-
     /// Assertion errors.
     #[error("Invalid EVTX record header magic, expected `2a2a0000`, found `{magic:2X?}`")]
     InvalidEvtxRecordHeaderMagic { magic: [u8; 4] },

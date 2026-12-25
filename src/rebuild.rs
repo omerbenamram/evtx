@@ -72,8 +72,8 @@
 //!
 //! [`RebuiltFile::missing`] lists the record IDs that a file does not contain. Each range of
 //! missing IDs comes with the records on either side of it. Their timestamps are what the
-//! surviving records contain. They do not bound when the missing events were written, because
-//! a clock can be set back.
+//! surviving records contain (see [`RecordPoint::timestamp`] for a time past the year 9999).
+//! They do not bound when the missing events were written, because a clock can be set back.
 //!
 //! # Writing to a directory
 //!
@@ -135,7 +135,7 @@ use crate::rewrite::{
     ChunkWriter, Fail, Names, Packed, RecordToWrite, Request, Space, TemplateIndex, TemplateSet,
     Templates, Tok, file_header, read_chunk_template, read_stream,
 };
-use crate::utils::windows::filetime_to_timestamp;
+use crate::utils::windows::FileTime;
 use crate::{AnsiCodec, EvtxChunk, EvtxFileHeader, ParserSettings, Timestamp};
 
 /// The name of the files of the records whose log is not known.
@@ -264,7 +264,8 @@ impl FoundIn {
 pub struct RecordPoint {
     /// The record's event record ID.
     pub event_record_id: u64,
-    /// The record's timestamp. It serializes in RFC 3339.
+    /// The record's timestamp. It serializes in RFC 3339. A time past 9999-12-30T22:00 UTC,
+    /// the last that `Timestamp` holds, is given as [`Timestamp::MAX`].
     pub timestamp: Timestamp,
 }
 
@@ -1959,16 +1960,9 @@ fn index_chunk(
             continue;
         }
         let start = record.binxml_offset as usize;
-        // The record header's timestamp, as it is written.
-        let filetime = start
-            .checked_sub(EVTX_RECORD_HEADER_SIZE)
-            .and_then(|at| record_header(data, at))
-            .map(|header| header.filetime);
-        let (Ok(binxml_offset), Ok(binxml_len), Some(filetime)) = (
-            u16::try_from(start),
-            u16::try_from(record.binxml_size),
-            filetime,
-        ) else {
+        let (Ok(binxml_offset), Ok(binxml_len)) =
+            (u16::try_from(start), u16::try_from(record.binxml_size))
+        else {
             index.lost.push((
                 Loss::NotRewritten,
                 format!(
@@ -1996,7 +1990,7 @@ fn index_chunk(
         }
         index.records.push(Found {
             id: record.event_record_id,
-            filetime,
+            filetime: record.filetime.0,
             hash: RenderHash::of(key, &xml),
             binxml_offset,
             binxml_len,
@@ -2673,7 +2667,7 @@ impl RawPoint {
     fn point(self) -> RecordPoint {
         RecordPoint {
             event_record_id: self.id,
-            timestamp: filetime_to_timestamp(self.filetime).unwrap_or(Timestamp::UNIX_EPOCH),
+            timestamp: FileTime(self.filetime).saturating_timestamp(),
         }
     }
 }

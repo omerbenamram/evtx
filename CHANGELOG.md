@@ -15,6 +15,14 @@ and this project adheres to
   `append_json_utf16le`, `append_xml_utf16le` or `append_utf16le_raw` instead. They need no
   feature, append to a `Vec<u8>`, and return nothing, as they cannot fail. The API of `evtx`
   itself has not changed.
+- `EvtxRecordHeader`, `EvtxRecord` and `SerializedEvtxRecord` have a new public field,
+  `filetime`: the time in the record's header as it is stored. Code that builds one of them with
+  a struct literal, or that matches all of its fields, must add it. Its type, `FileTime`, is now
+  also exported from the crate root, and `FileTime::saturating_timestamp()` is new.
+- `timestamp` in the same three types is `Timestamp::MAX` when the header's time is later than
+  `Timestamp` can hold, which is 9999-12-30T22:00 UTC. The parser returned an error for such a
+  record. `DeserializationError::InvalidRecordTimestamp`, that error, is gone, and so is
+  `DeserializationError::InvalidDateTimeError`, which nothing returns any more.
 
 ### Changed
 
@@ -112,14 +120,31 @@ and this project adheres to
   that does not match. On Linux x86-64 on one thread, against a binary from the script as it
   was, `security_big_sample.evtx` runs 14.5% fewer instructions as XML and 6.6% fewer as
   JSONL, and takes 8 to 13% less time. `Application.evtx` runs 16.5% fewer as XML. On macOS
-  on Apple silicon, `security_big_sample.evtx` takes 15 to 18% less time on one thread. The
-  binaries for Windows, Linux ARM64 and musl are built without a profile, as before.
+  on Apple silicon, `security_big_sample.evtx` takes 15 to 18% less time on one thread.
+- The released `evtx_dump` binaries for Windows, Linux ARM64 and Linux with musl are now built
+  with a profile too. On GitHub's runners, against a build without one, 15 dumps of four sample
+  logs take 4 to 14% less time on Windows, 4 to 25% less on Linux ARM64 and 2 to 18% less with
+  musl. The output is the same. The ARM64 binary is now linked on an old Linux in a container,
+  where it was linked with Zig. It runs with glibc 2.17 or newer, where it needed 2.18, and it
+  needs `libgcc_s.so.1`, as the x86-64 binary does.
+- The released `evtx_dump` binaries dump faster with `--separate-json-attributes`. The flag has
+  code of its own for the attributes, and with it more records are rendered from their tree:
+  half of the records of `Application.evtx`, where it is 3% without the flag. The run that
+  records the profile never used the flag, so the compiler built that code for size. The run now
+  also dumps each sample with the flag. On GitHub's runners, `Application.evtx` and a log of
+  CAPI2 events take 2 to 5% less time with the flag, on Linux x86-64, Linux ARM64, Linux with
+  musl and Windows. The other dumps take the same time. Counted in instructions on Linux x86-64,
+  `security_big_sample.evtx` runs 0.5% more as XML and 0.4% fewer as JSONL.
+- Two release builds of the same code are now equally fast. The run that records the profile
+  also dumps each sample on 8 threads, and the threads lost counts by chance. So each build got
+  a slightly different profile: one build ran 1.7% more instructions than another for
+  `security_big_sample.evtx` as XML. The counters are now atomic, and two builds from separate
+  profiles were within 0.03% of each other on ten dumps.
 - Numbers, dates and short strings are written faster in a build without a profile. There a
   dump of `security_big_sample.evtx` on one thread takes 6% less time as XML and 3% less as
-  JSON. That is the build of `cargo install evtx`, of a program that uses the library, and of
-  the released binaries for Windows, Linux ARM64 and musl. The released binaries for Linux
-  x86-64 and macOS are built with a profile: the one for Linux takes the same time as before,
-  and the ones for macOS were not measured.
+  JSON. That is the build of `cargo install evtx` and of a program that uses the library. The
+  released binaries are built with a profile: the one for Linux x86-64 takes the same time as
+  before, and the others were not measured.
 - In a build without a profile, `evtx_dump -o xml` takes another 3% less time on one thread
   for the same log. The renderer no longer makes a function call for each element to decide
   what to do with its value. The released binary for Linux x86-64, which is built with a
@@ -131,6 +156,30 @@ and this project adheres to
 
 ### Fixed
 
+- A record whose header holds a time past the year 9999 is read like any other. That time is one
+  field, and anyone who can change the log can overwrite it. The parser returned an error for the
+  record and lost its content, and `evtx_dump` exited with status 3. When the record before it was
+  damaged too, or when it was a stale record, it was lost without an error, and
+  `evtx_dump rebuild` left it out of the new log. The new field `filetime` has the time as it is
+  stored. The test suite of the Hayabusa project found this bug.
+- A live record whose size is damaged no longer hides the records after it. When the size was
+  too large, the parser went on after the bytes that it claims. If those took in whole records,
+  they were lost without an error, also with `--recover-records`. The parser now checks the copy
+  of the size at the end of each record. When the two differ and a whole record starts inside the
+  first one, the first one ends there and the parser goes on with the next. The Hayabusa project
+  found this bug and the next one, and fixed them first in its fork `hayabusa-evtx`.
+- `--recover-records` recovers a stale record that starts inside the end of a live one. A chunk
+  that Windows was writing when it was copied, such as one in a volume shadow copy, can hold one.
+  The parser no longer takes the stale record's first bytes for the end of the live record.
+- A chunk is read to its last record when an earlier record has the same record ID as that last
+  one. The parser took the earlier record for the last one and ended the chunk there, without an
+  error. `--recover-records` gave the other records, marked as recovered. The parser now also
+  checks that the chunk header puts its last record there. The Hayabusa project found this bug
+  and fixed it first, in its fork `hayabusa-evtx`.
+- `build_pgo.sh` keeps its profile in `target/<target>/pgo-data`, where it used `/tmp/pgo-data`.
+  Two checkouts that ran the script at the same time on one machine shared that folder, and each
+  binary was built from a mix of both profiles, with no warning. The script now stops at once
+  when the path of the checkout has a `%` in it, which LLVM reads as a pattern.
 - `evtx_dump` and the library no longer panic when the system refuses to start a thread, as it
   does at a limit on the threads of a user or of a container. A dump goes on with the threads
   that it has. The scan of `--carve`, of `rebuild --from-raw` and of `CarvedEvtx` searches for
@@ -148,6 +197,26 @@ and this project adheres to
   for a damaged last chunk, and `--recover-records` recovered nothing from that chunk. Windows
   writes 4096 there, so a log with an intact header is read as before. For any other size the
   parser now logs a warning, which `evtx_dump -v` shows.
+- `evtx_dump -f` no longer empties a file that it reads when the path leads through a folder that
+  the run creates. `-f new/../log.evtx log.evtx` names no file until `new` exists, so the check
+  of the output had nothing to refuse, and the run then created `new` and emptied the log, with
+  or without `--overwrite`. Where no file was at the `-f` path when the options were checked, the
+  run now only creates a new file, and fails if something is there by then. A symbolic link to a
+  file that does not exist is refused for the same reason, where the run created that file.
+- `evtx_dump -f` can write to a named pipe on Unix. It waited forever, because the check of the
+  output against the files that the run reads opened the pipe. The check now compares device and
+  inode numbers and opens nothing.
+- `evtx_dump -f log.evtx - < log.evtx` no longer replaces the log with its own dump. The check of
+  the output did not look at the file on standard input, so with `--overwrite`, or after a yes to
+  the question, the log was lost and the run exited with 0. The run now fails before it reads
+  anything, and leaves the log as it was. `/dev/stdin` as the input works the same way.
+- `evtx_dump apply-wevt-cache --output` no longer overwrites a file that the same command names
+  as an input. When the output was the `--evtx` log, the `--cache` file or the
+  `--substitutions-file`, also under another name such as a hard link, the rendered XML replaced
+  it and the run exited with 0. The run now fails at the start and leaves the file as it was.
+- `evtx_dump extract-wevt-templates --overwrite` no longer empties a file that it reads. When the
+  `--output` was one of the input files, also under another name such as a link, the command
+  emptied it before it read it. The run now fails and leaves the file as it was.
 
 ## [0.17.0 - 2026-12-12]
 
