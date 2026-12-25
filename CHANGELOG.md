@@ -8,268 +8,75 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- `--carve` and `evtx_dump rebuild --from-raw` recover more chunks of a compressed log that are in three or more places on the volume. The carve looks for the rest of such a chunk with 64 tries. When the second piece started with a compression unit, the carve found it early, and then spent all its tries on other ways of going on from the first piece before it looked for the third. It now goes on from such a piece first, to the pieces after it that start with a unit too, with up to 16 tries of their own. When that does not lead to the whole chunk, it tries the other ways as before, with the 64 tries. A test volume that Windows wrote with 512-byte clusters came back with 12,126 of its 12,268 records in 0.18.0, and now comes back whole.
+
+## [0.18.0 - 2026-12-25]
+
+`evtx_dump` is faster. On Linux x86-64, against the released binary of 0.17.0, a dump of `security_big_sample.evtx` or `Application.evtx` takes 32 to 41% less time on four threads and 14 to 22% less on one. The output of the 37 sample logs is the same, as XML and as JSONL. The released binaries for Windows, Linux ARM64 and Linux with musl are now built with profile-guided optimization too, as those for Linux x86-64 and macOS were.
+
+`--carve` and `evtx_dump rebuild --from-raw` now also recover compressed logs that Windows wrote on a volume with clusters smaller than 4 KiB. On a test volume with 512-byte clusters, 0.17.0 recovered 565 of 12,268 records, and this version recovers all of them. One of 36 such volumes made for the tests came back without 142 of its 12,268 records, because the search for the rest of a chunk stopped at its limit. `evtx_dump` now says so and exits with status 3, where 0.17.0 exited with 0, so a script can see that status for a source that used to pass.
+
+The parser now reads records that it used to lose: those after a record with a damaged size, those after a record with the same record ID as the last record of its chunk, and a record whose header holds a time past the year 9999. The first two kinds were lost without an error. The time is one field, which anyone who can change the log can set.
+
+The fix for that time breaks the API of the `evtx` crate in two places: three record types have a new public field, `filetime`, and two error variants are gone. `evtx_dump -t N` now dumps a log on at most N threads. `utf16-simd`, a separate crate of this repository, has a breaking change of its own, which matters only to code that depends on `utf16-simd` directly.
+
 ### Breaking changes
 
-- `utf16-simd` 0.3.0: the `sonic-writeext` feature is gone, with `write_json_utf16le`,
-  `write_xml_utf16le` and `write_utf16le_raw`, which wrote to a `sonic_rs` writer. Call
-  `append_json_utf16le`, `append_xml_utf16le` or `append_utf16le_raw` instead. They need no
-  feature, append to a `Vec<u8>`, and return nothing, as they cannot fail. The API of `evtx`
-  itself has not changed.
-- `EvtxRecordHeader`, `EvtxRecord` and `SerializedEvtxRecord` have a new public field,
-  `filetime`: the time in the record's header as it is stored. Code that builds one of them with
-  a struct literal, or that matches all of its fields, must add it. Its type, `FileTime`, is now
-  also exported from the crate root, and `FileTime::saturating_timestamp()` is new.
-- `timestamp` in the same three types is `Timestamp::MAX` when the header's time is later than
-  `Timestamp` can hold, which is 9999-12-30T22:00 UTC. The parser returned an error for such a
-  record. `DeserializationError::InvalidRecordTimestamp`, that error, is gone, and so is
-  `DeserializationError::InvalidDateTimeError`, which nothing returns any more.
-- `evtx_dump --carve` and `evtx_dump rebuild` exit with status 3 when the search for the rest of
-  a cut chunk stopped at its limit, and say so on stderr without `-v`:
-  `The search for the rest of 1 cut chunk stopped at its limit: records of that chunk may be
-  missing from the output.` A log on a volume is often in pieces, and the carve looks for the
-  rest of a chunk that is cut short. It tries 64 ways of putting each chunk together, within a
-  budget of bytes for the whole source. When it stopped there, the run exited with 0 unless
-  something else was wrong, and only a warning with `-v` said so: a script could not tell that
-  the source may hold more of the chunk. One of 36 test volumes that Windows wrote came back
-  without 142 of its 12,268 records this way. A script that takes status 3 as a failure now
-  gets it for such a source. `-v` names each of these chunks, and `rebuild-report.json` has
-  their number for each raw source as `searches_stopped`, with `incomplete` true when it is
-  not 0. In the library, `CarvedChunk::search_stopped` and `CarvedEvtx::searches_stopped()`
-  are new, `InputKind::Carve` has the new field `searches_stopped`,
-  `RebuildReport::searches_stopped()` is new, and `InputReport::is_incomplete()` is true for a
-  carve that stopped such a search.
+- `utf16-simd` 0.3.0: the `sonic-writeext` feature is gone, with `write_json_utf16le`, `write_xml_utf16le` and `write_utf16le_raw`, which wrote to a `sonic_rs` writer. Call `append_json_utf16le`, `append_xml_utf16le` or `append_utf16le_raw` instead. They need no feature, append to a `Vec<u8>`, and return nothing, as they cannot fail.
+- `EvtxRecordHeader`, `EvtxRecord` and `SerializedEvtxRecord` have a new public field, `filetime`: the time in the record's header as it is stored. Code that builds one of them with a struct literal, or that matches all of its fields, must add it. Its type, `FileTime`, is now also exported from the crate root, and `FileTime::saturating_timestamp()` is new.
+- `timestamp` in the same three types is `Timestamp::MAX` when the header's time is later than `Timestamp` can hold, which is 9999-12-30T22:00 UTC. The parser returned an error for such a record. `DeserializationError::InvalidRecordTimestamp`, that error, is gone, and so is `DeserializationError::InvalidDateTimeError`, which nothing returns any more.
+- `evtx_dump --carve` and `evtx_dump rebuild` exit with status 3 when the search for the rest of a cut chunk stopped at its limit, and say so on stderr without `-v`: `The search for the rest of 1 cut chunk stopped at its limit: records of that chunk may be missing from the output.` A log on a volume is often in pieces, and the carve looks for the rest of a chunk that is cut short. It tries 64 ways of putting each chunk together, within a budget of bytes for the whole source. When it stopped there, the run exited with 0 unless something else was wrong, and only a warning with `-v` said so: a script could not tell that the source may hold more of the chunk. One of 36 test volumes that Windows wrote came back without 142 of its 12,268 records this way. A script that takes status 3 as a failure now gets it for such a source. `-v` names each of these chunks, and `rebuild-report.json` has their number for each raw source as `searches_stopped`, with `incomplete` true when it is not 0. In the library, `CarvedChunk::search_stopped` and `CarvedEvtx::searches_stopped()` are new, `InputKind::Carve` has the new field `searches_stopped`, `RebuildReport::searches_stopped()` is new, and `InputReport::is_incomplete()` is true for a carve that stopped such a search.
 
 ### Changed
 
-- `evtx` no longer depends on `sonic-rs`, and `utf16-simd` has no dependencies at all. `evtx`
-  used that JSON library for one thing, to escape UTF-8 text for JSON. `json-escape-simd` does
-  that now: it is the escaper of `sonic-rs` as a crate of its own. A build compiles 5 fewer
-  crates and spends 7 seconds less in the compiler: `sonic-rs`, `sonic-simd`, `sonic-number`,
-  `faststr`, `bytes`, `ref-cast` and `ref-cast-impl` are gone, and `json-escape-simd` and
-  `escape-simd` are new. The output is the same.
-- `utf16-simd`: the `escape_*_into` functions no longer fill the buffer with zeros before they
-  write to it.
-- `evtx_dump` uses the system's allocator on every platform, and `tikv-jemallocator` and
-  `rpmalloc` are no longer dependencies. The `fast-alloc` feature built `evtx_dump` with
-  jemalloc, or with rpmalloc on Windows. The released binaries for Linux with glibc, macOS
-  and Windows were built with it. The static binary for Linux with musl never was, and is
-  built as before. The feature now does nothing. Its name stays, so a build that asks for it
-  still works, and that build needs no C compiler for an allocator. The changes under
-  "Performance" below made the system's allocator as fast. On GitHub's runners, against the
-  same code with jemalloc or rpmalloc:
-  - Linux with glibc, x86-64 and ARM64: a dump takes 1 to 12% less time. The exception is
-    `security_big_sample.evtx` as XML on one thread on x86-64, which takes up to 1% more.
-  - macOS on Intel: up to 16% less time. The exception is `Application.evtx` with
-    `--separate-json-attributes` on one thread, which takes 2 to 3% more. On Apple silicon
-    the runner was too noisy to tell the two apart.
-  - Windows: between 8% less time and 2% more. `security_big_sample.evtx` on one thread and
-    `Application.evtx` with `--separate-json-attributes` are the slower ones.
+- `evtx` no longer depends on `sonic-rs`, and `utf16-simd` has no dependencies at all. `evtx` used that JSON library for one thing, to escape UTF-8 text for JSON. `json-escape-simd` does that now: it is the escaper of `sonic-rs` as a crate of its own. A build compiles 5 fewer crates and spends 7 seconds less in the compiler: `sonic-rs`, `sonic-simd`, `sonic-number`, `faststr`, `bytes`, `ref-cast` and `ref-cast-impl` are gone, and `json-escape-simd` and `escape-simd` are new. The output is the same.
+- `utf16-simd`: the `escape_*_into` functions no longer fill the buffer with zeros before they write to it.
+- `evtx_dump` uses the system's allocator on every platform, and `tikv-jemallocator` and `rpmalloc` are no longer dependencies. The `fast-alloc` feature built `evtx_dump` with jemalloc, or with rpmalloc on Windows. The released binaries for Linux with glibc, macOS and Windows were built with it. The static binary for Linux with musl never was, and is built as before. The feature now does nothing. Its name stays, so a build that asks for it still works, and that build needs no C compiler for an allocator. The changes under "Performance" below made the system's allocator as fast. On GitHub's runners, against the same code with jemalloc or rpmalloc:
+  - Linux with glibc, x86-64 and ARM64: a dump takes 1 to 12% less time. The exception is `security_big_sample.evtx` as XML on one thread on x86-64, which takes up to 1% more.
+  - macOS on Intel: up to 16% less time. The exception is `Application.evtx` with `--separate-json-attributes` on one thread, which takes 2 to 3% more. On Apple silicon the runner was too noisy to tell the two apart.
+  - Windows: between 8% less time and 2% more. `security_big_sample.evtx` on one thread and `Application.evtx` with `--separate-json-attributes` are the slower ones.
 
-  A build from source with `fast-alloc` for Linux with musl, or for a 32-bit target, also had
-  jemalloc and now has the system's allocator. Nothing was measured there.
-- A clean build of `evtx_dump` compiles 10 fewer crates. The PE parser no longer
-  brings its ELF, Mach-O and archive code, and `evtx_dump` writes its log lines
-  itself, without `simplelog`. Log lines from `-v` are the same. The lines that
-  `-vv` adds name the thread as `ThreadId(1)`, where they had `(1)`.
-- `evtx_dump -t N` dumps a log on at most N threads, and on no more than there are cores. N
-  used to limit only the chunks queued for a pool with a thread for each core, to 2N, so
-  `-t 2` could keep four cores busy. The default is still a thread for each core. The dump
-  no longer uses that pool, so `RAYON_NUM_THREADS` does not affect it. A log with fewer
-  chunks than that gets one thread for each chunk, so a log of one chunk starts none. With
-  `--carve`, the search of the input still has one thread of its own, as before.
-  `evtx_dump rebuild -t N` and the record iterators of `EvtxParser` work as before.
-- `EvtxParser::try_for_each_rendered_chunk` and the same function of `CarvedEvtx` replace
-  `EvtxParser::rendered_chunks`, `chunks_xml_bytes`, `chunks_json_bytes` and
-  `CarvedEvtx::rendered_chunks`. All of these are hidden from the documentation and are
-  not part of the supported API: `evtx_dump` uses them. The new functions call a closure
-  with each rendered chunk, need a reader that is `Send`, and pass over a chunk without a
-  record or an error.
+  A build from source with `fast-alloc` for Linux with musl, or for a 32-bit target, also had jemalloc and now has the system's allocator. Nothing was measured there.
+- A clean build of `evtx_dump` compiles 10 fewer crates. The PE parser no longer brings its ELF, Mach-O and archive code, and `evtx_dump` writes its log lines itself, without `simplelog`. Log lines from `-v` are the same. The lines that `-vv` adds name the thread as `ThreadId(1)`, where they had `(1)`.
+- `evtx_dump -t N` dumps a log on at most N threads, and on no more than there are cores. N used to limit only the chunks queued for a pool with a thread for each core, to 2N, so `-t 2` could keep four cores busy. The default is still a thread for each core. The dump no longer uses that pool, so `RAYON_NUM_THREADS` does not affect it. A log with fewer chunks than that gets one thread for each chunk, so a log of one chunk starts none. With `--carve`, the search of the input still has one thread of its own, as before. `evtx_dump rebuild -t N` and the record iterators of `EvtxParser` work as before.
+- `EvtxParser::try_for_each_rendered_chunk` and the same function of `CarvedEvtx` replace `EvtxParser::rendered_chunks`, `chunks_xml_bytes`, `chunks_json_bytes` and `CarvedEvtx::rendered_chunks`. All of these are hidden from the documentation and are not part of the supported API: `evtx_dump` uses them. The new functions call a closure with each rendered chunk, need a reader that is `Send`, and pass over a chunk without a record or an error.
 
 ### Performance
 
-- Compiling an event template to an XML program calls the allocator about 5 times, where it
-  took about 24. A JSON program takes about 9, because each JSON object still makes two short
-  lists of names. The names of a chunk's string table share one allocation. On one thread,
-  `evtx_dump -o xml Application.evtx`, a log of 632 templates, allocates 4,800 blocks where
-  it took 15,300, and runs 4.5% fewer instructions with glibc's allocator. The same log runs
-  4.8% fewer for JSONL, and 2.8% fewer with `--separate-json-attributes`. A log of few
-  templates, such as `security_big_sample.evtx`, runs 0.2% fewer for XML and 1.9% fewer for
-  JSONL. The output is the same.
-- A name that several buckets of a damaged string table reach is read once, and `evtx_dump -v`
-  warns once about the damage after it. A crafted table whose names share their bytes is
-  cached up to about 1.5 times the chunk's size, with one warning. The records that use the
-  other names read them from the chunk.
-- `evtx_dump` writes to a pipe faster on Linux. It now asks the system for a pipe of 256 KiB
-  instead of 64 KiB, so that a whole rendered chunk fits and the program does not wait for
-  the reader several times for each one. `evtx_dump -o jsonl security_big_sample.evtx | cat`
-  takes 25% less time on one thread and 8% less on four. Where the system refuses, the pipe
-  stays as it is and the output is the same.
-- `evtx_dump` dumps a log faster on several threads. The threads that read and render the
-  chunks now write them too, in the order of the chunks, where one more thread used to
-  collect and write what they had rendered. On four cores, with the output to `/dev/null`,
-  `security_big_sample.evtx` takes 26% less time as XML and 34% less as JSONL, and
-  `Application.evtx` 15% less. Into a file the JSONL takes 13% less, and into a pipe 4% to
-  12% less.
-- On Linux with glibc, `evtx_dump` gets more from glibc's allocator on several threads. On four
-  cores, with the output to `/dev/null`, `Application.evtx` takes 13% less time as XML and
-  `security_big_sample.evtx` 8% less. The comparison is with the earlier build without
-  `fast-alloc`, which is what `cargo install evtx` gave. glibc grew each thread's heap a page at
-  a time, and each step held up the other threads. `evtx_dump` now sets three parameters of
-  glibc's allocator, `M_TOP_PAD`, `M_MMAP_THRESHOLD` and `M_TRIM_THRESHOLD`: each thread's heap
-  starts with almost 2 MiB of room, and a buffer under 4 MiB stays in the heap. The three win
-  over the same settings in `GLIBC_TUNABLES`. A dump uses up to 3 MB more memory on the samples:
-  `Application.evtx` with `--separate-json-attributes` went from 10 to 13 MB.
-- Rendering a record from its tree asks the system for memory about half as often. The dump
-  does this for some records, mostly with `--separate-json-attributes`, and
-  `EvtxParser::records`, `records_json` and the other record iterators do part of it for
-  every record. With `--separate-json-attributes` on one thread, a dump of `Application.evtx`
-  makes 24,733 allocations where it made 45,915, and runs 1.6% fewer instructions. A log of
-  CAPI2 events makes 54% fewer allocations and runs 1.6% fewer instructions. The output is
-  the same.
-- The released `evtx_dump` binaries for Linux x86-64 and macOS are faster. They are built
-  twice: the first build runs the sample logs and records a profile, and the second build is
-  optimized with it. From 0.9.0 to 0.17.0, `build_pgo.sh` made the first build without
-  `fast-alloc` and the second with it. The profile then matched no function of `evtx`, and
-  the binary ran 4% more instructions for `security_big_sample.evtx` as XML than one built
-  without a profile. Both builds now get the same features, and the script reports a profile
-  that does not match. On Linux x86-64 on one thread, against a binary from the script as it
-  was, `security_big_sample.evtx` runs 14.5% fewer instructions as XML and 6.6% fewer as
-  JSONL, and takes 8 to 13% less time. `Application.evtx` runs 16.5% fewer as XML. On macOS
-  on Apple silicon, `security_big_sample.evtx` takes 15 to 18% less time on one thread.
-- The released `evtx_dump` binaries for Windows, Linux ARM64 and Linux with musl are now built
-  with a profile too. On GitHub's runners, against a build without one, 15 dumps of four sample
-  logs take 4 to 14% less time on Windows, 4 to 25% less on Linux ARM64 and 2 to 18% less with
-  musl. The output is the same. The ARM64 binary is now linked on an old Linux in a container,
-  where it was linked with Zig. It runs with glibc 2.17 or newer, where it needed 2.18, and it
-  needs `libgcc_s.so.1`, as the x86-64 binary does.
-- The released `evtx_dump` binaries dump faster with `--separate-json-attributes`. The flag has
-  code of its own for the attributes, and with it more records are rendered from their tree:
-  half of the records of `Application.evtx`, where it is 3% without the flag. The run that
-  records the profile never used the flag, so the compiler built that code for size. The run now
-  also dumps each sample with the flag. On GitHub's runners, `Application.evtx` and a log of
-  CAPI2 events take 2 to 5% less time with the flag, on Linux x86-64, Linux ARM64, Linux with
-  musl and Windows. The other dumps take the same time. Counted in instructions on Linux x86-64,
-  `security_big_sample.evtx` runs 0.5% more as XML and 0.4% fewer as JSONL.
-- Two release builds of the same code are now equally fast. The run that records the profile
-  also dumps each sample on 8 threads, and the threads lost counts by chance. So each build got
-  a slightly different profile: one build ran 1.7% more instructions than another for
-  `security_big_sample.evtx` as XML. The counters are now atomic, and two builds from separate
-  profiles were within 0.03% of each other on ten dumps.
-- Numbers, dates and short strings are written faster in a build without a profile. There a
-  dump of `security_big_sample.evtx` on one thread takes 6% less time as XML and 3% less as
-  JSON. That is the build of `cargo install evtx` and of a program that uses the library. The
-  released binaries are built with a profile: the one for Linux x86-64 takes the same time as
-  before, and the others were not measured.
-- In a build without a profile, `evtx_dump -o xml` takes another 3% less time on one thread
-  for the same log. The renderer no longer makes a function call for each element to decide
-  what to do with its value. The released binary for Linux x86-64, which is built with a
-  profile, takes the same time as before.
-- An ANSI string that ends in a NUL is read without a copy. Each of the 501 ANSI strings in the
-  sample logs ends in one, and the copy went byte by byte. The LiveId log of the samples, which
-  is mostly such strings, runs 35% fewer instructions as XML and 58% fewer as JSONL. Logs
-  without them are as fast as before, and the output is the same.
+- Compiling an event template to an XML program calls the allocator about 5 times, where it took about 24. A JSON program takes about 9, because each JSON object still makes two short lists of names. The names of a chunk's string table share one allocation. On one thread, `evtx_dump -o xml Application.evtx`, a log of 632 templates, allocates 4,800 blocks where it took 15,300, and runs 4.5% fewer instructions with glibc's allocator. The same log runs 4.8% fewer for JSONL, and 2.8% fewer with `--separate-json-attributes`. A log of few templates, such as `security_big_sample.evtx`, runs 0.2% fewer for XML and 1.9% fewer for JSONL. The output is the same.
+- A name that several buckets of a damaged string table reach is read once, and `evtx_dump -v` warns once about the damage after it. A crafted table whose names share their bytes is cached up to about 1.5 times the chunk's size, with one warning. The records that use the other names read them from the chunk.
+- `evtx_dump` writes to a pipe faster on Linux. It now asks the system for a pipe of 256 KiB instead of 64 KiB, so that a whole rendered chunk fits and the program does not wait for the reader several times for each one. `evtx_dump -o jsonl security_big_sample.evtx | cat` takes 25% less time on one thread and 8% less on four. Where the system refuses, the pipe stays as it is and the output is the same.
+- `evtx_dump` dumps a log faster on several threads. The threads that read and render the chunks now write them too, in the order of the chunks, where one more thread used to collect and write what they had rendered. On four cores, with the output to `/dev/null`, `security_big_sample.evtx` takes 26% less time as XML and 34% less as JSONL, and `Application.evtx` 15% less. Into a file the JSONL takes 13% less, and into a pipe 4% to 12% less.
+- On Linux with glibc, `evtx_dump` gets more from glibc's allocator on several threads. On four cores, with the output to `/dev/null`, `Application.evtx` takes 13% less time as XML and `security_big_sample.evtx` 8% less. The comparison is with the earlier build without `fast-alloc`, which is what `cargo install evtx` gave. glibc grew each thread's heap a page at a time, and each step held up the other threads. `evtx_dump` now sets three parameters of glibc's allocator, `M_TOP_PAD`, `M_MMAP_THRESHOLD` and `M_TRIM_THRESHOLD`: each thread's heap starts with almost 2 MiB of room, and a buffer under 4 MiB stays in the heap. The three win over the same settings in `GLIBC_TUNABLES`. A dump uses up to 3 MB more memory on the samples: `Application.evtx` with `--separate-json-attributes` went from 10 to 13 MB.
+- Rendering a record from its tree asks the system for memory about half as often. The dump does this for some records, mostly with `--separate-json-attributes`, and `EvtxParser::records`, `records_json` and the other record iterators do part of it for every record. With `--separate-json-attributes` on one thread, a dump of `Application.evtx` makes 24,733 allocations where it made 45,915, and runs 1.6% fewer instructions. A log of CAPI2 events makes 54% fewer allocations and runs 1.6% fewer instructions. The output is the same.
+- The released `evtx_dump` binaries for Linux x86-64 and macOS are faster. They are built twice: the first build runs the sample logs and records a profile, and the second build is optimized with it. From 0.9.0 to 0.17.0, `build_pgo.sh` made the first build without `fast-alloc` and the second with it. The profile then matched no function of `evtx`, and the binary ran 4% more instructions for `security_big_sample.evtx` as XML than one built without a profile. Both builds now get the same features, and the script reports a profile that does not match. On Linux x86-64 on one thread, against a binary from the script as it was, `security_big_sample.evtx` runs 14.5% fewer instructions as XML and 6.6% fewer as JSONL, and takes 8 to 13% less time. `Application.evtx` runs 16.5% fewer as XML. On macOS on Apple silicon, `security_big_sample.evtx` takes 15 to 18% less time on one thread.
+- The released `evtx_dump` binaries for Windows, Linux ARM64 and Linux with musl are now built with a profile too. On GitHub's runners, against a build without one, 15 dumps of four sample logs take 4 to 14% less time on Windows, 4 to 25% less on Linux ARM64 and 2 to 18% less with musl. The output is the same. The ARM64 binary is now linked on an old Linux in a container, where it was linked with Zig. It runs with glibc 2.17 or newer, where it needed 2.18, and it needs `libgcc_s.so.1`, as the x86-64 binary does.
+- The released `evtx_dump` binaries dump faster with `--separate-json-attributes`. The flag has code of its own for the attributes, and with it more records are rendered from their tree: half of the records of `Application.evtx`, where it is 3% without the flag. The run that records the profile never used the flag, so the compiler built that code for size. The run now also dumps each sample with the flag. On GitHub's runners, `Application.evtx` and a log of CAPI2 events take 2 to 5% less time with the flag, on Linux x86-64, Linux ARM64, Linux with musl and Windows. The other dumps take the same time. Counted in instructions on Linux x86-64, `security_big_sample.evtx` runs 0.5% more as XML and 0.4% fewer as JSONL.
+- Two release builds of the same code are now equally fast. The run that records the profile also dumps each sample on 8 threads, and the threads lost counts by chance. So each build got a slightly different profile: one build ran 1.7% more instructions than another for `security_big_sample.evtx` as XML. The counters are now atomic, and two builds from separate profiles were within 0.03% of each other on ten dumps.
+- Numbers, dates and short strings are written faster in a build without a profile. There a dump of `security_big_sample.evtx` on one thread takes 6% less time as XML and 3% less as JSON. That is the build of `cargo install evtx` and of a program that uses the library. The released binaries are built with a profile: the one for Linux x86-64 takes the same time as before, and the others were not measured.
+- In a build without a profile, `evtx_dump -o xml` takes another 3% less time on one thread for the same log. The renderer no longer makes a function call for each element to decide what to do with its value. The released binary for Linux x86-64, which is built with a profile, takes the same time as before.
+- An ANSI string that ends in a NUL is read without a copy. Each of the 501 ANSI strings in the sample logs ends in one, and the copy went byte by byte. The LiveId log of the samples, which is mostly such strings, runs 35% fewer instructions as XML and 58% fewer as JSONL. Logs without them are as fast as before, and the output is the same.
 
 ### Fixed
 
-- A record whose header holds a time past the year 9999 is read like any other. That time is one
-  field, and anyone who can change the log can overwrite it. The parser returned an error for the
-  record and lost its content, and `evtx_dump` exited with status 3. When the record before it was
-  damaged too, or when it was a stale record, it was lost without an error, and
-  `evtx_dump rebuild` left it out of the new log. The new field `filetime` has the time as it is
-  stored. The test suite of the Hayabusa project found this bug.
-- A live record whose size is damaged no longer hides the records after it. When the size was
-  too large, the parser went on after the bytes that it claims. If those took in whole records,
-  they were lost without an error, also with `--recover-records`. The parser now checks the copy
-  of the size at the end of each record. When the two differ and a whole record starts inside the
-  first one, the first one ends there and the parser goes on with the next. The Hayabusa project
-  found this bug and the next one, and fixed them first in its fork `hayabusa-evtx`.
-- `--recover-records` recovers a stale record that starts inside the end of a live one. A chunk
-  that Windows was writing when it was copied, such as one in a volume shadow copy, can hold one.
-  The parser no longer takes the stale record's first bytes for the end of the live record.
-- A chunk is read to its last record when an earlier record has the same record ID as that last
-  one. The parser took the earlier record for the last one and ended the chunk there, without an
-  error. `--recover-records` gave the other records, marked as recovered. The parser now also
-  checks that the chunk header puts its last record there. The Hayabusa project found this bug
-  and fixed it first, in its fork `hayabusa-evtx`.
-- `build_pgo.sh` keeps its profile in `target/<target>/pgo-data`, where it used `/tmp/pgo-data`.
-  Two checkouts that ran the script at the same time on one machine shared that folder, and each
-  binary was built from a mix of both profiles, with no warning. The script now stops at once
-  when the path of the checkout has a `%` in it, which LLVM reads as a pattern.
-- `--carve` and `evtx_dump rebuild --from-raw` recover logs from compressed NTFS volumes that
-  Windows wrote with clusters smaller than 4 KiB. NTFS compresses 16 clusters at a time. In a
-  log that was copied into a compressed folder, and where a log has grown, Windows leaves the
-  clusters that a compressed piece does not need free. The carve looked for the next piece only
-  right after the one before. It now looks in both places. On volumes that Windows Server 2025
-  wrote, with 12,268 records in three copied logs and one that the Event Log service wrote
-  itself, 0.17.0 recovered 565 records with 512-byte clusters, 2,128 with 1 KiB, 5,273 with
-  2 KiB and 12,241 with 4 KiB. The carve now recovers all 12,268 with each. It searches the
-  free clusters between the pieces for other logs, and `NtfsCompression::compressed_len` counts
-  them.
-- `--carve` and `evtx_dump rebuild --from-raw` recover more chunks of a compressed log that are
-  in three or more places on the volume. The carve looks for the rest of such a chunk with at
-  most 64 tries. It could find the second piece early, and then spend all its tries on other
-  ways of going on from the first piece before it looked for the third. It now goes on from the
-  second piece first, and tries the other ways when that does not lead to the whole chunk. A
-  test volume that Windows wrote with 512-byte clusters came back with 12,126 of its 12,268
-  records, and now comes back whole.
-- `--carve` no longer mixes two chunks of a compressed log that is fragmented on the volume.
-  When the end of another chunk of the same log came right after the break, its bytes could
-  complete the record at the break, and the record came out with text from both. The records
-  after it were then those of the other chunk. The carve now looks for the rest of the chunk from
-  the start of the last record before the break. When that record starts in the first
-  compressed piece of the chunk and the chunk's next record does not start after it, its end
-  no longer settles where the pieces after that one are: the carve then looks with every
-  cluster size.
-- `--carve` no longer reads the bytes after a cut compressed chunk as the chunk's own because
-  a record of another log lies there. NTFS stores a chunk in several compressed pieces, and
-  the carve reads the second piece from where each cluster size would put it. When the chunk's
-  events CRC32 does not match, it took any record there with an ID in the range of the chunk's
-  header as proof of that cluster size, and the first records of many logs have the same IDs.
-  It then printed the other log's bytes as records of this chunk, some with wrong values, and
-  reported records as lost that the chunk never had. The records after the first piece now
-  count only when the chunk shows that they are its own: one of its records lies across the
-  end of the first piece, or the record with the next ID starts right there, or the chunk's
-  last record is where its header says. Otherwise the chunk keeps the records of its first
-  piece, and the bytes after that piece are searched for lone records. On 288 test volumes
-  that hold one compressed log in two fragments, the carve now prints 9 records that are not
-  in the log, where 0.17.0 printed 29.
-- `evtx_dump` and the library no longer panic when the system refuses to start a thread, as it
-  does at a limit on the threads of a user or of a container. A dump goes on with the threads
-  that it has. The scan of `--carve`, of `rebuild --from-raw` and of `CarvedEvtx` searches for
-  lone records without a thread of its own. `evtx_dump rebuild` and the record iterators of
-  `EvtxParser` parse each chunk on the calling thread when Rayon's pool can't start. To find
-  that out they start Rayon's global pool themselves at the first read, which is when Rayon
-  started it by itself.
-- `--features fast-alloc` builds for Windows with the GNU toolchain
-  (`x86_64-pc-windows-gnu`). The build failed there with "unresolved import
-  `tikv_jemallocator`".
-- A log whose file header gives a wrong size for itself is read like any other. The parser
-  reads the chunks 4096 bytes into the file whatever that size is, but it counted them from
-  the size. With the largest size, 65,535, a log shorter than that could not be opened, with
-  the error "stream size is less than evtx header block size". A longer log lost the error
-  for a damaged last chunk, and `--recover-records` recovered nothing from that chunk. Windows
-  writes 4096 there, so a log with an intact header is read as before. For any other size the
-  parser now logs a warning, which `evtx_dump -v` shows.
-- `evtx_dump -f` no longer empties a file that it reads when the path leads through a folder that
-  the run creates. `-f new/../log.evtx log.evtx` names no file until `new` exists, so the check
-  of the output had nothing to refuse, and the run then created `new` and emptied the log, with
-  or without `--overwrite`. Where no file was at the `-f` path when the options were checked, the
-  run now only creates a new file, and fails if something is there by then. A symbolic link to a
-  file that does not exist is refused for the same reason, where the run created that file.
-- `evtx_dump -f` can write to a named pipe on Unix. It waited forever, because the check of the
-  output against the files that the run reads opened the pipe. The check now compares device and
-  inode numbers and opens nothing.
-- `evtx_dump -f log.evtx - < log.evtx` no longer replaces the log with its own dump. The check of
-  the output did not look at the file on standard input, so with `--overwrite`, or after a yes to
-  the question, the log was lost and the run exited with 0. The run now fails before it reads
-  anything, and leaves the log as it was. `/dev/stdin` as the input works the same way.
-- `evtx_dump apply-wevt-cache --output` no longer overwrites a file that the same command names
-  as an input. When the output was the `--evtx` log, the `--cache` file or the
-  `--substitutions-file`, also under another name such as a hard link, the rendered XML replaced
-  it and the run exited with 0. The run now fails at the start and leaves the file as it was.
-- `evtx_dump extract-wevt-templates --overwrite` no longer empties a file that it reads. When the
-  `--output` was one of the input files, also under another name such as a link, the command
-  emptied it before it read it. The run now fails and leaves the file as it was.
+- A record whose header holds a time past the year 9999 is read like any other. That time is one field, and anyone who can change the log can overwrite it. The parser returned an error for the record and lost its content, and `evtx_dump` exited with status 3. When the record before it was damaged too, or when it was a stale record, it was lost without an error, and `evtx_dump rebuild` left it out of the new log. The new field `filetime` has the time as it is stored. The test suite of the Hayabusa project found this bug.
+- A live record whose size is damaged no longer hides the records after it. When the size was too large, the parser went on after the bytes that it claims. If those took in whole records, they were lost without an error, also with `--recover-records`. The parser now checks the copy of the size at the end of each record. When the two differ and a whole record starts inside the first one, the first one ends there and the parser goes on with the next. The Hayabusa project found this bug and the next one, and fixed them first in its fork `hayabusa-evtx`.
+- `--recover-records` recovers a stale record that starts inside the end of a live one. A chunk that Windows was writing when it was copied, such as one in a volume shadow copy, can hold one. The parser no longer takes the stale record's first bytes for the end of the live record.
+- A chunk is read to its last record when an earlier record has the same record ID as that last one. The parser took the earlier record for the last one and ended the chunk there, without an error. `--recover-records` gave the other records, marked as recovered. The parser now also checks that the chunk header puts its last record there. The Hayabusa project found this bug and fixed it first, in its fork `hayabusa-evtx`.
+- `build_pgo.sh` keeps its profile in `target/<target>/pgo-data`, where it used `/tmp/pgo-data`. Two checkouts that ran the script at the same time on one machine shared that folder, and each binary was built from a mix of both profiles, with no warning. The script now stops at once when the path of the checkout has a `%` in it, which LLVM reads as a pattern.
+- `--carve` and `evtx_dump rebuild --from-raw` recover logs from compressed NTFS volumes that Windows wrote with clusters smaller than 4 KiB. NTFS compresses 16 clusters at a time. In a log that was copied into a compressed folder, and where a log has grown, Windows leaves the clusters that a compressed piece does not need free. The carve looked for the next piece only right after the one before. It now looks in both places. On volumes that Windows Server 2025 wrote, with 12,268 records in three copied logs and one that the Event Log service wrote itself, 0.17.0 recovered 565 records with 512-byte clusters, 2,128 with 1 KiB, 5,273 with 2 KiB and 12,241 with 4 KiB. The carve now recovers all 12,268 with each. It searches the free clusters between the pieces for other logs, and `NtfsCompression::compressed_len` counts them.
+- `--carve` no longer mixes two chunks of a compressed log that is fragmented on the volume. When the end of another chunk of the same log came right after the break, its bytes could complete the record at the break, and the record came out with text from both. The records after it were then those of the other chunk. The carve now looks for the rest of the chunk from the start of the last record before the break. When that record starts in the first compressed piece of the chunk and the chunk's next record does not start after it, its end no longer settles where the pieces after that one are: the carve then looks with every cluster size.
+- `--carve` no longer reads the bytes after a cut compressed chunk as the chunk's own because a record of another log lies there. NTFS stores a chunk in several compressed pieces, and the carve reads the second piece from where each cluster size would put it. When the chunk's events CRC32 does not match, it took any record there with an ID in the range of the chunk's header as proof of that cluster size, and the first records of many logs have the same IDs. It then printed the other log's bytes as records of this chunk, some with wrong values, and reported records as lost that the chunk never had. The records after the first piece now count only when the chunk shows that they are its own: one of its records lies across the end of the first piece, or the record with the next ID starts right there, or the chunk's last record is where its header says. Otherwise the chunk keeps the records of its first piece, and the bytes after that piece are searched for lone records. On 288 test volumes that hold one compressed log in two fragments, the carve now prints 9 records that are not in the log, where 0.17.0 printed 29.
+- `evtx_dump` and the library no longer panic when the system refuses to start a thread, as it does at a limit on the threads of a user or of a container. A dump goes on with the threads that it has. The scan of `--carve`, of `rebuild --from-raw` and of `CarvedEvtx` searches for lone records without a thread of its own. `evtx_dump rebuild` and the record iterators of `EvtxParser` parse each chunk on the calling thread when Rayon's pool can't start. To find that out they start Rayon's global pool themselves at the first read, which is when Rayon started it by itself.
+- `--features fast-alloc` builds for Windows with the GNU toolchain (`x86_64-pc-windows-gnu`). The build failed there with "unresolved import `tikv_jemallocator`".
+- A log whose file header gives a wrong size for itself is read like any other. The parser reads the chunks 4096 bytes into the file whatever that size is, but it counted them from the size. With the largest size, 65,535, a log shorter than that could not be opened, with the error "stream size is less than evtx header block size". A longer log lost the error for a damaged last chunk, and `--recover-records` recovered nothing from that chunk. Windows writes 4096 there, so a log with an intact header is read as before. For any other size the parser now logs a warning, which `evtx_dump -v` shows.
+- `evtx_dump -f` no longer empties a file that it reads when the path leads through a folder that the run creates. `-f new/../log.evtx log.evtx` names no file until `new` exists, so the check of the output had nothing to refuse, and the run then created `new` and emptied the log, with or without `--overwrite`. Where no file was at the `-f` path when the options were checked, the run now only creates a new file, and fails if something is there by then. A symbolic link to a file that does not exist is refused for the same reason, where the run created that file.
+- `evtx_dump -f` can write to a named pipe on Unix. It waited forever, because the check of the output against the files that the run reads opened the pipe. The check now compares device and inode numbers and opens nothing.
+- `evtx_dump -f log.evtx - < log.evtx` no longer replaces the log with its own dump. The check of the output did not look at the file on standard input, so with `--overwrite`, or after a yes to the question, the log was lost and the run exited with 0. The run now fails before it reads anything, and leaves the log as it was. `/dev/stdin` as the input works the same way.
+- `evtx_dump apply-wevt-cache --output` no longer overwrites a file that the same command names as an input. When the output was the `--evtx` log, the `--cache` file or the `--substitutions-file`, also under another name such as a hard link, the rendered XML replaced it and the run exited with 0. The run now fails at the start and leaves the file as it was.
+- `evtx_dump extract-wevt-templates --overwrite` no longer empties a file that it reads. When the `--output` was one of the input files, also under another name such as a link, the command emptied it before it read it. The run now fails and leaves the file as it was.
 
 ## [0.17.0 - 2026-12-12]
 
