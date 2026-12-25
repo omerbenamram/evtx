@@ -12,6 +12,8 @@
 
 `evtx` reads `.evtx` event logs without Windows. It comes as a command-line tool, `evtx_dump`, and as a Rust library. Python bindings are in [pyevtx-rs](https://github.com/omerbenamram/pyevtx-rs) (`pip install evtx`).
 
+**[Read the docs](https://dfir.omerba.dev/docs/)** for each tool's options and for guides: deleted and damaged logs, event messages, timelines, and feeding a SIEM. [Open a log in your browser](https://dfir.omerba.dev/) to look at one without installing anything.
+
 | What I have | What I want | Command |
 | --- | --- | --- |
 | Event log | Parsed events | `evtx_dump Security.evtx` |
@@ -142,7 +144,7 @@ Two commands help when you debug this:
 
 ![EVTX Web Screenshot](/evtx_web_ui.png)
 
-<https://omerbenamram.github.io/evtx/> is a viewer built on the same parser, compiled to WebAssembly. Drop an `.evtx` file on the page. The file is parsed in your browser and is not uploaded anywhere, and after the first load the page works offline.
+<https://dfir.omerba.dev/> is a viewer built on the same parser, compiled to WebAssembly. Drop an `.evtx` file on the page. The file is parsed in your browser and is not uploaded anywhere, and after the first load the page works offline.
 
 It has filters on level, provider, channel, event ID and `EventData` fields (run by DuckDB-WASM), full-text search, column selection, and JSON or XML export of the filtered events. It handles large logs by rendering only the rows on screen.
 
