@@ -148,6 +148,20 @@ and this project adheres to
 
 ### Fixed
 
+- A live record whose size is damaged no longer hides the records after it. When the size was
+  too large, the parser went on after the bytes that it claims. If those took in whole records,
+  they were lost without an error, also with `--recover-records`. The parser now checks the copy
+  of the size at the end of each record. When the two differ and a whole record starts inside the
+  first one, the first one ends there and the parser goes on with the next. The Hayabusa project
+  found this bug and the next one, and fixed them first in its fork `hayabusa-evtx`.
+- `--recover-records` recovers a stale record that starts inside the end of a live one. A chunk
+  that Windows was writing when it was copied, such as one in a volume shadow copy, can hold one.
+  The parser no longer takes the stale record's first bytes for the end of the live record.
+- A chunk is read to its last record when an earlier record has the same record ID as that last
+  one. The parser took the earlier record for the last one and ended the chunk there, without an
+  error. `--recover-records` gave the other records, marked as recovered. The parser now also
+  checks that the chunk header puts its last record there. The Hayabusa project found this bug
+  and fixed it first, in its fork `hayabusa-evtx`.
 - `build_pgo.sh` keeps its profile in `target/<target>/pgo-data`, where it used `/tmp/pgo-data`.
   Two checkouts that ran the script at the same time on one machine shared that folder, and each
   binary was built from a mix of both profiles, with no warning. The script now stops at once

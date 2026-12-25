@@ -1,10 +1,10 @@
 # Docs site
 
-The docs for evtx, mft, pyevtx-rs and pymft-rs, built with [Fumadocs](https://fumadocs.dev) as a static site.
+The docs for evtx, mft, pyevtx-rs and pymft-rs, built with [Fumadocs](https://fumadocs.dev) as a static site: <https://dfir.omerba.dev/docs/>.
 
 ```bash
 npm ci
-npm run dev     # http://localhost:3000
+npm run dev     # http://localhost:3000/docs
 npm run build   # static site in out/
 ```
 
@@ -26,4 +26,8 @@ The build also writes, for agents:
 - `/llms-full.txt`: every page in one file.
 - `/llms.mdx/docs/<page>/content.md`: one page as markdown.
 
-`DOCS_SITE_URL` (the origin, such as `https://omerbenamram.github.io`) and `DOCS_BASE_PATH` (such as `/docs`) set where the site is served from, so links in `llms.txt` are absolute.
+## Where it is served
+
+GitHub Pages serves this repository at <https://dfir.omerba.dev/>, and two sites share that address. The log viewer (`evtx-wasm/evtx-viewer`) has the front page, because links to its old address, `https://omerbenamram.github.io/evtx/`, redirect there. The docs are under `docs/`. `.github/workflows/deploy-pages.yml` builds both on a push to `master` that changes either one or the parser, which the viewer runs, and copies them into one folder. So the docs have no page of their own at `/`, and the workflow fails when both sites write a file of the same name.
+
+The domain is set in the repository's Pages settings, not in a file. It is a `CNAME` record of `dfir.omerba.dev` to `omerbenamram.github.io`. Every link of both sites starts at the root of that host, so the workflow deploys nothing while Pages serves the repository anywhere else.
