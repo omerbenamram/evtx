@@ -64,11 +64,12 @@
 //! CRC32 matches, and then treats it as any other chunk. [`NtfsCompression::cluster_size`]
 //! contains the cluster size, or `None` when the chunk does not show it.
 //!
-//! NTFS compresses 16 clusters at a time, and Windows writes the result in one of two ways. The
-//! Event Log service's own files have each compressed piece right after the one before. A log
-//! copied into a compressed folder has each piece 16 clusters after the start of the one before,
-//! with free clusters between them. Both are tried. Those free clusters can hold older data, and
-//! the carve searches them as it does the rest of the source.
+//! NTFS compresses 16 clusters at a time, and Windows writes the result in one of two ways. Each
+//! compressed piece can be right after the one before, as in most of a log that the Event Log
+//! service writes. In a log copied into a compressed folder, and where the service made a log
+//! larger, each piece is 16 clusters after the start of the one before, with free clusters between
+//! them. Both are tried. Those free clusters can hold older data, and the carve searches them as
+//! it does the rest of the source.
 //!
 //! Not handled:
 //!

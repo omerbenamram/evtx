@@ -133,9 +133,9 @@ and this project adheres to
 
 - `--carve` and `evtx_dump rebuild --from-raw` recover logs from compressed NTFS volumes that
   Windows wrote with clusters smaller than 4 KiB. NTFS compresses 16 clusters at a time. In a
-  log that was copied into a compressed folder, Windows leaves the clusters that a compressed
-  piece does not need free, and the carve looked for the next piece right after the one before.
-  It now looks in both places. On volumes that Windows Server 2025 wrote, with 12,268 records
+  log that was copied into a compressed folder, and where a log has grown, Windows leaves the
+  clusters that a compressed piece does not need free. The carve looked for the next piece only
+  right after the one before. It now looks in both places. On volumes that Windows Server 2025 wrote, with 12,268 records
   in three copied logs and one that the Event Log service wrote itself, 0.17.0 recovered 565
   records with 512-byte clusters, 2,128 with 1 KiB, 5,273 with 2 KiB and 12,241 with 4 KiB. The
   carve now recovers all 12,268 with each. It searches the free clusters between the pieces for

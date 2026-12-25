@@ -29,7 +29,7 @@
 //!   maybe not when Windows did: when such zeros are met, both readings are tried.
 //! - Each unit can start 16 clusters after the start of the one before, with the clusters
 //!   that it does not need free, or used for something else. Windows writes a log so that is
-//!   copied into a compressed folder. The start of the chunk's first unit is where the
+//!   copied into a compressed folder, and the space that a log gets when it grows. The start of the chunk's first unit is where the
 //!   sub-block that ends where the chunk's data starts begins, at a sector: without it (it is
 //!   overwritten, or can't be read), this way is not tried. The bytes between the units are not
 //!   the chunk's: they are searched as the rest of the source is.

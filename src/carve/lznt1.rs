@@ -274,8 +274,8 @@ pub(crate) enum Spacing {
     Packed { marker_on_boundary: bool },
     /// 16 clusters after the start of the unit: each unit has the place that it would take
     /// uncompressed, and the clusters that it does not need are free, or hold other data.
-    /// Windows lays out a file so when it is copied into a compressed folder. The first unit
-    /// starts `before` bytes before the data decoded.
+    /// Windows lays out a file so when it is copied into a compressed folder, and often the
+    /// space that a file gets when it grows. The first unit starts `before` bytes before the data decoded.
     Spread { before: u32 },
 }
 
