@@ -2,6 +2,12 @@ name: CI
 
 on: [pull_request]
 
+# A push to a pull request replaces its run. Without this the old run goes on, and its macOS jobs
+# keep their place in the queue for a Mac, ahead of the jobs of the new run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   release-notes:
     name: Check release notes
@@ -54,31 +60,20 @@ jobs:
         # crates.io yet.
         run: cargo package --config "patch.crates-io.utf16-simd.path=\"$PWD/utf16-simd\""
 
-  # The release builds evtx_dump for Linux and macOS with build_pgo.sh. This job runs it with
-  # the runners and toolchain of release.yml's build-release and build-macos jobs: keep them in
-  # step. The Intel macOS build runs only in the release.
+  # The release builds evtx_dump with build_pgo.sh on every platform. A pull request that changes
+  # what the builds depend on runs release.yml as a dry run, which builds for Linux and Windows
+  # but has no Mac. This job builds for macOS on Apple silicon as the release does. The Intel
+  # macOS build runs only in the release.
   release-build:
-    name: Check the release build script
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-22.04, macos-15]
+    name: Check the release build script (macOS)
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 1
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.92.0
-          components: llvm-tools
       # No cache: the release builds from nothing too. The script counts the functions that the
       # profile does not name, and with this variable it fails when the profile does not match.
       - name: Build evtx_dump as the release does
-        if: runner.os != 'macOS'
-        run: REQUIRE_PROFILE_MATCH=1 ./build_pgo.sh
-      - name: Build evtx_dump as the release does (macOS)
-        if: runner.os == 'macOS'
         run: REQUIRE_PROFILE_MATCH=1 scripts/build_macos_release.sh aarch64-apple-darwin
 
   fuzz:

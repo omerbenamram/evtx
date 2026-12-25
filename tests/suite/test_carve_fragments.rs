@@ -245,13 +245,14 @@ fn a_chunk_cut_short_with_nothing_to_go_on_with_is_carved_as_before() {
 
 #[test]
 fn a_chunk_whose_records_end_at_the_largest_id_is_carved_without_a_panic() {
-    // First and last record IDs of u64::MAX, and a first record with that ID: the walk over the
-    // records stops there instead of counting past it, and nothing outside the header's range
-    // is taken as one of its records.
+    // First and last record IDs of u64::MAX, and a first record with that ID, which the header
+    // names as the last: the walk over the records stops there instead of counting past it, and
+    // nothing outside the header's range is taken as one of its records.
     let log = sample("security.evtx");
     let mut chunk = chunk_of(&log, 0).to_vec();
     chunk[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
     chunk[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+    chunk[44..48].copy_from_slice(&512_u32.to_le_bytes());
     chunk[512 + 8..512 + 16].copy_from_slice(&u64::MAX.to_le_bytes());
     let (image, _) = lay_out(&[(&chunk, 4096)]);
     let carved = carve(image);

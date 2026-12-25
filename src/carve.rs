@@ -1603,7 +1603,10 @@ fn whole_records_len(chunk: &[u8], header: &EvtxChunkHeader, held: usize) -> usi
         return held;
     }
     let mut at = EVTX_CHUNK_HEADER_SIZE;
-    // Walk the live records as the parser does, from one to the next.
+    // Walk the live records by their sizes, from one to the next. The parser does more for a
+    // record that lacks the copy of its size (`IterRawRecords::cut_at_next_record`), which this
+    // walk does not follow: a record with a too large size that passes `held` ends the chunk
+    // here, with the whole records inside its span.
     while at < live_end {
         if at + EVTX_RECORD_HEADER_SIZE > held {
             return at.min(held);
@@ -1625,7 +1628,9 @@ fn whole_records_len(chunk: &[u8], header: &EvtxChunkHeader, held: usize) -> usi
         if end > held {
             return at;
         }
-        if id == header.last_event_record_id {
+        if id == header.last_event_record_id
+            && header.has_no_record_after(at as u64, live_end as u64)
+        {
             break;
         }
         at = end;
@@ -1740,6 +1745,20 @@ mod tests {
         fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
             self.inner.seek(pos)
         }
+    }
+
+    #[test]
+    fn a_cut_chunk_is_read_up_to_the_record_that_is_cut_whatever_the_ids() {
+        use crate::evtx_chunk::tests::{security_chunk, set_record_id};
+        // Records 1 to 91, held up to the middle of record 50.
+        let (mut chunk, at) = security_chunk();
+        let held = at[50] + 100;
+        let header = EvtxChunkHeader::from_bytes(&chunk).unwrap();
+        assert_eq!(whole_records_len(&chunk, &header, held), at[50]);
+
+        // Record 10 has the ID of the last record, which the header puts further on.
+        set_record_id(&mut chunk, at[10], 91);
+        assert_eq!(whole_records_len(&chunk, &header, held), at[50]);
     }
 
     /// A source whose bytes in `bad` can't be read, like a disk with bad sectors.
