@@ -135,7 +135,7 @@ use crate::rewrite::{
     ChunkWriter, Fail, Names, Packed, RecordToWrite, Request, Space, TemplateIndex, TemplateSet,
     Templates, Tok, file_header, read_chunk_template, read_stream,
 };
-use crate::utils::windows::filetime_to_timestamp;
+use crate::utils::windows::FileTime;
 use crate::{AnsiCodec, EvtxChunk, EvtxFileHeader, ParserSettings, Timestamp};
 
 /// The name of the files of the records whose log is not known.
@@ -1959,16 +1959,9 @@ fn index_chunk(
             continue;
         }
         let start = record.binxml_offset as usize;
-        // The record header's timestamp, as it is written.
-        let filetime = start
-            .checked_sub(EVTX_RECORD_HEADER_SIZE)
-            .and_then(|at| record_header(data, at))
-            .map(|header| header.filetime);
-        let (Ok(binxml_offset), Ok(binxml_len), Some(filetime)) = (
-            u16::try_from(start),
-            u16::try_from(record.binxml_size),
-            filetime,
-        ) else {
+        let (Ok(binxml_offset), Ok(binxml_len)) =
+            (u16::try_from(start), u16::try_from(record.binxml_size))
+        else {
             index.lost.push((
                 Loss::NotRewritten,
                 format!(
@@ -1996,7 +1989,7 @@ fn index_chunk(
         }
         index.records.push(Found {
             id: record.event_record_id,
-            filetime,
+            filetime: record.filetime.0,
             hash: RenderHash::of(key, &xml),
             binxml_offset,
             binxml_len,
@@ -2673,7 +2666,7 @@ impl RawPoint {
     fn point(self) -> RecordPoint {
         RecordPoint {
             event_record_id: self.id,
-            timestamp: filetime_to_timestamp(self.filetime).unwrap_or(Timestamp::UNIX_EPOCH),
+            timestamp: FileTime(self.filetime).saturating_timestamp(),
         }
     }
 }

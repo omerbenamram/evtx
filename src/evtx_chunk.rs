@@ -369,6 +369,7 @@ impl<'a> IterChunkRecords<'a> {
                     chunk,
                     event_record_id: raw.event_record_id,
                     timestamp: raw.timestamp,
+                    filetime: raw.filetime,
                     content,
                     nodes,
                     binxml_offset: raw.binxml_offset,
@@ -396,6 +397,7 @@ impl<'a> IterChunkRecords<'a> {
 pub(crate) struct RawRecord<'a> {
     pub(crate) event_record_id: u64,
     pub(crate) timestamp: crate::evtx_record::Timestamp,
+    pub(crate) filetime: crate::utils::windows::FileTime,
     pub(crate) binxml_offset: u64,
     pub(crate) bytes: &'a [u8],
     /// Carved from unallocated chunk space (see `ParserSettings::recover_records`).
@@ -721,6 +723,7 @@ impl<'a> IterRawRecords<'a> {
         let raw = RawRecord {
             event_record_id: record_header.event_record_id,
             timestamp: record_header.timestamp,
+            filetime: record_header.filetime,
             binxml_offset: binxml_start,
             bytes: &chunk.data[binxml_start as usize..binxml_end as usize],
             recovered: carving,

@@ -15,6 +15,13 @@ and this project adheres to
   `append_json_utf16le`, `append_xml_utf16le` or `append_utf16le_raw` instead. They need no
   feature, append to a `Vec<u8>`, and return nothing, as they cannot fail. The API of `evtx`
   itself has not changed.
+- `EvtxRecordHeader`, `EvtxRecord` and `SerializedEvtxRecord` have a new public field,
+  `filetime`: the time in the record's header as it is stored. Code that builds one of them with
+  a struct literal, or that matches all of its fields, must add it. Its type, `FileTime`, is now
+  also exported from the crate root, and `FileTime::saturating_timestamp()` is new.
+- `timestamp` in the same three types is `Timestamp::MAX` when the header's time is later than
+  `Timestamp` can hold, which is 9999-12-30T22:00 UTC. The parser returned an error for such a
+  record. `DeserializationError::InvalidRecordTimestamp`, that error, is gone.
 
 ### Changed
 
@@ -148,6 +155,12 @@ and this project adheres to
 
 ### Fixed
 
+- A record whose header holds a time past the year 9999 is read like any other. That time is one
+  field, and anyone who can change the log can overwrite it. The parser returned an error for the
+  record and lost its content, and `evtx_dump` exited with status 3. When the record before it was
+  damaged too, or when it was a stale record, it was lost without an error, and
+  `evtx_dump rebuild` left it out of the new log. The new field `filetime` has the time as it is
+  stored. The test suite of the Hayabusa project found this bug.
 - A live record whose size is damaged no longer hides the records after it. When the size was
   too large, the parser went on after the bytes that it claims. If those took in whole records,
   they were lost without an error, also with `--recover-records`. The parser now checks the copy

@@ -667,6 +667,7 @@ fn render_cached_record<'a>(
         Ok(true) => Some(Ok(SerializedEvtxRecord {
             event_record_id: id,
             timestamp: raw.timestamp,
+            filetime: raw.filetime,
             data,
             recovered: raw.recovered,
         })),

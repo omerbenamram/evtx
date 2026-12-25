@@ -9,7 +9,7 @@ use crate::binxml::value_variant::BinXmlValue;
 use crate::err::{DeserializationError, DeserializationResult, EvtxError, Result};
 use crate::guid::Guid;
 use crate::utils::bytes;
-use crate::utils::windows::filetime_to_timestamp;
+use crate::utils::windows::FileTime;
 use std::borrow::Cow;
 use std::ops::RangeInclusive;
 
@@ -46,7 +46,11 @@ pub(crate) fn record_header(bytes: &[u8], at: usize) -> Option<RecordHeader> {
 pub struct EvtxRecord<'a> {
     pub chunk: &'a EvtxChunk<'a>,
     pub event_record_id: RecordId,
+    /// When the record was written, from its header. A time past 9999-12-30T22:00 UTC is given
+    /// as [`Timestamp::MAX`], and `filetime` has the value as it is stored.
     pub timestamp: Timestamp,
+    /// The time in the record's header as it is stored, which can be any value.
+    pub filetime: FileTime,
     pub(crate) content: RecordContent<'a>,
     /// The nodes it has left to render with, once its content is built (see `ChunkBudget`).
     pub(crate) nodes: usize,
@@ -60,13 +64,21 @@ pub struct EvtxRecord<'a> {
 pub struct EvtxRecordHeader {
     pub data_size: u32,
     pub event_record_id: RecordId,
+    /// When the record was written, from its header. A time past 9999-12-30T22:00 UTC is given
+    /// as [`Timestamp::MAX`], and `filetime` has the value as it is stored.
     pub timestamp: Timestamp,
+    /// The time in the record's header as it is stored, which can be any value.
+    pub filetime: FileTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SerializedEvtxRecord<T> {
     pub event_record_id: RecordId,
+    /// When the record was written, from its header. A time past 9999-12-30T22:00 UTC is given
+    /// as [`Timestamp::MAX`], and `filetime` has the value as it is stored.
     pub timestamp: Timestamp,
+    /// The time in the record's header as it is stored, which can be any value.
+    pub filetime: FileTime,
     pub data: T,
     /// Carved from unallocated chunk space (see `ParserSettings::recover_records`).
     pub recovered: bool,
@@ -78,6 +90,7 @@ impl SerializedEvtxRecord<Vec<u8>> {
         Ok(SerializedEvtxRecord {
             event_record_id: self.event_record_id,
             timestamp: self.timestamp,
+            filetime: self.filetime,
             data: String::from_utf8(self.data).map_err(crate::err::SerializationError::from)?,
             recovered: self.recovered,
         })
@@ -89,17 +102,18 @@ impl SerializedEvtxRecord<String> {
         Ok(SerializedEvtxRecord {
             event_record_id: self.event_record_id,
             timestamp: self.timestamp,
+            filetime: self.filetime,
             data: serde_json::from_str(&self.data).map_err(crate::err::SerializationError::from)?,
             recovered: self.recovered,
         })
     }
 }
 
-/// Where the record at `at` in a chunk's `data` ends, if it is whole: its header parses (its
-/// magic, a timestamp in range), its size holds the header and the copy of the size, it ends by
-/// `live_end` with that copy, and its ID is in `ids`, the chunk header's range. This is what
-/// the parser takes for a live record when it looks for one past damage, and what carving
-/// takes for a record that decoded right.
+/// Where the record at `at` in a chunk's `data` ends, if it is whole: it starts with a record's
+/// magic, its size holds the header and the copy of the size, it ends by `live_end` with that
+/// copy, and its ID is in `ids`, the chunk header's range. Its header's time can be any value.
+/// This is what the parser takes for a live record when it looks for one past damage, and what
+/// carving takes for a record that decoded right.
 pub(crate) fn whole_record_end(
     data: &[u8],
     at: usize,
@@ -127,15 +141,13 @@ impl EvtxRecordHeader {
 
         let size = bytes::read_u32_le_r(buf, offset + 4, "record.data_size")?;
         let record_id = bytes::read_u64_le_r(buf, offset + 8, "record.event_record_id")?;
-        let filetime = bytes::read_u64_le_r(buf, offset + 16, "record.filetime")?;
-
-        let timestamp = filetime_to_timestamp(filetime)
-            .map_err(|_| DeserializationError::InvalidRecordTimestamp { filetime })?;
+        let filetime = FileTime(bytes::read_u64_le_r(buf, offset + 16, "record.filetime")?);
 
         Ok(EvtxRecordHeader {
             data_size: size,
             event_record_id: record_id,
-            timestamp,
+            timestamp: filetime.saturating_timestamp(),
+            filetime,
         })
     }
 
@@ -241,6 +253,7 @@ impl<'a> EvtxRecord<'a> {
         Ok(SerializedEvtxRecord {
             event_record_id: self.event_record_id,
             timestamp: self.timestamp,
+            filetime: self.filetime,
             data,
             recovered: self.recovered,
         })

@@ -1,11 +1,14 @@
-//! Crafted records that would make the renderers do far more work than any real record.
+//! Crafted records: ones that would make the renderers do far more work than any real record,
+//! and ones whose header holds a time that no real record has.
 
 use std::error::Error;
 use std::sync::Arc;
 
 use crate::fixtures::*;
 use evtx::mta::MtaFile;
-use evtx::{EvtxParser, ParserSettings, RenderedChunkItem};
+use evtx::{
+    EvtxParser, FileTime, ParserSettings, RenderedChunkItem, SerializedEvtxRecord, Timestamp,
+};
 
 const SIZE_ERROR: &str = "record renders to more than 16 MiB";
 const NODES_ERROR: &str = "record renders more than 2^18 nodes";
@@ -1625,4 +1628,67 @@ fn message_inserts_are_hex_only_by_their_own_item() {
     let message = logon_message(3);
     assert!(message.contains("255"), "{message}");
     assert!(!message.contains("0xFF"), "{message}");
+}
+
+/// The records of `log` with `settings`, which must all parse: each `EvtxRecord` rendered as XML,
+/// which must be what `records()` gives, and as JSON, then the records of `records_json()` and
+/// `records_json_value()`.
+fn every_form(
+    log: &[u8],
+    settings: &ParserSettings,
+) -> (
+    [Vec<SerializedEvtxRecord<String>>; 3],
+    Vec<SerializedEvtxRecord<serde_json::Value>>,
+) {
+    let mut parser = EvtxParser::from_buffer(log.to_vec())
+        .unwrap()
+        .with_configuration(settings.clone());
+    let (mut xml, mut json) = (vec![], vec![]);
+    for chunk in parser.chunks() {
+        let mut chunk = chunk.unwrap();
+        for record in chunk.parse(Arc::new(settings.clone())).unwrap().iter() {
+            let record = record.unwrap();
+            xml.push(record.clone().into_xml().unwrap());
+            json.push(record.into_json().unwrap());
+        }
+    }
+    let records: Vec<_> = parser.records().map(Result::unwrap).collect();
+    assert_eq!(records, xml);
+    let records_json = parser.records_json().map(Result::unwrap).collect();
+    let values = parser.records_json_value().map(Result::unwrap).collect();
+    ([xml, json, records_json], values)
+}
+
+#[test]
+fn a_record_with_any_header_time_is_read_like_any_other() {
+    // 9999-12-30T22:00:00.9999999Z, the last FILETIME that `Timestamp` holds.
+    const LAST: u64 = 2_650_466_808_009_999_999;
+    fn set_time<T>(records: &mut [SerializedEvtxRecord<T>], filetime: u64) {
+        records[1].filetime = FileTime(filetime);
+        records[1].timestamp = match filetime {
+            LAST => "9999-12-30T22:00:00.9999999Z".parse().unwrap(),
+            _ => Timestamp::MAX,
+        };
+    }
+
+    let log = sample("new-user-security.evtx");
+    for recover in [false, true] {
+        let settings = ParserSettings::new().recover_records(recover);
+        let (mut texts, mut values) = every_form(&log, &settings);
+        // The chunk's slack holds three stale records.
+        assert_eq!(values.len(), if recover { 7 } else { 4 });
+        for filetime in [LAST, LAST + 1, i64::MAX as u64, 1 << 63, u64::MAX] {
+            // Only the time of the one record changes.
+            for records in &mut texts {
+                set_time(records, filetime);
+            }
+            set_time(&mut values, filetime);
+            let changed = every_form(&with_header_time(&log, 1, filetime), &settings);
+            assert_eq!(
+                changed,
+                (texts.clone(), values.clone()),
+                "FILETIME {filetime:#x}"
+            );
+        }
+    }
 }

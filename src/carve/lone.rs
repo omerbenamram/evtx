@@ -91,7 +91,7 @@ use crate::rewrite::{
     read_chunk_template, read_definition_body, read_stream, read_wevt_template,
 };
 use crate::utils::bytes;
-use crate::utils::windows::filetime_to_timestamp;
+use crate::utils::windows::FileTime;
 
 /// The largest record a chunk can hold.
 const MAX_RECORD_SIZE: usize = EVTX_CHUNK_SIZE - EVTX_CHUNK_HEADER_SIZE;
@@ -1296,7 +1296,7 @@ pub(super) fn build<R: Read + Seek>(
             offset,
             size: header.size,
             event_record_id: header.event_record_id,
-            timestamp: filetime_to_timestamp(header.filetime).unwrap_or_default(),
+            timestamp: FileTime(header.filetime).saturating_timestamp(),
             chunk,
             template: origins.next().unwrap_or(LoneTemplate::Synthetic),
             nested_templates: origins.collect(),
