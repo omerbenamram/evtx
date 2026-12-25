@@ -5,9 +5,14 @@ name: Deploy the log viewer and the docs to GitHub Pages
 on:
   push:
     branches: [master]
+    # The viewer runs the parser, so a change to the parser is a change to the site.
     paths:
       - "website/**"
       - "evtx-wasm/**"
+      - "src/**"
+      - "utf16-simd/**"
+      - "Cargo.toml"
+      - "samples/security.evtx"
       - ".github/workflows/website.yml"
       - ".github/workflows/deploy-pages.yml"
   workflow_dispatch:
@@ -87,6 +92,19 @@ jobs:
       pages: write
       id-token: write
     steps:
+      # Every link of both sites starts at the root of this host. Served anywhere else, such
+      # as omerbenamram.github.io/evtx, the pages would load without their scripts and styles.
+      - name: Ask where Pages serves the site
+        id: pages
+        uses: actions/configure-pages@v6
+      - name: Stop unless it is dfir.omerba.dev
+        if: steps.pages.outputs.host != 'dfir.omerba.dev'
+        env:
+          HOST: ${{ steps.pages.outputs.host }}
+        run: |
+          echo "::error::Pages serves this site at $HOST. Set the custom domain to dfir.omerba.dev in the Pages settings of the repository, then run this workflow again."
+          exit 1
+
       - uses: actions/download-artifact@v5
         with:
           name: docs-site
