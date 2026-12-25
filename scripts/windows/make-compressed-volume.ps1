@@ -50,7 +50,17 @@ New-EventLog -LogName $log -Source $source
 Exec wevtutil @('sl', $log, "/lfn:V:\service\$log.evtx", '/ms:20971520')
 foreach ($i in 1..8000) {
     $message = "Event number $i of a log that the service writes to a compressed folder: $([guid]::NewGuid())"
-    Write-EventLog -LogName $log -Source $source -EventId ($i % 1000) -EntryType Information -Message $message
+    # The service can still be opening the log at its new place: a write then fails, and no
+    # event is written.
+    foreach ($try in 1..10) {
+        try {
+            Write-EventLog -LogName $log -Source $source -EventId ($i % 1000) -EntryType Information -Message $message
+            break
+        } catch {
+            if ($try -eq 10) { throw }
+            Start-Sleep 1
+        }
+    }
 }
 Exec wevtutil @('epl', $log, (Join-Path $OutDir "$log-export.evtx"))
 Write-VolumeCache V
