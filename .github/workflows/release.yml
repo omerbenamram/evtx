@@ -1,89 +1,71 @@
 name: release
 
+# A run on a tag publishes. Any other run is a dry run, which builds everything and publishes
+# nothing: `gh workflow run release.yml --ref <branch>`, or a pull request that changes what the
+# builds depend on.
 on:
   push:
-    # Enable when testing release infrastructure on a branch.
-    # branches:
-    # - gh-actions
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+"
+  # auto-tag.yml dispatches this on the tag it pushes (its tag push doesn't trigger workflows).
   workflow_dispatch:
-    inputs:
-      version:
-        description: "Release tag (e.g. v0.12.0). Leave empty to use v<version> from Cargo.toml"
-        required: false
-        default: ""
-      dry_run:
-        description: "Build all matrix legs but skip release creation and asset upload"
-        type: boolean
-        required: false
-        default: false
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - build_pgo.sh
+      - Cargo.toml
+      - Cargo.lock
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # A newer dry run of the same branch replaces an older one. A release is never cancelled.
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  # The toolchain of every release build. scripts/build_macos_release.sh reads this line.
+  RUST_TOOLCHAIN: 1.92.0
 
 jobs:
-  create-release:
-    name: create-release
+  # Fails a bad tag or missing notes before anything is built or published.
+  preflight:
+    name: preflight
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
-        with:
-          fetch-depth: 1
 
       - name: Resolve release version
         id: version
         run: |
-          if [ "${{ github.event_name }}" = "push" ]; then
-            VERSION="$GITHUB_REF_NAME"
-          elif [ -n "${{ inputs.version }}" ]; then
-            VERSION="${{ inputs.version }}"
-          else
-            VERSION="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
-          fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          VERSION="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
           echo "version is: $VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Create GitHub release (idempotent)
-        if: ${{ inputs.dry_run != true }}
+      - name: Check the tag and its notes
+        if: startsWith(github.ref, 'refs/tags/')
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          if gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            exit 0
-          fi
-          # The version's CHANGELOG.md notes, then GitHub's list of merged PRs.
-          scripts/release-notes.sh "${VERSION#v}" > notes.md
-          gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --title "$VERSION" \
-            --notes-file notes.md --generate-notes
+          [ "$VERSION" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME != Cargo.toml $VERSION"; exit 1; }
+          scripts/release-notes.sh "${VERSION#v}" > /dev/null
 
   build-release:
     name: build-release
-    needs: ["create-release"]
+    needs: preflight
     runs-on: ${{ matrix.os }}
     env:
-      TARGET_DIR: ./target
       RUST_BACKTRACE: 1
-      MACOSX_DEPLOYMENT_TARGET: 10.12
-      RELEASE_VERSION: ${{ needs.create-release.outputs.version }}
+      RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
 
     strategy:
       # One failed build doesn't cancel the others, so a failed release shows every platform.
       fail-fast: false
       matrix:
-        build:
-          [
-            linux,
-            linux-aarch64,
-            linux-static,
-            macos-aarch64,
-            macos-x86,
-            windows,
-          ]
         include:
           - build: linux
             os: ubuntu-22.04
@@ -94,12 +76,6 @@ jobs:
           - build: linux-static
             os: ubuntu-22.04
             target: x86_64-unknown-linux-musl
-          - build: macos-aarch64
-            os: macos-15
-            target: aarch64-apple-darwin
-          - build: macos-x86
-            os: macos-15-intel
-            target: x86_64-apple-darwin
           - build: windows
             os: windows-2022
             target: x86_64-pc-windows-msvc
@@ -107,13 +83,11 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
-        with:
-          fetch-depth: 1
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.92.0
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ matrix.target }}
           components: llvm-tools
 
@@ -127,7 +101,7 @@ jobs:
           echo "PATH=$LLVM_TOOLS_PATH:$HOME/.cargo/bin:$PATH" >> $GITHUB_ENV
 
       - name: Install Cross toolchain (zig)
-        if: matrix.build == 'macos-aarch64' || matrix.build == 'linux-aarch64'
+        if: matrix.build == 'linux-aarch64'
         uses: mlugg/setup-zig@v2
         with:
           version: 0.11.0
@@ -144,14 +118,6 @@ jobs:
         env:
           HOME: ${{ github.workspace }}
 
-      - name: Build release binary (macOS)
-        if: matrix.build == 'macos-x86' || matrix.build == 'macos-aarch64'
-        run: |
-          export TARGET=${{ matrix.target }}
-          ./build_pgo.sh
-        env:
-          HOME: ${{ github.workspace }}
-
       # Every release build has the default features, as the two of build_pgo.sh do.
       - name: Build release binary (Linux musl, Windows)
         if: matrix.build == 'linux-static' || matrix.build == 'windows'
@@ -160,69 +126,166 @@ jobs:
       - name: Build release binary (Linux AARCH64)
         if: matrix.build == 'linux-aarch64'
         run: |
-          cargo install cargo-zigbuild
+          # --locked: the newest dependencies of cargo-zigbuild can need a newer Rust than ours.
+          cargo install cargo-zigbuild --locked
           cargo zigbuild --target ${{ matrix.target }} --release
 
       - name: Build archive
         shell: bash
         run: |
+          mkdir dist
           if [ "${{ matrix.build }}" = "windows" ]; then
-            echo "ASSET=target/${{ matrix.target }}/release/evtx_dump.exe" >> $GITHUB_ENV
-            echo "ASSET_NAME=evtx_dump-${{ env.RELEASE_VERSION }}.exe" >> $GITHUB_ENV
+            cp target/${{ matrix.target }}/release/evtx_dump.exe "dist/evtx_dump-$RELEASE_VERSION.exe"
           else
-            echo "ASSET=target/${{ matrix.target }}/release/evtx_dump" >> $GITHUB_ENV
-            echo "ASSET_NAME=evtx_dump-${{ env.RELEASE_VERSION }}-${{ matrix.target }}" >> $GITHUB_ENV
+            cp target/${{ matrix.target }}/release/evtx_dump "dist/evtx_dump-$RELEASE_VERSION-${{ matrix.target }}"
           fi
-      - name: Upload release archive
-        if: ${{ inputs.dry_run != true }}
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          upload_path="$ASSET"
-          if [ "$(basename "$ASSET")" != "$ASSET_NAME" ]; then
-            upload_path="target/$ASSET_NAME"
-            cp "$ASSET" "$upload_path"
-          fi
-          gh release upload "$RELEASE_VERSION" "$upload_path" --clobber
 
-  publish-crates:
-    name: publish-crates
-    # Last: crates.io is irreversible, so only publish once every binary built.
-    needs: ["create-release", "build-release"]
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: evtx_dump-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish-release:
+    name: publish-release
+    needs: ["preflight", "build-release"]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
         with:
-          fetch-depth: 1
+          pattern: evtx_dump-*
+          merge-multiple: true
+          path: dist
+
+      - name: Show downloaded artifacts
+        run: ls -l dist
+
+      # One path for a first run and for a re-run. A run that stopped half-way left a draft, or a
+      # release that lacks a binary, and the same commands finish it.
+      - name: Create GitHub release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          if ! gh release view "$VERSION" > /dev/null 2>&1; then
+            # The version's CHANGELOG.md notes, then GitHub's list of merged PRs.
+            scripts/release-notes.sh "${VERSION#v}" > notes.md
+            gh release create "$VERSION" --draft --verify-tag --title "$VERSION" \
+              --notes-file notes.md --generate-notes
+          fi
+          gh release upload "$VERSION" dist/* --clobber
+          gh release edit "$VERSION" --draft=false
+
+  # Not part of build-release, so that nothing waits for it. GitHub sometimes has no Mac for a job:
+  # the job stays in the queue, or is cancelled with no steps. RELEASING.md says how the binaries
+  # then reach the release.
+  build-macos:
+    name: build-macos
+    # On a pull request, the `release-build` job of test.yml runs the same script on a Mac.
+    if: github.event_name != 'pull_request'
+    needs: preflight
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Build the binary
+        run: scripts/build_macos_release.sh ${{ matrix.target }}
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release-macos:
+    name: release-macos
+    # `always()`, so that this also runs when one macOS build failed or got no Mac: the binary of
+    # the other Mac does not wait for it. A re-run of the failed build runs this again.
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/') && needs.publish-release.result == 'success' }}
+    needs: ["publish-release", "build-macos"]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: macos-*
+          merge-multiple: true
+          path: dist
+
+      # A binary that is on the release stays as it is: it may have come from another Mac, as
+      # RELEASING.md describes, and a released file does not change.
+      - name: Add the macOS binaries to the GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          shopt -s nullglob
+          files=(dist/*)
+          [ ${#files[@]} -gt 0 ] || { echo "No macOS build finished, so there is nothing to add."; exit 1; }
+          released=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')
+          for file in "${files[@]}"; do
+            if grep -qxF "${file#dist/}" <<<"$released"; then
+              echo "${file#dist/} is already on the release."
+            else
+              gh release upload "$GITHUB_REF_NAME" "$file"
+            fi
+          done
+
+  publish-crates:
+    name: publish-crates
+    # crates.io is irreversible, so only publish once every Linux and Windows binary built and the
+    # release exists. A run that is not on a tag packages the crates and uploads nothing: it gets
+    # `--dry-run` and no token.
+    needs: publish-release
+    runs-on: ubuntu-latest
+    env:
+      CARGO_REGISTRY_TOKEN: ${{ startsWith(github.ref, 'refs/tags/') && secrets.CRATES_IO_TOKEN || '' }}
+      DRY_RUN: ${{ !startsWith(github.ref, 'refs/tags/') && '--dry-run' || '' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.92.0
-
-      - name: Check tag matches Cargo.toml
-        env:
-          VERSION: ${{ needs.create-release.outputs.version }}
-        run: |
-          CRATE="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
-          [ "$CRATE" = "$VERSION" ] || { echo "tag $VERSION != Cargo.toml $CRATE"; exit 1; }
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
 
       - name: Publish utf16-simd (if version is new)
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
-          DRY_RUN: ${{ inputs.dry_run == true && '--dry-run' || '' }}
+        id: utf16
         run: |
           V=$(sed -n 's/^version = "\(.*\)"/\1/p' utf16-simd/Cargo.toml | head -n1)
           if curl -sf https://index.crates.io/ut/f1/utf16-simd | grep -q "\"vers\":\"$V\""; then
             echo "utf16-simd $V already on crates.io"
           else
             cargo publish --manifest-path utf16-simd/Cargo.toml $DRY_RUN
+            echo "new=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # A dry run did not upload a new utf16-simd, so it packages evtx against the one here.
       - name: Publish evtx
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
-          DRY_RUN: ${{ inputs.dry_run == true && '--dry-run' || '' }}
-        run: cargo publish $DRY_RUN
+        run: |
+          if [ -n "$DRY_RUN" ] && [ "${{ steps.utf16.outputs.new }}" = true ]; then
+            cargo publish --dry-run --config "patch.crates-io.utf16-simd.path=\"$PWD/utf16-simd\""
+          else
+            cargo publish $DRY_RUN
+          fi
