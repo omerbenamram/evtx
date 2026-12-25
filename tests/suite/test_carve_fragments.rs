@@ -26,22 +26,28 @@ fn chunk_records(log: &[u8], n: usize) -> BTreeMap<u64, String> {
         .collect()
 }
 
-/// The places in the source that chunk `n` of `carved` was read from, in order.
-fn extents(carved: &CarvedEvtx<Cursor<Vec<u8>>>, n: usize) -> Vec<Range<u64>> {
+/// Chunk `n` of `carved`, which was carved from the source.
+fn carved_chunk(carved: &CarvedEvtx<Cursor<Vec<u8>>>, n: usize) -> CarvedChunk<'_> {
     match carved.chunk_origin(n) {
-        Some(ChunkOrigin::Carved(chunk)) => chunk.extents.to_vec(),
+        Some(ChunkOrigin::Carved(chunk)) => chunk,
         other => panic!("chunk {n} is not a carved chunk: {other:?}"),
     }
 }
 
+/// The places in the source that chunk `n` of `carved` was read from, in order.
+fn extents(carved: &CarvedEvtx<Cursor<Vec<u8>>>, n: usize) -> Vec<Range<u64>> {
+    let chunk = carved_chunk(carved, n);
+    if chunk.compression.is_none() {
+        assert_eq!(chunk.data_extents, chunk.extents);
+    }
+    chunk.extents.to_vec()
+}
+
 /// The cluster size of the volume that chunk `n` of `carved` was compressed on.
 fn cluster_size(carved: &CarvedEvtx<Cursor<Vec<u8>>>, n: usize) -> Option<u32> {
-    match carved.chunk_origin(n) {
-        Some(ChunkOrigin::Carved(CarvedChunk {
-            compression: Some(compression),
-            ..
-        })) => compression.cluster_size,
-        other => panic!("chunk {n} is not a compressed chunk: {other:?}"),
+    match carved_chunk(carved, n).compression {
+        Some(compression) => compression.cluster_size,
+        None => panic!("chunk {n} is not a compressed chunk"),
     }
 }
 
@@ -258,9 +264,7 @@ fn a_search_that_stops_at_its_attempt_limit_marks_the_cut_chunk() {
         // Either way the chunk is carved up to the break.
         assert_eq!(carved.chunk_offsets().len(), 1);
         assert_eq!(extents(&carved, 0).len(), 1, "{copies} copies");
-        let Some(ChunkOrigin::Carved(chunk)) = carved.chunk_origin(0) else {
-            panic!("chunk 0 is not a carved chunk");
-        };
+        let chunk = carved_chunk(&carved, 0);
         assert_eq!(chunk.search_stopped, stops, "{copies} copies");
         assert_eq!(
             carved.searches_stopped(),
@@ -585,6 +589,26 @@ fn unit_starts(image: &[u8], cluster: usize) -> Vec<usize> {
     starts
 }
 
+/// Where the data of the first chunk of a log is in its compressed `image`, whose units start at
+/// `starts`: the sub-blocks of each unit, or 16 clusters for one stored as it is. The chunk is
+/// from 4 KiB to 68 KiB in the log, and ends with the first sub-block of its last unit.
+fn first_chunk_units(image: &[u8], cluster: usize, starts: &[usize]) -> Vec<Range<usize>> {
+    let unit = 16 * cluster;
+    let last = 64 * 1024 / unit;
+    (0..=last)
+        .map(|n| {
+            let sub_blocks = if n == last { 1 } else { unit / 4096 };
+            let end = sub_blocks_end(image, starts[n], sub_blocks);
+            let start = if n == 0 {
+                first_chunk_data(image)
+            } else {
+                starts[n]
+            };
+            start..end.unwrap_or(starts[n] + unit)
+        })
+        .collect()
+}
+
 /// `samples/post-Security.evtx` compressed on a volume with `cluster`-byte clusters (see
 /// `scripts/make_ntfs_compressed_fixture.sh`): its first chunk is full, and its second ends
 /// 25080 bytes in.
@@ -614,6 +638,11 @@ fn copied_log(cluster: usize) -> Vec<u8> {
     ))
 }
 
+/// The places where the compression units of [`copied_log`] start.
+fn copied_unit_starts(image: &[u8], cluster: usize) -> Vec<usize> {
+    (0..image.len()).step_by(16 * cluster).collect()
+}
+
 /// Carves `image`, which holds `samples/post-Security.evtx` as a compressed volume has it, with
 /// its first chunk in pieces. Gives the places of those pieces, the first of which starts where
 /// the first chunk magic of the image is, and checks that every record of the log comes back.
@@ -630,12 +659,13 @@ fn pieces_of_first_chunk(image: Vec<u8>) -> Vec<Range<u64>> {
 }
 
 /// Carves `image`, which is `samples/post-Security.evtx` compressed on a volume with
-/// `cluster`-byte clusters, split at `at_break` (a cluster boundary) into two pieces `gap` bytes
-/// apart, the second first when `second_first`, and checks that every record of the log comes
-/// back, its first chunk put together from the two pieces.
+/// `cluster`-byte clusters, its units at `starts`, split at `at_break` (a cluster boundary) into
+/// two pieces `gap` bytes apart, the second first when `second_first`, and checks that every
+/// record of the log comes back, its first chunk put together from the two pieces.
 fn check_compressed_split(
     image: &[u8],
     cluster: usize,
+    starts: &[usize],
     at_break: usize,
     gap: usize,
     second_first: bool,
@@ -669,6 +699,24 @@ fn check_compressed_split(
     assert_eq!(pieces.len(), 2, "{what}");
     assert_eq!(pieces[0], data..first_at + at_break as u64, "{what}");
     assert_eq!(pieces[1].start, second_at, "{what}");
+    // The data of its units, and no more: the part of each unit on each side of the break.
+    let sides = [(0..at_break, first_at), (at_break..image.len(), second_at)];
+    let mut expected: Vec<Range<u64>> = Vec::new();
+    for unit in first_chunk_units(image, cluster, starts) {
+        for (side, at) in &sides {
+            let (start, end) = (unit.start.max(side.start), unit.end.min(side.end));
+            if start >= end {
+                continue;
+            }
+            let part = at + (start - side.start) as u64..at + (end - side.start) as u64;
+            // A unit stored as it is ends where the next one starts.
+            match expected.last_mut() {
+                Some(last) if last.end == part.start => last.end = part.end,
+                _ => expected.push(part),
+            }
+        }
+    }
+    assert_eq!(carved_chunk(&carved, n).data_extents, expected, "{what}");
     let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
     for n in 0..2 {
         for (id, json) in chunk_records(&log, n) {
@@ -705,6 +753,30 @@ fn records_in_a_stored_sub_block_of_a_compressed_tail_come_out_once() {
 }
 
 #[test]
+fn the_data_extents_of_a_compressed_chunk_leave_out_what_is_between_its_units() {
+    for cluster in [512usize, 1024, 2048, 4096] {
+        let packed = compressed_log(cluster);
+        let copied = copied_log(cluster);
+        for (image, starts) in [
+            (&packed, unit_starts(&packed, cluster)),
+            (&copied, copied_unit_starts(&copied, cluster)),
+        ] {
+            let units: Vec<Range<u64>> = first_chunk_units(image, cluster, &starts)
+                .into_iter()
+                .map(|unit| unit.start as u64..unit.end as u64)
+                .collect();
+            let carved = carve(image.clone());
+            let chunk = carved_chunk(&carved, 0);
+            assert_eq!(chunk.data_extents, units, "{cluster}");
+            // Several ranges, and still not reassembled.
+            assert!(!chunk.is_reassembled());
+            let compressed_len = chunk.compression.unwrap().compressed_len;
+            assert_eq!(chunk.offset + compressed_len, units.last().unwrap().end);
+        }
+    }
+}
+
+#[test]
 fn a_lone_record_after_the_last_unit_of_a_compressed_chunk_cut_short_is_found() {
     // The source ends in the clusters that Windows left free after the second compression unit
     // of a chunk, and an older record is in them.
@@ -729,16 +801,14 @@ fn a_compressed_chunk_split_between_units_is_put_together() {
     for cluster in [512usize, 1024, 2048, 4096] {
         let image = compressed_log(cluster);
         let data = first_chunk_data(&image);
+        let starts = unit_starts(&image, cluster);
         // Each unit that starts in the first chunk's records, after its first.
-        let starts: Vec<usize> = unit_starts(&image, cluster)
-            .into_iter()
-            .filter(|&start| start > data)
-            .collect();
+        let breaks = starts.iter().filter(|&&start| start > data);
         let units_in_chunk = (64 * 1024 / (16 * cluster)).max(1);
-        for &at_break in starts.iter().take(units_in_chunk).step_by(3) {
+        for &at_break in breaks.take(units_in_chunk).step_by(3) {
             for gap in [cluster, 1 << 20] {
                 for second_first in [false, true] {
-                    check_compressed_split(&image, cluster, at_break, gap, second_first);
+                    check_compressed_split(&image, cluster, &starts, at_break, gap, second_first);
                 }
             }
         }
@@ -1032,7 +1102,8 @@ fn a_compressed_chunk_split_inside_a_unit_is_put_together() {
         assert!(!breaks.is_empty(), "{cluster}");
         for &at_break in breaks.iter().step_by(3) {
             for second_first in [false, true] {
-                check_compressed_split(&image, cluster, at_break, 64 * cluster, second_first);
+                let gap = 64 * cluster;
+                check_compressed_split(&image, cluster, &starts, at_break, gap, second_first);
             }
         }
     }
@@ -1043,11 +1114,13 @@ fn a_chunk_of_units_16_clusters_apart_split_inside_a_unit_is_put_together() {
     // A cluster boundary in the data of the third and of the fourth unit of the first chunk.
     for cluster in [512usize, 1024] {
         let image = copied_log(cluster);
+        let starts = copied_unit_starts(&image, cluster);
         for unit in [2, 3] {
             for clusters_in in 1..=3 {
                 let at_break = (unit * 16 + clusters_in) * cluster;
                 for second_first in [false, true] {
-                    check_compressed_split(&image, cluster, at_break, 64 * cluster, second_first);
+                    let gap = 64 * cluster;
+                    check_compressed_split(&image, cluster, &starts, at_break, gap, second_first);
                 }
             }
         }
@@ -1066,12 +1139,14 @@ fn a_compressed_chunk_split_inside_a_unit_stored_as_it_is_is_put_together() {
         let mut stored = image[..starts[1]].to_vec();
         stored.extend_from_slice(&log[size..2 * size]);
         stored.extend_from_slice(&image[starts[2]..]);
+        let starts = unit_starts(&stored, cluster);
         // The bytes of that unit before the break are the chunk's, and the records in them
         // show that: the break is not looked for only where the unit starts.
         for clusters_in in [1, 8, 13] {
             let at_break = starts[1] + clusters_in * cluster;
             for second_first in [false, true] {
-                check_compressed_split(&stored, cluster, at_break, 64 * cluster, second_first);
+                let gap = 64 * cluster;
+                check_compressed_split(&stored, cluster, &starts, at_break, gap, second_first);
             }
         }
     }

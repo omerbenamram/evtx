@@ -490,10 +490,50 @@ pub(crate) struct DecodedUnit {
 /// How many compression units a chunk is in, at most: 9 with 512-byte clusters.
 pub(crate) const MAX_UNITS: usize = 10;
 
+/// The bytes of the input that compression units were decoded from (see [`Decoded::data`]). It
+/// holds no allocation: the scan makes one for each chunk that it decodes, and drops most of
+/// those chunks as copies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct UnitData {
+    /// Where each part starts and ends, in order. None is empty, and none overlaps another.
+    ranges: [(usize, usize); MAX_UNITS],
+    /// How many of `ranges` are set.
+    count: usize,
+}
+
+impl UnitData {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        self.ranges[..self.count]
+            .iter()
+            .map(|&(start, end)| start..end)
+    }
+}
+
 impl Decoded {
     /// Each compression unit that was decoded.
     pub(crate) fn units(&self) -> &[DecodedUnit] {
         &self.units[..self.unit_count]
+    }
+
+    /// The bytes of the input that the units were decoded from, in order. What is between two
+    /// units is in none of them: the end marker of the first and the rest of its last cluster,
+    /// and the clusters that are free up to the second.
+    pub(crate) fn data(&self) -> UnitData {
+        let mut data = UnitData::default();
+        let units = self.units();
+        // In crafted data a unit can start before the data of the one before it ends. No byte
+        // is given twice.
+        let mut given = 0;
+        for (n, unit) in units.iter().enumerate() {
+            let end = units.get(n + 1).map_or(self.input_len, |next| next.after);
+            let start = unit.start.max(given);
+            if start < end {
+                data.ranges[data.count] = (start, end);
+                data.count += 1;
+                given = end;
+            }
+        }
+        data
     }
 
     /// The bytes of the input between the units, which hold none of their data.
@@ -793,6 +833,30 @@ mod tests {
             },
         };
         decode_units(input, 0, units, 0, &mut Prefix::default(), out)
+    }
+
+    #[test]
+    fn the_data_of_a_unit_that_starts_inside_the_one_before_is_given_once() {
+        // Crafted: with 512-byte clusters a unit is 8 KiB, and here both of its sub-blocks are
+        // stored as they are, the first before the input and the second at its start. That is
+        // 8196 bytes, so the next unit, 16 clusters after the start of this one, starts 4 bytes
+        // before the data of this one ends. NTFS stores no unit so.
+        let units = Units {
+            clusters: Clusters {
+                size: 512,
+                phase: 0,
+            },
+            spacing: Spacing::Spread { before: 4098 },
+        };
+        let mut input = STORED_HEADER.to_le_bytes().to_vec();
+        input.resize(2 + 3 * SUB_BLOCK_SIZE, b'A');
+        let mut out = vec![0u8; 3 * SUB_BLOCK_SIZE];
+        let mut prefix = Prefix::default();
+        let decoded = decode_units(&input, 0, units, SUB_BLOCK_SIZE, &mut prefix, &mut out);
+        let second = decoded.units()[1];
+        assert_eq!((second.start, second.after), (4094, 4098));
+        let data: Vec<Range<usize>> = decoded.data().iter().collect();
+        assert_eq!(data, [0..4098, 4098..decoded.input_len]);
     }
 
     #[test]

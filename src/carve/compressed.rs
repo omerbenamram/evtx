@@ -71,7 +71,9 @@
 
 use std::ops::{Range, RangeInclusive};
 
-use super::lznt1::{self, Clusters, MAX_SUB_BLOCK_LEN, Prefix, SUB_BLOCK_SIZE, Spacing, Units};
+use super::lznt1::{
+    self, Clusters, MAX_SUB_BLOCK_LEN, Prefix, SUB_BLOCK_SIZE, Spacing, UnitData, Units,
+};
 use super::{CHUNK_HEAD_SIZE, SECTOR, looks_like_a_chunk};
 use crate::evtx_chunk::{EVTX_CHUNK_HEADER_SIZE, EvtxChunkHeader, events_crc_matches};
 use crate::evtx_parser::EVTX_CHUNK_SIZE;
@@ -134,6 +136,8 @@ pub(super) struct Layout {
     pub(super) decoded_len: usize,
     /// How many bytes of the source the units decoded take, from the chunk's offset.
     pub(super) input_len: usize,
+    /// Which of them are the data of a unit: the others are between two units.
+    pub(super) data: UnitData,
     /// How many bytes of the source decoding looks at, from the chunk's offset: decoding them
     /// again gives the same chunk.
     pub(super) read_len: usize,
@@ -145,6 +149,7 @@ impl Layout {
             units,
             decoded_len,
             input_len: 0,
+            data: UnitData::default(),
             read_len: 0,
         }
     }
@@ -173,6 +178,7 @@ impl Layout {
         );
         chunk[decoded.len..].fill(0);
         self.input_len = decoded.input_len;
+        self.data = decoded.data();
         self.read_len = decoded.read_len;
         decoded
     }
@@ -851,6 +857,10 @@ mod tests {
                     };
                     decoded += 1;
                     let layout = found.layout;
+                    let data: Vec<Range<usize>> = layout.data.iter().collect();
+                    assert_eq!(data.first().map(|data| data.start), Some(0));
+                    assert_eq!(data.last().map(|data| data.end), Some(layout.input_len));
+                    assert!(data.is_sorted_by(|a, b| a.end <= b.start));
                     assert!(layout.input_len <= layout.read_len);
                     assert!(layout.read_len <= input.len());
                     let mut again = vec![0xAAu8; EVTX_CHUNK_SIZE];
@@ -1468,6 +1478,10 @@ mod tests {
         let decoded = decode_chunk(&[], &source, 0, &mut None, &mut budget, &mut chunk).unwrap();
         assert_eq!(decoded.layout.units, None);
         assert_eq!(decoded.layout.input_len, first.len());
+        assert_eq!(
+            decoded.layout.data.iter().collect::<Vec<_>>(),
+            [0..first.len()]
+        );
     }
 
     #[test]
