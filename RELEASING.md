@@ -36,10 +36,10 @@ built beside the others, and each one joins the GitHub release when the release 
 version has no notes in `CHANGELOG.md`, auto-tag fails without tagging it; merging a PR that
 adds them runs it again.
 
-`release.yml` publishes only when it runs on a tag. On a pull request that changes `Cargo.toml`,
-`Cargo.lock`, `build_pgo.sh` or the workflow itself, it builds the Linux and Windows binaries and
-packages the crates with `cargo publish --dry-run`. `gh workflow run release.yml --ref <branch>`
-does the same and builds the macOS binaries too.
+`release.yml` publishes only when it runs on a tag. On a pull request that changes what the
+builds depend on, which is the `paths` list at the top of the workflow, it builds the Linux and
+Windows binaries and packages the crates with `cargo publish --dry-run`.
+`gh workflow run release.yml --ref <branch>` does the same and builds the macOS binaries too.
 
 After the merge, check that the `release.yml` run passed, that the GitHub release `vX.Y.Z`
 exists, and that crates.io shows the new versions.
