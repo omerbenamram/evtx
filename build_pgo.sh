@@ -78,6 +78,14 @@ find samples -name "*.evtx" -print0 | while IFS= read -r -d '' i; do
     profile_run -t 8 -o json "$i"
 done
 
+# LLVM reads a % in the folder's path as a pattern, such as %p for the id of the process, and the
+# instrumented program then writes its counts to another folder.
+if [ -z "$(find "$PGO_DATA" -name '*.profraw' 2>/dev/null)" ]; then
+    echo "Error: the instrumented evtx_dump wrote no profile to $PGO_DATA" >&2
+    echo "A % in the path of this checkout causes that: LLVM reads it as a pattern." >&2
+    exit 1
+fi
+
 echo "Merging profile data"
 "$PROFDATA" merge -o "$PGO_DATA/merged.profdata" "$PGO_DATA"
 
