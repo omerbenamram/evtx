@@ -685,8 +685,7 @@ fn records_in_a_stored_sub_block_of_a_compressed_tail_come_out_once() {
     let (start, end) = (starts[2], starts[3]);
     // Store the first sub-block of the third 8 KiB unit as literals. Its whole
     // records are visible in the raw tail during the search for lone records.
-    let block = u16::from_le_bytes(image[start..start + 2].try_into().unwrap());
-    let next = start + 3 + usize::from(block & 0xfff);
+    let next = sub_blocks_end(&image, start, 1).unwrap();
     let mut tail = vec![0xff, 0x3f];
     tail.extend_from_slice(&log[16_384..20_480]);
     tail.extend_from_slice(&image[next..end]);
@@ -713,7 +712,8 @@ fn a_lone_record_after_the_last_unit_of_a_compressed_chunk_cut_short_is_found() 
     let size = 16 * cluster;
     let mut image = copied_log(cluster);
     image.truncate(2 * size);
-    let end = sub_blocks_end(&image, size, 4).unwrap();
+    let end = sub_blocks_end(&image, size, size / 4096).unwrap();
+    // The first record of another log, at a sector of the first free cluster.
     let log = sample("security.evtx");
     let record = &log[4096 + 512..];
     let len = u32::from_le_bytes(record[4..8].try_into().unwrap()) as usize;
