@@ -652,9 +652,10 @@ fn a_log_that_grew_on_windows_is_put_together() {
 
 #[test]
 fn a_log_that_grew_on_windows_with_small_clusters_is_put_together() {
-    // With 512-byte clusters, the chunk is in nine compression units. Here its first one takes 8
-    // clusters, the next one starts right after it, where the log grew, and each one after that
-    // starts 16 clusters after the one before.
+    // With 512-byte clusters, the chunk is in nine compression units. Here the data of its first
+    // one ends in its 7th cluster and the second one starts at the 9th, where the log grew. Each
+    // one after that starts 16 clusters after the one before. Neither way of laying out units
+    // gives the place of the second one: its records do.
     let carved = carve(sample("ntfs_compressed/windows_grown_c512.bin"));
     assert_eq!(carved.chunk_offsets(), [1294]);
     assert!(reassembled(&carved, 0));

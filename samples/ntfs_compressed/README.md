@@ -18,8 +18,8 @@ compressed pieces in different places:
   image whose partition does not start at a cluster boundary.
 - `windows_grown_c4096.bin` is a chunk of a log that is fragmented on the volume: seven
   clusters, then the one from another place that holds the rest of the chunk.
-- `windows_grown_c512.bin` is a chunk of such a log that is in one place. Its second compressed
-  piece is right after the first, and the others are 16 clusters apart.
+- `windows_grown_c512.bin` is a chunk of such a log. One free cluster lies between its first
+  compressed piece and its second, and the pieces after that are 16 clusters apart.
 
 `scripts/make_ntfs_compressed_fixture.sh` makes the ones from Linux.
 `scripts/windows/make-compressed-volume.ps1` makes the volumes that the ones from Windows were

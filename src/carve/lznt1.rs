@@ -236,7 +236,12 @@ impl Clusters {
     /// Those of [`Clusters::all`] that have a boundary at `offset` in the source: one of each
     /// size.
     pub(crate) fn all_at(offset: u64) -> impl Iterator<Item = Clusters> {
-        Clusters::all().filter(move |clusters| clusters.next_boundary(offset) == offset)
+        Clusters::all().filter(move |clusters| clusters.has_boundary_at(offset))
+    }
+
+    /// Whether a cluster starts at `offset` in the source.
+    pub(crate) fn has_boundary_at(self, offset: u64) -> bool {
+        self.next_boundary(offset) == offset
     }
 
     /// The size of a compression unit.
@@ -275,7 +280,8 @@ pub(crate) enum Spacing {
     /// 16 clusters after the start of the unit: each unit has the place that it would take
     /// uncompressed, and the clusters that it does not need are free, or hold other data.
     /// Windows lays out a file so when it is copied into a compressed folder, and often the
-    /// space that a file gets when it grows. The first unit starts `before` bytes before the data decoded.
+    /// space that a file gets when it grows. The first unit starts `before` bytes before the
+    /// data decoded.
     Spread { before: u32 },
 }
 
@@ -296,11 +302,17 @@ impl Units {
     /// The ways that units, each right after the one before, can follow each other when one of
     /// them starts at `unit` in the source: each cluster size with the clusters at a boundary
     /// there, and each way of reading an end marker on a boundary.
-    pub(crate) fn all_at(unit: u64) -> impl Iterator<Item = Units> {
+    pub(crate) fn packed_at(unit: u64) -> impl Iterator<Item = Units> {
         Clusters::all_at(unit).flat_map(Units::packed)
     }
 
-    /// Both ways of reading an end marker on a boundary, for units right after each other.
+    /// Whether the units are 16 clusters apart.
+    pub(crate) fn is_spread(self) -> bool {
+        matches!(self.spacing, Spacing::Spread { .. })
+    }
+
+    /// Both ways of reading an end marker on a boundary, for units right after each other: the
+    /// one that takes it for the marker first.
     pub(crate) fn packed(clusters: Clusters) -> [Units; 2] {
         [true, false].map(|marker_on_boundary| Units {
             clusters,
@@ -333,7 +345,7 @@ impl Units {
         let mut ambiguous = false;
         if compressed && header(at) == Some(0) {
             let offset = start + at as u64;
-            let on_boundary = self.clusters.next_boundary(offset) == offset;
+            let on_boundary = self.clusters.has_boundary_at(offset);
             ambiguous = on_boundary;
             if !on_boundary || marker_on_boundary {
                 at += 2;

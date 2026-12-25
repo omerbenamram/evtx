@@ -1116,10 +1116,11 @@ fn find_chunks<R: Read + Seek>(
     // start its sub-block, or its compression unit, come too, but are not searched again.
     let lookahead = EVTX_CHUNK_SIZE.max(compressed::MAX_INPUT_LEN);
     let overlap = lookahead - 1;
-    let before_magic = compressed::BEFORE_CHUNK + compressed::BEFORE_MAGIC;
-    let mut block = vec![0u8; before_magic + overlap + SCAN_BLOCK_SIZE];
+    let context_len = compressed::BEFORE_CHUNK + compressed::BEFORE_MAGIC;
+    let mut block = vec![0u8; context_len + overlap + SCAN_BLOCK_SIZE];
     let mut carried = 0usize;
-    // How many of the carried bytes are only there to be looked at before a magic.
+    // How many of the carried bytes are only there to be looked at before a chunk's magic, and
+    // are not searched for one.
     let mut context = 0usize;
     // The candidate looked at as it is, the candidate decoded from NTFS-compressed data, and
     // the last chunk found as it is, which is added once it is known where it ends: the next
@@ -1131,12 +1132,9 @@ fn find_chunks<R: Read + Seek>(
     // How the last compressed chunk decoded, and how much more chunks may decode to.
     let mut preferred = None;
     let mut budget = DECODE_BUDGET;
-    // How much of the source has been read, and where the records of the last chunk found
-    // end, or the data it was decoded from, when its events CRC32 shows that they are intact.
+    // How much of the source has been read, and what the last chunk found intact holds of it.
     let mut read_to = 0u64;
-    let mut records_end = 0u64;
-    // The bytes before `records_end` that are not that chunk's.
-    let mut gaps: Vec<Range<u64>> = Vec::new();
+    let mut intact = Intact::default();
     // How many bytes in a row, up to `read_to`, no block could give any of, and the first
     // error.
     let mut dead_run = 0u64;
@@ -1196,7 +1194,7 @@ fn find_chunks<R: Read + Seek>(
             let offset = block_start + at as u64;
             // A chunk's records could hold the magic as data. Only intact records are skipped:
             // a chunk cut short can be followed by another chunk at any offset.
-            if offset < records_end && !gaps.iter().any(|gap| gap.contains(&offset)) {
+            if intact.holds(offset) {
                 continue;
             }
             let held = &searched[at..];
@@ -1213,7 +1211,7 @@ fn find_chunks<R: Read + Seek>(
                     block_start,
                     &mut units_from,
                     could_start,
-                    (records_end, &gaps),
+                    &intact,
                 );
             }
             // It ends at the first of its bytes that could not be read: the zeros there would
@@ -1251,7 +1249,7 @@ fn find_chunks<R: Read + Seek>(
                 let len = input.len().min(compressed::MAX_INPUT_LEN);
                 let len = len.min(hole.saturating_sub(start) as usize);
                 let chunk = compressed::decode_chunk(
-                    &searched[(at - back).saturating_sub(compressed::BEFORE_CHUNK)..at - back],
+                    &searched[..at - back],
                     &input[..len],
                     start,
                     &mut preferred,
@@ -1357,15 +1355,16 @@ fn find_chunks<R: Read + Seek>(
                 units_from = could_start;
             }
             if reading.verdict.proven {
-                (records_end, gaps) = match &mut reading.kind {
-                    Kind::Raw { .. } => (
-                        offset + u64::from(reading.header.free_space_offset),
-                        Vec::new(),
-                    ),
+                intact = match &mut reading.kind {
+                    Kind::Raw { .. } => Intact {
+                        end: offset + u64::from(reading.header.free_space_offset),
+                        gaps: Vec::new(),
+                    },
                     // The magics in the data that it was decoded from are its own data.
-                    Kind::Lznt1 { data_len, gaps, .. } => {
-                        (reading.offset + *data_len as u64, std::mem::take(gaps))
-                    }
+                    Kind::Lznt1 { data_len, gaps, .. } => Intact {
+                        end: reading.offset + *data_len as u64,
+                        gaps: std::mem::take(gaps),
+                    },
                 };
             }
             match reading.kind {
@@ -1394,12 +1393,12 @@ fn find_chunks<R: Read + Seek>(
                 block_start,
                 &mut units_from,
                 units_to,
-                (records_end, &gaps),
+                &intact,
             );
         }
         let searched_len = searched.len();
         let searched_again = overlap.min(block_len);
-        context = before_magic.min(block_len - searched_again);
+        context = context_len.min(block_len - searched_again);
         carried = context + searched_again;
         match lone.as_deref_mut() {
             // Searched for lone records, now that the chunks that start in it are known: up
@@ -1428,24 +1427,40 @@ fn find_chunks<R: Read + Seek>(
     }
 }
 
+/// What the last chunk found intact holds of the source: a chunk magic there, or what looks
+/// like the start of a compressed unit, is its own data.
+#[derive(Debug, Default)]
+struct Intact {
+    /// Where its records end for a raw chunk, and the data that it was decoded from for a
+    /// compressed one.
+    end: u64,
+    /// The bytes before `end` that are not its own: those between the compression units of a
+    /// chunk whose units are 16 clusters apart (see [`compressed::DecodedChunk`]).
+    gaps: Vec<Range<u64>>,
+}
+
+impl Intact {
+    fn holds(&self, offset: u64) -> bool {
+        offset < self.end && !self.gaps.iter().any(|gap| gap.contains(&offset))
+    }
+}
+
 /// Notes the places from `from` up to `to` in the source, at 512-byte sectors, where a
-/// compressed unit could start (see [`compressed::unit_start`]). Those in the data of the last
-/// chunk found intact are left out: the ones before `intact.0` that are not in one of the ranges
-/// `intact.1`, which lie between its compression units. `block` holds the source from
-/// `block_start`, with a sub-block's length and more after `to`. Moves `from` to `to`.
+/// compressed unit could start (see [`compressed::unit_start`]), but for those that `intact`
+/// holds. `block` holds the source from `block_start`, with a sub-block's length and more
+/// after `to`. Moves `from` to `to`.
 fn find_unit_starts(
     starts: &mut Vec<u64>,
     block: &[u8],
     block_start: u64,
     from: &mut u64,
     to: u64,
-    intact: (u64, &[Range<u64>]),
+    intact: &Intact,
 ) {
-    let (skip, gaps) = intact;
     let start = (*from).max(block_start);
     // The first place that the chunk does not hold, when it has nothing between its units.
-    let start = if gaps.is_empty() {
-        start.max(skip)
+    let start = if intact.gaps.is_empty() {
+        start.max(intact.end)
     } else {
         start
     };
@@ -1459,8 +1474,10 @@ fn find_unit_starts(
             let at_block = first + n * SECTOR;
             let at = block_start + at_block as u64;
             // Checked here first, as most sectors fail it.
-            let held = at < skip && !gaps.iter().any(|gap| gap.contains(&at));
-            if high & 0x70 == 0x30 && !held && compressed::unit_start(&block[at_block..]) {
+            if high & 0x70 == 0x30
+                && !intact.holds(at)
+                && compressed::unit_start(&block[at_block..])
+            {
                 if starts.len() == fragments::MAX_UNIT_STARTS {
                     log::warn!(
                         "carving: too many places where a compressed unit could start; those \
