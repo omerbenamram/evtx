@@ -262,6 +262,9 @@ pub struct CarvedChunk<'a> {
     /// The source ranges that contain the chunk's bytes (its LZNT1 data, for a compressed
     /// chunk), in order: one range, or one for each piece of a chunk reassembled from a
     /// fragmented file (see [Chunks split across fragments](crate::carve#chunks-split-across-fragments)).
+    /// A range of a compressed chunk can include clusters that are not the chunk's: Windows
+    /// can leave clusters free between the compressed pieces of a file, and other data can be
+    /// in them (see [Logs that NTFS compressed](crate::carve#logs-that-ntfs-compressed)).
     pub extents: &'a [Range<u64>],
     /// How the chunk was compressed, or `None` for a chunk stored uncompressed in the source.
     pub compression: Option<NtfsCompression>,
@@ -1210,7 +1213,7 @@ fn find_chunks<R: Read + Seek>(
                     block_start,
                     &mut units_from,
                     could_start,
-                    records_end,
+                    (records_end, &gaps),
                 );
             }
             // It ends at the first of its bytes that could not be read: the zeros there would
@@ -1391,7 +1394,7 @@ fn find_chunks<R: Read + Seek>(
                 block_start,
                 &mut units_from,
                 units_to,
-                records_end,
+                (records_end, &gaps),
             );
         }
         let searched_len = searched.len();
@@ -1425,22 +1428,28 @@ fn find_chunks<R: Read + Seek>(
     }
 }
 
-/// Notes the places from `from` up to `to` in the source, at 512-byte sectors and not before
-/// `skip`, where a compressed unit could start (see [`compressed::unit_start`]). `block` holds
-/// the source from `block_start`, with a sub-block's length and more after `to`. Moves `from` to
-/// `to`.
+/// Notes the places from `from` up to `to` in the source, at 512-byte sectors, where a
+/// compressed unit could start (see [`compressed::unit_start`]). Those in the data of the last
+/// chunk found intact are left out: the ones before `intact.0` that are not in one of the ranges
+/// `intact.1`, which lie between its compression units. `block` holds the source from
+/// `block_start`, with a sub-block's length and more after `to`. Moves `from` to `to`.
 fn find_unit_starts(
     starts: &mut Vec<u64>,
     block: &[u8],
     block_start: u64,
     from: &mut u64,
     to: u64,
-    skip: u64,
+    intact: (u64, &[Range<u64>]),
 ) {
-    let start = (*from)
-        .max(block_start)
-        .max(skip)
-        .next_multiple_of(SECTOR as u64);
+    let (skip, gaps) = intact;
+    let start = (*from).max(block_start);
+    // The first place that the chunk does not hold, when it has nothing between its units.
+    let start = if gaps.is_empty() {
+        start.max(skip)
+    } else {
+        start
+    };
+    let start = start.next_multiple_of(SECTOR as u64);
     let end = to.min(block_start + block.len() as u64);
     if start < end && starts.len() < fragments::MAX_UNIT_STARTS {
         let (first, last) = ((start - block_start) as usize, (end - block_start) as usize);
@@ -1450,7 +1459,8 @@ fn find_unit_starts(
             let at_block = first + n * SECTOR;
             let at = block_start + at_block as u64;
             // Checked here first, as most sectors fail it.
-            if high & 0x70 == 0x30 && compressed::unit_start(&block[at_block..]) {
+            let held = at < skip && !gaps.iter().any(|gap| gap.contains(&at));
+            if high & 0x70 == 0x30 && !held && compressed::unit_start(&block[at_block..]) {
                 if starts.len() == fragments::MAX_UNIT_STARTS {
                     log::warn!(
                         "carving: too many places where a compressed unit could start; those \

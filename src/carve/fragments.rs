@@ -552,7 +552,14 @@ fn unit_starts_before<R: Read + Seek>(
         }
         let len = search.read(from, &mut block);
         let block_start = from;
-        find_unit_starts(&mut starts, &block[..len], block_start, &mut from, to, 0);
+        find_unit_starts(
+            &mut starts,
+            &block[..len],
+            block_start,
+            &mut from,
+            to,
+            (0, &[]),
+        );
     }
     let proven = found.covers(|entry| entry.verdict.proven);
     starts.retain(|&at| !proven(at));

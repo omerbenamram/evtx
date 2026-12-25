@@ -619,31 +619,74 @@ fn a_compressed_chunk_split_between_units_is_put_together() {
     }
 }
 
-#[test]
-fn a_log_that_grew_on_windows_is_put_together() {
-    // Windows Server 2025 wrote this log to a compressed folder, and gave it more space each
-    // time that it grew: seven clusters of the volume, then one from another place that goes on
-    // with the chunk of records 2502 to 2648. What follows the first piece there is another
-    // chunk of the log, whose records have the same sizes at the same places, so the break is
-    // inside record 2639, and the rest of that record can be taken from the wrong chunk.
-    let image =
-        std::fs::read(samples_dir().join("ntfs_compressed/windows_grown_c4096.bin")).unwrap();
-    let carved = carve(image);
-    assert!(reassembled(&carved, 0));
-    assert_eq!(extents(&carved, 0), [1254..24_576, 28_672..29_936]);
-    let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
-    let texts: Vec<String> = (2502..=2648)
+/// The texts of records 2502 to 2648 of a log that the Event Log service of Windows Server 2025
+/// wrote to a compressed folder (see `scripts/windows/make-compressed-volume.ps1`), which is one
+/// chunk of it. Each must be there, with the number that the script gave it.
+fn service_log_texts(got: &BTreeMap<u64, String>) -> Vec<String> {
+    (2502..=2648)
         .map(|id| {
             let json: serde_json::Value = serde_json::from_str(&got[&id]).unwrap();
             let text = json["Event"]["EventData"]["Data"]["#text"].as_str();
-            text.unwrap().to_string()
+            let text = text.unwrap().to_string();
+            assert!(text.starts_with(&format!("Event number {id} of")), "{text}");
+            text
         })
-        .collect();
-    for (id, text) in (2502..).zip(&texts) {
-        assert!(text.starts_with(&format!("Event number {id} of")), "{text}");
-    }
+        .collect()
+}
+
+#[test]
+fn a_log_that_grew_on_windows_is_put_together() {
+    // Windows gave the log more space each time that it grew: seven clusters of the volume, then
+    // one from another place that goes on with the chunk. What follows the first piece there is
+    // another chunk of the log, whose records have the same sizes at the same places, so the
+    // break is inside record 2639, and the rest of that record can be taken from the wrong
+    // chunk.
+    let carved = carve(sample("ntfs_compressed/windows_grown_c4096.bin"));
+    assert!(reassembled(&carved, 0));
+    assert_eq!(extents(&carved, 0), [1254..24_576, 28_672..29_936]);
+    let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
+    let texts = service_log_texts(&got);
     // As Windows exports it.
     assert!(texts[2639 - 2502].ends_with("6d9d7f30-7c6a-4b74-bf95-1dcb3c163d6f"));
+}
+
+#[test]
+fn a_log_that_grew_on_windows_with_small_clusters_is_put_together() {
+    // With 512-byte clusters, the chunk is in nine compression units. Here its first one takes 8
+    // clusters, the next one starts right after it, where the log grew, and each one after that
+    // starts 16 clusters after the one before.
+    let carved = carve(sample("ntfs_compressed/windows_grown_c512.bin"));
+    assert_eq!(carved.chunk_offsets(), [1294]);
+    assert!(reassembled(&carved, 0));
+    let Some(ChunkOrigin::Carved(chunk)) = carved.chunk_origin(0) else {
+        panic!("the chunk is not carved");
+    };
+    assert_eq!(chunk.compression.unwrap().cluster_size, Some(512));
+    let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
+    assert_eq!(got.len(), 147);
+    service_log_texts(&got);
+}
+
+#[test]
+fn the_rest_of_a_cut_chunk_is_found_between_the_units_of_another_log() {
+    // The log of `a_log_that_grew_on_windows_is_put_together`, with the cluster that goes on
+    // with its chunk among the clusters that Windows left free between two compression units of
+    // a log that it copied: after the first 0x6000 bytes of that log, and before its 0x10000.
+    let grown = sample("ntfs_compressed/windows_grown_c4096.bin");
+    let (first, rest) = grown.split_at(28_672);
+    let mut copied = sample("ntfs_compressed/windows_post-Security_c4096.bin");
+    copied[0x8000..0x9000].copy_from_slice(rest);
+    let rest_at = first.len() as u64 + 0x8000;
+    let carved = carve([first, &copied[..]].concat());
+    assert!(reassembled(&carved, 0));
+    assert_eq!(extents(&carved, 0), [1254..24_576, rest_at..rest_at + 1264]);
+    let got = json_by_id(EvtxParser::from_read_seek(carved).unwrap());
+    service_log_texts(&got);
+    // And every record of the log that was copied.
+    let copied = json_by_id(EvtxParser::from_buffer(sample("post-Security.evtx")).unwrap());
+    for (id, json) in copied {
+        assert_eq!(got.get(&id), Some(&json), "record {id}");
+    }
 }
 
 #[test]
