@@ -12,8 +12,12 @@ HOST=$(rustc --print host-tuple)
 TARGET=${TARGET:-$HOST}
 echo "Using target: $TARGET"
 
-# rustc and evtx_dump are Windows programs in Git Bash, and do not know its /tmp.
-PGO_DATA=/tmp/pgo-data
+# The profile is kept in the build folder of this checkout. In one folder for the whole machine,
+# such as /tmp, two checkouts that build at the same time share it: each run deletes the folder
+# when it starts, and each binary is built from a mix of both profiles.
+#
+# rustc and evtx_dump are Windows programs in Git Bash, and do not know its paths.
+PGO_DATA=$PWD/target/$TARGET/pgo-data
 if command -v cygpath >/dev/null; then
     PGO_DATA=$(cygpath -m "$PGO_DATA")
 fi

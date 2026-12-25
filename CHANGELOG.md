@@ -148,6 +148,10 @@ and this project adheres to
 
 ### Fixed
 
+- `build_pgo.sh` keeps its profile in `target/<target>/pgo-data`, where it used `/tmp/pgo-data`.
+  Two checkouts that ran the script at the same time on one machine shared that folder. Each run
+  deleted it when it started, and each binary was then built from a mix of both profiles, with
+  no warning.
 - `evtx_dump` and the library no longer panic when the system refuses to start a thread, as it
   does at a limit on the threads of a user or of a container. A dump goes on with the threads
   that it has. The scan of `--carve`, of `rebuild --from-raw` and of `CarvedEvtx` searches for
