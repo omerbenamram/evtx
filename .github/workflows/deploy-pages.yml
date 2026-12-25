@@ -45,6 +45,10 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: evtx-wasm
+
       - name: Install wasm-pack
         run: |
           curl -sSfL https://github.com/rustwasm/wasm-pack/releases/download/v0.13.1/wasm-pack-v0.13.1-x86_64-unknown-linux-musl.tar.gz \
@@ -92,8 +96,9 @@ jobs:
       pages: write
       id-token: write
     steps:
-      # Every link of both sites starts at the root of this host. Served anywhere else, such
-      # as omerbenamram.github.io/evtx, the pages would load without their scripts and styles.
+      # Both sites are built for this host. Every link in them starts at its root, so under
+      # omerbenamram.github.io/evtx the pages would load without their scripts and styles. The
+      # docs also name the host itself, in llms.txt and in the markdown of each page.
       - name: Ask where Pages serves the site
         id: pages
         uses: actions/configure-pages@v6
