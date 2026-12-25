@@ -2,6 +2,12 @@ name: CI
 
 on: [pull_request]
 
+# A push to a pull request replaces its run. Without this the old run goes on, and its macOS jobs
+# keep their place in the queue for a Mac, ahead of the jobs of the new run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   release-notes:
     name: Check release notes
