@@ -180,6 +180,24 @@ and this project adheres to
   Two checkouts that ran the script at the same time on one machine shared that folder, and each
   binary was built from a mix of both profiles, with no warning. The script now stops at once
   when the path of the checkout has a `%` in it, which LLVM reads as a pattern.
+- `--carve` and `evtx_dump rebuild --from-raw` recover logs from compressed NTFS volumes that
+  Windows wrote with clusters smaller than 4 KiB. NTFS compresses 16 clusters at a time. In a
+  log that was copied into a compressed folder, and where a log has grown, Windows leaves the
+  clusters that a compressed piece does not need free. The carve looked for the next piece only
+  right after the one before. It now looks in both places. On volumes that Windows Server 2025
+  wrote, with 12,268 records in three copied logs and one that the Event Log service wrote
+  itself, 0.17.0 recovered 565 records with 512-byte clusters, 2,128 with 1 KiB, 5,273 with
+  2 KiB and 12,241 with 4 KiB. The carve now recovers all 12,268 with each. It searches the
+  free clusters between the pieces for other logs, and `NtfsCompression::compressed_len` counts
+  them.
+- `--carve` no longer mixes two chunks of a compressed log that is fragmented on the volume.
+  When the end of another chunk of the same log came right after the break, its bytes could
+  complete the record at the break, and the record came out with text from both. The records
+  after it were then those of the other chunk. The carve now looks for the rest of the chunk from
+  the start of the last record before the break. When that record starts in the first
+  compressed piece of the chunk and the chunk's next record does not start after it, its end
+  no longer settles where the pieces after that one are: the carve then looks with every
+  cluster size.
 - `evtx_dump` and the library no longer panic when the system refuses to start a thread, as it
   does at a limit on the threads of a user or of a container. A dump goes on with the threads
   that it has. The scan of `--carve`, of `rebuild --from-raw` and of `CarvedEvtx` searches for
