@@ -22,5 +22,5 @@ cargo +nightly fuzz run evtx_chunk -- -timeout=10
 ```
 
 A crashing input is saved under `fuzz/artifacts/<target>/`, and
-`cargo +nightly fuzz run <target> <file>` runs it again. CI runs every seed through every target
-once, so that the targets keep building and the samples keep passing.
+`cargo +nightly fuzz run <target> <file>` runs it again. CI does not run the targets:
+after a change to the parser, run every seed through every target once, as `AGENTS.md` says.

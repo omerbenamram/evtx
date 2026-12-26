@@ -5,15 +5,15 @@ name: Deploy the log viewer and the docs to GitHub Pages
 on:
   push:
     branches: [master]
-    # The viewer runs the parser, so a change to the parser is a change to the site.
+    # The viewer runs the parser. A change to the parser reaches the site with its release, which
+    # changes Cargo.toml, or with an earlier change to one of the two sites.
     paths:
       - "website/**"
       - "evtx-wasm/**"
-      - "src/**"
-      - "utf16-simd/**"
       - "Cargo.toml"
       - "samples/security.evtx"
       - ".github/workflows/website.yml"
+      - ".github/workflows/viewer.yml"
       - ".github/workflows/deploy-pages.yml"
   workflow_dispatch:
 
@@ -29,65 +29,7 @@ jobs:
     uses: ./.github/workflows/website.yml
 
   viewer:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-
-      - name: Set up Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version-file: evtx-wasm/evtx-viewer/package.json
-
-      - name: Set up Rust toolchain (stable) with wasm target
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: evtx-wasm
-
-      - name: Install wasm-pack
-        run: |
-          curl -sSfL https://github.com/rustwasm/wasm-pack/releases/download/v0.13.1/wasm-pack-v0.13.1-x86_64-unknown-linux-musl.tar.gz \
-            | sudo tar xz --strip-components=1 -C /usr/local/bin --wildcards '*/wasm-pack'
-
-      - name: Build evtx-wasm crate (release)
-        run: |
-          wasm-pack build evtx-wasm \
-            --target web \
-            --out-dir evtx-viewer/src/wasm \
-            --out-name evtx_wasm \
-            --release
-
-      - name: Install JS/TS dependencies
-        working-directory: evtx-wasm/evtx-viewer
-        run: bun install --frozen-lockfile
-
-      - name: Add sample EVTX to viewer public folder
-        run: |
-          mkdir -p evtx-wasm/evtx-viewer/public/samples
-          cp samples/security.evtx evtx-wasm/evtx-viewer/public/samples/
-
-      - name: Check viewer
-        working-directory: evtx-wasm/evtx-viewer
-        run: bun run check
-
-      - name: Check WASM parser regression
-        run: cargo test --manifest-path evtx-wasm/Cargo.toml --lib
-
-      # `bun run check` already ran tsc.
-      - name: Build viewer
-        working-directory: evtx-wasm/evtx-viewer
-        run: bunx vite build
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: viewer
-          path: evtx-wasm/evtx-viewer/dist
-          retention-days: 7
+    uses: ./.github/workflows/viewer.yml
 
   deploy:
     needs: [docs, viewer]

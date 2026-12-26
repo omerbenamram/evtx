@@ -1,0 +1,69 @@
+name: Log viewer
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+    paths: ["evtx-wasm/**", ".github/workflows/viewer.yml"]
+  # deploy-pages.yml builds the viewer with this workflow.
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A name of its own: in deploy-pages.yml, `github.workflow` is that workflow.
+  group: viewer-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    # A DuckDB test that can't reach its extension used to block forever; never wait six hours on that again.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: evtx-wasm/evtx-viewer/package.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      # deploy-pages.yml runs this on `master`, and a cache saved there serves every pull request.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: evtx-wasm
+          save-if: ${{ github.event_name != 'pull_request' }}
+
+      - name: Run evtx-wasm tests
+        run: cargo test --manifest-path evtx-wasm/Cargo.toml
+
+      - name: Install wasm-pack
+        run: |
+          curl -sSfL https://github.com/rustwasm/wasm-pack/releases/download/v0.13.1/wasm-pack-v0.13.1-x86_64-unknown-linux-musl.tar.gz \
+            | sudo tar xz --strip-components=1 -C /usr/local/bin --wildcards '*/wasm-pack'
+
+      - name: Build evtx-wasm
+        run: wasm-pack build evtx-wasm --target web --out-dir evtx-viewer/src/wasm --out-name evtx_wasm --release
+
+      - name: Add the sample log to the viewer
+        run: |
+          mkdir -p evtx-wasm/evtx-viewer/public/samples
+          cp samples/security.evtx evtx-wasm/evtx-viewer/public/samples/
+
+      - name: Check and build the viewer
+        working-directory: evtx-wasm/evtx-viewer
+        run: |
+          bun install --frozen-lockfile
+          bun run check
+          # `bun run check` already ran tsc.
+          bunx vite build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: viewer
+          path: evtx-wasm/evtx-viewer/dist
+          retention-days: 7

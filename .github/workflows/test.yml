@@ -1,128 +1,66 @@
 name: CI
 
-on: [pull_request]
+# Runs when a pull request leaves draft, and again on each push while it is ready. A push to a
+# draft runs nothing. Most checks run locally, and AGENTS.md lists them. This workflow repeats the
+# main ones in a clean checkout, and on Windows. The macOS tests run in release.yml, on a release
+# pull request.
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+    # website.yml and viewer.yml check the first two.
+    paths-ignore:
+      - "website/**"
+      - "evtx-wasm/evtx-viewer/**"
+      - "AGENTS.md"
+      - "CLAUDE.md"
+      - ".claude/**"
+      - "RELEASING.md"
 
-# A push to a pull request replaces its run. Without this the old run goes on, and its macOS jobs
-# keep their place in the queue for a Mac, ahead of the jobs of the new run.
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  release-notes:
-    name: Check release notes
-    runs-on: ubuntu-latest
+  test:
+    name: Test (${{ matrix.os }})
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v6
+        with:
+          lfs: true
+
       - name: Check CHANGELOG.md has notes for the Cargo.toml version
+        if: runner.os == 'Linux'
         run: |
           VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
           scripts/release-notes.sh "$VERSION" > /dev/null
 
-  format:
-    name: Check formatting
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
+      # No cache: nothing runs on `master` to fill one, and a pull request has one run.
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
+
       # Each tracked Cargo.toml is a package of its own, so a new one is checked without a
       # change here.
-      - name: Check every package
+      - name: Check the formatting of every package
+        if: runner.os == 'Linux'
         run: |
           for manifest in $(git ls-files '*Cargo.toml'); do
             cargo fmt --manifest-path "$manifest" -- --check
           done
 
-  build_and_test:
-    name: Test EVTX Library
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 1
-          lfs: true
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - name: Run tests
         run: cargo test
+
       - name: Run utf16-simd tests
+        if: runner.os == 'Linux'
         run: cargo test --manifest-path utf16-simd/Cargo.toml --all-features
-      # Only the paths in `include` in Cargo.toml are published. This builds the crate from
-      # them alone, so a file that the build needs and the list lacks fails here, not at release.
-      - name: Build the crate as published
-        if: matrix.os == 'ubuntu-latest'
-        # The patch builds against utf16-simd as it is here: its next version may not be on
-        # crates.io yet.
-        run: cargo package --config "patch.crates-io.utf16-simd.path=\"$PWD/utf16-simd\""
-
-  # The release builds evtx_dump with build_pgo.sh on every platform. A pull request that changes
-  # what the builds depend on runs release.yml as a dry run, which builds for Linux and Windows
-  # but has no Mac. This job builds for macOS on Apple silicon as the release does. The Intel
-  # macOS build runs only in the release.
-  release-build:
-    name: Check the release build script (macOS)
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 1
-      # No cache: the release builds from nothing too. The script counts the functions that the
-      # profile does not name, and with this variable it fails when the profile does not match.
-      - name: Build evtx_dump as the release does
-        run: REQUIRE_PROFILE_MATCH=1 scripts/build_macos_release.sh aarch64-apple-darwin
-
-  fuzz:
-    name: Check fuzz targets
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 1
-          lfs: true
-      - uses: dtolnay/rust-toolchain@nightly
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: fuzz
-      - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz --locked
-      - name: Run every seed through every target
-        run: |
-          python3 fuzz/seed_corpus.py
-          for target in $(cargo fuzz list); do
-            cargo fuzz run "$target" -- -runs=0
-          done
-
-  viewer:
-    name: Check web viewer
-    runs-on: ubuntu-latest
-    # A DuckDB test that can't reach its extension used to block forever; never wait six hours on that again.
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: evtx-wasm
-      - name: Run evtx-wasm tests
-        run: cargo test --manifest-path evtx-wasm/Cargo.toml
-      - name: Install wasm-pack
-        run: |
-          curl -sSfL https://github.com/rustwasm/wasm-pack/releases/download/v0.13.1/wasm-pack-v0.13.1-x86_64-unknown-linux-musl.tar.gz \
-            | sudo tar xz --strip-components=1 -C /usr/local/bin --wildcards '*/wasm-pack'
-      - name: Build evtx-wasm
-        run: wasm-pack build evtx-wasm --target web --out-dir evtx-viewer/src/wasm --out-name evtx_wasm --release
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version-file: evtx-wasm/evtx-viewer/package.json
-      - name: Check viewer
-        working-directory: evtx-wasm/evtx-viewer
-        run: |
-          bun install --frozen-lockfile
-          bun run check

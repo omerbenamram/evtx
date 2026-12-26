@@ -1,8 +1,8 @@
 name: release
 
-# A run on a tag publishes. Any other run is a dry run, which builds everything and publishes
-# nothing: `gh workflow run release.yml --ref <branch>`, or a pull request that changes what the
-# builds depend on.
+# A run on a tag publishes. Any other run is a dry run, which tests on macOS, builds everything and
+# publishes nothing: that of a release pull request, when it leaves draft, or
+# `gh workflow run release.yml --ref <branch>`.
 on:
   push:
     tags:
@@ -10,16 +10,10 @@ on:
   # auto-tag.yml dispatches this on the tag it pushes (its tag push doesn't trigger workflows).
   workflow_dispatch:
   pull_request:
-    # The first build of build_pgo.sh dumps every sample on each platform, so a change to the
-    # code or to a sample can fail a release build.
-    paths:
-      - .github/workflows/release.yml
-      - build_pgo.sh
-      - Cargo.toml
-      - Cargo.lock
-      - src/**
-      - samples/**/*.evtx
-      - utf16-simd/**
+    types: [opened, reopened, synchronize, ready_for_review]
+    # A release pull request changes `version` in Cargo.toml. `preflight` stops here for a pull
+    # request that changes something else in the file.
+    paths: [Cargo.toml]
 
 permissions:
   contents: read
@@ -39,9 +33,11 @@ jobs:
   # Fails a bad tag or missing notes before anything is built or published.
   preflight:
     name: preflight
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
+      build: ${{ steps.version.outputs.build }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -52,6 +48,14 @@ jobs:
           VERSION="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
           echo "version is: $VERSION"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          # A pull request is a release when its version has no tag. auto-tag.yml asks the same
+          # after the merge.
+          BUILD=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] &&
+             [ -n "$(git ls-remote --tags origin "refs/tags/$VERSION")" ]; then
+            BUILD=false
+          fi
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
 
       - name: Check the tag and its notes
         if: startsWith(github.ref, 'refs/tags/')
@@ -64,6 +68,7 @@ jobs:
   build-release:
     name: build-release (${{ matrix.build }})
     needs: preflight
+    if: needs.preflight.outputs.build == 'true'
     runs-on: ${{ matrix.os }}
     env:
       RUST_BACKTRACE: 1
@@ -175,9 +180,8 @@ jobs:
   # then reach the release.
   build-macos:
     name: build-macos
-    # On a pull request, the `release-build` job of test.yml runs the same script on a Mac.
-    if: github.event_name != 'pull_request'
     needs: preflight
+    if: needs.preflight.outputs.build == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -190,6 +194,18 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+        with:
+          # Only the tests read the files in Git LFS, so a release does not depend on it.
+          lfs: ${{ matrix.os == 'macos-15' && !startsWith(github.ref, 'refs/tags/') }}
+
+      # No other run tests on macOS. The run on the tag does not repeat it: the crate is published
+      # without waiting for a Mac.
+      - name: Run the tests
+        if: ${{ matrix.os == 'macos-15' && !startsWith(github.ref, 'refs/tags/') }}
+        run: |
+          rustup update stable --no-self-update
+          cargo +stable test
+          cargo +stable test --manifest-path utf16-simd/Cargo.toml --all-features
 
       - name: Build the binary
         run: scripts/build_macos_release.sh ${{ matrix.target }}

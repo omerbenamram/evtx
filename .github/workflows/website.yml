@@ -2,6 +2,7 @@ name: Docs site
 
 on:
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
     paths: ["website/**", ".github/workflows/website.yml"]
   # deploy-pages.yml builds the docs with this workflow.
   workflow_call:
@@ -10,11 +11,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A name of its own: in deploy-pages.yml, `github.workflow` is that workflow.
+  group: docs-site-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
