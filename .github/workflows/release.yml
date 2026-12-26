@@ -195,7 +195,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
         with:
-          lfs: true
+          # Only the tests read the files in Git LFS, so a release does not depend on it.
+          lfs: ${{ matrix.os == 'macos-15' && !startsWith(github.ref, 'refs/tags/') }}
 
       # No other run tests on macOS. The run on the tag does not repeat it: the crate is published
       # without waiting for a Mac.
