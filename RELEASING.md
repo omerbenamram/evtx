@@ -27,12 +27,11 @@ binaries attached to a GitHub release.
    fails, and the published `evtx` builds on the old `utf16-simd`.
 3. Run every check of `AGENTS.md` once, whatever the release changes, before the pull request
    leaves draft. CI runs only the main ones on each pull request.
-4. Merge it when its `release` run has passed on its last commit. The job
-   `build-macos (aarch64-apple-darwin, macos-15)` of that run is the only one that tests on macOS:
-   nothing later in the release does, and the crate is published without waiting for a Mac. When
-   GitHub had no Mac for it, Omer's Mac can stand in, as "When a macOS job gets no runner" in
-   `AGENTS.md` says. When GitHub had no Mac for the Intel job, merge all the same: the release
-   builds that binary again.
+4. Merge it when its `release` run has passed on its last commit. The `build-macos` job for
+   `aarch64-apple-darwin` of that run is the only one that tests on macOS: nothing later in the
+   release does, and the crate is published without waiting for a Mac. When GitHub had no Mac for
+   it, Omer's Mac can stand in, as "When a macOS job gets no runner" in `AGENTS.md` says. When
+   GitHub had no Mac for the Intel job, merge all the same: the release builds that binary again.
 
 The merge runs `.github/workflows/auto-tag.yml`. It sees a `Cargo.toml` version with no tag,
 pushes the `vX.Y.Z` tag on the merge commit, and runs `.github/workflows/release.yml` on the

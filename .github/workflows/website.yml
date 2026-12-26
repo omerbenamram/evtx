@@ -11,7 +11,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A name of its own: in deploy-pages.yml, `github.workflow` is that workflow.
+  group: docs-site-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

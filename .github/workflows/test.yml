@@ -1,8 +1,9 @@
 name: CI
 
-# Runs once for each pull request, when it leaves draft: a push to a draft starts nothing. Most
-# checks run locally, and AGENTS.md lists them. This workflow repeats the main ones in a clean
-# checkout, and on Windows. The macOS tests run in release.yml, on a release pull request.
+# Runs when a pull request leaves draft, and again on each push while it is ready. A push to a
+# draft runs nothing. Most checks run locally, and AGENTS.md lists them. This workflow repeats the
+# main ones in a clean checkout, and on Windows. The macOS tests run in release.yml, on a release
+# pull request.
 on:
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
@@ -13,6 +14,7 @@ on:
       - "AGENTS.md"
       - "CLAUDE.md"
       - ".claude/**"
+      - "RELEASING.md"
 
 permissions:
   contents: read

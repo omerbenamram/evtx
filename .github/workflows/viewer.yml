@@ -11,9 +11,8 @@ permissions:
   contents: read
 
 concurrency:
-  # In deploy-pages.yml, `github.workflow` is that workflow, here and in website.yml. Without its own
-  # name, each of the two would cancel the other.
-  group: ${{ github.workflow }}-viewer-${{ github.ref }}
+  # A name of its own: in deploy-pages.yml, `github.workflow` is that workflow.
+  group: viewer-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -32,6 +31,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+
+      # deploy-pages.yml runs this on `master`, and a cache saved there serves every pull request.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: evtx-wasm
+          save-if: ${{ github.event_name != 'pull_request' }}
 
       - name: Run evtx-wasm tests
         run: cargo test --manifest-path evtx-wasm/Cargo.toml
