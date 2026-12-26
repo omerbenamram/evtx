@@ -25,9 +25,14 @@ binaries attached to a GitHub release.
    `cargo publish --dry-run`, against the `utf16-simd` on crates.io when the version is not new:
    it fails when `evtx` needs what that one lacks. When `evtx` builds on it all the same, nothing
    fails, and the published `evtx` builds on the old `utf16-simd`.
-3. Merge it when the macOS tests have passed on its last commit: in the `macos-latest` job of
-   its CI, or on Omer's Mac, as "When a macOS job gets no runner" in `AGENTS.md` says. Nothing
-   later in the release tests macOS, and the crate is published without waiting for a Mac.
+3. Run every check of `AGENTS.md` once, whatever the release changes, before the pull request
+   leaves draft. CI runs only the main ones on each pull request.
+4. Merge it when its `release` run has passed on its last commit. The job
+   `build-macos (aarch64-apple-darwin, macos-15)` of that run is the only one that tests on macOS:
+   nothing later in the release does, and the crate is published without waiting for a Mac. When
+   GitHub had no Mac for it, Omer's Mac can stand in, as "When a macOS job gets no runner" in
+   `AGENTS.md` says. When GitHub had no Mac for the Intel job, merge all the same: the release
+   builds that binary again.
 
 The merge runs `.github/workflows/auto-tag.yml`. It sees a `Cargo.toml` version with no tag,
 pushes the `vX.Y.Z` tag on the merge commit, and runs `.github/workflows/release.yml` on the
@@ -36,10 +41,9 @@ built beside the others, and each one joins the GitHub release when the release 
 version has no notes in `CHANGELOG.md`, auto-tag fails without tagging it; merging a PR that
 adds them runs it again.
 
-`release.yml` publishes only when it runs on a tag. On a pull request that changes what the
-builds depend on, which is the `paths` list at the top of the workflow, it builds the Linux and
-Windows binaries and packages the crates with `cargo publish --dry-run`.
-`gh workflow run release.yml --ref <branch>` does the same and builds the macOS binaries too.
+`release.yml` publishes only when it runs on a tag. On a pull request whose version has no tag, and
+with `gh workflow run release.yml --ref <branch>`, it runs the tests on macOS, builds every binary
+and packages the crates with `cargo publish --dry-run`.
 
 After the merge, check that the `release.yml` run passed, that the GitHub release `vX.Y.Z`
 exists, and that crates.io shows the new versions.
